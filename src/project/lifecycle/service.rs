@@ -103,12 +103,28 @@ impl ProjectApplicationService {
             .ok_or(ProjectWriteError::Invalid {
                 code: ProjectWriteErrorCode::ProtectedProjectPath,
             })?;
-        if !self.wait_for_cache_idle(&project_root) {
+        let registered_root = self
+            .registry
+            .get(project_id)
+            .ok_or(ProjectWriteError::Invalid {
+                code: ProjectWriteErrorCode::ProjectNotFound,
+            })?
+            .repository_locator();
+        if !self.wait_for_cache_idle(registered_root) {
             return Err(ProjectWriteError::Failed {
-                code: ProjectWriteErrorCode::ProjectDeleteCleanupFailed,
+                code: ProjectWriteErrorCode::Busy,
             });
         }
         let tombstone = parent.join(format!(".{name}.usdhub-delete-{}", Uuid::new_v4()));
+        let active_pins = crate::cache::retention::load_active_pins(&project_root)
+            .map_err(|_| ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::Busy,
+            })?;
+        if !active_pins.is_empty() {
+            return Err(ProjectWriteError::Failed { code: ProjectWriteErrorCode::Busy });
+        }
+        // Windows cannot rename the Project directory while its transaction
+        // lock file is open. This check covers pins already admitted.
         fs::rename(&project_root, &tombstone).map_err(|_| ProjectWriteError::Failed {
             code: ProjectWriteErrorCode::ProjectDeleteFailed,
         })?;

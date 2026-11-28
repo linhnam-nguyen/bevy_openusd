@@ -112,11 +112,12 @@ impl WebRtcSessionManager {
             let next_command = tokio::select! {
                 command = session_rx.recv() => command,
                 _ = event_tick.tick() => {
-                    if !sessions.is_empty() {
-                        while let Some(event) = self.interface.pop_viewport_event() {
-                            for session in sessions.values() {
-                                session.queue_authoritative_event(event.clone());
-                            }
+                    for _ in 0..self.interface.pending_event_count() {
+                        let Some(event) = self.interface.pop_viewport_event() else {
+                            break;
+                        };
+                        for session in sessions.values() {
+                            session.queue_authoritative_event(event.clone());
                         }
                     }
                     for session in sessions.values() {

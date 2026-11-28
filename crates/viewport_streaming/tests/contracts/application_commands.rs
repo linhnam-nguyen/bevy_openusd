@@ -57,7 +57,7 @@ fn snapshot_display_name_is_reduced_to_a_basename() {
 }
 
 #[test]
-fn event_history_is_cleared_when_a_session_takes_a_snapshot() {
+fn taking_a_snapshot_preserves_events_for_other_sessions() {
     let interface = RenderServerInterface::default();
     let snapshot = ViewportReadModel::unloaded("stage.usda");
     interface
@@ -71,7 +71,7 @@ fn event_history_is_cleared_when_a_session_takes_a_snapshot() {
 
     assert_eq!(interface.pending_event_count(), 1);
     assert_eq!(interface.take_latest_snapshot(snapshot.clone()), snapshot);
-    assert_eq!(interface.pending_event_count(), 0);
+    assert_eq!(interface.pending_event_count(), 1);
 }
 
 #[test]

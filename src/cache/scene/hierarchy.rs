@@ -174,7 +174,7 @@ pub(crate) fn cache_has_populated_hierarchy(activation: &SceneCacheActivation) -
         && activation.index.entries.iter().all(|entry| entry.hierarchy.metadata_populated)
 }
 
-fn logical_traversal_predicate() -> PrimPredicate {
+pub(super) fn logical_traversal_predicate() -> PrimPredicate {
     PrimPredicate::new(
         PrimStatus::ACTIVE.union(PrimStatus::DEFINED),
         PrimStatus::ABSTRACT,

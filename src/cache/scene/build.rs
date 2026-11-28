@@ -354,7 +354,7 @@ pub(super) fn collect_owned_prim_paths(
     out: &mut Vec<String>,
 ) -> Result<()> {
     let parent = stage.prim(sdf::path(parent_path)?)?;
-    let mut children = parent.children()?;
+    let mut children = parent.filtered_children(super::hierarchy::logical_traversal_predicate())?;
     children.sort_unstable_by(|left, right| left.path().as_str().cmp(right.path().as_str()));
     for child in children {
         let path = child.path().as_str().to_owned();

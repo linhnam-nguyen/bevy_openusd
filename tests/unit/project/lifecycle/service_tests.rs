@@ -77,6 +77,46 @@ fn remove_project_unregisters_without_touching_the_repository() {
 }
 
 #[test]
+fn missing_project_can_be_unregistered_but_cannot_be_deleted() -> anyhow::Result<()> {
+    let directory = tempdir()?;
+    let registry_path = directory.path().join("workspace.json");
+    let missing_root = directory.path().join("missing-project");
+    let project_id = usd_project::ProjectId::new_v4();
+    WorkspaceRegistry::load(&registry_path)?.register(project_id, &missing_root, None)?;
+
+    let mut service = ProjectApplicationService::open(&registry_path)?;
+    assert!(matches!(
+        service.delete_project(project_id),
+        Err(ProjectWriteError::Failed { code: ProjectWriteErrorCode::ProjectDeleteFailed })
+    ));
+    service.remove_project(project_id)?;
+    assert!(WorkspaceRegistry::load(&registry_path)?.get(project_id).is_none());
+    assert!(!missing_root.exists());
+    Ok(())
+}
+
+#[test]
+fn delete_project_refuses_an_active_cache_pin() -> anyhow::Result<()> {
+    let directory = tempdir()?;
+    let parent = directory.path().join("projects");
+    fs::create_dir(&parent)?;
+    let registry_path = directory.path().join("workspace.json");
+    let mut service = ProjectApplicationService::open(&registry_path)?;
+    let project = service.create_project(&parent, "Pinned Project")?;
+    let root = parent.join("Pinned Project").canonicalize()?;
+    let pin = crate::cache::retention::CachePinGuard::acquire(&root, Vec::new(), Vec::new())?;
+
+    assert!(matches!(
+        service.delete_project(project.id),
+        Err(ProjectWriteError::Failed { code: ProjectWriteErrorCode::Busy })
+    ));
+    assert!(root.is_dir());
+    assert!(WorkspaceRegistry::load(&registry_path)?.get(project.id).is_some());
+    drop(pin);
+    Ok(())
+}
+
+#[test]
 fn delete_project_removes_registered_repository_and_survives_restart() {
     let directory = tempdir().unwrap();
     let parent = directory.path().join("projects");

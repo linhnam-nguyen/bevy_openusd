@@ -17,7 +17,7 @@ use project_protocol::{
 };
 use usd_project::ProjectId;
 
-use crate::cache::warming::ProjectCacheWarmQueue;
+pub use crate::cache::warming::ProjectCacheWarmQueue;
 use crate::project::catalog::{
     catalogue::{list_projects, unavailable_reason},
     manifest_store::ManifestStore,
@@ -128,12 +128,10 @@ pub use crate::document::stages::activation::{
 };
 pub use crate::document::stages::mutation::{ProjectStageMutation, ProjectStageMutationQueue};
 impl ProjectApplicationService {
-    /// Quiesce cache publication before a caller disposes this Project's
-    /// derived cache directory. This boundary is intentionally outside the
-    /// renderer/frame hot path and does not retry filesystem operations.
+    /// Check local cache work before a caller disposes the Project directory.
     pub(crate) fn wait_for_cache_idle(&self, project_root: &std::path::Path) -> bool {
         self.cache_warm
-            .wait_for_project_idle(project_root, Duration::from_secs(120))
+            .wait_for_project_quiescence(project_root, Duration::from_secs(120))
     }
 
     /// Open the host-owned workspace registry without exposing its locator.
@@ -202,7 +200,7 @@ impl ProjectApplicationService {
         )
     }
 
-    fn open_with_project_state_and_progress_and_cache_warm(
+    pub fn open_with_project_state_and_progress_and_cache_warm(
         registry_path: impl Into<PathBuf>,
         publication_coordinator: ProjectPublicationCoordinator,
         stage_mutations: ProjectStageMutationQueue,
@@ -214,21 +212,6 @@ impl ProjectApplicationService {
                 code: ProjectReadErrorCode::RegistryUnavailable,
             }
         })?;
-        migrate_registered_project_roots(&registry);
-        for entry in registry.entries() {
-            let root = entry.repository_locator();
-            match crate::cache::sync::cache_invalidation_barrier(root) {
-                Ok(true) => {
-                    if let Err(error) = cache_warm.enqueue_project_targets_for_mutation(root) {
-                        log::warn!("Project cache reconciliation deferred for {}: {error:#}", root.display());
-                    }
-                }
-                Ok(false) => { cache_warm.recover_pending_intents(root); }
-                Err(error) => log::warn!("Project cache recovery unavailable for {}: {error:#}", root.display()),
-            }
-            // Retry deferred maintenance on each registered Project at startup.
-            cache_warm.schedule_cache_maintenance(root);
-        }
         Ok(Self {
             registry,
             publication_coordinator,
@@ -236,6 +219,34 @@ impl ProjectApplicationService {
             progress,
             cache_warm,
         })
+    }
+
+    /// Recover registered caches from a host background worker.
+    pub fn recover_workspace_caches(&self) {
+        for entry in self.registry.entries() {
+            let root = entry.repository_locator();
+            if !root.is_dir() {
+                continue;
+            }
+            match crate::cache::sync::cache_invalidation_barrier(root) {
+                Ok(true) => {
+                    if let Err(error) = self.cache_warm.enqueue_project_targets_for_mutation(root) {
+                        log::warn!("Project cache reconciliation deferred for {}: {error:#}", root.display());
+                    }
+                }
+                Ok(false) => { self.cache_warm.recover_pending_intents(root); }
+                Err(error) => log::warn!("Project cache recovery unavailable for {}: {error:#}", root.display()),
+            }
+            // Retry deferred maintenance on each registered Project at startup.
+            self.cache_warm.schedule_cache_maintenance(root);
+        }
+    }
+
+    /// Prepare a legacy root only when the renderer explicitly activates it.
+    pub(crate) fn prepare_project_root_for_activation(&self, project_id: ProjectId) {
+        if let Ok((entry, manifest)) = self.validated_project(project_id) {
+            migrate_project_root(entry.repository_locator(), manifest.raw());
+        }
     }
 
     /// Open with a shared LiveStage handoff queue and default publication
@@ -319,30 +330,22 @@ impl ProjectApplicationService {
     }
 }
 
-fn migrate_registered_project_roots(registry: &WorkspaceRegistry) {
-    for entry in registry.entries() {
-        let project_root = entry.repository_locator();
-        let Ok(manifest) = ManifestStore::read_validated(project_root) else {
-            continue;
-        };
-        if let Err(error) = crate::project::models::link::migrate_linked_source_provenance(
-            project_root,
-            manifest.raw(),
-        ) {
-            log::warn!(
-                "Linked Scene provenance migration skipped for {}: {error:#}",
-                project_root.display()
-            );
-        }
-        if let Err(error) = crate::project::scene::root::ensure_protected_root_scene_atomic(
-            project_root,
-            manifest.raw(),
-        ) {
-            log::warn!(
-                "Project Root Scene migration skipped for {}: {error:#}",
-                project_root.display()
-            );
-        }
+fn migrate_project_root(project_root: &std::path::Path, manifest: &usd_project::ProjectManifestV1) {
+    if let Err(error) =
+        crate::project::models::link::migrate_linked_source_provenance(project_root, manifest)
+    {
+        log::warn!(
+            "Linked Scene provenance migration skipped for {}: {error:#}",
+            project_root.display()
+        );
+    }
+    if let Err(error) =
+        crate::project::scene::root::ensure_protected_root_scene_atomic(project_root, manifest)
+    {
+        log::warn!(
+            "Project Root Scene migration skipped for {}: {error:#}",
+            project_root.display()
+        );
     }
 }
 

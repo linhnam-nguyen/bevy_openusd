@@ -1145,6 +1145,35 @@ fn nested_managed_aliases_are_rejected_before_creating_descendants() -> Result<(
 }
 
 #[test]
+fn cache_rebuild_ignores_override_only_children_and_qualifies_on_reopen() -> Result<()> {
+    let (_dir, root, scene_id) = create_mesh_scene_project("Scene With Override")?;
+    let path = scene_path(&root, scene_id);
+    let stage = openusd::usd::Stage::open(path.to_string_lossy().as_ref())?;
+    stage.override_prim("/SceneRoot/OverrideOnly")?;
+    let with_override = stage.root_layer().export_to_string()?;
+    drop(stage);
+    fs::write(&path, with_override)?;
+
+    let store = SceneCacheStore::new(&root);
+    let config = default_project_cache_config_hash();
+    let generation = store.advance_generation(scene_id, config)?;
+    let mut ready = SceneCacheDescriptorV3::invalidated(scene_id, generation, config);
+    ready.state = SceneCacheState::Ready;
+    assert!(build_and_publish_managed_scene_cache_generation(&root, &ready)?.is_some());
+
+    let reopened = SceneCacheStore::new(&root)
+        .load_activation(scene_id)?
+        .context("replacement Scene cache qualifies on reopen")?;
+    assert!(reopened.index.entries.iter().any(|entry| entry.geometry.is_some()));
+    assert!(reopened.index.entries.iter().all(|entry| !matches!(
+        &entry.kind,
+        crate::cache::contract::SceneCacheEntryKind::OwnedPrim { prim_path }
+            if prim_path == "/SceneRoot/OverrideOnly"
+    )));
+    Ok(())
+}
+
+#[test]
 fn captured_scene_geometry_and_identity_survive_external_aba_without_mislabeling() -> Result<()> {
     use crate::cache::identity::scene_revision_identity_from_snapshot;
     use crate::cache::scene::build::build_scene_cache_index_from_snapshot;

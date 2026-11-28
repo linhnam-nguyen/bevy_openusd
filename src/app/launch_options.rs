@@ -11,6 +11,7 @@ pub(crate) struct LaunchOptions {
     pub(crate) asset_argument: Option<String>,
     pub(crate) transport: Option<ViewportTransport>,
     pub(crate) headless: bool,
+    pub(crate) idle: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) fps: u32,
@@ -36,6 +37,7 @@ impl Default for LaunchOptions {
             asset_argument: None,
             transport: None,
             headless: false,
+            idle: false,
             width: 1920,
             height: 1080,
             fps: MAX_FPS,
@@ -83,6 +85,11 @@ where
 
         if parse_options && argument == "--headless" {
             options.headless = true;
+            continue;
+        }
+
+        if parse_options && argument == "--idle" {
+            options.idle = true;
             continue;
         }
 
@@ -301,6 +308,9 @@ where
         }
     }
 
+    if options.idle && (!options.headless || options.asset_argument.is_some() || options.benchmark) {
+        return Err("--idle requires headless mode without a stage or benchmark".to_owned());
+    }
     Ok(options)
 }
 

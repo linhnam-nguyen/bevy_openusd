@@ -316,7 +316,7 @@ impl LatestWarmState {
         }
     }
 
-    fn wait_for_project_idle(&self, project_root: &Path, timeout: Duration) -> bool {
+    fn wait_for_project_idle(&self, project_root: &Path, timeout: Duration, require_success: bool) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = self
             .inner
@@ -328,7 +328,7 @@ impl LatestWarmState {
                 || inner.dirty_projects.contains(project_root)
                 || inner.maintenance_projects.contains(project_root);
             if !busy {
-                return !inner.failures.keys().any(|(root, _)| root == project_root);
+                return !require_success || !inner.failures.keys().any(|(root, _)| root == project_root);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -354,7 +354,7 @@ fn recover_building_scene_targets(project_root: &Path) -> Vec<super::WarmTarget>
     use super::super::sync;
     let recovered = (|| -> anyhow::Result<Vec<super::WarmTarget>> {
         if sync::qualified_cache_root(project_root, false)?.is_none() { return Ok(Vec::new()); }
-        sync::with_cache_lock(project_root, "recovery", || recover_managed_targets_locked(project_root))
+        sync::with_cache_lock(project_root, "recovery", || recover_managed_targets_locked(project_root, None))
     })();
     match recovered {
         Ok(targets) => targets,
@@ -368,7 +368,10 @@ fn recover_building_scene_targets(project_root: &Path) -> Vec<super::WarmTarget>
     }
 }
 
-fn recover_managed_targets_locked(project_root: &Path) -> anyhow::Result<Vec<super::WarmTarget>> {
+fn recover_managed_targets_locked(
+    project_root: &Path,
+    activated: Option<&super::ProjectCacheTarget>,
+) -> anyhow::Result<Vec<super::WarmTarget>> {
     use super::super::sync::{self, PendingIntentStore, TombstoneStore};
     use super::super::identity::compute_scene_revision_identity;
     use anyhow::Context;
@@ -381,6 +384,9 @@ fn recover_managed_targets_locked(project_root: &Path) -> anyhow::Result<Vec<sup
     // disappear from recovery merely because it was not enumerated.
     pending.list_all()?;
     let reconcile = sync::cache_invalidation_barrier(project_root)?;
+    if reconcile && activated.is_some() {
+        return Ok(Vec::new());
+    }
     let default_config = super::super::compatibility::project_runtime_cache_config_hash(usd_semantic::SemanticConfig::default().hash());
     let mut targets = Vec::new();
     let mut registered = super::project_cache_targets(&manifest);
@@ -389,6 +395,9 @@ fn recover_managed_targets_locked(project_root: &Path) -> anyhow::Result<Vec<sup
         registered.push(super::ProjectCacheTarget::ProjectRoot);
     }
     for target in registered {
+        if activated.is_some_and(|selected| selected != &target) {
+            continue;
+        }
         let record = pending.load_record(&target)?;
         let config = default_config;
         let floor = tombstones.reactivation_floor(&target)?;
@@ -408,6 +417,7 @@ fn recover_managed_targets_locked(project_root: &Path) -> anyhow::Result<Vec<sup
         // Existing Building/Ready pointers without a durable record require
         // a fresh authorized generation. Do not warm unrelated missing targets.
         if !reconcile
+            && activated.is_none()
             && record.is_none()
             && current.as_ref().is_none_or(|d| {
                 !matches!(
@@ -550,7 +560,11 @@ impl ProjectCacheWarmQueue {
     pub(crate) fn wait_for_project_idle(&self, project_root: &Path, timeout: Duration) -> bool {
         self.state
             .latest
-            .wait_for_project_idle(project_root, timeout)
+            .wait_for_project_idle(project_root, timeout, true)
+    }
+
+    pub(crate) fn wait_for_project_quiescence(&self, project_root: &Path, timeout: Duration) -> bool {
+        self.state.latest.wait_for_project_idle(project_root, timeout, false)
     }
 
     pub(crate) fn last_warm_failure(&self, project_root: &Path) -> Option<String> {
@@ -561,6 +575,20 @@ impl ProjectCacheWarmQueue {
     /// or after an unavailable queue comes back online). Returns the number of
     /// recovered targets submitted to the worker.
     pub(crate) fn recover_pending_intents(&self, project_root: &Path) -> usize {
+        self.admit_recovered_targets(project_root, recover_building_scene_targets(project_root))
+    }
+
+    pub(crate) fn recover_activated_scene(&self, project_root: &Path, scene_id: usd_project::SceneId) {
+        let target = super::ProjectCacheTarget::Scene { id: scene_id.to_string() };
+        match super::super::sync::with_cache_lock(project_root, "recovery", || {
+            recover_managed_targets_locked(project_root, Some(&target))
+        }) {
+            Ok(targets) => { self.admit_recovered_targets(project_root, targets); }
+            Err(error) => log::warn!("activated Scene cache recovery deferred for {scene_id}: {error:#}"),
+        }
+    }
+
+    fn admit_recovered_targets(&self, project_root: &Path, recovered: Vec<super::WarmTarget>) -> usize {
         let sender = match self.state.sender.lock() {
             Ok(guard) => guard.clone(),
             Err(_) => {
@@ -574,7 +602,6 @@ impl ProjectCacheWarmQueue {
         let Some(sender) = sender else {
             return 0;
         };
-        let recovered = recover_building_scene_targets(project_root);
         let mut admitted = 0;
         for mut warm_target in recovered {
             warm_target.build_generation = self

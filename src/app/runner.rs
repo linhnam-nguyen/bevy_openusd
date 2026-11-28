@@ -10,7 +10,10 @@ pub(crate) fn run() {
             std::process::exit(2);
         }
     };
-    let (asset_path, asset_root) = resolve_requested_asset(launch_options.asset_argument.clone());
+    let (mut asset_path, asset_root) = resolve_requested_asset(launch_options.asset_argument.clone());
+    if launch_options.idle {
+        asset_path.clear();
+    }
     let benchmark_scenario = launch_options
         .benchmark_scenario
         .as_deref()

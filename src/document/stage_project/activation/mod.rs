@@ -230,6 +230,7 @@ fn resolve_project_activation_with_cache(
         cache_warm.clone(),
     )
     .map_err(|error| format!("Project activation service is unavailable: {error}"))?;
+    service.prepare_project_root_for_activation(request.command.project_id);
     let target = service
         .resolve_stage_activation(request.command.project_id, request.command.target.clone())
         .map_err(|error| format!("Project stage activation was rejected: {error}"))?;
@@ -251,7 +252,15 @@ fn resolve_project_activation_with_cache(
         crate::cache::warming::ProjectCachePreparation::FallbackRequired => {
             bevy::log::debug!(
                 "[project-cache] activation cache unavailable; canonical source fallback remains active"
-            )
+            );
+            use project_protocol::ProjectStageTarget;
+            if cancellation.is_current(request)
+                && let ProjectStageTarget::Scene(scene_id)
+                    | ProjectStageTarget::ProjectRoot(usd_project::ProjectRoot::Scene(scene_id)) =
+                    target.target
+            {
+                cache_warm.recover_activated_scene(&target.project_root, scene_id);
+            }
         }
     }
     let preview = if prepare_preview

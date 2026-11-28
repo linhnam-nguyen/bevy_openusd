@@ -289,13 +289,12 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
-        if pending.viewport_events.len() >= MAX_PENDING_MESSAGES {
-            return Err(RenderServerPortError::QueueFull);
-        }
-
         if let ViewportEvent::Snapshot { state } = &mut event.event {
             state.stage.display_name = safe_display_name(&state.stage.display_name);
             pending.latest_snapshot = Some(state.as_ref().clone());
+        }
+        if pending.viewport_events.len() >= MAX_PENDING_MESSAGES {
+            return Err(RenderServerPortError::QueueFull);
         }
         pending.viewport_events.push_back(event);
         Ok(())
@@ -324,13 +323,12 @@ impl RenderServerInterface {
         Ok(())
     }
 
-    /// Returns the newest state and discards historical events.
+    /// Returns the newest state without consuming events for other sessions.
     pub fn take_latest_snapshot(&self, fallback: ViewportReadModel) -> ViewportReadModel {
-        let mut pending = self
+        let pending = self
             .pending
             .lock()
             .expect("render-server interface queue is not poisoned");
-        pending.viewport_events.clear();
         pending.latest_snapshot.clone().unwrap_or(fallback)
     }
 }

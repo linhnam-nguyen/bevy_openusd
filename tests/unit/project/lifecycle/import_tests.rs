@@ -9,7 +9,7 @@ use crate::project::catalog::{
 };
 
 #[test]
-fn opening_the_workspace_migrates_a_legacy_empty_project_root() {
+fn opening_the_workspace_leaves_legacy_root_migration_to_activation() {
     let directory = tempdir().unwrap();
     let project_root = directory.path().join("legacy");
     usd_git::Repository::init(&project_root).unwrap();
@@ -27,7 +27,13 @@ fn opening_the_workspace_migrates_a_legacy_empty_project_root() {
     let mut registry = WorkspaceRegistry::load(&registry_path).unwrap();
     registry.register(project_id, &project_root, None).unwrap();
 
-    let _service = ProjectApplicationService::open(&registry_path).unwrap();
+    let service = ProjectApplicationService::open(&registry_path).unwrap();
+    assert_eq!(
+        ManifestStore::read_validated(&project_root).unwrap().raw().root,
+        ProjectRoot::Empty
+    );
+
+    service.prepare_project_root_for_activation(project_id);
     let migrated = ManifestStore::read_validated(&project_root).unwrap();
     let ProjectRoot::Scene(root_scene_id) = migrated.raw().root else {
         panic!("legacy Project must migrate to a protected Root Scene");

@@ -507,7 +507,7 @@ pub(crate) fn configure_shared_application(
         asset_root,
         fps: launch_options.fps,
         benchmark_mesh_profile: launch_options.benchmark_mesh_profile,
-        skip_initial_stage_load: is_s8,
+        skip_initial_stage_load: is_s8 || launch_options.idle,
     };
     configure_generic_viewport(app, &generic_config);
     configure_product_services(app, launch_options, asset_path, is_s8);
