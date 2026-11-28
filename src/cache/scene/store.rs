@@ -22,6 +22,19 @@ use super::super::sync::{
 };
 use crate::project::storage::ProjectStorageLayout;
 
+const BIM_SNAPSHOT_SCHEMA: u16 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedBimSnapshot {
+    schema: u16,
+    revision: HashDigest,
+    generation: u64,
+    index_digest: HashDigest,
+    config_hash: HashDigest,
+    payload_digest: HashDigest,
+    payload: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SceneCacheStore {
     layout: ProjectStorageLayout,
@@ -94,14 +107,29 @@ impl SceneCacheStore {
                 .checked_add(1)
                 .context("Scene cache generation overflow")?;
             let identity = super::super::identity::compute_scene_revision_identity(
-                self.layout.root(), scene_id, viewport_protocol::RuntimeProfile::NativeMedium, config_hash);
+                self.layout.root(),
+                scene_id,
+                viewport_protocol::RuntimeProfile::NativeMedium,
+                config_hash,
+            );
             let mut intent = super::super::sync::PendingCacheIntent::new(
-                target, generation, identity.as_ref().ok().map(|value| value.source_closure_digest), config_hash);
+                target,
+                generation,
+                identity
+                    .as_ref()
+                    .ok()
+                    .map(|value| value.source_closure_digest),
+                config_hash,
+            );
             intent.desired_revision_identity = identity.as_ref().ok().map(|value| value.digest());
             // Persist first. If descriptor publication is interrupted, recovery
             // can reconstruct the Building pointer from this newer intent.
             pending.record(&intent)?;
-            self.publish_descriptor(&SceneCacheDescriptorV3::invalidated(scene_id, generation, config_hash))?;
+            self.publish_descriptor(&SceneCacheDescriptorV3::invalidated(
+                scene_id,
+                generation,
+                config_hash,
+            ))?;
             Ok(generation)
         })
     }
@@ -211,15 +239,20 @@ impl SceneCacheStore {
                     return Ok(CacheLifecycleState::Failed);
                 };
                 if super::super::sync::cache_invalidation_barrier(self.layout.root())?
-                    || !self.matches_current_revision(&descriptor).unwrap_or(false) {
+                    || !self.matches_current_revision(&descriptor).unwrap_or(false)
+                {
                     return Ok(CacheLifecycleState::Stale);
                 }
                 if self.verify_index_blobs(scene_id, &index).is_err()
-                    || !matches!(self.load_spatial(scene_id), Ok(Some(_))) {
+                    || !matches!(self.load_spatial(scene_id), Ok(Some(_)))
+                {
                     return Ok(CacheLifecycleState::Failed);
                 }
-                Ok(if descriptor.state == SceneCacheState::Ready { CacheLifecycleState::Ready }
-                    else { CacheLifecycleState::Stale })
+                Ok(if descriptor.state == SceneCacheState::Ready {
+                    CacheLifecycleState::Ready
+                } else {
+                    CacheLifecycleState::Stale
+                })
             }
         }
     }
@@ -231,9 +264,9 @@ impl SceneCacheStore {
         match fs::symlink_metadata(&path) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).with_context(|| {
-                format!("inspect Project manifest {}", path.display())
-            }),
+            Err(error) => {
+                Err(error).with_context(|| format!("inspect Project manifest {}", path.display()))
+            }
         }
     }
 
@@ -244,11 +277,14 @@ impl SceneCacheStore {
         &self,
         descriptor: &SceneCacheDescriptorV3,
     ) -> Result<bool> {
-        let target = ProjectCacheTarget::Scene { id: descriptor.scene_id.to_string() };
+        let target = ProjectCacheTarget::Scene {
+            id: descriptor.scene_id.to_string(),
+        };
         if TombstoneStore::new(self.layout.root()).is_retired_at(&target, descriptor.generation)? {
             return Ok(false);
         }
-        let Some(desired) = PendingIntentStore::new(self.layout.root()).load_record(&target)? else {
+        let Some(desired) = PendingIntentStore::new(self.layout.root()).load_record(&target)?
+        else {
             return Ok(false);
         };
         Ok(desired.generation == descriptor.generation
@@ -262,7 +298,9 @@ impl SceneCacheStore {
     /// Compare the full identity, not merely the mutable generation or owned
     /// source hash. An unknown identity cannot qualify a payload projection.
     fn matches_current_revision(&self, descriptor: &SceneCacheDescriptorV3) -> Result<bool> {
-        let target = ProjectCacheTarget::Scene { id: descriptor.scene_id.to_string() };
+        let target = ProjectCacheTarget::Scene {
+            id: descriptor.scene_id.to_string(),
+        };
         if TombstoneStore::new(self.layout.root()).is_retired_at(&target, descriptor.generation)? {
             return Ok(false);
         }
@@ -271,11 +309,14 @@ impl SceneCacheStore {
             if !self.matches_desired_revision(descriptor)? {
                 return Ok(false);
             }
-        } else if let Some(desired) = PendingIntentStore::new(self.layout.root()).load_record(&target)? {
+        } else if let Some(desired) =
+            PendingIntentStore::new(self.layout.root()).load_record(&target)?
+        {
             if desired.generation != descriptor.generation
                 || desired.desired_revision_identity != descriptor.revision_identity
                 || desired.desired_source_hash != descriptor.source_content_hash
-                || desired.config_hash != descriptor.config_hash {
+                || desired.config_hash != descriptor.config_hash
+            {
                 return Ok(false);
             }
         }
@@ -285,8 +326,12 @@ impl SceneCacheStore {
         {
             return Ok(true);
         }
-        let actual = super::super::identity::compute_scene_revision_identity(self.layout.root(),
-            descriptor.scene_id, viewport_protocol::RuntimeProfile::NativeMedium, descriptor.config_hash)?;
+        let actual = super::super::identity::compute_scene_revision_identity(
+            self.layout.root(),
+            descriptor.scene_id,
+            viewport_protocol::RuntimeProfile::NativeMedium,
+            descriptor.config_hash,
+        )?;
         Ok(descriptor.revision_identity == Some(actual.digest())
             && descriptor.source_content_hash == Some(actual.source_closure_digest))
     }
@@ -328,13 +373,22 @@ impl SceneCacheStore {
     /// validate the generation, full revision and complete artifact closure.
     fn write_descriptor_locked(&self, descriptor: &SceneCacheDescriptorV3) -> Result<PathBuf> {
         descriptor.validate()?;
-        let target = ProjectCacheTarget::Scene { id: descriptor.scene_id.to_string() };
-        ensure!(!TombstoneStore::new(self.layout.root()).is_retired_at(&target, descriptor.generation)?,
-            "refusing descriptor at or below retired generation");
-        ensure!(PendingIntentStore::new(self.layout.root()).generation_floor(&target)? <= descriptor.generation,
-            "refusing descriptor below durable desired generation");
+        let target = ProjectCacheTarget::Scene {
+            id: descriptor.scene_id.to_string(),
+        };
+        ensure!(
+            !TombstoneStore::new(self.layout.root())
+                .is_retired_at(&target, descriptor.generation)?,
+            "refusing descriptor at or below retired generation"
+        );
+        ensure!(
+            PendingIntentStore::new(self.layout.root()).generation_floor(&target)?
+                <= descriptor.generation,
+            "refusing descriptor below durable desired generation"
+        );
         let path = self.layout.scene_cache_descriptor_path(descriptor.scene_id);
-        let bytes = serde_json::to_vec_pretty(descriptor).context("encode Scene cache descriptor")?;
+        let bytes =
+            serde_json::to_vec_pretty(descriptor).context("encode Scene cache descriptor")?;
         self.publish_scene_bytes(descriptor.scene_id, "descriptor", &path, &bytes)?;
         Ok(path)
     }
@@ -345,20 +399,37 @@ impl SceneCacheStore {
         index: &SceneCacheIndex,
         spatial: &SceneSpatialIndex,
     ) -> Result<SceneCacheDescriptorV3> {
-        self.with_generation_lock(descriptor.scene_id, || self.publish_generation_locked(descriptor, index, spatial))
+        self.with_generation_lock(descriptor.scene_id, || {
+            self.publish_generation_locked(descriptor, index, spatial)
+        })
     }
 
-    fn publish_generation_locked(&self, descriptor: &SceneCacheDescriptorV3,
-        index: &SceneCacheIndex, spatial: &SceneSpatialIndex) -> Result<SceneCacheDescriptorV3> {
+    fn publish_generation_locked(
+        &self,
+        descriptor: &SceneCacheDescriptorV3,
+        index: &SceneCacheIndex,
+        spatial: &SceneSpatialIndex,
+    ) -> Result<SceneCacheDescriptorV3> {
         index.validate(descriptor.scene_id, descriptor.generation)?;
         spatial.validate(descriptor.scene_id, descriptor.generation)?;
-        let target = ProjectCacheTarget::Scene { id: descriptor.scene_id.to_string() };
-        ensure!(!TombstoneStore::new(self.layout.root()).is_retired_at(&target, descriptor.generation)?,
-            "refusing publication at retired generation");
-        ensure!(PendingIntentStore::new(self.layout.root()).generation_floor(&target)? <= descriptor.generation,
-            "refusing publication below durable generation");
+        let target = ProjectCacheTarget::Scene {
+            id: descriptor.scene_id.to_string(),
+        };
+        ensure!(
+            !TombstoneStore::new(self.layout.root())
+                .is_retired_at(&target, descriptor.generation)?,
+            "refusing publication at retired generation"
+        );
+        ensure!(
+            PendingIntentStore::new(self.layout.root()).generation_floor(&target)?
+                <= descriptor.generation,
+            "refusing publication below durable generation"
+        );
         if descriptor.state == SceneCacheState::Ready || descriptor.revision_identity.is_some() {
-            ensure!(self.matches_current_revision(descriptor)?, "incompatible or unknown Scene revision");
+            ensure!(
+                self.matches_current_revision(descriptor)?,
+                "incompatible or unknown Scene revision"
+            );
         }
         if matches!(
             descriptor.state,
@@ -433,17 +504,21 @@ impl SceneCacheStore {
         self.with_generation_lock(scene_id, || self.load_activation_pinned_locked(scene_id))
     }
 
-    fn load_activation_pinned_locked(&self, scene_id: SceneId) -> Result<Option<(SceneCacheActivation, CachePinGuard)>> {
+    fn load_activation_pinned_locked(
+        &self,
+        scene_id: SceneId,
+    ) -> Result<Option<(SceneCacheActivation, CachePinGuard)>> {
         let Some(activation) = self.load_activation(scene_id)? else {
             return Ok(None);
         };
         let object_store = self.object_store(scene_id)?;
-        let referenced =
-            match ImmutableRevisionStore::collect_referenced_blobs(&object_store, &activation.index)
-            {
-                Ok(referenced) => referenced,
-                Err(_) => return Ok(None),
-            };
+        let referenced = match ImmutableRevisionStore::collect_referenced_blobs(
+            &object_store,
+            &activation.index,
+        ) {
+            Ok(referenced) => referenced,
+            Err(_) => return Ok(None),
+        };
         let revision_keys = activation
             .descriptor
             .revision_identity
@@ -486,14 +561,60 @@ impl SceneCacheStore {
         &self,
         scene_id: SceneId,
     ) -> Result<Option<SceneCacheActivation>> {
-        let Some(activation) = self.load_activation_for_repair(scene_id)? else { return Ok(None); };
-        if self.verify_index_blobs(scene_id, &activation.index).is_err() { return Ok(None); }
+        let Some(activation) = self.load_activation_for_repair(scene_id)? else {
+            return Ok(None);
+        };
+        if self
+            .verify_index_blobs(scene_id, &activation.index)
+            .is_err()
+        {
+            return Ok(None);
+        }
         Ok(Some(activation))
     }
 
     /// Qualified metadata remains available to the exact-path repair owner
     /// when a payload is missing; this is not a Ready resource lease.
-    pub(crate) fn load_activation_for_repair(&self, scene_id: SceneId) -> Result<Option<SceneCacheActivation>> {
+    pub(crate) fn load_activation_for_repair(
+        &self,
+        scene_id: SceneId,
+    ) -> Result<Option<SceneCacheActivation>> {
+        let Some(activation) = self.load_read_metadata(scene_id)? else {
+            return Ok(None);
+        };
+        if !matches!(self.load_spatial(scene_id), Ok(Some(_)))
+            || self.load_descriptor(scene_id)?.as_ref() != Some(&activation.descriptor)
+        {
+            return Ok(None);
+        }
+        Ok(Some(activation))
+    }
+
+    /// Qualifies Scene identity and logical rows independently of spatial or
+    /// resource residency. Only metadata readers may use this activation.
+    pub(crate) fn load_read_metadata(
+        &self,
+        scene_id: SceneId,
+    ) -> Result<Option<SceneCacheActivation>> {
+        let Some(inputs) = self.load_read_metadata_inputs(scene_id)? else {
+            return Ok(None);
+        };
+        if !self
+            .matches_current_revision(&inputs.descriptor)
+            .unwrap_or(false)
+            || self.load_descriptor(scene_id)?.as_ref() != Some(&inputs.descriptor)
+        {
+            return Ok(None);
+        }
+        Ok(Some(inputs))
+    }
+
+    /// Loads metadata components without composing their source. Admission must
+    /// separately prove the exact revision before any component can be published.
+    pub(crate) fn load_read_metadata_inputs(
+        &self,
+        scene_id: SceneId,
+    ) -> Result<Option<SceneCacheActivation>> {
         let Some(descriptor) = self.load_descriptor(scene_id)? else {
             return Ok(None);
         };
@@ -503,16 +624,12 @@ impl SceneCacheStore {
         ) {
             return Ok(None);
         }
-        if super::super::sync::cache_invalidation_barrier(self.layout.root())?
-            || !self.matches_current_revision(&descriptor).unwrap_or(false) {
+        if super::super::sync::cache_invalidation_barrier(self.layout.root())? {
             return Ok(None);
         }
         let Some(index) = self.load_index(scene_id)? else {
             return Ok(None);
         };
-        if !matches!(self.load_spatial(scene_id), Ok(Some(_))) {
-            return Ok(None);
-        }
         let Some(current) = self.load_descriptor(scene_id)? else {
             return Ok(None);
         };
@@ -528,6 +645,39 @@ impl SceneCacheStore {
             descriptor: current,
             index,
         }))
+    }
+
+    pub(crate) fn read_metadata_descriptor_is_current(
+        &self,
+        descriptor: &SceneCacheDescriptorV3,
+    ) -> bool {
+        let current = || -> Result<bool> {
+            if super::super::sync::cache_invalidation_barrier(self.layout.root())?
+                || self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor)
+            {
+                return Ok(false);
+            }
+            if self.has_managed_manifest()? && descriptor.state == SceneCacheState::Ready {
+                return self.matches_desired_revision(descriptor);
+            }
+            let target = ProjectCacheTarget::Scene {
+                id: descriptor.scene_id.to_string(),
+            };
+            if TombstoneStore::new(self.layout.root())
+                .is_retired_at(&target, descriptor.generation)?
+            {
+                return Ok(false);
+            }
+            Ok(PendingIntentStore::new(self.layout.root())
+                .load_record(&target)?
+                .is_none_or(|desired| {
+                    desired.generation == descriptor.generation
+                        && desired.desired_revision_identity == descriptor.revision_identity
+                        && desired.desired_source_hash == descriptor.source_content_hash
+                        && desired.config_hash == descriptor.config_hash
+                }))
+        };
+        current().unwrap_or(false)
     }
 
     pub(crate) fn load_spatial(&self, scene_id: SceneId) -> Result<Option<SceneSpatialIndex>> {
@@ -551,10 +701,15 @@ impl SceneCacheStore {
         &self,
         scene_id: SceneId,
     ) -> Result<Option<SceneCacheDescriptorV3>> {
-        let Some(root) = super::super::sync::qualified_cache_root(self.layout.root(), false)? else { return Ok(None); };
+        let Some(root) = super::super::sync::qualified_cache_root(self.layout.root(), false)?
+        else {
+            return Ok(None);
+        };
         let path = self.layout.scene_cache_descriptor_path(scene_id);
         match fs::symlink_metadata(&path) {
-            Ok(_) => { super::super::sync::qualify_cache_entry(&root, &path)?; },
+            Ok(_) => {
+                super::super::sync::qualify_cache_entry(&root, &path)?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).context("inspect Scene descriptor path"),
         }
@@ -573,6 +728,88 @@ impl SceneCacheStore {
         Ok(Some(descriptor))
     }
 
+    /// Optional read-model component of the qualified Scene generation.
+    /// A missing, corrupt or incompatible component must not invalidate geometry.
+    pub(crate) fn publish_bim_snapshot(
+        &self,
+        descriptor: &SceneCacheDescriptorV3,
+        snapshot: &usd_model::SemanticSnapshot,
+    ) -> Result<()> {
+        let Some(revision) = descriptor.revision_identity else {
+            return Ok(());
+        };
+        self.with_generation_lock(descriptor.scene_id, || {
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(());
+            }
+            let payload = serde_json::to_string(snapshot).context("encode cached BIM snapshot")?;
+            let record = CachedBimSnapshot {
+                schema: BIM_SNAPSHOT_SCHEMA,
+                revision,
+                generation: descriptor.generation,
+                index_digest: descriptor.index_digest,
+                config_hash: snapshot.config_hash,
+                payload_digest: HashDigest::new(*blake3::hash(payload.as_bytes()).as_bytes()),
+                payload,
+            };
+            let path = self
+                .layout
+                .scene_cache_index_path(descriptor.scene_id)
+                .with_extension("bim.json");
+            self.publish_scene_bytes(
+                descriptor.scene_id,
+                "bim",
+                &path,
+                &serde_json::to_vec(&record)?,
+            )
+        })
+    }
+
+    pub(crate) fn load_bim_snapshot(
+        &self,
+        activation: &SceneCacheActivation,
+        config_hash: HashDigest,
+    ) -> Result<Option<usd_model::SemanticSnapshot>> {
+        let descriptor = &activation.descriptor;
+        let Some(revision) = descriptor.revision_identity else {
+            return Ok(None);
+        };
+        self.with_generation_lock(descriptor.scene_id, || {
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(None);
+            }
+            let path = self
+                .layout
+                .scene_cache_index_path(descriptor.scene_id)
+                .with_extension("bim.json");
+            if !super::super::sync::qualify_cache_file(&path, false)? {
+                return Ok(None);
+            }
+            let record: CachedBimSnapshot = serde_json::from_slice(&fs::read(path)?)?;
+            if record.schema != BIM_SNAPSHOT_SCHEMA
+                || record.revision != revision
+                || record.generation != descriptor.generation
+                || record.index_digest != descriptor.index_digest
+                || record.config_hash != config_hash
+                || record.payload_digest
+                    != HashDigest::new(*blake3::hash(record.payload.as_bytes()).as_bytes())
+            {
+                return Ok(None);
+            }
+            let snapshot: usd_model::SemanticSnapshot = serde_json::from_str(&record.payload)?;
+            if snapshot.config_hash != config_hash
+                || snapshot
+                    .entities
+                    .iter()
+                    .any(|(key, entity)| key != &entity.key)
+                || self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor)
+            {
+                return Ok(None);
+            }
+            Ok(Some(snapshot))
+        })
+    }
+
     fn publish_scene_bytes(
         &self,
         scene_id: SceneId,
@@ -584,16 +821,21 @@ impl SceneCacheStore {
             .parent()
             .context("Scene cache artifact has no parent directory")?;
         super::super::sync::qualify_cache_directory(parent, true)?;
-        let root = super::super::sync::qualified_cache_root(self.layout.root(), false)?.context("missing cache root")?;
+        let root = super::super::sync::qualified_cache_root(self.layout.root(), false)?
+            .context("missing cache root")?;
         super::super::sync::qualify_cache_entry(&root, parent)?;
-        if fs::symlink_metadata(path).is_ok() { super::super::sync::qualify_cache_entry(&root, path)?; }
+        if fs::symlink_metadata(path).is_ok() {
+            super::super::sync::qualify_cache_entry(&root, path)?;
+        }
         let temporary = parent.join(format!(".{label}.{}.tmp", Uuid::new_v4()));
         write_bytes_atomic_durable(&temporary, path, bytes)
             .with_context(|| format!("publish Scene {label} for {scene_id}"))
     }
 
     fn read_generation_bytes(&self, path: &Path, expected: HashDigest) -> Result<Option<Vec<u8>>> {
-        if !super::super::sync::qualify_cache_file(path, false)? { return Ok(None); }
+        if !super::super::sync::qualify_cache_file(path, false)? {
+            return Ok(None);
+        }
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -7,23 +7,31 @@ use crate::api::ViewportEventOutbox;
 use crate::api::query::{SceneQueryService, SearchMatches, SearchResult};
 use crate::bim::BimProvenanceService;
 use crate::diagnostics::performance::RendererCounters;
-use crate::viewport::stage::StageInfo;
+use crate::viewport::stage::{CandidateReadModel, StageInfo};
 
 /// Drains hierarchy-search-worker responses and publishes search results.
 pub(crate) fn publish_scene_query_results(
     scene_query: Res<SceneQueryService>,
     bim_provenance: Option<Res<BimProvenanceService>>,
     stage_info: Option<Res<StageInfo>>,
+    candidate: Option<Res<CandidateReadModel>>,
     mut search_requests: ResMut<SceneSearchRequests>,
     mut outbox: ResMut<ViewportEventOutbox>,
     mut counters: Option<ResMut<RendererCounters>>,
+    mut published_plane: Local<Option<(u64, bool)>>,
 ) {
-    let activation_generation = stage_info
-        .as_ref()
-        .map_or(0, |info| info.activation_generation);
+    let activation_generation = candidate.as_deref().map_or_else(
+        || stage_info.as_ref().map_or(0, |info| info.activation_generation),
+        |candidate| candidate.info.activation_generation,
+    );
+    let plane = (activation_generation, candidate.is_some());
+    if *published_plane != Some(plane) {
+        search_requests.pending.clear();
+        *published_plane = Some(plane);
+    }
     if let Some(bim_provenance) = bim_provenance {
         for result in bim_provenance.drain_results() {
-            if result.activation_generation != activation_generation {
+            if candidate.is_some() || result.activation_generation != activation_generation {
                 continue;
             }
             let request_id = result.request_id;

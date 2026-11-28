@@ -1,6 +1,6 @@
 use std::{fs, fs::File, fs::OpenOptions, io::Write, path::Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use usd_project::{ProjectManifestV1, ValidatedProjectManifest};
 use uuid::Uuid;
 
@@ -29,6 +29,23 @@ impl ManifestStore {
             project_root,
             &crate::project::storage::NoopMigrationPublishObserver,
         )
+    }
+
+    /// Reads settled canonical data without entering migration or recovery.
+    pub(crate) fn read_current_canonical(project_root: &Path) -> Result<ValidatedProjectManifest> {
+        ensure!(
+            !crate::project::storage::migration_pending(project_root)?,
+            "Project storage migration or recovery is pending"
+        );
+        let path = manifest_path(project_root);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("read canonical Project manifest {}", path.display()))?;
+        let manifest: ProjectManifestV1 = serde_json::from_slice(&bytes)
+            .with_context(|| format!("decode canonical Project manifest {}", path.display()))?;
+        manifest
+            .canonicalized()
+            .validate_and_index()
+            .context("validate canonical Project manifest")
     }
 
     pub(crate) fn read_validated_with_observer<

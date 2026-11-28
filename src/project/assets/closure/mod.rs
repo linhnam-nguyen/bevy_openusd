@@ -18,8 +18,8 @@ pub(crate) mod scene_service;
 
 pub(crate) use discovery::{LocalizedDependencyReport, discover, open_stage_with_resolver};
 pub(crate) use localization::{
-    materialize_source_closure, materialize_source_closure_with_resolver,
-    source_closure_files, source_closure_fingerprint,
+    materialize_source_closure, materialize_source_closure_with_resolver, source_closure_files,
+    source_closure_fingerprint,
 };
 
 /// Discover a canonical Project asset and prove its complete dependency
@@ -75,11 +75,20 @@ pub(crate) fn target_content_hash(
     let manifest =
         crate::project::catalog::manifest_store::ManifestStore::read_validated(project_root)
             .context("read Project manifest for target cache identity")?;
+    target_content_hash_from_manifest(project_root, &manifest, target)
+}
+
+/// Computes the same target digest against an already validated manifest.
+pub(crate) fn target_content_hash_from_manifest(
+    project_root: &Path,
+    manifest: &usd_project::ValidatedProjectManifest,
+    target: &ProjectCacheTarget,
+) -> Result<usd_model::HashDigest> {
     let root = fs::canonicalize(project_root)
         .with_context(|| format!("canonicalize Project root {}", project_root.display()))?;
     let mut files = Vec::new();
     let mut visited = HashSet::new();
-    collect_target_files(&root, &manifest, target, &mut visited, &mut files)?;
+    collect_target_files(&root, manifest, target, &mut visited, &mut files)?;
     files.sort_by(|left, right| {
         left.relative
             .cmp(&right.relative)
@@ -176,11 +185,10 @@ fn collect_target_files(
                 inline: scene.display_name.as_bytes().to_vec(),
                 presentation_filtered: false,
             });
-            let path = crate::project::scene::authoring::scene_path(project_root, scene.id);
+            let layout = crate::project::storage::ProjectStorageLayout::new(project_root);
+            let path = layout.readable_scene_path(manifest.raw(), scene);
             collect_one_file(project_root, &path, files, true)?;
-            let imported_directory =
-                crate::project::storage::ProjectStorageLayout::new(project_root)
-                    .readable_scene_import_dir(scene.id);
+            let imported_directory = layout.readable_scene_import_dir(scene.id);
             match fs::symlink_metadata(&imported_directory) {
                 Ok(metadata) => {
                     ensure!(
@@ -214,12 +222,10 @@ fn collect_target_files(
                 inline: model.display_name.as_bytes().to_vec(),
                 presentation_filtered: false,
             });
-            let wrapper =
-                crate::project::models::wrapper::model_wrapper_path(project_root, model.id);
+            let layout = crate::project::storage::ProjectStorageLayout::new(project_root);
+            let wrapper = layout.canonical_model_wrapper_path(model);
             collect_one_file(project_root, &wrapper, files, true)?;
-            let imported_directory =
-                crate::project::storage::ProjectStorageLayout::new(project_root)
-                    .readable_model_import_dir(model.id);
+            let imported_directory = layout.readable_model_import_dir(model.id);
             if imported_directory.exists() {
                 collect_target_directory(project_root, &imported_directory, files)?;
             }

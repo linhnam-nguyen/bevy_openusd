@@ -362,7 +362,15 @@ impl ProjectStageActivation {
             return Err("activation target does not match its command".to_owned());
         }
         let stage_started = Instant::now();
-        let document = usd_bevy::LiveStage::open_document(&target.path)
+        use usd_git::GitRepository;
+        let mapping_eligible = usd_git::Repository::open(&target.project_root)
+            .ok().and_then(|repository| repository.working_tree_status().ok())
+            .is_some_and(|status| !status.dirty);
+        let document = if mapping_eligible {
+            usd_bevy::LiveStage::open_project_document(&target.path, &target.project_root)
+        } else {
+            usd_bevy::LiveStage::open_document(&target.path)
+        }
             .map_err(|error| format!("open activated Stage: {error:#}"))?;
         log::debug!(
             "[project-loading] stage_open_ms={:.3} target={}",

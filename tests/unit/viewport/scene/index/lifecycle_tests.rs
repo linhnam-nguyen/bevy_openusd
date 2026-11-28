@@ -195,8 +195,22 @@ fn project_and_direct_scene_activation_keep_root_authority_through_refresh() {
         crate::document::stage_project::stage_presentation_context_from_project(project_target.presentation),
     )
     .expect("Project root activation opens the canonical Stage");
+    let index = app.world().resource::<SceneAnchorIndex>();
+    assert!(index.canonical_hierarchy_stamp.is_some());
+    assert!(index.canonical_hierarchy_needs_reconciliation);
     update_until_projected(&mut app, "Pro3");
     assert_project_names(&app, "Pro3");
+    assert!(
+        !app.world()
+            .resource::<SceneAnchorIndex>()
+            .canonical_hierarchy_needs_reconciliation
+    );
+
+    app.world_mut()
+        .resource_mut::<crate::viewport::stage::StagePresentationContext>()
+        .root_name = Some("Updated title".to_owned());
+    app.update();
+    assert_project_names(&app, "Updated title");
 
     activate_stage_with_cache_context_for_generation(
         app.world_mut(),
@@ -236,4 +250,16 @@ fn project_and_direct_scene_activation_keep_root_authority_through_refresh() {
     handle_usd_hot_reload(app.world_mut());
     update_until_projected(&mut app, "Pro3");
     assert_project_names(&app, "Pro3");
+
+    let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
+    usd_bevy::authoring::define_prim(&live.stage, "/SceneRoot/AddedAfterActivation", "Xform")
+        .expect("canonical edit adds a prim after hierarchy publication");
+    app.update();
+    assert!(
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .contains_logical_anchor(&viewport_protocol::SceneAnchor::active_session(
+                "/SceneRoot/AddedAfterActivation"
+            ))
+    );
 }

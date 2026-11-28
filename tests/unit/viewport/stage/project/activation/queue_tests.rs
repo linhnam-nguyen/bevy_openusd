@@ -20,24 +20,24 @@ fn request(request_id: &str) -> ProjectActivationRequest {
 #[test]
 fn latest_request_replaces_blocked_preparation() {
     let queue = LatestActivationQueue::new();
-    assert!(queue.replace(request("A"), false).is_none());
+    let mut config = usd_semantic::SemanticConfig::default();
+    config.include_custom_properties = !config.include_custom_properties;
+    assert!(
+        queue
+            .replace(request("A"), false, Default::default())
+            .is_none()
+    );
     assert_eq!(
         queue
-            .replace(request("B"), false)
+            .replace(request("B"), false, config.clone())
             .expect("A should be superseded")
             .command
             .request_id,
         "A"
     );
-    assert_eq!(
-        queue
-            .take()
-            .expect("B should remain queued")
-            .request
-            .command
-            .request_id,
-        "B"
-    );
+    let latest = queue.take().expect("B should remain queued");
+    assert_eq!(latest.request.command.request_id, "B");
+    assert_eq!(latest.semantic_config.hash(), config.hash());
 }
 
 #[test]
@@ -71,10 +71,16 @@ fn blocked_preparation_accepts_newest_request_without_waiting_for_old_one() {
         )
     });
 
-    assert!(queue.replace(request("A"), false).is_none());
+    assert!(
+        queue
+            .replace(request("A"), false, Default::default())
+            .is_none()
+    );
     entered.wait();
     assert!(
-        queue.replace(request("B"), false).is_none(),
+        queue
+            .replace(request("B"), false, Default::default())
+            .is_none(),
         "B admission must not wait for in-flight A"
     );
     release.wait();

@@ -35,7 +35,7 @@ pub(super) fn publish_scene_cache_presentation(
             presentation.as_ref(),
         ) {
             Ok(records) => {
-                install_logical_hierarchy_in_world(world, records, activation_generation);
+                install_logical_hierarchy_in_world(world, records, activation_generation, None);
             }
             Err(error) => {
                 bevy::log::warn!(
@@ -69,13 +69,18 @@ pub(super) fn publish_scene_cache_presentation(
 /// canonical composed USD Stage before ECS entities or meshes are projected.
 pub(super) fn publish_canonical_logical_hierarchy(
     world: &mut World,
-    source: &openusd::usd::Stage,
+    live: &usd_bevy::LiveStage,
     activation_generation: u64,
 ) {
     let presentation = world.get_resource::<StagePresentationContext>().cloned();
-    match build_logical_hierarchy_from_stage(source, presentation.as_ref()) {
+    match build_logical_hierarchy_from_stage(&live.stage, presentation.as_ref()) {
         Ok(records) => {
-            install_logical_hierarchy_in_world(world, records, activation_generation);
+            install_logical_hierarchy_in_world(
+                world,
+                records,
+                activation_generation,
+                Some((live, presentation)),
+            );
         }
         Err(error) => {
             bevy::log::warn!(
@@ -95,12 +100,21 @@ fn install_logical_hierarchy_in_world(
     world: &mut World,
     records: crate::cache::scene::hierarchy::LogicalHierarchyCandidate,
     activation_generation: u64,
+    canonical: Option<(&usd_bevy::LiveStage, Option<StagePresentationContext>)>,
 ) {
     let prim_provider_active = world
         .get_resource::<ActiveHierarchyProvider>()
         .is_none_or(|provider| provider.source() == viewport_protocol::HierarchySource::Prim);
     let projection = if let Some(mut index) = world.get_resource_mut::<SceneAnchorIndex>() {
-        index.install_logical_hierarchy(records, activation_generation)
+        match canonical {
+            Some((live, presentation)) => index.install_canonical_logical_hierarchy(
+                records,
+                activation_generation,
+                live,
+                presentation,
+            ),
+            None => index.install_logical_hierarchy(records, activation_generation),
+        }
     } else {
         let nodes: Vec<PrimNodeReadModel> = records.records
             .iter()

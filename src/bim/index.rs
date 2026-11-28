@@ -101,7 +101,7 @@ impl BimReadIndex {
         &self.entity_order
     }
 
-    pub(super) fn entity_key_for_path(&self, path: &str) -> Option<&EntityKey> {
+    pub(crate) fn entity_key_for_path(&self, path: &str) -> Option<&EntityKey> {
         self.by_path.get(path)
     }
 

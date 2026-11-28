@@ -9,8 +9,59 @@ use viewport_protocol::{
 use super::super::hierarchy::CurrentHierarchyProjection;
 use super::{DenseSceneIndex, SceneAnchorIndex};
 use crate::cache::scene::hierarchy::LogicalHierarchyCandidate;
+use crate::viewport::stage::StagePresentationContext;
+
+pub(super) struct CanonicalHierarchyStamp {
+    activation_generation: u64,
+    stage_identity: (u64, u64),
+    revision: usd_bevy::LiveRevision,
+    authoring_generation: usd_bevy::LiveRevision,
+    presentation: Option<StagePresentationContext>,
+}
+
+impl CanonicalHierarchyStamp {
+    fn new(
+        live: &usd_bevy::LiveStage,
+        activation_generation: u64,
+        presentation: Option<StagePresentationContext>,
+    ) -> Self {
+        Self {
+            activation_generation,
+            stage_identity: live.stage_identity(),
+            revision: live.current_revision(),
+            authoring_generation: live.authoring_generation(),
+            presentation,
+        }
+    }
+
+    pub(super) fn matches(
+        &self,
+        live: &usd_bevy::LiveStage,
+        activation_generation: u64,
+        presentation: Option<&StagePresentationContext>,
+    ) -> bool {
+        self.activation_generation == activation_generation
+            && self.stage_identity == live.stage_identity()
+            && self.revision == live.current_revision()
+            && self.authoring_generation == live.authoring_generation()
+            && self.presentation.as_ref() == presentation
+    }
+}
 
 impl SceneAnchorIndex {
+    pub(crate) fn install_canonical_logical_hierarchy(
+        &mut self,
+        candidate: LogicalHierarchyCandidate,
+        activation_generation: u64,
+        live: &usd_bevy::LiveStage,
+        presentation: Option<StagePresentationContext>,
+    ) -> CurrentHierarchyProjection {
+        let projection = self.install_logical_hierarchy(candidate, activation_generation);
+        self.canonical_hierarchy_stamp = Some(CanonicalHierarchyStamp::new(live, activation_generation, presentation));
+        self.canonical_hierarchy_needs_reconciliation = true;
+        projection
+    }
+
     pub(crate) fn has_logical_authority(&self) -> bool {
         self.logical_authority
     }
@@ -34,6 +85,7 @@ impl SceneAnchorIndex {
         }
         self.logical_available = false;
         self.canonical_hierarchy_stamp = None;
+        self.canonical_hierarchy_needs_reconciliation = false;
         self.logical_records.clear();
         self.logical_index_by_anchor.clear();
         self.logical_occurrences = Default::default();
@@ -93,6 +145,8 @@ impl SceneAnchorIndex {
         if !self.logical_candidate_changed(&candidate) {
             return self.prim_projection();
         }
+        self.canonical_hierarchy_stamp = None;
+        self.canonical_hierarchy_needs_reconciliation = false;
         let LogicalHierarchyCandidate { records, forest } = candidate;
         let logical_index_by_anchor: HashMap<SceneAnchor, usize> = records
             .iter().enumerate()

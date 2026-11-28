@@ -10,6 +10,7 @@ impl SemanticSyncState {
             session_id: None,
             revision: None,
             activation_generation: 0,
+            prepared_initial: None,
         }
     }
 }

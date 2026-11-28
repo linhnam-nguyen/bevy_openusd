@@ -20,6 +20,18 @@ pub(super) const LEGACY_MODEL_MARKER: &str = ".legacy-model.usda";
 #[cfg(windows)]
 pub(super) const WINDOWS_MIGRATION_UNSUPPORTED: &str = "Legacy Project migration and pending migration recovery are unsupported on Windows until the required directory durability contract can be provided";
 
+/// Tests for unsettled migration state without running storage recovery.
+pub(crate) fn migration_pending(project_root: &Path) -> Result<bool> {
+    let directory = ProjectStorageLayout::new(project_root)
+        .metadata_dir()
+        .join(TRANSACTIONS_DIRECTORY);
+    match fs::read_dir(&directory) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("inspect Project migration transactions"),
+    }
+}
+
 struct SceneMove {
     id: SceneId,
     old_path: PathBuf,

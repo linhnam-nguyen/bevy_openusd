@@ -65,6 +65,8 @@ pub(crate) fn refresh_active_hierarchy_projection(
 pub(crate) struct PublishedStageKey {
     state: viewport_protocol::StageLoadState,
     activation_generation: u64,
+    provisional: bool,
+    candidate_bim_available: bool,
     initial_gpu_projection: Option<viewport_protocol::InitialGpuProjection>,
     hierarchy_source: HierarchySource,
     hierarchy_revision: u64,
@@ -81,9 +83,10 @@ pub(crate) fn publish_stage_load_state(
     stage_info: Res<StageInfo>,
     selection: Res<SelectedTargets>,
     viewer_settings: Res<ViewerSettingsState>,
-    (scene_index, current_projection): (
+    (scene_index, current_projection, candidate): (
         Res<SceneAnchorIndex>,
         Option<Res<CurrentHierarchyProjection>>,
+        Option<Res<crate::viewport::stage::CandidateReadModel>>,
     ),
     camera_mount: Res<CameraMount>,
     camera_orientation: Res<CameraOrientationState>,
@@ -97,9 +100,18 @@ pub(crate) fn publish_stage_load_state(
     mut outbox: ResMut<ViewportEventOutbox>,
 ) {
     use viewport_protocol::StageLoadState;
+    let candidate = candidate.as_deref();
+    let stage_info = candidate.map_or(&*stage_info, |candidate| &candidate.info);
+    let scene_index = candidate.map_or(&*scene_index, |candidate| &candidate.index);
+    let selection = candidate.map_or(&*selection, |candidate| &candidate.selection);
+    let current_projection = match candidate {
+        Some(candidate) if candidate.index.logical_hierarchy_available() => Some(&candidate.projection),
+        Some(_) => None,
+        None => current_projection.as_deref(),
+    };
     let initial_hierarchy_pending =
         scene_index.has_pending_initial_publication(stage_info.activation_generation);
-    let state = match stage {
+    let state = if candidate.is_some() { StageLoadState::Loading } else { match stage {
         None => StageLoadState::Idle,
         Some(stage) => match stage
             .error
@@ -124,10 +136,12 @@ pub(crate) fn publish_stage_load_state(
             }
             _ => StageLoadState::Loading,
         },
-    };
+    }};
     let current_key = PublishedStageKey {
         state: state.clone(),
         activation_generation: stage_info.activation_generation,
+        provisional: candidate.is_some(),
+        candidate_bim_available: candidate.is_some_and(|candidate| candidate.semantic.snapshot().is_some()),
         initial_gpu_projection: stage_info.initial_gpu_projection.clone(),
         hierarchy_source: current_projection
             .as_deref()
@@ -142,6 +156,7 @@ pub(crate) fn publish_stage_load_state(
         .is_none_or(|previous| previous.state != current_key.state);
     let generation_changed = last.as_ref().is_none_or(|previous| {
         previous.activation_generation != current_key.activation_generation
+            || previous.provisional != current_key.provisional
     });
     let gpu_projection_changed = last.as_ref().is_none_or(|previous| {
         previous.initial_gpu_projection != current_key.initial_gpu_projection
@@ -153,9 +168,13 @@ pub(crate) fn publish_stage_load_state(
     let scene_changed = last
         .as_ref()
         .is_none_or(|previous| previous.scene_revision != current_key.scene_revision);
+    let candidate_bim_changed = last.as_ref().is_none_or(|previous| {
+        previous.candidate_bim_available != current_key.candidate_bim_available
+    });
     let should_publish = state_changed
         || generation_changed
         || gpu_projection_changed
+        || candidate_bim_changed
         || (matches!(state, StageLoadState::Ready) && (hierarchy_changed || scene_changed))
         || (matches!(state, StageLoadState::Loading) && hierarchy_changed);
     if should_publish {

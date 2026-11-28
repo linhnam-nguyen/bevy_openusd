@@ -12,7 +12,8 @@ use usd_model::HashDigest;
 pub(crate) const PROJECT_RUNTIME_CACHE_COMPATIBILITY_VERSION: u16 = 3;
 
 /// Explicit projection contract version included in Project cache identity.
-pub(crate) const RUNTIME_PROJECTION_VERSION: u16 = 1;
+/// OpenUSD 0.9 can change the sample times and values in cached animation.
+pub(crate) const RUNTIME_PROJECTION_VERSION: u16 = 2;
 
 /// Geometry interpretation, independent of compatible stored mesh encodings.
 const RENDER_MESH_SEMANTICS_VERSION: u16 = 1;

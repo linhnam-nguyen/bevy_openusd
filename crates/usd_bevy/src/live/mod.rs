@@ -17,6 +17,7 @@ mod project_readiness;
 mod projection;
 mod projection_plan;
 mod reconcile;
+mod sealed_source;
 pub mod source_mesh;
 mod stage;
 mod system;
@@ -45,6 +46,7 @@ pub use projection::{
 pub use projection_plan::{ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry};
 pub use reconcile::{apply_change_batch, apply_changes};
 pub use stage::{AuthoredSuppressionGuard, LiveStage, VisualContextId};
+pub use visual_stage::OpenedSourceProof;
 
 use bevy::app::{App, Plugin, Update};
 use bevy::prelude::*;

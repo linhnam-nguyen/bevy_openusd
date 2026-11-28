@@ -32,6 +32,7 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub reload: ResMut<'w, ReloadRequest>,
     pub selected_prim: ResMut<'w, SelectedPrim>,
     pub selected_targets: ResMut<'w, SelectedTargets>,
+    pub candidate: Option<ResMut<'w, crate::viewport::stage::CandidateReadModel>>,
     pub classification_color_plan: Option<ResMut<'w, ClassificationColorPlan>>,
     pub viewer_settings: ResMut<'w, super::super::ViewerSettingsState>,
     pub sampling: ResMut<'w, SamplingCoordinatorState>,

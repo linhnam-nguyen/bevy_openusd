@@ -44,8 +44,10 @@ pub(in crate::api::bridge) fn replay_pending_bim_properties(
     selection: Option<Res<SelectedTargets>>,
     semantic: Option<Res<SemanticSyncState>>,
     semantic_diff: Option<Res<SemanticDiffState>>,
+    candidate: Option<Res<crate::viewport::stage::CandidateReadModel>>,
     mut outbox: ResMut<ViewportEventOutbox>,
 ) {
+    if candidate.is_some() { return; }
     pending.discard_stale(stage_info.activation_generation);
     let Some(selection) = selection else {
         return;

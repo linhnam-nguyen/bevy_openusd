@@ -1608,6 +1608,18 @@
       "target": "tests/unit/viewport/semantic/tests/mod.rs"
     },
     {
+      "owner_file": "crates/usd_bevy/src/live/sealed_source.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_bevy/tests/unit/live/sealed_source_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/stage/candidate_read_model.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/stage/candidate_read_model_tests.rs"
+    },
+    {
       "owner_file": "src/semantic/viewport/state.rs",
       "module_path": "",
       "mod_name": "test_support",

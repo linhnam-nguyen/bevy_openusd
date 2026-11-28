@@ -41,13 +41,21 @@ pub(super) struct ProjectActivationAuthorityRuntime(ProjectActivationAuthority);
 
 struct ProjectActivationPreparation {
     requests: Arc<LatestActivationQueue>,
-    receiver: Mutex<Receiver<PreparedProjectActivation>>,
+    receiver: Mutex<Receiver<PreparedActivationUpdate>>,
     cancellation: Arc<ActivationCancellation>,
 }
 
 struct PreparedProjectActivation {
     request: ProjectActivationRequest,
     target: Result<Option<PreparedTarget>, String>,
+}
+
+enum PreparedActivationUpdate {
+    Target(PreparedProjectActivation),
+    Metadata {
+        request: ProjectActivationRequest,
+        read_model: crate::viewport::stage::CandidateReadModel,
+    },
 }
 
 struct PreparedTarget {
@@ -117,9 +125,40 @@ impl ProjectStageActivationRuntime {
                         &worker_cancellation,
                         queued.prepare_preview,
                     );
+                    let metadata_target = target
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .map(|prepared| prepared.target.clone());
                     if prepared
-                        .send(PreparedProjectActivation { request, target })
+                        .send(PreparedActivationUpdate::Target(
+                            PreparedProjectActivation {
+                                request: request.clone(),
+                                target,
+                            },
+                        ))
                         .is_err()
+                    {
+                        break;
+                    }
+                    // Optional logical/BIM data must never delay delivery of
+                    // an eligible geometry target. Late results carry the same
+                    // request and have no authority over a retired candidate.
+                    if let Some(target) = metadata_target
+                        && worker_cancellation.is_current(&request)
+                        && let Some(read_model) =
+                            crate::viewport::stage::CandidateReadModel::prepare(
+                                &target,
+                                request.command.generation,
+                                queued.semantic_config,
+                            )
+                        && worker_cancellation.is_current(&request)
+                        && prepared
+                            .send(PreparedActivationUpdate::Metadata {
+                                request,
+                                read_model,
+                            })
+                            .is_err()
                     {
                         break;
                     }
@@ -141,12 +180,15 @@ impl ProjectStageActivationRuntime {
         &self,
         request: ProjectActivationRequest,
         prepare_preview: bool,
+        semantic_config: usd_semantic::SemanticConfig,
     ) -> Option<ProjectActivationRequest> {
         self.preparation.cancellation.supersede(&request);
-        self.preparation.requests.replace(request, prepare_preview)
+        self.preparation
+            .requests
+            .replace(request, prepare_preview, semantic_config)
     }
 
-    fn take_prepared(&self) -> Option<PreparedProjectActivation> {
+    fn take_prepared(&self) -> Option<PreparedActivationUpdate> {
         let receiver = self
             .preparation
             .receiver

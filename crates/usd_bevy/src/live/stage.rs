@@ -213,7 +213,21 @@ impl StageSink for LiveStageSink {
 impl LiveStage {
     /// Compose and validate both file-backed contexts before publication.
     pub fn open_document(path: &std::path::Path) -> anyhow::Result<Self> {
-        let (stage, visual) = VisualStage::open_pair(path)?;
+        Self::from_document_pair(VisualStage::open_pair(path)?)
+    }
+
+    /// Open a Project using private immutable backing for eligible captured
+    /// crate-format dependencies. The source path remains the save identity.
+    pub fn open_project_document(
+        path: &std::path::Path,
+        project_root: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        Self::from_document_pair(VisualStage::open_project_pair(path, project_root)?)
+    }
+
+    fn from_document_pair(
+        (stage, visual): (openusd::usd::Stage, VisualStage),
+    ) -> anyhow::Result<Self> {
         let live = Self::new(stage);
         live.persisted_changes.borrow_mut().source_root = visual.opened_root_bytes();
         live.visual.replace(Some(visual));
@@ -228,19 +242,44 @@ impl LiveStage {
 
     /// Original resolved entry of the sealed document source, if file-backed.
     pub fn opened_source_path(&self) -> Option<std::path::PathBuf> {
-        Some(self.visual.borrow().as_ref()?.opened_source_path().to_path_buf())
+        Some(
+            self.visual
+                .borrow()
+                .as_ref()?
+                .opened_source_path()
+                .to_path_buf(),
+        )
     }
 
     /// Immutable source buffers used by both composition and visual texture reads.
     /// Cloning the shared buffers does not reopen or copy the source files.
-    pub fn opened_source_files(&self) -> Option<std::collections::BTreeMap<std::path::PathBuf, openusd::ar::SharedBuffer>> {
+    pub fn opened_source_files(
+        &self,
+    ) -> Option<std::collections::BTreeMap<std::path::PathBuf, openusd::ar::SharedBuffer>> {
         Some(self.visual.borrow().as_ref()?.opened_source_files())
     }
 
     /// Deterministic framed identifier bindings of the sealed source. Returns
     /// an error if required snapshot inputs could not be qualified or read.
     pub fn opened_resolver_bindings(&self) -> anyhow::Result<Option<Vec<u8>>> {
-        self.visual.borrow().as_ref().map(|visual| visual.opened_resolver_bindings()).transpose()
+        self.visual
+            .borrow()
+            .as_ref()
+            .map(|visual| visual.opened_resolver_bindings())
+            .transpose()
+    }
+
+    /// Detaches immutable source evidence from a file-backed stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any required source or resolver decision is unknown.
+    pub fn opened_source_proof(&self) -> anyhow::Result<super::OpenedSourceProof> {
+        self.visual
+            .borrow()
+            .as_ref()
+            .context("USD stage has no sealed file source")?
+            .source_proof()
     }
 
     /// Open just the authoritative context for an exact read of a file snapshot,

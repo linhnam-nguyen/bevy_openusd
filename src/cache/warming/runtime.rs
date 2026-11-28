@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use usd_project::SceneId;
+use usd_semantic::{SemanticConfig, SemanticExtractor};
 use uuid::Uuid;
 use viewport_protocol::RuntimeManifest;
 
@@ -282,6 +283,18 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             "Scene source changed during cache build"
         );
     }
+    // Use the host's semantic profile for this optional sidecar. The
+    // geometry descriptor and its runtime configuration are independent.
+    let semantic = SemanticExtractor::new(SemanticConfig::for_nvidia_revit_connector())
+        .extract(
+            &live.stage,
+            usd_model::SnapshotSource::Working {
+                session: "scene-cache".to_owned(),
+                live_revision: 0,
+            },
+        )
+        .map_err(|error| log::warn!("[project-cache] BIM component unavailable: {error:#}"))
+        .ok();
     // The test/production observer runs outside every cache transaction.
     observer.before_publish(project_root);
     let committed = super::super::sync::with_cache_lock(project_root, "publish", || {
@@ -304,12 +317,18 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         ensure!(latest == revision_identity, "Scene source or composition changed during cache build");
         let scene_objects = store.object_store(descriptor.scene_id)?;
         revision_store.store_verified_revision_for_build(&revision_identity, &descriptor, &index, &spatial, &scene_objects, &build_pin)?;
-        if let Some(expected) = expected_descriptor.as_ref() {
-            if store.publish_generation_if_current(expected, &descriptor, &index, &spatial)?.is_none() {
+        let published = if let Some(expected) = expected_descriptor.as_ref() {
+            let Some(published) = store.publish_generation_if_current(expected, &descriptor, &index, &spatial)? else {
                 return Ok(false);
-            }
+            };
+            published
         } else {
-            store.publish_generation(&descriptor, &index, &spatial)?;
+            store.publish_generation(&descriptor, &index, &spatial)?
+        };
+        if let Some(snapshot) = semantic.as_ref() {
+            if let Err(error) = store.publish_bim_snapshot(&published, snapshot) {
+                log::warn!("[project-cache] BIM component publication failed: {error:#}");
+            }
         }
         pending.acknowledge_if_generation(&target, descriptor.generation, descriptor.revision_identity)?;
         Ok(true)

@@ -29,6 +29,92 @@ pub(crate) struct SceneQuerySemanticParams<'w> {
     stage_handle: Option<Res<'w, StageHandle>>,
     stage_info: Option<Res<'w, StageInfo>>,
     pending_activation: Option<ResMut<'w, crate::viewport::stage::PendingActivationPresentation>>,
+    candidate: Option<Res<'w, crate::viewport::stage::CandidateReadModel>>,
+}
+
+/// Uses the same page, search and BIM services as the canonical route, but
+/// reads only the currently admitted candidate. No canonical write/provider
+/// mutation can pass this boundary.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_candidate_query(
+    candidate: &crate::viewport::stage::CandidateReadModel,
+    command: ViewportCommand,
+    request_id: String,
+    service: &SceneQueryService,
+    requests: &mut SceneSearchRequests,
+    outbox: &mut ViewportEventOutbox,
+    counters: &mut Option<ResMut<RendererCounters>>,
+) {
+    let generation = candidate.info.activation_generation;
+    let projection = &candidate.projection;
+    match command {
+        ViewportCommand::RequestSceneChildren { parent, page, page_size } => {
+            if !candidate.index.logical_hierarchy_available() {
+                reject(outbox, request_id, "Candidate hierarchy is not qualified".to_owned());
+            } else if let Some(page) = projection.prim_children_page(parent.as_ref(), page, page_size) {
+                outbox.push(ViewportEventEnvelope::new(Some(request_id), ViewportEvent::SceneChildren { page }));
+            } else { reject(outbox, request_id, "Candidate hierarchy page is unavailable".to_owned()); }
+        }
+        ViewportCommand::RequestHierarchyChildren { source, parent_id, page, page_size } => {
+            if !candidate.index.logical_hierarchy_available() || source != projection.source() {
+                reject(outbox, request_id, "Candidate hierarchy provider is unavailable".to_owned());
+            } else {
+                match projection.children_page(parent_id.as_ref(), page, page_size) {
+                    Ok(page) => outbox.push(ViewportEventEnvelope::new(Some(request_id), ViewportEvent::HierarchyChildren { source, page })),
+                    Err(error) => reject(outbox, request_id, error),
+                }
+            }
+        }
+        ViewportCommand::SearchScene { query, offset, limit } => {
+            submit_candidate_search(candidate, request_id, query, offset, limit,
+                HierarchySource::Prim, false, service, requests, outbox, counters);
+        }
+        ViewportCommand::SearchHierarchy { source, query, offset, limit } => {
+            submit_candidate_search(candidate, request_id, query, offset, limit,
+                source, true, service, requests, outbox, counters);
+        }
+        ViewportCommand::SearchBim { query } => bim_search::dispatch(
+            request_id, query, Some(&candidate.semantic), generation,
+            service, requests, outbox, counters,
+        ),
+        ViewportCommand::RequestBimProperties => bim_properties::dispatch_read_only(
+            request_id, Some(&candidate.selection), Some(&candidate.semantic), outbox,
+        ),
+        ViewportCommand::RequestBimPropertyProvenance { target, property, history_head } => {
+            bim_properties::emit_unavailable(request_id, target, property, history_head, outbox);
+        }
+        _ => reject(outbox, request_id, "Candidate is read-only until canonical activation".to_owned()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_candidate_search(
+    candidate: &crate::viewport::stage::CandidateReadModel,
+    request_id: String,
+    query: String,
+    offset: u32,
+    limit: u32,
+    source: HierarchySource,
+    generic: bool,
+    service: &SceneQueryService,
+    requests: &mut SceneSearchRequests,
+    outbox: &mut ViewportEventOutbox,
+    counters: &mut Option<ResMut<RendererCounters>>,
+) {
+    if !candidate.index.logical_hierarchy_available() || candidate.projection.source() != source {
+        reject(outbox, request_id, "Candidate hierarchy is not qualified".to_owned());
+        return;
+    }
+    let query_text = query.clone();
+    if service.submit_search(request_id.clone(), query, offset, limit, candidate.projection.snapshot(),
+        source, generic, candidate.info.activation_generation) {
+        requests.pending.clear();
+        requests.pending.insert(request_id, SceneSearchRequest { query: query_text, offset, submitted_at: Instant::now() });
+        if let Some(counter) = counters { counter.query_requests += 1; }
+    } else {
+        if let Some(counter) = counters { counter.query_failures += 1; }
+        reject(outbox, request_id, "Candidate search worker is unavailable".to_owned());
+    }
 }
 
 /// Routes scene-query commands to the current hierarchy projection.
@@ -82,6 +168,11 @@ pub(crate) fn dispatch_scene_query_commands(
             continue;
         }
 
+        if let Some(candidate) = semantic_params.candidate.as_deref() {
+            dispatch_candidate_query(candidate, envelope.command, request_id, &scene_query,
+                &mut search_requests, &mut outbox, &mut counters);
+            continue;
+        }
         match envelope.command {
             ViewportCommand::RequestSceneChildren {
                 parent,

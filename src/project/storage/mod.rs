@@ -22,7 +22,7 @@ pub(crate) use layout::{
 };
 pub(crate) use migration::{
     MigrationPublishCheckpoint, MigrationPublishObserver, NoopMigrationPublishObserver,
-    ensure_legacy_migration_supported, migrate_legacy_project_with_observer,
+    ensure_legacy_migration_supported, migrate_legacy_project_with_observer, migration_pending,
     recover_interrupted_migration,
 };
 
@@ -64,7 +64,8 @@ impl ProjectStorageLayout {
     }
 
     pub(crate) fn shared_cache_objects_dir(&self) -> PathBuf {
-        self.cache_objects_dir().join(SHARED_CACHE_OBJECTS_DIRECTORY)
+        self.cache_objects_dir()
+            .join(SHARED_CACHE_OBJECTS_DIRECTORY)
     }
 
     pub(crate) fn cache_revisions_dir(&self) -> PathBuf {

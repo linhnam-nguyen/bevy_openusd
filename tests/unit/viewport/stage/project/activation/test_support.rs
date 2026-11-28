@@ -9,11 +9,16 @@ impl ProjectStageActivationRuntime {
         // one-second wall-clock deadline was test-only and could fail under
         // full-suite CPU/filesystem contention even though production uses the
         // non-blocking `take_prepared` path and the worker remained live.
-        self.preparation
+        let receiver = self
+            .preparation
             .receiver
             .lock()
-            .expect("Project activation preparation receiver is not poisoned")
-            .recv()
+            .expect("Project activation preparation receiver is not poisoned");
+        loop {
+            if let PreparedActivationUpdate::Target(prepared) = receiver.recv()? {
+                return Ok(prepared);
+            }
+        }
     }
 }
 

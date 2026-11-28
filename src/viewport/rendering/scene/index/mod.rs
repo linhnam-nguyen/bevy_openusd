@@ -45,7 +45,8 @@ pub(crate) struct SceneAnchorIndex {
     /// A failed candidate is unavailable, not a complete empty namespace.
     logical_available: bool,
     logical_occurrences: crate::cache::scene::hierarchy::LogicalOccurrenceForest,
-    canonical_hierarchy_stamp: Option<((u64, u64), usd_bevy::LiveRevision, usd_bevy::LiveRevision)>,
+    canonical_hierarchy_stamp: Option<hierarchy::CanonicalHierarchyStamp>,
+    canonical_hierarchy_needs_reconciliation: bool,
     /// Scoped transient intents; the latest applicable ancestor command wins.
     visibility_scopes: HashMap<SceneAnchor, (u64, bool)>,
     visibility_sequence: u64,

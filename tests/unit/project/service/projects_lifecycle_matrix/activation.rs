@@ -3,8 +3,8 @@
 use std::{fs, path::PathBuf};
 
 use project_protocol::{
-    ProjectActivationCommand, ProjectReadCommand, ProjectReadRequest, ProjectReadResponse,
-    ProjectStageTarget,
+    ProjectActivationCommand, ProjectActivationReply, ProjectReadCommand, ProjectReadRequest,
+    ProjectReadResponse, ProjectStageTarget,
 };
 use usd_project::SceneId;
 
@@ -114,12 +114,18 @@ pub(super) fn run_seed(seed: u64) -> Result<(), String> {
             stale_completion = Some((command.clone(), target.clone()));
         }
         latest_target = Some(target.clone());
-        let reply = production.apply("c4-session", &command, Ok(Some(target.clone())));
-        if !matches!(
-            reply.expect("activation completion reply").result,
-            project_protocol::ProjectActivationResult::Activated { .. }
-        ) {
-            return Err(trace.failure("production activation completion was rejected"));
+        let reply = production
+            .apply("c4-session", &command, Ok(Some(target.clone())))
+            .or_else(|| {
+                // A metadata-only Scene reserves one update before its
+                // canonical continuation. This fixture has no visual gate.
+                production.update();
+                production.update();
+                production.take_activation_reply("c4-session")
+            })
+            .ok_or_else(|| trace.failure("production activation completion reply is missing"))?;
+        if reply != ProjectActivationReply::activated(&command) {
+            return Err(trace.failure(format!("unexpected production activation reply: {reply:?}")));
         }
         production.update();
         let observation = production

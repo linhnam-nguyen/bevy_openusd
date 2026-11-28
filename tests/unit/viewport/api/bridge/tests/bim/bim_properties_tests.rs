@@ -8,11 +8,11 @@ mod tests {
     use crate::api::query::SceneQueryService;
     use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
     use crate::bim::test_fixtures;
+    use crate::semantic::viewport::SemanticSyncState;
     use crate::viewport::rendering::scene::SelectedTargets;
     use crate::viewport::rendering::scene::{
         ActiveHierarchyProvider, CurrentHierarchyProjection, SceneAnchorIndex,
     };
-    use crate::semantic::viewport::SemanticSyncState;
 
     fn properties_test_app() -> App {
         let mut app = App::new();
@@ -78,5 +78,224 @@ mod tests {
                         })
                 })
         );
+    }
+
+    #[test]
+    fn warmed_scene_answers_hierarchy_and_read_only_bim_before_canonical_install()
+    -> anyhow::Result<()> {
+        use openusd::{usd::Stage, vt::Value};
+        use project_protocol::ProjectStageTarget;
+        use usd_project::{
+            ProjectId, ProjectManifestV1, ProjectRoot, SceneId, SceneManifestEntry, StorageKey,
+        };
+        use usd_semantic::SemanticConfig;
+
+        use crate::cache::SceneCacheStore;
+        use crate::cache::contract::{SceneCacheDescriptorV3, SceneCacheState};
+        use crate::cache::hydration::default_project_cache_config_hash;
+        use crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation;
+        use crate::project::catalog::manifest_store::ManifestStore;
+        use crate::project::scene::authoring::author_scene_atomic;
+        use crate::project::service::ProjectStageActivationTarget;
+        use crate::viewport::stage::{CandidateReadModel, StageInfo};
+
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        usd_git::Repository::init(root)?;
+        let project_id = ProjectId::new_v4();
+        let scene_id = SceneId::new_v4();
+        let manifest = ProjectManifestV1::new(
+            project_id,
+            "Metadata fixture",
+            ProjectRoot::Scene(scene_id),
+            vec![SceneManifestEntry {
+                id: scene_id,
+                storage_key: StorageKey::new("scene")?,
+                display_name: "Metadata fixture".to_owned(),
+            }],
+            Vec::new(),
+        );
+        ManifestStore::write_manifest_atomic(root, &manifest)?;
+        let path = author_scene_atomic(root, scene_id)?;
+        let stage = Stage::open(path.to_str().expect("UTF-8 Scene path"))?;
+        let wall = stage
+            .define_prim("/SceneRoot/Wall")?
+            .set_type_name("Xform")?;
+        wall.create_attribute("family", "string")?
+            .set(Value::String("Walls".to_owned()))?;
+        wall.create_attribute("width", "double")?
+            .set_custom(true)?
+            .set(Value::Double(4.25))?;
+        stage
+            .define_prim("/SceneRoot/Wall/Opening")?
+            .set_type_name("Xform")?;
+        let authored_path = path.with_extension("fixture.usda");
+        stage
+            .root_layer()
+            .export(authored_path.to_str().expect("UTF-8 authored path"))?;
+        std::fs::rename(authored_path, &path)?;
+
+        let store = SceneCacheStore::new(root);
+        let config = default_project_cache_config_hash();
+        let generation = store.advance_generation(scene_id, config)?;
+        let mut descriptor = SceneCacheDescriptorV3::invalidated(scene_id, generation, config);
+        descriptor.state = SceneCacheState::Ready;
+        assert!(build_and_publish_managed_scene_cache_generation(root, &descriptor)?.is_some());
+        // Exercise the metadata admission path even without geometry in the activation.
+        let target = ProjectStageActivationTarget {
+            project_id,
+            target: ProjectStageTarget::Scene(scene_id),
+            project_root: root.to_owned(),
+            path: path.clone(),
+            archive_paths: Vec::new(),
+            cache_identity: None,
+            scene_cache: None,
+            presentation: Default::default(),
+        };
+        let wall = SceneAnchor::active_session("/SceneRoot/Wall");
+        let opening = SceneAnchor::active_session("/SceneRoot/Wall/Opening");
+        let mut geometry_target = target.clone();
+        geometry_target.scene_cache = store.load_activation(scene_id)?;
+        let config = SemanticConfig::for_nvidia_revit_connector();
+        let cache = geometry_target
+            .scene_cache
+            .as_ref()
+            .expect("qualified geometry cache");
+        assert_eq!(
+            cache.descriptor.config_hash,
+            default_project_cache_config_hash()
+        );
+        let stored = store
+            .load_bim_snapshot(cache, config.hash())?
+            .expect("warmed host BIM sidecar");
+        assert_eq!(stored.config_hash, config.hash());
+        assert!(
+            store
+                .load_bim_snapshot(cache, SemanticConfig::default().hash())?
+                .is_none()
+        );
+        for warm in [false, true] {
+            let mut app = properties_test_app();
+            app.world_mut()
+                .insert_resource(SemanticSyncState::with_config(config.clone()));
+            if warm {
+                app.world_mut()
+                    .insert_non_send(usd_bevy::LiveStage::open_document(&path)?);
+                app.world_mut().insert_resource(StageInfo {
+                    activation_generation: 1,
+                    ..Default::default()
+                });
+            }
+            let mut candidate = CandidateReadModel::prepare(&target, 2, config.clone())
+                .expect("qualified Scene read model");
+            assert!(candidate.index.logical_hierarchy_available());
+            assert!(candidate.contains_anchor(&wall));
+            assert!(
+                candidate
+                    .projection
+                    .prim_roots_read_model()
+                    .is_some_and(|roots| roots.prims.iter().any(|node| {
+                        node.anchor == wall || node.anchor.prim_path == "/SceneRoot"
+                    }))
+            );
+            candidate
+                .selection
+                .replace(SelectionReadModel::from_legacy_target(Some(wall.clone())))?;
+            CandidateReadModel::pending(&geometry_target, 2)
+                .expect("admitted geometry target")
+                .install_pending(app.world_mut());
+            assert!(!app.world().resource::<CandidateReadModel>().has_metadata());
+            candidate.install_if_pending(app.world_mut());
+
+            let mut inbox = app.world_mut().resource_mut::<ViewportCommandInbox>();
+            inbox.send(ViewportCommand::RequestSceneChildren {
+                parent: Some(wall.clone()),
+                page: 0,
+                page_size: 32,
+            });
+            inbox.send(ViewportCommand::RequestBimProperties);
+            app.update();
+
+            let mut outbox = app.world_mut().resource_mut::<ViewportEventOutbox>();
+            let ViewportEvent::SceneChildren { page } = outbox.pop().expect("hierarchy page").event
+            else {
+                panic!("candidate must answer hierarchy paging");
+            };
+            assert!(
+                page.nodes.iter().any(|node| node.anchor == opening),
+                "{page:?}"
+            );
+            let ViewportEvent::BimPropertiesRead { properties, diff } =
+                outbox.pop().expect("BIM properties").event
+            else {
+                panic!("candidate must answer BIM properties before canonical installation");
+            };
+            assert!(diff.is_none());
+            assert_eq!(properties.targets, vec![wall.clone()]);
+            assert!(
+                properties
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.properties)
+                    .any(|property| {
+                        property.key == "width"
+                            && !property.editable
+                            && property.value
+                                == CommonValue::Same(usd_model::CanonicalValue::Real(4.25))
+                    })
+            );
+            assert_eq!(
+                app.world()
+                    .get_resource::<StageInfo>()
+                    .map(|info| info.activation_generation),
+                warm.then_some(1)
+            );
+        }
+        // The default extractor is incompatible with the warmed host sidecar.
+        let different = SemanticConfig::default();
+        let mut bim_only = geometry_target.clone();
+        bim_only
+            .scene_cache
+            .as_mut()
+            .expect("cache")
+            .index
+            .entries
+            .clear();
+        let ready = CandidateReadModel::prepare(&bim_only, 3, config.clone())
+            .expect("compatible BIM-only candidate");
+        assert!(!ready.index.logical_hierarchy_available());
+        assert!(ready.semantic.snapshot().is_some());
+        assert!(CandidateReadModel::prepare(&bim_only, 3, different.clone()).is_none());
+        let hierarchy_only = CandidateReadModel::prepare(&geometry_target, 3, different.clone())
+            .expect("incompatible BIM does not invalidate hierarchy");
+        assert!(hierarchy_only.index.logical_hierarchy_available());
+        assert!(hierarchy_only.semantic.snapshot().is_none());
+
+        let mut app = properties_test_app();
+        app.world_mut()
+            .insert_resource(SemanticSyncState::with_config(different));
+        CandidateReadModel::pending(&geometry_target, 3)
+            .expect("pending read plane")
+            .install_pending(app.world_mut());
+        ready.install_if_pending(app.world_mut());
+        assert!(!app.world().resource::<CandidateReadModel>().has_metadata());
+        let ready = CandidateReadModel::prepare(&geometry_target, 3, config.clone())
+            .expect("prepared under previous configuration");
+        ready.install_if_pending(app.world_mut());
+        let admitted = app.world().resource::<CandidateReadModel>();
+        assert!(admitted.index.logical_hierarchy_available());
+        assert!(admitted.semantic.snapshot().is_none());
+
+        let sidecar = crate::project::storage::ProjectStorageLayout::new(root)
+            .scene_cache_index_path(scene_id)
+            .with_extension("bim.json");
+        std::fs::write(sidecar, b"corrupt cache")?;
+        let candidate = CandidateReadModel::prepare(&target, 3, config.clone())
+            .expect("logical metadata remains");
+        assert!(candidate.index.logical_hierarchy_available());
+        assert!(candidate.semantic.snapshot().is_none());
+        std::fs::write(path, b"#usda 1.0\ndef Xform \"Changed\" {}\n")?;
+        assert!(CandidateReadModel::prepare(&target, 4, config).is_none());
+        Ok(())
     }
 }

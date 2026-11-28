@@ -252,6 +252,17 @@ impl ProductionActivationWorld {
         self.app.update();
     }
 
+    pub(crate) fn take_activation_reply(
+        &self,
+        session_id: &str,
+    ) -> Option<project_protocol::ProjectActivationReply> {
+        self.world()
+            .resource::<RenderServerInterface>()
+            .shared()
+            .take_project_activation_result(&viewport_protocol::SessionId::new(session_id))
+            .map(|result| result.reply)
+    }
+
     pub(crate) fn mark_cache_rendered_for_test(&mut self) {
         let world = self.app.world_mut();
         let (scene_id, generation) = {

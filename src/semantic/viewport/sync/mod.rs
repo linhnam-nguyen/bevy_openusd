@@ -114,13 +114,17 @@ fn synchronize_live_stage_inner(world: &mut World) {
 
     let root_count = identity::resync_root_count(pending_batch.as_ref());
 
-    if previous_snapshot.is_none() {
+    let prepared = world.resource_mut::<SemanticSyncState>().prepared_initial.take();
+    let (cached_snapshot, cached_index) = prepared
+        .filter(|_| previous_snapshot.is_none() && live_revision == LiveRevision::default())
+        .map_or((None, None), |(snapshot, index)| (Some(snapshot), Some(index)));
+    if previous_snapshot.is_none() && cached_snapshot.is_none() {
         if let Some(mut c) =
             world.get_resource_mut::<crate::diagnostics::performance::RendererCounters>()
         {
             c.semantic_initial_extractions += 1;
         }
-    } else if pending_batch.is_none() {
+    } else if previous_snapshot.is_some() && pending_batch.is_none() {
         if let Some(mut c) =
             world.get_resource_mut::<crate::diagnostics::performance::RendererCounters>()
         {
@@ -140,8 +144,15 @@ fn synchronize_live_stage_inner(world: &mut World) {
         let live = world
             .get_non_send::<LiveStage>()
             .expect("live stage exists");
-        match previous_snapshot {
-            None => match extractor.extract(&live.stage, source) {
+        match (previous_snapshot, cached_snapshot) {
+            (None, Some(mut snapshot)) => {
+                Arc::make_mut(&mut snapshot).source = source;
+                (
+                    Some(SemanticSyncAction::Replace(snapshot)),
+                    SemanticExtractionOutcome::Initial,
+                )
+            }
+            (None, None) => match extractor.extract(&live.stage, source) {
                 Ok(snapshot) => (
                     Some(SemanticSyncAction::Replace(Arc::new(snapshot))),
                     SemanticExtractionOutcome::Initial,
@@ -151,7 +162,7 @@ fn synchronize_live_stage_inner(world: &mut World) {
                     (None, SemanticExtractionOutcome::InitialFailure)
                 }
             },
-            Some(previous_snapshot) => {
+            (Some(previous_snapshot), _) => {
                 let Some(batch) = pending_batch else {
                     return;
                 };
@@ -322,7 +333,7 @@ fn synchronize_live_stage_inner(world: &mut World) {
     let mut published_catalogue = None;
     let submitted = match update {
         SemanticSyncAction::Replace(snapshot) => {
-            let bim_index = Arc::new(BimReadIndex::build(snapshot.as_ref()));
+            let bim_index = cached_index.unwrap_or_else(|| Arc::new(BimReadIndex::build(snapshot.as_ref())));
             let catalogue = BimReadService::with_index(snapshot.as_ref(), Arc::clone(&bim_index))
                 .classification_field_catalogue(live_revision.0);
             let submitted = world
@@ -374,7 +385,9 @@ fn synchronize_live_stage_inner(world: &mut World) {
         }
     };
     if submitted {
-        if let Some(catalogue) = published_catalogue {
+        if let Some(catalogue) = published_catalogue
+            && !world.contains_resource::<crate::viewport::stage::CandidateReadModel>()
+        {
             classification_catalogue::publish(world, catalogue);
         }
         if let Some(mut c) =

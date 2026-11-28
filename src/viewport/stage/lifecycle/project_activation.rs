@@ -204,7 +204,7 @@ pub(crate) fn activate_open_stage_with_cache_context_for_generation(
     // already published rows. It may add or remove nonresident descendants.
     scene_presentation::publish_canonical_logical_hierarchy(
         world,
-        &stage.stage,
+        &stage,
         activation_generation,
     );
     world.insert_non_send(stage);

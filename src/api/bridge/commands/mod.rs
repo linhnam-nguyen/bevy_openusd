@@ -93,6 +93,22 @@ pub(super) fn apply_viewport_commands(
             );
             continue;
         }
+        if let Some(candidate) = state.candidate.as_deref_mut() {
+            match &envelope.command {
+                ViewportCommand::RequestSnapshot => {
+                    emit_snapshot(&mut outbox, request_id, &candidate.info, &crate::viewport::stage::Spawned(false),
+                        &candidate.selection.0, candidate.selection.revision(), &state.viewer_settings.0,
+                        &candidate.index, candidate.index.logical_hierarchy_available().then_some(&candidate.projection), &state.camera_mount,
+                        &state.camera_orientation.latest, &state.clock, &state.toggles, &state.tuning, false);
+                }
+                command if candidate_selection_allowed(command, candidate) => {
+                    let _ = selection_dispatch::apply_selection_command(envelope.command, request_id,
+                        &mut outbox, &mut candidate.selected_prim, &mut candidate.selection, &candidate.index);
+                }
+                _ => reject(&mut outbox, request_id, "Candidate presentation is read-only until canonical activation".to_owned()),
+            }
+            continue;
+        }
         let Some((command, request_id)) = selection_dispatch::apply_selection_command(
             envelope.command,
             request_id,
@@ -442,5 +458,24 @@ pub(super) fn apply_viewport_commands(
                 }
             }
         }
+    }
+}
+
+
+fn candidate_selection_allowed(
+    command: &ViewportCommand,
+    candidate: &crate::viewport::stage::CandidateReadModel,
+) -> bool {
+    let contains = |anchor: &viewport_protocol::SceneAnchor| candidate.contains_anchor(anchor);
+    match command {
+        ViewportCommand::SelectTarget { target } => target.as_ref().is_none_or(contains),
+        ViewportCommand::ReplaceSelection { targets, primary }
+        | ViewportCommand::AddSelectionTargets { targets, primary } =>
+            targets.iter().all(contains) && primary.as_ref().is_none_or(contains),
+        ViewportCommand::AddSelectionTarget { target, .. } => contains(target),
+        ViewportCommand::RemoveSelectionTarget { target } => contains(target),
+        ViewportCommand::RemoveSelectionTargets { targets } => targets.iter().all(contains),
+        ViewportCommand::ClearSelection => true,
+        _ => false,
     }
 }

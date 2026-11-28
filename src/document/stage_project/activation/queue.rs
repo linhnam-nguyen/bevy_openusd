@@ -12,6 +12,7 @@ pub(super) struct QueuedProjectActivation {
     pub(super) request: ProjectActivationRequest,
     pub(super) enqueued_at: Instant,
     pub(super) prepare_preview: bool,
+    pub(super) semantic_config: usd_semantic::SemanticConfig,
 }
 
 pub(super) struct LatestActivationQueue {
@@ -33,6 +34,7 @@ impl LatestActivationQueue {
         &self,
         request: ProjectActivationRequest,
         prepare_preview: bool,
+        semantic_config: usd_semantic::SemanticConfig,
     ) -> Option<ProjectActivationRequest> {
         let mut pending = self
             .request
@@ -42,6 +44,7 @@ impl LatestActivationQueue {
             request,
             enqueued_at: Instant::now(),
             prepare_preview,
+            semantic_config,
         });
         self.wake.notify_one();
         replaced.map(|queued| queued.request)

@@ -3,13 +3,11 @@ mod tests {
     use openusd::usd::Stage;
     use viewport_protocol::*;
 
-    use crate::cache::hydration::{
-        ActiveProjectCacheContext, default_project_cache_config_hash,
-    };
-    use crate::cache::warming::ProjectCacheWarmQueue;
-    use crate::cache::{ProjectCacheTarget, SceneCacheStore};
     use crate::api::bridge::state::{EditorHistories, EditorHistoryDomain};
     use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
+    use crate::cache::hydration::{ActiveProjectCacheContext, default_project_cache_config_hash};
+    use crate::cache::warming::ProjectCacheWarmQueue;
+    use crate::cache::{ProjectCacheTarget, SceneCacheStore};
     use crate::viewport::stage::{SceneCacheOwnershipContext, StageHandle};
 
     use super::super::support::command_test_app;
@@ -51,8 +49,16 @@ mod tests {
             .resource_mut::<ViewportCommandInbox>()
             .send(ViewportCommand::SaveStage);
         app.update();
-        assert!(!path.exists(), "a save must honor an active publication lease");
-        assert!(app.world_mut().resource_mut::<ViewportEventOutbox>().pop().is_some());
+        assert!(
+            !path.exists(),
+            "a save must honor an active publication lease"
+        );
+        assert!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .is_some()
+        );
         let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
         assert!(live.is_authoring_frozen());
         live.unfreeze_authoring();
@@ -91,6 +97,113 @@ mod tests {
                 .is_some(),
             "saved stage retains authored prim"
         );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn mapped_project_dependency_survives_canonical_save_and_git_commit() -> anyhow::Result<()> {
+        use std::fs;
+        use std::process::Command;
+
+        use usd_git::GitRepository;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let repository = usd_git::Repository::init(root)?;
+        let git = |args: &[&str]| -> anyhow::Result<String> {
+            let output = Command::new("git")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        let scene = root.join("scene.usda");
+        let dependency = root.join("model.usdc");
+        let original_scene = b"#usda 1.0\n(\n subLayers = [@./model.usdc@]\n)\n";
+        fs::write(&scene, original_scene)?;
+        let source = Stage::builder().in_memory("mapped-fixture.usda")?;
+        source.define_prim("/Captured")?.set_type_name("Xform")?;
+        source.root_layer().export(dependency.to_str().unwrap())?;
+        let original_dependency = fs::read(&dependency)?;
+        git(&["add", "--", "scene.usda", "model.usdc"])?;
+        git(&["commit", "-m", "Initial scene"])?;
+        let original_head = git(&["rev-parse", "HEAD"])?;
+        assert!(!repository.is_dirty()?);
+
+        let live = usd_bevy::LiveStage::open_project_document(&scene, root)?;
+        let captured = live.opened_source_files().expect("captured source closure");
+        let retained = captured[&dependency.canonicalize()?].clone();
+        assert!(retained.is_mapping());
+        assert!(!captured[&scene.canonicalize()?].is_mapping());
+        assert!(!repository.is_dirty()?);
+        live.stage.define_prim("/Saved")?.set_type_name("Xform")?;
+        assert_eq!(fs::read(&scene)?, original_scene);
+        assert!(git(&["diff", "--cached", "--name-only"])?.is_empty());
+        assert_eq!(git(&["rev-parse", "HEAD"])?, original_head);
+
+        let mut app = command_test_app();
+        app.world_mut().insert_non_send(live);
+        app.world_mut().insert_resource(StageHandle {
+            path: scene.clone(),
+            error: None,
+        });
+        let request = app
+            .world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStage);
+        app.update();
+        let event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .unwrap();
+        assert_eq!(event.request_id.as_deref(), Some(request.as_str()));
+        assert!(matches!(
+            event.event,
+            ViewportEvent::EditorCommandCompleted {
+                operation: EditorOperation::SaveStage,
+                ..
+            }
+        ));
+        assert_eq!(git(&["diff", "--name-only"])?, "scene.usda");
+        assert!(git(&["diff", "--cached", "--name-only"])?.is_empty());
+        assert_eq!(fs::read(&dependency)?, original_dependency);
+
+        git(&["add", "--", "scene.usda"])?;
+        assert!(git(&["diff", "--name-only"])?.is_empty());
+        assert_eq!(git(&["diff", "--cached", "--name-only"])?, "scene.usda");
+        git(&["commit", "-m", "Save canonical edit"])?;
+        assert_eq!(
+            git(&["diff", "--name-only", &original_head, "HEAD"])?,
+            "scene.usda"
+        );
+        assert!(!repository.is_dirty()?);
+        drop(app);
+        drop(captured);
+
+        let reopened = usd_bevy::LiveStage::open_project_document(&scene, root)?;
+        for path in ["/Saved", "/Captured"] {
+            assert!(
+                reopened
+                    .stage
+                    .prim(openusd::sdf::path(path)?)?
+                    .type_name()?
+                    .is_some()
+            );
+        }
+        assert_eq!(retained.as_ref(), original_dependency);
+        Ok(())
     }
 
     fn project_scene_app() -> (
@@ -424,7 +537,11 @@ mod tests {
         let config = default_project_cache_config_hash();
         let store = SceneCacheStore::new(&lower_root);
         store.advance_generation(root_scene, config).unwrap();
-        let before_gen = store.load_descriptor(root_scene).unwrap().unwrap().generation;
+        let before_gen = store
+            .load_descriptor(root_scene)
+            .unwrap()
+            .unwrap()
+            .generation;
 
         let context = ActiveProjectCacheContext::new(
             lower_root.clone(),
@@ -464,7 +581,11 @@ mod tests {
             });
         app.update();
         assert!(matches!(
-            app.world_mut().resource_mut::<ViewportEventOutbox>().pop().unwrap().event,
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .unwrap()
+                .event,
             ViewportEvent::EditorCommandCompleted {
                 operation: EditorOperation::SaveStageAs,
                 ..
@@ -472,7 +593,11 @@ mod tests {
         ));
         assert!(sibling_export.is_file());
         assert_eq!(
-            store.load_descriptor(root_scene).unwrap().unwrap().generation,
+            store
+                .load_descriptor(root_scene)
+                .unwrap()
+                .unwrap()
+                .generation,
             before_gen
         );
 
@@ -495,14 +620,18 @@ mod tests {
 
             // Existing file via alternate-case Unicode root + alias -> rejected.
             let escaped_existing = upper_root.join("exports").join("sentinel.usda");
-            app.world_mut()
-                .resource_mut::<ViewportCommandInbox>()
-                .send(ViewportCommand::SaveStageAs {
+            app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+                ViewportCommand::SaveStageAs {
                     filename: escaped_existing.to_string_lossy().into_owned(),
-                });
+                },
+            );
             app.update();
             assert!(matches!(
-                app.world_mut().resource_mut::<ViewportEventOutbox>().pop().unwrap().event,
+                app.world_mut()
+                    .resource_mut::<ViewportEventOutbox>()
+                    .pop()
+                    .unwrap()
+                    .event,
                 ViewportEvent::CommandRejected { .. }
             ));
             assert_eq!(std::fs::read(&existing_outside).unwrap(), sentinel);
@@ -510,36 +639,53 @@ mod tests {
 
             // New file via alternate-case Unicode root + alias -> rejected.
             let escaped_new = upper_root.join("exports").join("new_escape.usda");
-            app.world_mut()
-                .resource_mut::<ViewportCommandInbox>()
-                .send(ViewportCommand::SaveStageAs {
+            app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+                ViewportCommand::SaveStageAs {
                     filename: escaped_new.to_string_lossy().into_owned(),
-                });
+                },
+            );
             app.update();
             assert!(matches!(
-                app.world_mut().resource_mut::<ViewportEventOutbox>().pop().unwrap().event,
+                app.world_mut()
+                    .resource_mut::<ViewportEventOutbox>()
+                    .pop()
+                    .unwrap()
+                    .event,
                 ViewportEvent::CommandRejected { .. }
             ));
             assert!(!outside.join("new_escape.usda").exists());
             assert!(app.world().resource::<EditorHistories>().is_dirty);
 
             // Managed save via alternate-case Unicode root spelling -> succeeds canonically.
-            let relative_scene = canonical.strip_prefix(&lower_root).expect("scene under root");
+            let relative_scene = canonical
+                .strip_prefix(&lower_root)
+                .expect("scene under root");
             let upper_canonical = upper_root.join(relative_scene);
-            app.world_mut()
-                .resource_mut::<ViewportCommandInbox>()
-                .send(ViewportCommand::SaveStageAs {
+            app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+                ViewportCommand::SaveStageAs {
                     filename: upper_canonical.to_string_lossy().into_owned(),
-                });
+                },
+            );
             app.update();
             assert!(matches!(
-                app.world_mut().resource_mut::<ViewportEventOutbox>().pop().unwrap().event,
+                app.world_mut()
+                    .resource_mut::<ViewportEventOutbox>()
+                    .pop()
+                    .unwrap()
+                    .event,
                 ViewportEvent::EditorCommandCompleted {
                     operation: EditorOperation::SaveStageAs,
                     ..
                 }
             ));
-            assert!(store.load_descriptor(root_scene).unwrap().unwrap().generation > before_gen);
+            assert!(
+                store
+                    .load_descriptor(root_scene)
+                    .unwrap()
+                    .unwrap()
+                    .generation
+                    > before_gen
+            );
             assert!(!app.world().resource::<EditorHistories>().is_dirty);
         }
     }

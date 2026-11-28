@@ -19,6 +19,26 @@ pub(in crate::api::bridge) fn dispatch(
     semantic_diff: Option<&SemanticDiffState>,
     outbox: &mut ViewportEventOutbox,
 ) {
+    dispatch_with_policy(request_id, selection, semantic, semantic_diff, true, outbox);
+}
+
+pub(in crate::api::bridge) fn dispatch_read_only(
+    request_id: String,
+    selection: Option<&SelectedTargets>,
+    semantic: Option<&SemanticSyncState>,
+    outbox: &mut ViewportEventOutbox,
+) {
+    dispatch_with_policy(request_id, selection, semantic, None, false, outbox);
+}
+
+fn dispatch_with_policy(
+    request_id: String,
+    selection: Option<&SelectedTargets>,
+    semantic: Option<&SemanticSyncState>,
+    semantic_diff: Option<&SemanticDiffState>,
+    allow_value_edit: bool,
+    outbox: &mut ViewportEventOutbox,
+) {
     let Some(selection) = selection else {
         reject(
             outbox,
@@ -46,7 +66,7 @@ pub(in crate::api::bridge) fn dispatch(
 
     let selection_model = &selection.0;
     let diff = semantic_diff.and_then(|state| state.bim_property_diff(&selection_model.targets));
-    let properties = match read_properties(snapshot, index, selection_model, selection.revision()) {
+    let properties = match read_properties(snapshot, index, selection_model, selection.revision(), allow_value_edit) {
         Ok(properties) => properties,
         Err(_error)
             if diff.as_ref().is_some_and(|value| {
@@ -76,13 +96,14 @@ fn read_properties(
     index: Arc<crate::bim::BimReadIndex>,
     selection: &SelectionReadModel,
     selection_revision: u64,
+    allow_value_edit: bool,
 ) -> Result<BimPropertiesReadModel, String> {
     crate::bim::BimReadService::with_index(snapshot, index)
         .read_properties(
             selection,
             selection_revision,
             crate::bim::BimReadPolicy {
-                allow_value_edit: true,
+                allow_value_edit,
             },
         )
         .map_err(|error| error.to_string())

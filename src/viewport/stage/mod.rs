@@ -1,6 +1,8 @@
 //! Current model source, load lifecycle, and stage-derived read model.
 
 mod cache_presentation_gate;
+mod candidate_read_model;
+pub(crate) use candidate_read_model::CandidateReadModel;
 mod lifecycle;
 mod state;
 pub(crate) use state::StageActivationInputLock;

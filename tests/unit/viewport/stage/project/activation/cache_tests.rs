@@ -168,7 +168,15 @@ fn real_project_hummingbird_activation_reaches_geometry_ready_and_playback() {
         session_id: SessionId::new("hummingbird-project-session"),
         command: command.clone(),
     };
-    assert!(runtime.submit(request.clone(), false).is_none());
+    assert!(
+        runtime
+            .submit(
+                request.clone(),
+                false,
+                usd_semantic::SemanticConfig::default()
+            )
+            .is_none()
+    );
     let prepared = runtime
         .wait_for_prepared()
         .expect("Hummingbird activation preparation result");
@@ -224,9 +232,7 @@ fn real_project_hummingbird_activation_reaches_geometry_ready_and_playback() {
     assert!(world.get_non_send::<usd_bevy::LiveStage>().is_some());
     assert!(!world.resource::<usd_bevy::AnimatedPrims>().0.is_empty());
     assert!(
-        world
-            .resource::<crate::animation::UsdStageTime>()
-            .playing,
+        world.resource::<crate::animation::UsdStageTime>().playing,
         "Hummingbird playback was initialized after projection readiness"
     );
     assert!(

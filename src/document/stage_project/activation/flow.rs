@@ -12,7 +12,7 @@ use crate::api::RenderServerInterface;
 use crate::project::service::ProjectStageActivation;
 use crate::viewport::rendering::residency::activation_preview::WarmScenePreview;
 use crate::viewport::stage::{
-    StageActivationInputLock, StageInstallMode,
+    CandidateReadModel, StageActivationInputLock, StageInstallMode,
     activate_open_stage_with_cache_context_for_generation,
 };
 
@@ -20,8 +20,8 @@ use super::support::{
     cache_context_for, publish_activation_result, rollback_cache_bootstrap, scene_owner_id,
 };
 use super::{
-    PreparedProjectActivation, PreparedTarget, ProjectActivationAuthorityRuntime,
-    ProjectStageActivationRuntime,
+    PreparedActivationUpdate, PreparedProjectActivation, PreparedTarget,
+    ProjectActivationAuthorityRuntime, ProjectStageActivationRuntime,
 };
 
 /// Submits queued Project activations for preparation and applies prepared
@@ -60,9 +60,12 @@ pub(super) fn process_project_activations(world: &mut World) {
         let prepare_preview = world.get_non_send::<usd_bevy::LiveStage>().is_some()
             && world.contains_resource::<crate::app::headless::OffscreenTarget>();
         world.insert_resource(input_lock_for(&request));
-        let submit_result = world
-            .resource::<ProjectStageActivationRuntime>()
-            .submit(request, prepare_preview);
+        let semantic_config = CandidateReadModel::effective_semantic_config(world);
+        let submit_result = world.resource::<ProjectStageActivationRuntime>().submit(
+            request,
+            prepare_preview,
+            semantic_config,
+        );
         if let Some(request) = submit_result {
             let command = request.command.clone();
             publish_activation_result(
@@ -80,8 +83,46 @@ pub(super) fn process_project_activations(world: &mut World) {
         .resource::<ProjectStageActivationRuntime>()
         .take_prepared()
     {
-        publish_prepared_result(world, &interface, prepared);
+        match prepared {
+            PreparedActivationUpdate::Target(prepared) => {
+                publish_prepared_result(world, &interface, prepared)
+            }
+            PreparedActivationUpdate::Metadata {
+                request,
+                read_model,
+            } => {
+                publish_prepared_metadata(world, &request, read_model);
+            }
+        }
     }
+}
+
+fn publish_prepared_metadata(
+    world: &mut World,
+    request: &ProjectActivationRequest,
+    mut read_model: CandidateReadModel,
+) {
+    let Some(pending) = world.get_resource::<super::PendingCanonicalStageActivation>() else {
+        return;
+    };
+    if pending.request.session_id != request.session_id
+        || pending.request.command != request.command
+        || read_model.info.activation_generation != request.command.generation
+        || !request_is_current(world, request)
+        || !read_model.matches_pending(world)
+    {
+        return;
+    }
+    // Configuration may have changed since the request was queued. Drop only
+    // the incompatible BIM component before any source/descriptor validation.
+    read_model.reconcile_semantic_config(world);
+    if !read_model.has_metadata()
+        || !read_model.is_qualified_for(&pending.target)
+        || !request_is_current(world, request)
+    {
+        return;
+    }
+    read_model.install_if_pending(world);
 }
 
 fn publish_prepared_result(
@@ -171,6 +212,9 @@ fn activate_prepared_stage(
         && scene_cache_qualified(&target)
         && WarmScenePreview::install(world, command.generation, preview)
     {
+        if let Some(candidate) = CandidateReadModel::pending(&target, command.generation) {
+            candidate.install_pending(world);
+        }
         world.insert_resource(super::PendingCanonicalStageActivation {
             request: request.clone(),
             target,
@@ -192,6 +236,9 @@ fn activate_prepared_stage(
                 Some(presentation),
             );
         if installed {
+            if let Some(candidate) = CandidateReadModel::pending(&target, command.generation) {
+                candidate.install_pending(world);
+            }
             world.insert_resource(super::PendingCanonicalStageActivation {
                 request: request.clone(),
                 target,
@@ -201,6 +248,20 @@ fn activate_prepared_stage(
             });
             return ActivationProgress::Deferred;
         }
+    }
+    // Metadata can have its own descriptor when geometry is unavailable.
+    // Reserve the read plane for either path, even if its optional message
+    // never arrives. The ordinary next-update continuation stays ungated.
+    if let Some(candidate) = CandidateReadModel::pending(&target, command.generation) {
+        candidate.install_pending(world);
+        world.insert_resource(super::PendingCanonicalStageActivation {
+            request: request.clone(),
+            target,
+            wait_for_next_update: true,
+            warm: true,
+            _cache_pin,
+        });
+        return ActivationProgress::Deferred;
     }
     let activation = match ProjectStageActivation::open(command, target.clone()) {
         Ok(activation) => activation,
@@ -323,12 +384,24 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
     };
     let mut target = pending.target;
     let stage = activation.into_live_stage();
-    if pending.warm && !warm_cache_matches_canonical(&target, &stage) {
-        target.scene_cache = None;
-    }
+    let rollback_target = target.clone();
+    let candidate = crate::viewport::stage::CandidateReadModel::take(world, command.generation);
+    let geometry_descriptor = target.scene_cache.as_ref().map(|cache| &cache.descriptor);
+    // An unavailable pending plane must not seed canonical semantics or
+    // overwrite canonical selection with an empty provisional selection.
+    let read_descriptor = candidate
+        .as_ref()
+        .filter(|candidate| candidate.has_metadata())
+        .map(CandidateReadModel::descriptor);
+    let qualified_descriptor = read_descriptor
+        .or(geometry_descriptor)
+        .filter(|descriptor| cache_matches_canonical(&target, descriptor, &stage));
+    let geometry_matches =
+        geometry_descriptor.is_some() && geometry_descriptor == qualified_descriptor;
+    let reads_match = read_descriptor.is_some() && read_descriptor == qualified_descriptor;
     if !request_is_current(world, &pending.request) {
         if !pending.warm {
-            rollback_cache_bootstrap(world, &target);
+            rollback_cache_bootstrap(world, &rollback_target);
         }
         publish_activation_result(
             &interface,
@@ -337,7 +410,9 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
         );
         return;
     }
-    let rollback_target = target.clone();
+    if !geometry_matches {
+        target.scene_cache = None;
+    }
     let path = target.path.clone();
     let cache_context = cache_context_for(&target);
     let scene_cache = target.scene_cache.clone();
@@ -370,9 +445,36 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
                 .0
                 .commit(&pending.request.session_id.0, &command) =>
         {
-            if scene_cache_qualified(&rollback_target)
-                && let Some(preview) = warm_preview
-            {
+            if let Some(candidate) = candidate.filter(|_| reads_match) {
+                if let Some(mut semantic) =
+                    world.get_resource_mut::<crate::semantic::viewport::SemanticSyncState>()
+                {
+                    semantic.prepare_canonical_initial(candidate.semantic, command.generation);
+                }
+                let mut selection = candidate.selection.0;
+                if let Some(index) =
+                    world.get_resource::<crate::viewport::rendering::scene::SceneAnchorIndex>()
+                {
+                    selection
+                        .targets
+                        .retain(|anchor| index.contains_logical_anchor(anchor));
+                    if selection
+                        .primary
+                        .as_ref()
+                        .is_some_and(|anchor| !selection.targets.contains(anchor))
+                    {
+                        selection.primary = selection.targets.first().cloned();
+                    }
+                } else {
+                    selection = Default::default();
+                }
+                if let Some(mut pending) = world
+                    .get_resource_mut::<crate::viewport::stage::PendingActivationPresentation>(
+                ) {
+                    pending.selection = Some(selection);
+                }
+            }
+            if geometry_matches && let Some(preview) = warm_preview {
                 preview.reuse_meshes(world);
             }
             ProjectActivationReply::activated(&command)
@@ -408,25 +510,26 @@ fn scene_cache_qualified(target: &crate::project::service::ProjectStageActivatio
         .is_ok_and(|current| current.as_ref() == Some(&cache.descriptor))
 }
 
-fn warm_cache_matches_canonical(
+fn cache_matches_canonical(
     target: &crate::project::service::ProjectStageActivationTarget,
+    descriptor: &crate::cache::contract::SceneCacheDescriptorV3,
     stage: &usd_bevy::LiveStage,
 ) -> bool {
-    let Some(cache) = &target.scene_cache else {
-        return false;
-    };
-    scene_cache_qualified(target)
+    let store = crate::cache::SceneCacheStore::new(&target.project_root);
+    store.read_metadata_descriptor_is_current(descriptor)
         && crate::cache::identity::scene_revision_identity_from_snapshot(
             &target.project_root,
-            cache.descriptor.scene_id,
+            descriptor.scene_id,
             viewport_protocol::RuntimeProfile::NativeMedium,
-            cache.descriptor.config_hash,
+            descriptor.config_hash,
             stage,
         )
-        .is_ok_and(|identity| cache.descriptor.revision_identity == Some(identity.digest()))
+        .is_ok_and(|identity| descriptor.revision_identity == Some(identity.digest()))
+        && store.read_metadata_descriptor_is_current(descriptor)
 }
 
 fn abort_deferred(world: &mut World, pending: &super::PendingCanonicalStageActivation) {
+    crate::viewport::stage::CandidateReadModel::take(world, pending.request.command.generation);
     if pending.warm {
         WarmScenePreview::take(world, pending.request.command.generation);
     } else {

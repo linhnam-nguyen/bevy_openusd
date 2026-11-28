@@ -22,6 +22,7 @@ type IdentifierKey = (String, Option<PathBuf>);
 struct SourceBindings {
     files: BTreeMap<PathBuf, PathBuf>,
     observed: BTreeMap<String, PathBuf>,
+    unresolved: BTreeSet<String>,
     identifiers: BTreeMap<IdentifierKey, String>,
     short_prefixes: BTreeMap<PathBuf, PathBuf>,
     directories: BTreeSet<PathBuf>,
@@ -34,26 +35,44 @@ struct SourceBindings {
 impl SourceBindings {
     fn insert_file(&mut self, spelling: &Path, resolved: &Path) -> bool {
         let key = binding_key(spelling);
-        if self.files.get(&key).is_some_and(|existing| existing != resolved) {
+        if self
+            .files
+            .get(&key)
+            .is_some_and(|existing| existing != resolved)
+        {
             self.conflict = true;
             return false;
         }
         self.files.insert(key, resolved.to_owned());
-        self.directories.extend(resolved.ancestors().skip(1).map(binding_key));
+        self.directories
+            .extend(resolved.ancestors().skip(1).map(binding_key));
         true
     }
 
     fn observe(&mut self, spelling: &str, resolved: &Path) -> bool {
-        if self.observed.get(spelling).is_some_and(|existing| existing != resolved) {
+        if self
+            .observed
+            .get(spelling)
+            .is_some_and(|existing| existing != resolved)
+        {
             self.conflict = true;
             return false;
         }
-        self.observed.insert(spelling.to_owned(), resolved.to_owned());
+        self.observed
+            .insert(spelling.to_owned(), resolved.to_owned());
         self.insert_file(Path::new(spelling), resolved) && self.insert_file(resolved, resolved)
     }
 
+    fn observe_unresolved(&mut self, spelling: &str) {
+        self.unresolved.insert(spelling.to_owned());
+    }
+
     fn record_identifier(&mut self, key: IdentifierKey, identifier: String) {
-        if self.identifiers.get(&key).is_some_and(|old| old != &identifier) {
+        if self
+            .identifiers
+            .get(&key)
+            .is_some_and(|old| old != &identifier)
+        {
             self.conflict = true;
         } else {
             self.identifiers.insert(key, identifier);
@@ -88,13 +107,19 @@ impl SourceBindings {
     }
 
     fn identity_bytes(&self) -> Result<Vec<u8>> {
-        ensure!(!self.conflict && !self.incomplete, "incomplete or conflicting sealed USD resolver bindings");
+        ensure!(
+            !self.conflict && !self.incomplete,
+            "incomplete or conflicting sealed USD resolver bindings"
+        );
         fn append(bytes: &mut Vec<u8>, value: &str) {
             bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
             bytes.extend_from_slice(value.as_bytes());
         }
         fn append_path(bytes: &mut Vec<u8>, path: &Path) -> Result<()> {
-            append(bytes, path.to_str().context("non-UTF8 sealed resolver binding")?);
+            append(
+                bytes,
+                path.to_str().context("non-UTF8 sealed resolver binding")?,
+            );
             Ok(())
         }
         let mut bytes = b"nemeton.captured-resolver-bindings.v1\0".to_vec();
@@ -133,7 +158,9 @@ fn binding_key(path: &Path) -> PathBuf {
         }
     }
     #[cfg(not(windows))]
-    if !path.is_absolute() && let Some(path) = path.to_str() {
+    if !path.is_absolute()
+        && let Some(path) = path.to_str()
+    {
         return lexical_path(Path::new(&path.replace('\\', "/")));
     }
     lexical_path(path)
@@ -150,7 +177,10 @@ fn capture_short_prefixes(bindings: &mut SourceBindings, path: &Path) -> Result<
         fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, capacity: u32) -> u32;
     }
 
-    for prefix in path.ancestors().filter(|prefix| prefix.file_name().is_some()) {
+    for prefix in path
+        .ancestors()
+        .filter(|prefix| prefix.file_name().is_some())
+    {
         if !bindings.inspected_short_prefixes.insert(prefix.to_owned()) {
             continue;
         }
@@ -169,24 +199,38 @@ fn capture_short_prefixes(bindings: &mut SourceBindings, path: &Path) -> Result<
         // SAFETY: output has capacity writable UTF-16 elements, wide remains
         // NUL-terminated and both buffers live through the synchronous call.
         let written = unsafe { GetShortPathNameW(wide.as_ptr(), output.as_mut_ptr(), capacity) };
-        ensure!(written > 0 && written < capacity, "Windows short-name mapping changed during capture");
+        ensure!(
+            written > 0 && written < capacity,
+            "Windows short-name mapping changed during capture"
+        );
         let short = PathBuf::from(std::ffi::OsString::from_wide(&output[..written as usize]));
-        let Some(short_name) = short.file_name() else { continue; };
-        let Some(parent) = prefix.parent() else { continue; };
+        let Some(short_name) = short.file_name() else {
+            continue;
+        };
+        let Some(parent) = prefix.parent() else {
+            continue;
+        };
         let canonical = binding_key(prefix);
         let alias_path = parent.join(short_name);
         let alias = binding_key(&alias_path);
-        if alias == canonical { continue; }
-        ensure!(alias_path.canonicalize()?.as_path() == prefix, "Windows short-name mapping changed during USD capture");
+        if alias == canonical {
+            continue;
+        }
+        ensure!(
+            alias_path.canonicalize()?.as_path() == prefix,
+            "Windows short-name mapping changed during USD capture"
+        );
         if let Some(existing) = bindings.short_prefixes.get(&alias) {
-            ensure!(existing == &canonical, "conflicting captured Windows short-name mapping");
+            ensure!(
+                existing == &canonical,
+                "conflicting captured Windows short-name mapping"
+            );
         } else {
             bindings.short_prefixes.insert(alias, canonical);
         }
     }
     Ok(())
 }
-
 
 pub(crate) struct SnapshotTextures {
     pub(super) stage_identity: (u64, u64),
@@ -204,7 +248,8 @@ impl SnapshotTextures {
             revisions: HashMap::new(),
             sealed: true,
         };
-        let result = resolver.resolve(path)
+        let result = resolver
+            .resolve(path)
             .and_then(|resolved| resolver.open_asset(&resolved).ok())
             .and_then(|asset| asset.into_buffer().ok())
             .map(|bytes| bytes.as_ref().to_vec());
@@ -240,13 +285,21 @@ impl SnapshotResolver {
     /// DefaultResolver can canonicalize an authored path in create_identifier
     /// before resolve sees it. Record the original absolute/anchored spelling
     /// at this same unsealed boundary, not just the returned canonical name.
-    fn capture_identifier_alias(&self, asset_path: &str, anchor: Option<&ResolvedPath>, identifier: &str) {
-        if asset_path.is_empty() || ar::split_package_relative_path_outer(asset_path).is_some()
+    fn capture_identifier_alias(
+        &self,
+        asset_path: &str,
+        anchor: Option<&ResolvedPath>,
+        identifier: &str,
+    ) {
+        if asset_path.is_empty()
+            || ar::split_package_relative_path_outer(asset_path).is_some()
             || !Path::new(identifier).is_absolute()
         {
             return;
         }
-        let Some(resolved) = self.filesystem.resolve(identifier) else { return; };
+        let Some(resolved) = self.filesystem.resolve(identifier) else {
+            return;
+        };
         let raw = Path::new(asset_path);
         let candidate = if raw.is_absolute() {
             raw.to_owned()
@@ -255,10 +308,15 @@ impl SnapshotResolver {
                 ar::split_package_relative_path_outer(&path.to_string_lossy())
                     .map(|(outer, _)| PathBuf::from(outer))
             });
-            let directory = package.as_deref().or(anchor.map(|path| path.as_ref()))
-                .and_then(Path::parent).map(Path::to_path_buf)
+            let directory = package
+                .as_deref()
+                .or(anchor.map(|path| path.as_ref()))
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
                 .or_else(|| std::env::current_dir().ok());
-            let Some(directory) = directory else { return; };
+            let Some(directory) = directory else {
+                return;
+            };
             directory.join(binding_key(raw))
         };
         let Some(spelling) = candidate.to_str() else {
@@ -276,7 +334,10 @@ impl SnapshotResolver {
 
 impl Resolver for SnapshotResolver {
     fn create_identifier(&self, asset_path: &str, anchor: Option<&ResolvedPath>) -> String {
-        let key = (asset_path.to_owned(), anchor.map(|path| path.as_ref().to_path_buf()));
+        let key = (
+            asset_path.to_owned(),
+            anchor.map(|path| path.as_ref().to_path_buf()),
+        );
         if self.sealed {
             if let Some(identifier) = self.bindings.borrow().identifiers.get(&key) {
                 return identifier.clone();
@@ -294,7 +355,11 @@ impl Resolver for SnapshotResolver {
                 ar::split_package_relative_path_outer(&path.to_string_lossy())
                     .map(|(outer, _)| PathBuf::from(outer))
             });
-            if let Some(directory) = package.as_deref().or(anchor.map(|path| path.as_ref())).and_then(Path::parent) {
+            if let Some(directory) = package
+                .as_deref()
+                .or(anchor.map(|path| path.as_ref()))
+                .and_then(Path::parent)
+            {
                 let anchored = directory.join(&name);
                 if let Some(path) = self.resolve(&anchored.to_string_lossy()) {
                     return path.to_string_lossy().into_owned();
@@ -312,7 +377,9 @@ impl Resolver for SnapshotResolver {
         }
         let identifier = self.filesystem.create_identifier(asset_path, anchor);
         self.capture_identifier_alias(asset_path, anchor, &identifier);
-        self.bindings.borrow_mut().record_identifier(key, identifier.clone());
+        self.bindings
+            .borrow_mut()
+            .record_identifier(key, identifier.clone());
         identifier
     }
 
@@ -321,7 +388,8 @@ impl Resolver for SnapshotResolver {
         // missing (Git materialization/relocation) or have since been replaced.
         let key = Path::new(asset_path);
         if self.revisions.contains_key(key) || self.source.borrow().contains_key(key) {
-            if !self.sealed && ar::split_package_relative_path_outer(asset_path).is_none()
+            if !self.sealed
+                && ar::split_package_relative_path_outer(asset_path).is_none()
                 && !self.bindings.borrow_mut().observe(asset_path, key)
             {
                 return None;
@@ -340,16 +408,27 @@ impl Resolver for SnapshotResolver {
         }
         if self.sealed {
             let normalized = binding_key(key);
-            if let Some((path, _)) = self.revisions.iter().find(|(path, _)| binding_key(path) == normalized) {
+            if let Some((path, _)) = self
+                .revisions
+                .iter()
+                .find(|(path, _)| binding_key(path) == normalized)
+            {
                 return Some(ResolvedPath::new(path.clone()));
             }
             let bindings = self.bindings.borrow();
             let resolved = bindings.resolve(key)?;
-            return (self.source.borrow().contains_key(resolved) || self.revisions.contains_key(resolved))
-                .then(|| ResolvedPath::new(resolved.clone()));
+            return (self.source.borrow().contains_key(resolved)
+                || self.revisions.contains_key(resolved))
+            .then(|| ResolvedPath::new(resolved.clone()));
         }
-        let resolved = self.filesystem.resolve(asset_path)?;
-        self.bindings.borrow_mut().observe(asset_path, resolved.as_ref()).then_some(resolved)
+        let Some(resolved) = self.filesystem.resolve(asset_path) else {
+            self.bindings.borrow_mut().observe_unresolved(asset_path);
+            return None;
+        };
+        self.bindings
+            .borrow_mut()
+            .observe(asset_path, resolved.as_ref())
+            .then_some(resolved)
     }
 
     fn resolve_for_new_asset(&self, asset_path: &str) -> Option<ResolvedPath> {
@@ -420,14 +499,42 @@ impl VisualStage {
     }
 
     pub(super) fn opened_source_files(&self) -> std::collections::BTreeMap<PathBuf, SharedBuffer> {
-        self.source.borrow().iter()
-            .filter(|(path, _)| ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none())
+        self.source
+            .borrow()
+            .iter()
+            .filter(|(path, _)| {
+                ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none()
+            })
             .map(|(path, bytes)| (path.clone(), bytes.clone()))
             .collect()
     }
     pub(super) fn opened_resolver_bindings(&self) -> Result<Vec<u8>> {
-        ensure!(!self.missing_required_texture.get(), "sealed texture input unavailable");
+        ensure!(
+            !self.missing_required_texture.get(),
+            "sealed texture input unavailable"
+        );
         self.bindings.borrow().identity_bytes()
+    }
+
+    pub(super) fn source_proof(&self) -> Result<OpenedSourceProof> {
+        self.opened_resolver_bindings()?;
+        let bindings = self.bindings.borrow();
+        ensure!(
+            !bindings
+                .unresolved
+                .iter()
+                .any(|spelling| bindings.observed.contains_key(spelling)),
+            "inconsistent USD resolver probes during capture"
+        );
+        Ok(OpenedSourceProof {
+            entry: self.path.clone(),
+            files: self.opened_source_files(),
+            observed: bindings.observed.clone(),
+            unresolved: bindings.unresolved.clone(),
+            identifiers: bindings.identifiers.clone(),
+            #[cfg(windows)]
+            short_prefixes: bindings.short_prefixes.clone(),
+        })
     }
 
     pub(super) fn texture_source(&self, stage_identity: (u64, u64)) -> SnapshotTextures {
@@ -440,10 +547,34 @@ impl VisualStage {
     }
 
     pub(super) fn open_pair(path: &Path) -> Result<(Stage, Self)> {
+        Self::open_pair_with_backing(path, None)
+    }
+
+    pub(super) fn open_project_pair(path: &Path, project_root: &Path) -> Result<(Stage, Self)> {
+        Self::open_pair_with_backing(path, Some(project_root))
+    }
+
+    fn open_pair_with_backing(path: &Path, project_root: Option<&Path>) -> Result<(Stage, Self)> {
         let path = path.canonicalize().context("resolve USD document entry")?;
         // Discovery is staged and never installed. The two published stages
         // use independent registries over exactly the same sealed source bytes.
         let CapturedSource { source, bindings } = capture_source_snapshot(&path)?;
+        if let Some(root) = project_root.and_then(|root| root.canonicalize().ok()) {
+            for (logical, bytes) in source.borrow_mut().iter_mut() {
+                // Root and authored text remain owned; package-relative views
+                // and external/unknown dependencies keep their original bytes.
+                if logical != &path
+                    && logical.starts_with(&root)
+                    && logical
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("usdc"))
+                    && ar::split_package_relative_path_outer(&logical.to_string_lossy()).is_none()
+                    && let Some(view) = super::sealed_source::mapped_copy(bytes)
+                {
+                    *bytes = view;
+                }
+            }
+        }
         let stage = open(&path, &source, &bindings, HashMap::new(), true)?;
         validate_composition(&stage)?;
         let session_path = path.with_extension("nemeton_visual_session.usda");
@@ -527,7 +658,10 @@ pub(super) fn open_retained(
     let mut bindings = SourceBindings::default();
     for path in source.keys() {
         if ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none() {
-            ensure!(bindings.insert_file(path, path), "conflicting retained source paths");
+            ensure!(
+                bindings.insert_file(path, path),
+                "conflicting retained source paths"
+            );
         }
     }
     let stage = open_with_resolver(
@@ -552,6 +686,102 @@ pub(super) fn open_retained(
 struct CapturedSource {
     source: Rc<RefCell<LayerBytes>>,
     bindings: Rc<RefCell<SourceBindings>>,
+}
+
+/// Detached evidence for the immutable inputs of a fully captured USD stage.
+pub struct OpenedSourceProof {
+    entry: PathBuf,
+    files: BTreeMap<PathBuf, SharedBuffer>,
+    observed: BTreeMap<String, PathBuf>,
+    unresolved: BTreeSet<String>,
+    identifiers: BTreeMap<IdentifierKey, String>,
+    #[cfg(windows)]
+    short_prefixes: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl OpenedSourceProof {
+    /// Rechecks the live entry, exact file bytes and resolver decisions without opening a stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an input is unreadable or any observed source decision changed.
+    pub fn validate_current(&self, entry: &Path) -> Result<()> {
+        ensure!(
+            entry.canonicalize()? == self.entry,
+            "USD source entry binding changed"
+        );
+        for (path, bytes) in &self.files {
+            verify_source_bytes(path, bytes)?;
+        }
+        let filesystem = DefaultResolver::new();
+        verify_source_bindings(&filesystem, &self.observed, &self.identifiers)?;
+        for spelling in &self.unresolved {
+            ensure!(
+                filesystem.resolve(spelling).is_none(),
+                "USD path now resolves: {spelling}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let mut current = SourceBindings::default();
+            for path in self.files.keys() {
+                capture_short_prefixes(&mut current, path)?;
+            }
+            ensure!(
+                current.short_prefixes == self.short_prefixes,
+                "USD short-path bindings changed"
+            );
+        }
+        ensure!(
+            entry.canonicalize()? == self.entry,
+            "USD source entry binding changed"
+        );
+        Ok(())
+    }
+}
+
+fn verify_source_bytes(path: &Path, expected: &SharedBuffer) -> Result<()> {
+    let mut current = std::fs::File::open(path)
+        .with_context(|| format!("revalidate USD source snapshot {}", path.display()))?;
+    let mut buffer = [0; 64 * 1024];
+    for chunk in expected.as_ref().chunks(buffer.len()) {
+        ensure!(
+            current.read_exact(&mut buffer[..chunk.len()]).is_ok()
+                && buffer[..chunk.len()] == *chunk,
+            "USD source changed: {}",
+            path.display()
+        );
+    }
+    ensure!(
+        current.read(&mut buffer[..1])? == 0,
+        "USD source grew: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn verify_source_bindings(
+    filesystem: &DefaultResolver,
+    observed: &BTreeMap<String, PathBuf>,
+    identifiers: &BTreeMap<IdentifierKey, String>,
+) -> Result<()> {
+    for (spelling, resolved) in observed {
+        let current = filesystem
+            .resolve(spelling)
+            .with_context(|| format!("USD alias no longer resolves: {spelling}"))?;
+        ensure!(
+            current.as_ref() == resolved,
+            "USD alias changed: {spelling}"
+        );
+    }
+    for ((asset, anchor), identifier) in identifiers {
+        let anchor = anchor.as_ref().map(|path| ResolvedPath::new(path.clone()));
+        ensure!(
+            filesystem.create_identifier(asset, anchor.as_ref()) == *identifier,
+            "USD identifier changed: {asset}"
+        );
+    }
+    Ok(())
 }
 
 fn capture_source_snapshot(path: &Path) -> Result<CapturedSource> {
@@ -598,7 +828,8 @@ fn capture_source_snapshot(path: &Path) -> Result<CapturedSource> {
     let observed: BTreeSet<_> = bindings.borrow().observed.values().cloned().collect();
     for path in observed {
         if !source.borrow().contains_key(&path) {
-            resolver.open_asset(&ResolvedPath::new(path))
+            resolver
+                .open_asset(&ResolvedPath::new(path))
                 .context("capture observed USD resolver destination")?;
         }
     }
@@ -610,48 +841,38 @@ fn capture_source_snapshot(path: &Path) -> Result<CapturedSource> {
         if ar::split_package_relative_path_outer(&name.to_string_lossy()).is_some() {
             continue;
         }
-        let mut current = std::fs::File::open(name)
-            .with_context(|| format!("revalidate USD source snapshot {}", name.display()))?;
-        let mut buffer = [0; 64 * 1024];
-        for chunk in expected.as_ref().chunks(buffer.len()) {
-            ensure!(
-                current.read_exact(&mut buffer[..chunk.len()]).is_ok()
-                    && buffer[..chunk.len()] == *chunk,
-                "USD source changed during immutable snapshot capture: {}",
-                name.display()
-            );
-        }
-        ensure!(
-            current.read(&mut buffer[..1])? == 0,
-            "USD source grew during immutable snapshot capture: {}",
-            name.display()
-        );
+        verify_source_bytes(name, expected)?;
     }
     {
         let mut captured = bindings.borrow_mut();
-        ensure!(!captured.conflict, "conflicting USD source bindings during capture");
+        ensure!(
+            !captured.conflict,
+            "conflicting USD source bindings during capture"
+        );
         // Check the actual unsealed resolver, not the retained-map fast path.
         // This verifies the alias association as well as the bytes above.
-        for (spelling, resolved) in &captured.observed {
-            let current = resolver.filesystem.resolve(spelling)
-                .with_context(|| format!("USD alias no longer resolves: {spelling}"))?;
-            ensure!(current.as_ref() == resolved, "USD alias changed during capture: {spelling}");
-        }
-        for ((asset, anchor), identifier) in &captured.identifiers {
-            let anchor = anchor.as_ref().map(|path| ResolvedPath::new(path.clone()));
-            ensure!(resolver.filesystem.create_identifier(asset, anchor.as_ref()) == *identifier,
-                "USD identifier changed during capture: {asset}");
-        }
+        verify_source_bindings(
+            &resolver.filesystem,
+            &captured.observed,
+            &captured.identifiers,
+        )?;
         for path in source.borrow().keys() {
             if ar::split_package_relative_path_outer(&path.to_string_lossy()).is_some() {
                 continue;
             }
-            ensure!(captured.insert_file(path, path), "conflicting captured USD source path");
+            ensure!(
+                captured.insert_file(path, path),
+                "conflicting captured USD source path"
+            );
             #[cfg(windows)]
             capture_short_prefixes(&mut captured, path)?;
         }
         for resolved in captured.files.values() {
-            ensure!(source.borrow().contains_key(resolved), "resolved USD asset not retained: {}", resolved.display());
+            ensure!(
+                source.borrow().contains_key(resolved),
+                "resolved USD asset not retained: {}",
+                resolved.display()
+            );
         }
     }
     Ok(CapturedSource { source, bindings })

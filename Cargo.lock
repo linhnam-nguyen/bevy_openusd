@@ -6718,8 +6718,8 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openusd"
-version = "0.8.0"
-source = "git+https://github.com/mxpv/openusd?rev=900ea31591348e3fbf416d4661d703aa8700771b#900ea31591348e3fbf416d4661d703aa8700771b"
+version = "0.9.0"
+source = "git+https://github.com/mxpv/openusd?rev=29e87dd149aba54dd9f2bd400bf86e9504d46dfc#29e87dd149aba54dd9f2bd400bf86e9504d46dfc"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
@@ -6727,6 +6727,7 @@ dependencies = [
  "half",
  "logos",
  "lz4_flex",
+ "memmap2",
  "num-traits",
  "regex-lite",
  "rustc-hash 2.1.3",
@@ -6739,8 +6740,8 @@ dependencies = [
 
 [[package]]
 name = "openusd-build"
-version = "0.8.0"
-source = "git+https://github.com/mxpv/openusd?rev=900ea31591348e3fbf416d4661d703aa8700771b#900ea31591348e3fbf416d4661d703aa8700771b"
+version = "0.9.0"
+source = "git+https://github.com/mxpv/openusd?rev=29e87dd149aba54dd9f2bd400bf86e9504d46dfc#29e87dd149aba54dd9f2bd400bf86e9504d46dfc"
 dependencies = [
  "openusd",
  "prettyplease 0.3.0",
@@ -6754,8 +6755,8 @@ dependencies = [
 
 [[package]]
 name = "openusd-schemas"
-version = "0.8.0"
-source = "git+https://github.com/mxpv/openusd?rev=900ea31591348e3fbf416d4661d703aa8700771b#900ea31591348e3fbf416d4661d703aa8700771b"
+version = "0.9.0"
+source = "git+https://github.com/mxpv/openusd?rev=29e87dd149aba54dd9f2bd400bf86e9504d46dfc#29e87dd149aba54dd9f2bd400bf86e9504d46dfc"
 dependencies = [
  "bitflags 2.13.1",
  "derive_more",
@@ -9399,9 +9400,11 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "bevy",
+ "blake3",
  "bytemuck",
  "glam 0.30.10",
  "image",
+ "libc",
  "log",
  "openusd",
  "openusd-schemas",
@@ -9414,6 +9417,7 @@ dependencies = [
  "usd_model",
  "usd_rapier",
  "usd_support",
+ "windows-sys 0.61.2",
  "zip 8.6.0",
 ]
 

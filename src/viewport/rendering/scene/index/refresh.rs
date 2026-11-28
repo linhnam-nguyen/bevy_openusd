@@ -165,24 +165,28 @@ pub(crate) fn refresh_scene_anchor_index(
         index.published_activation_generation = None;
     }
 
-    let presentation_changed = presentation
-        .as_ref()
-        .is_some_and(|presentation| presentation.is_changed());
     // Canonical revision tokens cover committed edits, load/muting/recompose
     // notices and Stage replacement independently of visual admission. They
     // are read on the Stage's owning thread; no USD traversal per render frame.
     if let Some(live) = live_stage.as_deref()
         && let Some(generation) = active_generation
     {
-        let stamp = (live.stage_identity(), live.current_revision(), live.authoring_generation());
-        if index.canonical_hierarchy_stamp != Some(stamp) || presentation_changed {
+        if !index
+            .canonical_hierarchy_stamp
+            .as_ref()
+            .is_some_and(|stamp| stamp.matches(live, generation, presentation.as_deref()))
+        {
             match crate::cache::scene::hierarchy::build_logical_hierarchy_from_stage(
                 &live.stage, presentation.as_deref(),
             ) {
                 Ok(records) => {
                     let changed = index.logical_candidate_changed(&records);
-                    let projection = index.install_logical_hierarchy(records, generation);
-                    index.canonical_hierarchy_stamp = Some(stamp);
+                    let projection = index.install_canonical_logical_hierarchy(
+                        records,
+                        generation,
+                        live,
+                        presentation.as_deref().cloned(),
+                    );
                     if provider.as_ref().is_none_or(|provider| {
                         provider.source() == viewport_protocol::HierarchySource::Prim
                     }) && (changed || current_projection.source() != projection.source()
@@ -197,23 +201,6 @@ pub(crate) fn refresh_scene_anchor_index(
                             if prim.path != "/" && index.queued_additions.insert(entity) {
                                 index.pending_additions.push_back(entity);
                             }
-                        }
-                    }
-                    for (entity, visible) in index.resident_visibility_intents() {
-                        commands.entity(entity).insert(if visible {
-                            Visibility::Visible
-                        } else {
-                            Visibility::Hidden
-                        });
-                    }
-                    if let Some(selection) = selection.as_deref_mut() {
-                        let mut next = selection.0.clone();
-                        next.targets.retain(|target| index.retains_logical_selection(target));
-                        if next.primary.as_ref().is_some_and(|primary| !next.targets.contains(primary)) {
-                            next.primary = next.targets.first().cloned();
-                        }
-                        if next != selection.0 && let Err(error) = selection.replace(next) {
-                            warn!("could not reconcile logical selection: {error}");
                         }
                     }
                 }
@@ -231,6 +218,25 @@ pub(crate) fn refresh_scene_anchor_index(
                         );
                     }
                     return;
+                }
+            }
+        }
+        if std::mem::take(&mut index.canonical_hierarchy_needs_reconciliation) {
+            for (entity, visible) in index.resident_visibility_intents() {
+                commands.entity(entity).insert(if visible {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                });
+            }
+            if let Some(selection) = selection.as_deref_mut() {
+                let mut next = selection.0.clone();
+                next.targets.retain(|target| index.retains_logical_selection(target));
+                if next.primary.as_ref().is_some_and(|primary| !next.targets.contains(primary)) {
+                    next.primary = next.targets.first().cloned();
+                }
+                if next != selection.0 && let Err(error) = selection.replace(next) {
+                    warn!("could not reconcile logical selection: {error}");
                 }
             }
         }
@@ -270,7 +276,7 @@ pub(crate) fn refresh_scene_anchor_index(
                 selected_prim.0 = resolved;
             }
         }
-    } else if presentation_changed
+    } else if presentation.as_ref().is_some_and(|current| current.is_changed())
         || changed_prims.iter().next().is_some()
         || hierarchy_changed.iter().next().is_some()
     {

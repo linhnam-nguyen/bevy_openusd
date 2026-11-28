@@ -27,8 +27,8 @@ mara_bevy = { path = "vendor/mara_bevy" }
 [workspace.dependencies]
 # Keep every USD layer on one exact upstream revision. Updating this single
 # entry updates usd_macro, usd_rapier, usd_semantic, usd_support, and usd_bevy together.
-openusd = { git = "https://github.com/mxpv/openusd", rev = "900ea31591348e3fbf416d4661d703aa8700771b" }
-openusd-schemas = { git = "https://github.com/mxpv/openusd", rev = "900ea31591348e3fbf416d4661d703aa8700771b" }
+openusd = { git = "https://github.com/mxpv/openusd", rev = "29e87dd149aba54dd9f2bd400bf86e9504d46dfc", features = ["mmap"] }
+openusd-schemas = { git = "https://github.com/mxpv/openusd", rev = "29e87dd149aba54dd9f2bd400bf86e9504d46dfc" }
 usd_macro = { path = "crates/usd_macro" }
 usd_rapier = { path = "crates/usd_rapier" }
 usd_bevy = { path = "crates/usd_bevy" }
