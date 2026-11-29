@@ -558,7 +558,25 @@ impl VisualStage {
         let path = path.canonicalize().context("resolve USD document entry")?;
         // Discovery is staged and never installed. The two published stages
         // use independent registries over exactly the same sealed source bytes.
-        let CapturedSource { source, bindings } = capture_source_snapshot(&path)?;
+        let captured = capture_source_snapshot(&path)?;
+        Self::compose_pair(path, captured, project_root)
+    }
+
+    pub(super) fn open_prepared_pair(
+        path: &Path, prepared: PreparedDocumentSource, project_root: Option<&Path>,
+    ) -> Result<(Stage, Self)> {
+        prepared.validate_current(path)?;
+        let PreparedDocumentSource { entry, source, bindings } = prepared;
+        Self::compose_pair(entry, CapturedSource {
+            source: Rc::new(RefCell::new(source)),
+            bindings: Rc::new(RefCell::new(bindings)),
+        }, project_root)
+    }
+
+    fn compose_pair(
+        path: PathBuf, captured: CapturedSource, project_root: Option<&Path>,
+    ) -> Result<(Stage, Self)> {
+        let CapturedSource { source, bindings } = captured;
         if let Some(root) = project_root.and_then(|root| root.canonicalize().ok()) {
             for (logical, bytes) in source.borrow_mut().iter_mut() {
                 // Root and authored text remain owned; package-relative views
@@ -688,6 +706,48 @@ struct CapturedSource {
     bindings: Rc<RefCell<SourceBindings>>,
 }
 
+/// Thread-transferable captured input. The inspection Stage is dropped on its
+/// originating thread; canonical and visual Stage instances are constructed
+/// later on their owning thread. The existing mmap admission remains local.
+pub struct PreparedDocumentSource {
+    entry: PathBuf,
+    source: LayerBytes,
+    bindings: SourceBindings,
+}
+
+impl PreparedDocumentSource {
+    /// Capture native dependencies and complete resolver observations. No
+    /// thread-local OpenUSD object may escape this boundary.
+    pub fn capture(path: &Path) -> Result<Self> {
+        fn requires_send<T: Send>() {}
+        requires_send::<Self>();
+        let entry = path.canonicalize().context("resolve prepared USD entry")?;
+        let CapturedSource { source, bindings } = capture_source_snapshot(&entry)?;
+        // Incomplete captures are not transferable proof; the ordinary open
+        // path may still provide source presentation with fallback materials.
+        bindings.borrow().identity_bytes()?;
+        let source = std::mem::take(&mut *source.borrow_mut());
+        let bindings = std::mem::take(&mut *bindings.borrow_mut());
+        Ok(Self { entry, source, bindings })
+    }
+
+    fn validate_current(&self, path: &Path) -> Result<()> {
+        self.bindings.identity_bytes()?;
+        let proof = OpenedSourceProof {
+            entry: self.entry.clone(),
+            files: self.source.iter().filter(|(path, _)| {
+                ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none()
+            }).map(|(path, bytes)| (path.clone(), bytes.clone())).collect(),
+            observed: self.bindings.observed.clone(),
+            unresolved: self.bindings.unresolved.clone(),
+            identifiers: self.bindings.identifiers.clone(),
+            #[cfg(windows)]
+            short_prefixes: self.bindings.short_prefixes.clone(),
+        };
+        proof.validate_current(path)
+    }
+}
+
 /// Detached evidence for the immutable inputs of a fully captured USD stage.
 pub struct OpenedSourceProof {
     entry: PathBuf,
@@ -699,7 +759,74 @@ pub struct OpenedSourceProof {
     short_prefixes: BTreeMap<PathBuf, PathBuf>,
 }
 
+/// Persistent evidence detached from a completely captured native source.
+/// Never contains a Stage, a resolver instance, or mutable source bytes.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct SourceFingerprint {
+    entry: PathBuf,
+    files: BTreeMap<PathBuf, String>,
+    observed: BTreeMap<String, PathBuf>,
+    unresolved: BTreeSet<String>,
+    // JSON object keys cannot encode the tuple used by IdentifierKey.
+    identifiers: Vec<(IdentifierKey, String)>,
+    #[cfg(windows)]
+    short_prefixes: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl SourceFingerprint {
+    /// Revalidate exact physical source bytes and native resolver observations
+    /// without constructing a Stage or traversing composed prims.
+    pub fn validate_current(&self, entry: &Path) -> Result<()> {
+        ensure!(entry.canonicalize()? == self.entry, "USD source entry binding changed");
+        ensure!(self.files.contains_key(&self.entry), "incomplete source fingerprint");
+        for (path, expected) in &self.files {
+            let mut file = std::fs::File::open(path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 { break; }
+                hasher.update(&buffer[..count]);
+            }
+            ensure!(hasher.finalize().to_hex().as_str() == expected.as_str(),
+                "USD source changed: {}", path.display());
+        }
+        let filesystem = DefaultResolver::new();
+        let identifiers: BTreeMap<_, _> = self.identifiers.iter().cloned().collect();
+        ensure!(identifiers.len() == self.identifiers.len(), "duplicate resolver identifiers");
+        verify_source_bindings(&filesystem, &self.observed, &identifiers)?;
+        for spelling in &self.unresolved {
+            ensure!(filesystem.resolve(spelling).is_none(), "USD path now resolves: {spelling}");
+        }
+        #[cfg(windows)]
+        {
+            let mut current = SourceBindings::default();
+            for path in self.files.keys() {
+                capture_short_prefixes(&mut current, path)?;
+            }
+            ensure!(current.short_prefixes == self.short_prefixes, "USD short-path bindings changed");
+        }
+        ensure!(entry.canonicalize()? == self.entry, "USD source entry binding changed");
+        Ok(())
+    }
+}
+
 impl OpenedSourceProof {
+    /// Persist only digests and observed bindings, never the source buffers.
+    pub fn fingerprint(&self) -> SourceFingerprint {
+        SourceFingerprint {
+            entry: self.entry.clone(),
+            files: self.files.iter().map(|(path, bytes)|
+                (path.clone(), blake3::hash(bytes.as_ref()).to_hex().to_string())).collect(),
+            observed: self.observed.clone(),
+            unresolved: self.unresolved.clone(),
+            identifiers: self.identifiers.iter().map(|(key, value)|
+                (key.clone(), value.clone())).collect(),
+            #[cfg(windows)]
+            short_prefixes: self.short_prefixes.clone(),
+        }
+    }
+
     /// Rechecks the live entry, exact file bytes and resolver decisions without opening a stage.
     ///
     /// # Errors

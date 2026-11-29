@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, TryRecvError, sync_channel},
+        mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
     },
 };
 
@@ -58,10 +58,20 @@ enum PreparedActivationUpdate {
     },
 }
 
+type SourceResult = Result<usd_bevy::live::PreparedDocumentSource, String>;
+type PendingSource = Mutex<Receiver<SourceResult>>;
+
+struct SourcePreparationJob {
+    request: ProjectActivationRequest,
+    path: PathBuf,
+    reply: SyncSender<SourceResult>,
+}
+
 struct PreparedTarget {
     target: crate::project::service::ProjectStageActivationTarget,
     preview: Option<PreparedCachePreview>,
     _cache_pin: Option<crate::cache::retention::CachePinGuard>,
+    source: Option<PendingSource>,
 }
 
 /// Cache-first activation continuation. The bootstrap is committed in one
@@ -74,6 +84,8 @@ pub(super) struct PendingCanonicalStageActivation {
     pub(super) wait_for_next_update: bool,
     pub(super) warm: bool,
     pub(super) _cache_pin: Option<crate::cache::retention::CachePinGuard>,
+    seed_preview: Option<PreparedCachePreview>,
+    source: Option<PendingSource>,
 }
 
 impl Drop for ProjectStageActivationRuntime {
@@ -108,6 +120,23 @@ impl ProjectStageActivationRuntime {
         let worker_requests = Arc::clone(&requests);
         let worker_cancellation = Arc::clone(&cancellation);
         let worker_cache_warm = cache_warm.clone();
+        let source_cancellation = Arc::clone(&cancellation);
+        let (source_sender, source_receiver) = sync_channel::<SourcePreparationJob>(1);
+        std::thread::Builder::new()
+            .name("project-activation-source".to_owned())
+            .spawn(move || {
+                while let Ok(job) = source_receiver.recv() {
+                    if !source_cancellation.is_current(&job.request) {
+                        continue;
+                    }
+                    let result = usd_bevy::live::PreparedDocumentSource::capture(&job.path)
+                        .map_err(|error| format!("capture activated USD source: {error:#}"));
+                    if source_cancellation.is_current(&job.request) {
+                        let _ = job.reply.try_send(result);
+                    }
+                }
+            })
+            .expect("Project source preparation worker must start");
         std::thread::Builder::new()
             .name("project-activation-preparation".to_owned())
             .spawn(move || {
@@ -118,12 +147,15 @@ impl ProjectStageActivationRuntime {
                         "[project-loading] activation_queue_wait_ms={queue_wait_ms:.3} request={}",
                         request.command.request_id
                     );
+                    let mut qualified_source = None;
                     let target = resolve_project_activation_with_cache(
                         registry_path.as_deref(),
                         &request,
                         &worker_cache_warm,
                         &worker_cancellation,
                         queued.prepare_preview,
+                        Some(&source_sender),
+                        &mut qualified_source,
                     );
                     let metadata_target = target
                         .as_ref()
@@ -147,10 +179,11 @@ impl ProjectStageActivationRuntime {
                     if let Some(target) = metadata_target
                         && worker_cancellation.is_current(&request)
                         && let Some(read_model) =
-                            crate::viewport::stage::CandidateReadModel::prepare(
+                            crate::viewport::stage::CandidateReadModel::prepare_with_source(
                                 &target,
                                 request.command.generation,
                                 queued.semantic_config,
+                                qualified_source.as_ref(),
                             )
                         && worker_cancellation.is_current(&request)
                         && prepared
@@ -208,7 +241,7 @@ fn resolve_project_activation(
     let cache_warm = ProjectCacheWarmQueue::default();
     let cancellation = ActivationCancellation::default();
     cancellation.supersede(request);
-    resolve_project_activation_with_cache(registry_path, request, &cache_warm, &cancellation, false)
+    resolve_project_activation_with_cache(registry_path, request, &cache_warm, &cancellation, false, None, &mut None)
         .map(|target| target.map(|prepared| prepared.target))
 }
 
@@ -218,7 +251,10 @@ fn resolve_project_activation_with_cache(
     cache_warm: &ProjectCacheWarmQueue,
     cancellation: &ActivationCancellation,
     prepare_preview: bool,
+    source_sender: Option<&SyncSender<SourcePreparationJob>>,
+    qualified_source: &mut Option<crate::cache::identity::QualifiedSceneSource>,
 ) -> Result<Option<PreparedTarget>, String> {
+    *qualified_source = None;
     let Some(registry_path) = registry_path else {
         return Err("Project activation registry is unavailable".to_owned());
     };
@@ -240,8 +276,16 @@ fn resolve_project_activation_with_cache(
     let Some(mut target) = target else {
         return Ok(None);
     };
+    // Begin source discovery at exactly the cache-qualification boundary.
+    // On saturation the existing main-world source open remains the fallback.
+    let source = source_sender.and_then(|sender| {
+        let (reply, receiver) = sync_channel(1);
+        sender.try_send(SourcePreparationJob {
+            request: request.clone(), path: target.path.clone(), reply,
+        }).ok().map(|_| Mutex::new(receiver))
+    });
     let (cache_preparation, identity, scene_cache, mut pin) =
-        service.prepare_cache_for_activation(&target);
+        service.prepare_cache_for_activation_with_source(&target, qualified_source);
     target.cache_identity = identity;
     target.scene_cache = scene_cache;
     match cache_preparation {
@@ -253,20 +297,12 @@ fn resolve_project_activation_with_cache(
             bevy::log::debug!(
                 "[project-cache] activation cache unavailable; canonical source fallback remains active"
             );
-            use project_protocol::ProjectStageTarget;
-            if cancellation.is_current(request)
-                && let ProjectStageTarget::Scene(scene_id)
-                    | ProjectStageTarget::ProjectRoot(usd_project::ProjectRoot::Scene(scene_id)) =
-                    target.target
-            {
-                cache_warm.recover_activated_scene(&target.project_root, scene_id);
-            }
+            // Recovery is queued after foreground projection and presentation.
+            // Avoid competing with the fallback source open and mesh extraction.
         }
     }
-    let preview = if prepare_preview
-        && let (Some(cache), Some(retention)) = (target.scene_cache.as_ref(), pin.take())
-    {
-        match PreparedCachePreview::prepare(&target.project_root, cache, retention) {
+    let preview = if let Some(cache) = target.scene_cache.as_ref() {
+        match PreparedCachePreview::prepare(&target.project_root, cache, &mut pin, prepare_preview) {
             Ok(preview) => preview,
             Err(error) => {
                 bevy::log::debug!("[project-cache] warm preview fallback: {error:#}");
@@ -283,7 +319,45 @@ fn resolve_project_activation_with_cache(
         target,
         preview,
         _cache_pin: pin,
+        source,
     }))
+}
+
+// Only activation-triggered recovery is deferred; existing independent cache
+// jobs continue to follow their own scheduling and retention rules.
+fn recover_cache_after_projection(
+    runtime: bevy::prelude::Res<ProjectStageActivationRuntime>,
+    stage: Option<bevy::prelude::NonSend<usd_bevy::LiveStage>>,
+    info: Option<bevy::prelude::Res<crate::viewport::stage::StageInfo>>,
+    projection: Option<bevy::prelude::Res<usd_bevy::ProgressiveProjectionState>>,
+    owner: Option<bevy::prelude::Res<crate::viewport::stage::SceneCacheOwnershipContext>>,
+    presentation: Option<bevy::prelude::Res<crate::viewport::stage::SceneCachePresentation>>,
+    input_lock: Option<bevy::prelude::Res<crate::viewport::stage::StageActivationInputLock>>,
+    mut observed: bevy::prelude::Local<Option<(u64, u64)>>,
+) {
+    let (Some(stage), Some(info), Some(projection), Some(owner)) =
+        (stage, info, projection, owner)
+    else {
+        return;
+    };
+    let identity = (info.activation_generation, stage.session_id());
+    if input_lock.is_some()
+        || identity.0 == 0
+        || *observed == Some(identity)
+        || projection.session_id() != Some(identity.1)
+        || !projection.native_instance_dependencies_ready()
+        || info.initial_gpu_projection.as_ref().is_some_and(|status| {
+            !matches!(status, viewport_protocol::InitialGpuProjection::Complete)
+        })
+    {
+        return;
+    }
+    *observed = Some(identity);
+    if presentation.as_ref().is_some_and(|cache| cache.scene_id == owner.scene_id) {
+        return;
+    }
+    bevy::log::info!("[project-loading] scene_cache_recovery_queued scene={}", owner.scene_id);
+    runtime._cache_warm.recover_activated_scene(&owner.project_root, owner.scene_id);
 }
 
 pub(super) fn install(app: &mut App) {
@@ -302,6 +376,10 @@ pub(super) fn install(app: &mut App) {
             flow::continue_deferred_stage_activation
                 .after(flow::process_project_activations)
                 .before(usd_bevy::LiveStageSet::Project),
+        )
+        .add_systems(
+            Update,
+            recover_cache_after_projection.after(usd_bevy::LiveStageSet::Presentation),
         );
 }
 

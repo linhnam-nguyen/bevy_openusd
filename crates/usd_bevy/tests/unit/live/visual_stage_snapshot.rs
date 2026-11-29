@@ -4,6 +4,23 @@ use std::io::Read;
 use super::*;
 
 #[test]
+fn persisted_source_fingerprint_rejects_changed_dependency() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let dependency = directory.path().join("child.usda");
+    fs::write(&root, b"#usda 1.0\n(\n subLayers = [@./child.usda@]\n)\n")?;
+    fs::write(&dependency, b"#usda 1.0\ndef Xform \"Child\" {}\n")?;
+    let (_, visual) = VisualStage::open_pair(&root)?;
+    let proof = visual.source_proof()?.fingerprint();
+    let encoded = serde_json::to_vec(&proof)?;
+    let decoded: SourceFingerprint = serde_json::from_slice(&encoded)?;
+    decoded.validate_current(&root)?;
+    fs::write(&dependency, b"#usda 1.0\ndef Xform \"Other\" {}\n")?;
+    assert!(decoded.validate_current(&root).is_err());
+    Ok(())
+}
+
+#[test]
 fn sealed_document_keeps_open_time_assets_and_replays_without_source_files() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("root.usda");
@@ -341,5 +358,21 @@ fn project_document_maps_eligible_dependency_and_keeps_authoring_paths_owned() -
     drop(canonical);
     drop(visual);
     assert!(retained.starts_with(b"PXR-USDC"));
+    Ok(())
+}
+
+#[test]
+fn prepared_source_crosses_thread_and_rejects_stale_bytes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    fs::write(&root, b"#usda 1.0\ndef Xform \"World\" {}\n")?;
+    let worker_path = root.clone();
+    let prepared = std::thread::spawn(move || PreparedDocumentSource::capture(&worker_path))
+        .join().expect("source worker panicked")?;
+    let (canonical, _) = VisualStage::open_prepared_pair(&root, prepared, None)?;
+    assert!(canonical.prim(openusd::sdf::path("/World")?).is_ok());
+    let stale = PreparedDocumentSource::capture(&root)?;
+    fs::write(&root, b"#usda 1.0\ndef Xform \"NewWorld\" {}\n")?;
+    assert!(VisualStage::open_prepared_pair(&root, stale, None).is_err());
     Ok(())
 }

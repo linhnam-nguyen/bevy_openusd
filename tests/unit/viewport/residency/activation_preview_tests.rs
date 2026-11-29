@@ -46,3 +46,16 @@ fn only_the_current_preview_can_restore_the_retained_stage_and_camera() -> anyho
     assert!(world.get_entity(preview_geometry).is_err());
     Ok(())
 }
+
+#[test]
+fn canonical_seed_admission_is_independent_of_preview_budget() {
+    use super::{admit_canonical_seed, CANONICAL_SEED_BUDGET, PREVIEW_GEOMETRY_BUDGET};
+    let mut bytes = 0;
+    assert!(admit_canonical_seed(&mut bytes, PREVIEW_GEOMETRY_BUDGET + 1));
+    assert!(!admit_canonical_seed(&mut bytes, CANONICAL_SEED_BUDGET));
+    assert_eq!(bytes, PREVIEW_GEOMETRY_BUDGET + 1);
+    let remaining = CANONICAL_SEED_BUDGET - bytes;
+    assert!(admit_canonical_seed(&mut bytes, remaining));
+    assert!(!admit_canonical_seed(&mut bytes, 1));
+    assert_eq!(bytes, CANONICAL_SEED_BUDGET);
+}

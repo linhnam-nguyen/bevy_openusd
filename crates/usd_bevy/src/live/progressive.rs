@@ -10,7 +10,9 @@ use super::path::PathStore;
 use super::performance::PerformanceCounters;
 use super::progressive_cleanup::clear_projection;
 use super::progressive_resident::resident_projection;
-use super::progressive_state::{ProgressiveProjectionState, ProjectionBudget, ProjectionReadiness};
+use super::progressive_state::{
+    InitialProjectionBudget, ProgressiveProjectionState, ProjectionBudget, ProjectionReadiness,
+};
 use super::projection::{ProjectionStats, project_plan_entry, registry_of};
 use super::projection_plan::ProjectionPlanBuilder;
 use super::stage::LiveStage;
@@ -143,7 +145,14 @@ fn start_generation(world: &mut World, live: &LiveStage, map: &mut PrimEntities,
     world.insert_non_send(plan_builder);
     world.insert_resource(AnimatedPrims::default());
     let mut state = world.resource_mut::<ProgressiveProjectionState>();
+    let initial_generation = state.session_id != Some(session_id);
     state.cancel();
+    state.initial_generation = initial_generation;
+    state.drain_active_time = std::time::Duration::ZERO;
+    state.drain_updates = 0;
+    state.mesh_seed_hits = 0;
+    state.source_mesh_reads = 0;
+    state.source_mesh_cache_hits = 0;
     state.readiness = ProjectionReadiness::Planning;
     state.plan_builds += 1;
     state.last_error = None;
@@ -174,7 +183,12 @@ fn start_generation(world: &mut World, live: &LiveStage, map: &mut PrimEntities,
 }
 
 fn drain_generation(world: &mut World, live: &LiveStage, map: &mut PrimEntities) {
-    let budget = *world.resource::<ProjectionBudget>();
+    // Select the budget inside the projection owner, after stage installation.
+    // The global interactive budget is never mutated.
+    let budget = world.resource::<ProgressiveProjectionState>().effective_budget(
+        *world.resource::<ProjectionBudget>(),
+        world.get_resource::<InitialProjectionBudget>().map(|policy| policy.0),
+    );
     let started = Instant::now();
     let mut processed = 0usize;
     let registry = registry_of(world);
@@ -345,6 +359,11 @@ fn drain_generation(world: &mut World, live: &LiveStage, map: &mut PrimEntities)
         }
     }
     let memo = world.remove_resource::<crate::route::material::InitialMaterialMemo>();
+    {
+        let mut state = world.resource_mut::<ProgressiveProjectionState>();
+        state.drain_active_time += started.elapsed();
+        state.drain_updates += 1;
+    }
     finish_if_ready(world, live, map);
     let mut state = world.resource_mut::<ProgressiveProjectionState>();
     if matches!(
@@ -383,6 +402,7 @@ fn fail_generation(world: &mut World, map: &mut PrimEntities, message: String) {
     bevy::log::error!("[progressive] {message}");
     let mut state = world.resource_mut::<ProgressiveProjectionState>();
     state.readiness = ProjectionReadiness::Failed;
+    state.initial_generation = false;
     state.last_error = Some(message);
     state.plan = None;
     state.completed = 0;
@@ -399,6 +419,7 @@ fn finish_if_ready(world: &mut World, live: &LiveStage, map: &PrimEntities) {
             return;
         }
         state.readiness = ProjectionReadiness::Ready;
+        state.initial_generation = false;
         let duration_ms = state
             .started_at
             .map(|start| start.elapsed().as_secs_f64() * 1000.0);
@@ -419,9 +440,15 @@ fn finish_if_ready(world: &mut World, live: &LiveStage, map: &PrimEntities) {
             stats.initial_projection_ms = duration_ms;
             stats.initial_projection_prims = prims as u64;
         }
+        let state = world.resource::<ProgressiveProjectionState>();
         bevy::log::info!(
             session = live.session_id(),
             prims,
+            drain_active_ms = state.drain_active_time.as_secs_f64() * 1_000.0,
+            drain_updates = state.drain_updates,
+            mesh_seed_hits = state.mesh_seed_hits,
+            source_mesh_reads = state.source_mesh_reads,
+            source_mesh_cache_hits = state.source_mesh_cache_hits,
             duration_ms = duration_ms.unwrap_or_default(),
             plan_ms = plan_ms.unwrap_or_default(),
             first_prim_ms = first_prim_ms.unwrap_or_default(),

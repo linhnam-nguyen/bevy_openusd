@@ -228,6 +228,20 @@ impl ProjectApplicationService {
         Option<SceneCacheActivation>,
         Option<crate::cache::retention::CachePinGuard>,
     ) {
+        self.prepare_cache_for_activation_with_source(target, &mut None)
+    }
+
+    pub(crate) fn prepare_cache_for_activation_with_source(
+        &self,
+        target: &ProjectStageActivationTarget,
+        qualified_source: &mut Option<crate::cache::identity::QualifiedSceneSource>,
+    ) -> (
+        ProjectCachePreparation,
+        Option<ProjectCacheIdentity>,
+        Option<SceneCacheActivation>,
+        Option<crate::cache::retention::CachePinGuard>,
+    ) {
+        *qualified_source = None;
         let scene_id = match target.target {
             ProjectStageTarget::Scene(scene_id)
             | ProjectStageTarget::ProjectRoot(usd_project::ProjectRoot::Scene(scene_id)) => {
@@ -237,7 +251,7 @@ impl ProjectApplicationService {
         };
         if let Some(scene_id) = scene_id {
             let store = crate::cache::SceneCacheStore::new(&target.project_root);
-            let activation = match store.load_activation_pinned(scene_id) {
+            let activation = match store.load_activation_pinned_with_source(scene_id, qualified_source) {
                 Ok(activation) => activation,
                 Err(error) => {
                     log::warn!(
@@ -358,6 +372,14 @@ impl ProjectStageActivation {
         command: &ProjectActivationCommand,
         target: ProjectStageActivationTarget,
     ) -> Result<Self, String> {
+        Self::open_with_prepared_source(command, target, None)
+    }
+
+    pub(crate) fn open_with_prepared_source(
+        command: &ProjectActivationCommand,
+        target: ProjectStageActivationTarget,
+        source: Option<usd_bevy::live::PreparedDocumentSource>,
+    ) -> Result<Self, String> {
         if target.project_id != command.project_id || target.target != command.target {
             return Err("activation target does not match its command".to_owned());
         }
@@ -366,12 +388,30 @@ impl ProjectStageActivation {
         let mapping_eligible = usd_git::Repository::open(&target.project_root)
             .ok().and_then(|repository| repository.working_tree_status().ok())
             .is_some_and(|status| !status.dirty);
-        let document = if mapping_eligible {
-            usd_bevy::LiveStage::open_project_document(&target.path, &target.project_root)
-        } else {
-            usd_bevy::LiveStage::open_document(&target.path)
+        let mapping_root = mapping_eligible.then_some(target.project_root.as_path());
+        let prepared = source.and_then(|source| {
+            match usd_bevy::LiveStage::open_prepared_document(&target.path, source, mapping_root) {
+                Ok(document) => {
+                    log::info!("[project-loading] prepared_source_reused target={}", target.path.display());
+                    Some(document)
+                }
+                Err(error) => {
+                    log::info!("[project-loading] prepared_source_rejected target={} error={error:#}", target.path.display());
+                    None
+                }
+            }
+        });
+        if prepared.is_none() {
+            log::info!("[project-loading] prepared_source_fallback target={}", target.path.display());
         }
-            .map_err(|error| format!("open activated Stage: {error:#}"))?;
+        let document = match prepared {
+            Some(document) => Ok(document),
+            None if mapping_eligible => {
+                usd_bevy::LiveStage::open_project_document(&target.path, &target.project_root)
+            }
+            None => usd_bevy::LiveStage::open_document(&target.path),
+        }
+        .map_err(|error| format!("open activated Stage: {error:#}"))?;
         log::debug!(
             "[project-loading] stage_open_ms={:.3} target={}",
             stage_started.elapsed().as_secs_f64() * 1_000.0,

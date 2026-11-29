@@ -152,6 +152,54 @@ fn work_budget_projects_one_entry_per_update_and_reaches_final_equality() {
 }
 
 #[test]
+fn initial_budget_is_only_for_new_stage_sessions() {
+    use crate::live::{InitialProjectionBudget, ProgressiveProjectionState, ProjectionBudget};
+
+    let regular = ProjectionBudget::work_items(1);
+    let mut app = App::new();
+    app.add_plugins(LiveStagePlugin)
+        .insert_resource(regular)
+        .insert_resource(InitialProjectionBudget(ProjectionBudget::unlimited()));
+    app.world_mut().insert_non_send(LiveStage::new(hierarchy_stage()));
+    app.update();
+    let first = app.world().resource::<ProgressiveProjectionState>();
+    assert_eq!(first.readiness(), ProjectionReadiness::Ready);
+    assert_eq!(
+        first.effective_budget(regular, Some(ProjectionBudget::unlimited())),
+        regular
+    );
+    let session = first.session_id();
+    assert_eq!(*app.world().resource::<ProjectionBudget>(), regular);
+
+    app.world_mut().insert_non_send(LiveStage::new(hierarchy_stage()));
+    app.update();
+    let next = app.world().resource::<ProgressiveProjectionState>();
+    assert_ne!(next.session_id(), session);
+    assert_eq!(next.readiness(), ProjectionReadiness::Ready);
+    assert_eq!(*app.world().resource::<ProjectionBudget>(), regular);
+}
+
+#[test]
+fn cancelled_initial_projection_restarts_with_interactive_budget() {
+    use crate::live::{InitialProjectionBudget, ProgressiveProjectionState, ProjectionBudget};
+
+    let regular = ProjectionBudget::work_items(1);
+    let mut app = App::new();
+    app.add_plugins(LiveStagePlugin)
+        .insert_resource(regular)
+        .insert_resource(InitialProjectionBudget(ProjectionBudget::work_items(2)));
+    app.world_mut().insert_non_send(LiveStage::new(hierarchy_stage()));
+    app.update();
+    app.world_mut().resource_mut::<ProgressiveProjectionState>().cancel();
+    app.update();
+    let state = app.world().resource::<ProgressiveProjectionState>();
+    assert_eq!(state.completed(), 1);
+    assert_eq!(state.readiness(), ProjectionReadiness::Planning);
+    assert_eq!(*app.world().resource::<ProjectionBudget>(), regular);
+    run_until_ready(&mut app);
+}
+
+#[test]
 fn explicit_time_budget_can_yield_without_consuming_work() {
     let mut app = App::new();
     app.add_plugins(LiveStagePlugin);

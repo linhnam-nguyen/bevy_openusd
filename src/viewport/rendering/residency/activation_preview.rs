@@ -29,6 +29,18 @@ use super::{PayloadLoadMask, ResidencyReason, ScenePayloadCatalog};
 
 /// The warm preview is an optional fast path for modest, static cached geometry.
 const PREVIEW_GEOMETRY_BUDGET: u64 = 16 * 1024 * 1024;
+// Independent bound for optional canonical CPU mesh seeds. A large scene can
+// reuse a subset without admitting a large disposable warm preview.
+const CANONICAL_SEED_BUDGET: u64 = 128 * 1024 * 1024;
+
+fn admit_canonical_seed(bytes: &mut u64, size: u64) -> bool {
+    let next = bytes.saturating_add(size);
+    if next > CANONICAL_SEED_BUDGET {
+        return false;
+    }
+    *bytes = next;
+    true
+}
 const PREVIEW_RENDER_WAIT: Duration = Duration::from_millis(300);
 const PREVIEW_LAYER: usize = 31;
 
@@ -46,6 +58,7 @@ pub(crate) struct PreparedCachePreview {
     occurrences: Vec<PreparedOccurrence>,
     materials: Vec<(String, RuntimeMaterialBlob)>,
     textures: Vec<(String, RuntimeTexturePayload)>,
+    preview_materials: bool,
     pin: CachePinGuard,
 }
 
@@ -53,12 +66,15 @@ impl PreparedCachePreview {
     pub(crate) fn prepare(
         root: &Path,
         cache: &SceneCacheActivation,
-        pin: CachePinGuard,
+        pin: &mut Option<CachePinGuard>,
+        mut preview_materials: bool,
     ) -> Result<Option<Self>> {
-        if cache.descriptor.state != SceneCacheState::Ready
+        if pin.is_none() || cache.descriptor.state != SceneCacheState::Ready
             || cache.descriptor.config_hash
                 != crate::cache::hydration::default_project_cache_config_hash()
         {
+            bevy::log::info!(scene = %cache.descriptor.scene_id, state = ?cache.descriptor.state,
+                pinned = pin.is_some(), "[project-loading] mesh_seed_cache_ineligible");
             return Ok(None);
         }
         let presentation = SceneCachePresentation::from_activation(cache);
@@ -85,11 +101,15 @@ impl PreparedCachePreview {
                 continue;
             }
             if entry.animation.is_some() {
-                return Ok(None);
+                preview_materials = false;
+                continue;
             }
-            bytes = bytes.saturating_add(payload.cpu_bytes);
+            if !admit_canonical_seed(&mut bytes, payload.cpu_bytes) {
+                preview_materials = false;
+                continue;
+            }
             if bytes > PREVIEW_GEOMETRY_BUDGET {
-                return Ok(None);
+                preview_materials = false;
             }
             let bounds = entry.bounds.context("missing cache bounds")?;
             let local_extent = (
@@ -104,6 +124,8 @@ impl PreparedCachePreview {
             ));
         }
         if eligible.is_empty() {
+            bevy::log::info!(scene = %cache.descriptor.scene_id,
+                "[project-loading] mesh_seed_no_eligible_geometry");
             return Ok(None);
         }
         let store = SceneCacheStore::new(root).object_store(cache.descriptor.scene_id)?;
@@ -126,18 +148,57 @@ impl PreparedCachePreview {
                 local_extent,
             });
         }
-        let loaded = worker::load_cached_scene_payloads(
-            root,
-            PayloadLoadMask::for_reason(ResidencyReason::CameraNear),
-            &descriptors,
-        )
-        .map_err(anyhow::Error::msg)?;
+        let (materials, textures) = if preview_materials {
+            match worker::load_cached_scene_payloads(
+                root,
+                PayloadLoadMask::for_reason(ResidencyReason::CameraNear),
+                &descriptors,
+            ) {
+                Ok(loaded) => (loaded.materials, loaded.textures),
+                Err(error) => {
+                    // Material preparation is only for the disposable preview;
+                    // retain validated geometry for canonical mesh projection.
+                    bevy::log::info!(%error, "[project-loading] warm_preview_material_fallback");
+                    preview_materials = false;
+                    (Vec::new(), Vec::new())
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        bevy::log::info!(scene = %cache.descriptor.scene_id, seeds = occurrences.len(),
+            bytes, preview_materials, "[project-loading] mesh_seeds_prepared");
         Ok(Some(Self {
             occurrences,
-            materials: loaded.materials,
-            textures: loaded.textures,
-            pin,
+            materials,
+            textures,
+            preview_materials,
+            pin: pin.take().context("Scene cache pin disappeared")?,
         }))
+    }
+
+    pub(crate) fn supports_presentation(&self) -> bool {
+        self.preview_materials
+    }
+
+    // Only call after canonical revision and installed cache generation match.
+    // Allocate owned handles, not evictable residency or generated LOD handles.
+    pub(crate) fn reuse_meshes(self, world: &mut World) {
+        if !world.contains_resource::<Assets<Mesh>>()
+            || !world.contains_resource::<ProjectionSeed>()
+        {
+            return;
+        }
+        let count = self.occurrences.len();
+        for occurrence in self.occurrences {
+            let handle = world.resource_mut::<Assets<Mesh>>().add(occurrence.mesh);
+            world.resource_mut::<ProjectionSeed>().insert_mesh(
+                occurrence.prim_path,
+                handle,
+                Some(occurrence.local_extent),
+            );
+        }
+        bevy::log::info!("[project-loading] cold_cache_mesh_seeds={count}");
     }
 }
 
@@ -172,9 +233,10 @@ impl WarmScenePreview {
         world: &mut World,
         activation: u64,
         prepared: PreparedCachePreview,
-    ) -> bool {
+    ) -> std::result::Result<(), CachePinGuard> {
+        let PreparedCachePreview { occurrences, materials, textures, pin, .. } = prepared;
         let Some(stage) = world.get_non_send::<LiveStage>() else {
-            return false;
+            return Err(pin);
         };
         let stage_session = stage.session_id();
         if !world
@@ -188,7 +250,7 @@ impl WarmScenePreview {
             || !world.contains_resource::<Assets<Mesh>>()
             || !world.contains_resource::<Assets<StandardMaterial>>()
         {
-            return false;
+            return Err(pin);
         }
         let output = world.resource::<OffscreenTarget>().image_handle.clone();
         let cameras: Vec<_> = world
@@ -199,26 +261,26 @@ impl WarmScenePreview {
             })
             .collect();
         if cameras.is_empty() {
-            return false;
+            return Err(pin);
         }
-        let Some(camera_transform) = preview_camera(&prepared.occurrences) else {
-            return false;
+        let Some(camera_transform) = preview_camera(&occurrences) else {
+            return Err(pin);
         };
         let (images, material_values) =
-            match prepare_materials(world, prepared.textures, prepared.materials) {
+            match prepare_materials(world, textures, materials) {
                 Ok(values) => values,
                 Err(error) => {
                     bevy::log::debug!(
                         "[project-cache] warm material preview unavailable: {error:#}"
                     );
-                    return false;
+                    return Err(pin);
                 }
             };
         let Some(stage) = world.get_non_send::<LiveStage>() else {
-            return false;
+            return Err(pin);
         };
         if !stage.try_freeze_authoring() {
-            return false;
+            return Err(pin);
         }
 
         for &entity in &cameras {
@@ -254,7 +316,7 @@ impl WarmScenePreview {
             })
             .collect();
         let mut meshes = Vec::new();
-        for occurrence in prepared.occurrences {
+        for occurrence in occurrences {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(occurrence.mesh);
             let material = material_handles
                 .remove(&occurrence.prim_path)
@@ -282,9 +344,9 @@ impl WarmScenePreview {
             cameras,
             entities,
             meshes,
-            _pin: prepared.pin,
+            _pin: pin,
         });
-        true
+        Ok(())
     }
 
     pub(crate) fn may_open(world: &World, activation: u64) -> bool {
@@ -304,6 +366,9 @@ impl WarmScenePreview {
         {
             return None;
         }
+        crate::viewport::rendering::offscreen::projection_readback::log_completed_preview(
+            world, activation,
+        );
         let preview = world.remove_resource::<Self>()?;
         for &entity in &preview.entities {
             let _ = world.despawn(entity);

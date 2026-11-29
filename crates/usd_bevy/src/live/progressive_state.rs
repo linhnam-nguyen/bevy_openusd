@@ -53,6 +53,11 @@ impl Default for ProjectionBudget {
     }
 }
 
+/// Optional host policy for the first projection of a newly installed stage.
+/// The regular ProjectionBudget remains the authority for later rebuilds.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct InitialProjectionBudget(pub ProjectionBudget);
+
 /// Additive readiness state for progressive projection. This does not replace
 /// any application-level stage-load state; it only describes this projection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -72,6 +77,12 @@ pub struct ProgressiveProjectionState {
     pub(super) generation: u64,
     pub(super) session_id: Option<u64>,
     pub(super) readiness: ProjectionReadiness,
+    pub(super) initial_generation: bool,
+    pub(super) drain_active_time: Duration,
+    pub(super) drain_updates: u64,
+    pub(super) mesh_seed_hits: u64,
+    pub(super) source_mesh_reads: u64,
+    pub(super) source_mesh_cache_hits: u64,
     pub(super) completed: usize,
     pub(super) total: usize,
     pub(super) plan: Option<ProjectionPlan>,
@@ -97,6 +108,38 @@ pub struct ProgressiveProjectionState {
 }
 
 impl ProgressiveProjectionState {
+    pub(super) fn effective_budget(
+        &self,
+        regular: ProjectionBudget,
+        initial: Option<ProjectionBudget>,
+    ) -> ProjectionBudget {
+        if self.initial_generation
+            && matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting)
+        {
+            initial.unwrap_or(regular)
+        } else {
+            regular
+        }
+    }
+
+    pub(crate) fn record_mesh_seed_hit(&mut self) {
+        if matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting) {
+            self.mesh_seed_hits += 1;
+        }
+    }
+
+    pub(crate) fn record_source_mesh_read(&mut self) {
+        if matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting) {
+            self.source_mesh_reads += 1;
+        }
+    }
+
+    pub(crate) fn record_source_mesh_cache_hit(&mut self) {
+        if matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting) {
+            self.source_mesh_cache_hits += 1;
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -184,6 +227,7 @@ impl ProgressiveProjectionState {
             ProjectionReadiness::Planning | ProjectionReadiness::Projecting
         ) {
             self.readiness = ProjectionReadiness::Cancelled;
+            self.initial_generation = false;
             self.restart_requested = true;
             self.cancelled_generations += 1;
         }

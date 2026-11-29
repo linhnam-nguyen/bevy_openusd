@@ -206,23 +206,36 @@ fn activate_prepared_stage(
     let PreparedTarget {
         target,
         preview,
-        _cache_pin,
+        _cache_pin: mut cache_pin,
+        source,
     } = prepared;
-    if let Some(preview) = preview
-        && scene_cache_qualified(&target)
-        && WarmScenePreview::install(world, command.generation, preview)
-    {
-        if let Some(candidate) = CandidateReadModel::pending(&target, command.generation) {
-            candidate.install_pending(world);
+    let mut seed_preview = None;
+    if let Some(preview) = preview {
+        if preview.supports_presentation()
+            && world.get_non_send::<usd_bevy::LiveStage>().is_some()
+            && scene_cache_qualified(&target)
+        {
+            match WarmScenePreview::install(world, command.generation, preview) {
+                Ok(()) => {
+                    if let Some(candidate) = CandidateReadModel::pending(&target, command.generation) {
+                        candidate.install_pending(world);
+                    }
+                    world.insert_resource(super::PendingCanonicalStageActivation {
+                        request: request.clone(),
+                        target,
+                        wait_for_next_update: true,
+                        warm: true,
+                        _cache_pin: cache_pin,
+                        seed_preview: None,
+                        source,
+                    });
+                    return ActivationProgress::Deferred;
+                }
+                Err(retention) => cache_pin = Some(retention),
+            }
+        } else {
+            seed_preview = Some(preview);
         }
-        world.insert_resource(super::PendingCanonicalStageActivation {
-            request: request.clone(),
-            target,
-            wait_for_next_update: true,
-            warm: true,
-            _cache_pin,
-        });
-        return ActivationProgress::Deferred;
     }
     if let Some(scene_cache) = target.scene_cache.as_ref() {
         let presentation = crate::document::stage_project::stage_presentation_context_from_project(
@@ -244,7 +257,9 @@ fn activate_prepared_stage(
                 target,
                 wait_for_next_update: true,
                 warm: false,
-                _cache_pin,
+                _cache_pin: cache_pin,
+                seed_preview,
+                source,
             });
             return ActivationProgress::Deferred;
         }
@@ -252,14 +267,17 @@ fn activate_prepared_stage(
     // Metadata can have its own descriptor when geometry is unavailable.
     // Reserve the read plane for either path, even if its optional message
     // never arrives. The ordinary next-update continuation stays ungated.
-    if let Some(candidate) = CandidateReadModel::pending(&target, command.generation) {
-        candidate.install_pending(world);
+    let candidate = CandidateReadModel::pending(&target, command.generation);
+    if candidate.is_some() || source.is_some() || seed_preview.is_some() {
+        if let Some(candidate) = candidate { candidate.install_pending(world); }
         world.insert_resource(super::PendingCanonicalStageActivation {
             request: request.clone(),
             target,
             wait_for_next_update: true,
             warm: true,
-            _cache_pin,
+            _cache_pin: cache_pin,
+            seed_preview,
+            source,
         });
         return ActivationProgress::Deferred;
     }
@@ -345,6 +363,21 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
         return;
     }
 
+    // Poll the bounded source job without blocking the rendering world. A
+    // Capture is advisory. Once presentation permits canonical open, an
+    // unfinished, disconnected or rejected capture takes the ordinary path.
+    let prepared_source = match pending.source.as_mut() {
+        Some(source) => match source.get_mut().map(|rx| rx.try_recv()) {
+            Ok(Ok(Ok(source))) => Some(source),
+            Ok(Ok(Err(error))) => {
+                log::debug!("prepared USD source unavailable: {error}");
+                None
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    pending.source = None;
     let Some(interface) = world
         .get_resource::<RenderServerInterface>()
         .map(RenderServerInterface::shared)
@@ -365,7 +398,9 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
     }
 
     let scene_owner_id = scene_owner_id(&pending.target);
-    let activation = match ProjectStageActivation::open(&command, pending.target.clone()) {
+    let activation = match ProjectStageActivation::open_with_prepared_source(
+        &command, pending.target.clone(), prepared_source,
+    ) {
         Ok(activation) => activation,
         Err(error) => {
             abort_deferred(world, &pending);
@@ -393,12 +428,17 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
         .as_ref()
         .filter(|candidate| candidate.has_metadata())
         .map(CandidateReadModel::descriptor);
-    let qualified_descriptor = read_descriptor
-        .or(geometry_descriptor)
-        .filter(|descriptor| cache_matches_canonical(&target, descriptor, &stage));
-    let geometry_matches =
-        geometry_descriptor.is_some() && geometry_descriptor == qualified_descriptor;
-    let reads_match = read_descriptor.is_some() && read_descriptor == qualified_descriptor;
+    let geometry_matches = geometry_descriptor
+        .is_some_and(|descriptor| cache_matches_canonical(&target, descriptor, &stage));
+    let reads_match = read_descriptor.is_some_and(|descriptor| {
+        if Some(descriptor) == geometry_descriptor {
+            geometry_matches
+        } else {
+            cache_matches_canonical(&target, descriptor, &stage)
+        }
+    });
+    bevy::log::info!(generation = command.generation, geometry_matches, reads_match,
+        "[project-loading] canonical_cache_reconciliation");
     if !request_is_current(world, &pending.request) {
         if !pending.warm {
             rollback_cache_bootstrap(world, &rollback_target);
@@ -474,8 +514,25 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
                     pending.selection = Some(selection);
                 }
             }
-            if geometry_matches && let Some(preview) = warm_preview {
-                preview.reuse_meshes(world);
+            let seed_current = geometry_matches
+                && target.scene_cache.as_ref().is_some_and(|cache| {
+                    world.get_resource::<crate::viewport::stage::SceneCachePresentation>()
+                        .is_some_and(|installed| {
+                            installed.scene_id == cache.descriptor.scene_id
+                                && installed.generation == cache.descriptor.generation
+                        })
+                });
+            if (warm_preview.is_some() || pending.seed_preview.is_some()) && !seed_current {
+                bevy::log::info!(generation = command.generation,
+                    "[project-loading] mesh_seeds_rejected_by_canonical_install");
+            }
+            if seed_current {
+                if let Some(preview) = warm_preview {
+                    preview.reuse_meshes(world);
+                }
+                if let Some(prepared) = pending.seed_preview {
+                    prepared.reuse_meshes(world);
+                }
             }
             ProjectActivationReply::activated(&command)
         }

@@ -23,7 +23,7 @@ use crate::viewport::rendering::scene::{
 pub(crate) struct CandidateReadModel {
     descriptor: SceneCacheDescriptorV3,
     metadata_prepared: bool,
-    source_proof: Option<usd_bevy::live::OpenedSourceProof>,
+    source_proof: Option<usd_bevy::live::SourceFingerprint>,
     pub(crate) info: StageInfo,
     pub(crate) index: SceneAnchorIndex,
     pub(crate) projection: CurrentHierarchyProjection,
@@ -81,13 +81,42 @@ impl CandidateReadModel {
         generation: u64,
         config: SemanticConfig,
     ) -> Option<Self> {
+        Self::prepare_with_source(target, generation, config, None)
+    }
+
+    pub(crate) fn prepare_with_source(
+        target: &ProjectStageActivationTarget,
+        generation: u64,
+        config: SemanticConfig,
+        qualified_source: Option<&crate::cache::identity::QualifiedSceneSource>,
+    ) -> Option<Self> {
         let mut candidate = Self::prepare_components(target, generation, config)?;
-        candidate.source_proof = Some(prepare_source_proof(target, &candidate.descriptor).ok()?);
+        let proof = match qualified_source {
+            Some((identity, proof)) => {
+                // The worker has already verified these exact inputs. Never
+                // reuse evidence for a newer descriptor or different recipe.
+                let descriptor = &candidate.descriptor;
+                if metadata_scene(target) != Some(descriptor.scene_id)
+                    || descriptor.revision_identity != Some(identity.digest())
+                    || descriptor.source_content_hash != Some(identity.source_closure_digest)
+                    || identity.projection_recipe_digest != crate::cache::identity::projection_recipe_digest(
+                        viewport_protocol::RuntimeProfile::NativeMedium, descriptor.config_hash,
+                    )
+                    || identity.schema_digest != crate::cache::identity::current_cache_schema_digest()
+                {
+                    return None;
+                }
+                proof.clone()
+            }
+            None => prepare_source_proof(target, &candidate.descriptor).ok()?,
+        };
+        // is_qualified_for still revalidates the live source and descriptor at
+        // publication, and canonical reconciliation still checks sealed USD.
+        candidate.source_proof = Some(proof);
         candidate.metadata_prepared = true;
         Some(candidate)
     }
 
-    // The optional source open is downstream of this compatibility gate.
     // Missing or incompatible components are ordinary cache misses.
     fn prepare_components(
         target: &ProjectStageActivationTarget,
@@ -241,27 +270,25 @@ impl CandidateReadModel {
 fn prepare_source_proof(
     target: &ProjectStageActivationTarget,
     descriptor: &SceneCacheDescriptorV3,
-) -> anyhow::Result<usd_bevy::live::OpenedSourceProof> {
-    let stage = usd_bevy::LiveStage::open_document(&target.path)?;
-    let identity = crate::cache::identity::scene_revision_identity_from_snapshot(
+) -> anyhow::Result<usd_bevy::live::SourceFingerprint> {
+    let (identity, proof) = crate::cache::identity::load_scene_source_qualification(
         &target.project_root,
         descriptor.scene_id,
         viewport_protocol::RuntimeProfile::NativeMedium,
         descriptor.config_hash,
-        &stage,
-    )?;
+    )?.ok_or_else(|| anyhow::anyhow!("source qualification record unavailable"))?;
     anyhow::ensure!(
         descriptor.revision_identity == Some(identity.digest())
             && descriptor.source_content_hash == Some(identity.source_closure_digest),
         "metadata does not match the opened Scene revision"
     );
-    stage.opened_source_proof()
+    Ok(proof)
 }
 
 fn validate_current_source(
     target: &ProjectStageActivationTarget,
     descriptor: &SceneCacheDescriptorV3,
-    proof: &usd_bevy::live::OpenedSourceProof,
+    proof: &usd_bevy::live::SourceFingerprint,
 ) -> anyhow::Result<()> {
     let root = &target.project_root;
     let manifest = ManifestStore::read_current_canonical(root)?;

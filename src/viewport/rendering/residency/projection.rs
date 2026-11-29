@@ -113,9 +113,16 @@ impl SceneResidencyProjection {
     ) {
         for address in self.asset_occurrences.values().flatten() {
             if let Some(entity) = self.entries.get(address).and_then(|entry| entry.entity) {
-                commands
-                    .entity(entity)
-                    .insert_if_neq(cached_visibility(is_visible(address)));
+                let visibility = cached_visibility(is_visible(address));
+                // A stage handoff can retire the occurrence before deferred
+                // visibility commands are applied.
+                commands.queue(move |world: &mut World| {
+                    if let Ok(mut entity) = world.get_entity_mut(entity)
+                        && entity.get::<Visibility>() != Some(&visibility)
+                    {
+                        entity.insert(visibility);
+                    }
+                });
             }
         }
     }
@@ -132,7 +139,7 @@ impl SceneResidencyProjection {
                 .is_some_and(|handle| handle.id() == asset_id)
             {
                 if let Some(entity) = entry.entity.take() {
-                    commands.entity(entity).despawn();
+                    commands.entity(entity).try_despawn();
                 }
                 entry.mesh = None;
             }
@@ -142,7 +149,7 @@ impl SceneResidencyProjection {
     pub(crate) fn retire(&mut self, commands: &mut Commands) {
         for entry in self.entries.values_mut() {
             if let Some(entity) = entry.entity.take() {
-                commands.entity(entity).despawn();
+                commands.entity(entity).try_despawn();
             }
         }
         self.entries.clear();

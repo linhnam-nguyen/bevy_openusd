@@ -1,6 +1,28 @@
 use super::{ProjectionIdentity, ProjectionReadback};
 
 #[test]
+fn preparation_watchdog_is_progress_and_activation_scoped() {
+    use std::time::{Duration, Instant};
+    use super::{PreparationProgress, PreparationWatchdog, PREPARATION_STALL_TIMEOUT};
+    use usd_bevy::ProjectionReadiness;
+
+    let now = Instant::now();
+    let mut watch = PreparationWatchdog::default();
+    let progress = PreparationProgress {
+        session: Some(1), readiness: ProjectionReadiness::Planning,
+        planned: 1, completed: 0, total: 0, awaiting_payloads: false,
+    };
+    assert!(!watch.stalled(1, Some(progress), now));
+    assert!(!watch.stalled(1, Some(progress), now + PREPARATION_STALL_TIMEOUT - Duration::from_secs(1)));
+    assert!(watch.stalled(1, Some(progress), now + PREPARATION_STALL_TIMEOUT));
+    let advanced = PreparationProgress { planned: 2, ..progress };
+    assert!(!watch.stalled(1, Some(advanced), now + PREPARATION_STALL_TIMEOUT));
+    assert!(!watch.stalled(2, Some(advanced), now + PREPARATION_STALL_TIMEOUT));
+    assert!(!watch.stalled(2, None, now + PREPARATION_STALL_TIMEOUT));
+    assert!(watch.stalled(2, None, now + PREPARATION_STALL_TIMEOUT * 2));
+}
+
+#[test]
 fn readback_must_match_activation_stage_projection_and_target() {
     let initial = ProjectionIdentity {
         activation: 4,
@@ -78,7 +100,8 @@ fn terminal_initial_projection_survives_later_projection_work_and_resize() -> an
     use viewport_protocol::InitialGpuProjection;
 
     use super::{
-        OffscreenTarget, PreviewReadback, ProjectionCaptureRequest, StageInfo, observe_projection,
+        InitialReadinessLog, OffscreenTarget, PreviewReadback, ProjectionCaptureRequest, StageInfo,
+        observe_projection,
     };
 
     for terminal in [
@@ -91,6 +114,7 @@ fn terminal_initial_projection_survives_later_projection_work_and_resize() -> an
         app.init_resource::<ProjectionReadback>()
             .init_resource::<PreviewReadback>()
             .init_resource::<ProjectionCaptureRequest>()
+            .init_resource::<InitialReadinessLog>()
             .init_resource::<ProgressiveProjectionState>()
             .insert_resource(StageInfo {
                 activation_generation: 4,
@@ -149,4 +173,17 @@ fn terminal_initial_projection_survives_later_projection_work_and_resize() -> an
         );
     }
     Ok(())
+}
+
+#[test]
+fn receipt_wait_reasons_are_deduplicated_per_projection_identity() {
+    use super::{ProjectionIdentity, ReceiptWaitLog};
+    let first = ProjectionIdentity {
+        activation: 1, stage_session: 1, stage_revision: 0, projection: 1, target: 1,
+    };
+    let mut waits = ReceiptWaitLog::default();
+    assert!(waits.first(first, "visible_mesh_pending"));
+    assert!(!waits.first(first, "visible_mesh_pending"));
+    assert!(waits.first(first, "map_callback_pending"));
+    assert!(waits.first(ProjectionIdentity { target: 2, ..first }, "visible_mesh_pending"));
 }

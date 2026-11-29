@@ -148,7 +148,16 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
         }
 
         let elapsed = start.elapsed();
-        if let Some(wait) = app
+        // Keep the configured renderer/encoder FPS unchanged. Only bypass the
+        // runner's sleep while a projected activation awaits its GPU receipt.
+        let awaiting_initial_receipt = app.world()
+            .get_resource::<crate::viewport::stage::StageInfo>()
+            .is_some_and(|info| matches!(info.initial_gpu_projection.as_ref(),
+                Some(viewport_protocol::InitialGpuProjection::Pending)))
+            && app.world().get_resource::<usd_bevy::ProgressiveProjectionState>()
+                .is_some_and(|state| state.readiness() == usd_bevy::ProjectionReadiness::Ready);
+        if !awaiting_initial_receipt
+            && let Some(wait) = app
             .world()
             .get_resource::<RendererCadence>()
             .and_then(RendererCadence::wait_duration)

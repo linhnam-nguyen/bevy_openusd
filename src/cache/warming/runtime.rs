@@ -330,6 +330,13 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
                 log::warn!("[project-cache] BIM component publication failed: {error:#}");
             }
         }
+        if let Err(error) = super::super::identity::remember_scene_source_qualification(
+            project_root, descriptor.scene_id, &revision_identity, &live,
+        ) {
+            // Source fallback is always available. Registry failure must not
+            // roll back a successfully published, independently verified cache.
+            log::warn!("[project-cache] source qualification record unavailable: {error:#}");
+        }
         pending.acknowledge_if_generation(&target, descriptor.generation, descriptor.revision_identity)?;
         Ok(true)
     })?;

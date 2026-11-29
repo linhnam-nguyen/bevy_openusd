@@ -1,5 +1,6 @@
 //! Positive GPU completion of the current Project's initial offscreen projection.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,8 @@ use bevy::render::mesh::RenderMesh;
 use bevy::render::mesh::allocator::MeshAllocator;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::{
-    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, MapMode, PipelineCache,
+    BufferDescriptor, BufferUsages, CachedPipelineState, CommandEncoderDescriptor, Extent3d,
+    MapMode, PipelineCache,
     TexelCopyBufferInfo, TexelCopyBufferLayout, TextureFormat,
 };
 use bevy::render::renderer::{RenderDevice, RenderQueue};
@@ -40,6 +42,36 @@ use crate::viewport::stage::{StageHandle, StageInfo};
 
 /// Time allowed for a rendered receipt once the CPU-side initial projection is ready.
 const GPU_RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
+const PREPARATION_STALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PreparationProgress {
+    session: Option<u64>,
+    readiness: ProjectionReadiness,
+    planned: u64,
+    completed: usize,
+    total: usize,
+    awaiting_payloads: bool,
+}
+
+#[derive(Default)]
+struct PreparationWatchdog {
+    observation: Option<(u64, Option<PreparationProgress>, Instant)>,
+}
+
+impl PreparationWatchdog {
+    fn stalled(&mut self, activation: u64, progress: Option<PreparationProgress>, now: Instant) -> bool {
+        match self.observation {
+            Some((previous, observed, since)) if previous == activation && observed == progress => {
+                now.saturating_duration_since(since) >= PREPARATION_STALL_TIMEOUT
+            }
+            _ => {
+                self.observation = Some((activation, progress, now));
+                false
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ProjectionIdentity {
@@ -119,7 +151,7 @@ struct ExtractedProjection {
     output: Option<AssetId<Image>>,
     camera: Option<Entity>,
     preview: bool,
-    assets: Vec<ProjectionAsset>,
+    assets: HashMap<Entity, ProjectionAsset>,
 }
 
 struct ProjectionAsset {
@@ -127,10 +159,60 @@ struct ProjectionAsset {
     material: Option<UntypedAssetId>,
 }
 
+#[derive(Default)]
+struct ReceiptWaitLog {
+    identity: Option<ProjectionIdentity>,
+    reasons: HashSet<&'static str>,
+}
+
+impl ReceiptWaitLog {
+    fn first(&mut self, identity: ProjectionIdentity, reason: &'static str) -> bool {
+        if self.identity != Some(identity) {
+            self.identity = Some(identity);
+            self.reasons.clear();
+        }
+        self.reasons.insert(reason)
+    }
+
+    fn waiting(&mut self, identity: ProjectionIdentity, reason: &'static str) {
+        if self.first(identity, reason) {
+            bevy::log::info!(generation = identity.activation, ?identity, reason,
+                "[project-loading] gpu_receipt_waiting");
+        }
+    }
+}
+
 #[derive(Default, Resource)]
 struct ProjectionCaptureRequest {
     identity: Option<ProjectionIdentity>,
     preview_camera: Option<Entity>,
+}
+
+#[derive(Default, Resource)]
+struct InitialReadinessLog {
+    activation: Option<u64>,
+    first_frame: bool,
+    projection: bool,
+    residency: bool,
+}
+
+impl InitialReadinessLog {
+    fn select(&mut self, activation: u64) {
+        if self.activation != Some(activation) {
+            *self = Self {
+                activation: Some(activation),
+                ..Default::default()
+            };
+        }
+    }
+
+    fn first_frame(&mut self, activation: u64, source: &'static str) {
+        self.select(activation);
+        if !self.first_frame {
+            self.first_frame = true;
+            bevy::log::info!(generation = activation, source, "[project-loading] FirstFrameReady");
+        }
+    }
 }
 
 pub(crate) fn install(app: &mut App) {
@@ -151,6 +233,7 @@ pub(crate) fn install(app: &mut App) {
     app.insert_resource(receipt)
         .insert_resource(preview_receipt)
         .init_resource::<ProjectionCaptureRequest>()
+        .init_resource::<InitialReadinessLog>()
         .add_systems(
             Update,
             observe_projection
@@ -181,6 +264,14 @@ pub(crate) fn completed_preview(world: &World, activation: u64) -> bool {
         })
 }
 
+pub(crate) fn log_completed_preview(world: &mut World, activation: u64) {
+    if completed_preview(world, activation)
+        && let Some(mut log) = world.get_resource_mut::<InitialReadinessLog>()
+    {
+        log.first_frame(activation, "cache_preview");
+    }
+}
+
 fn observe_projection(
     stage: Option<NonSend<LiveStage>>,
     stage_handle: Option<Res<StageHandle>>,
@@ -193,29 +284,34 @@ fn observe_projection(
     stage_info: Option<ResMut<StageInfo>>,
     mut capture: ResMut<ProjectionCaptureRequest>,
     mut started: Local<Option<(ProjectionIdentity, Instant)>>,
+    mut preparation: Local<PreparationWatchdog>,
+    mut readiness_log: ResMut<InitialReadinessLog>,
 ) {
     // Every observation owns the next capture request, including early exits.
     *capture = ProjectionCaptureRequest::default();
     if let (Some(preview), Some(target)) = (preview.as_deref(), target.as_deref()) {
         let identity = preview_identity(preview, target);
         preview_receipt.0.observe(identity);
+        if preview_receipt.0.is_complete(identity) {
+            readiness_log.first_frame(identity.activation, "cache_preview");
+        }
         capture.identity = (preview_receipt.0.status(identity) == InitialGpuProjection::Pending)
             .then_some(identity);
         capture.preview_camera = Some(preview.camera);
         return;
     }
     preview_receipt.0.reset();
-    let (Some(stage), Some(projection), Some(target), Some(mut stage_info)) =
-        (stage, projection, target, stage_info)
-    else {
+    let Some(mut stage_info) = stage_info else {
         receipt.reset();
         *started = None;
+        *preparation = PreparationWatchdog::default();
         return;
     };
     if stage_info.activation_generation == 0 {
         stage_info.initial_gpu_projection = None;
         receipt.reset();
         *started = None;
+        *preparation = PreparationWatchdog::default();
         return;
     }
     // Stage installation owns the initial result. Later projection revisions,
@@ -226,8 +322,19 @@ fn observe_projection(
         Some(InitialGpuProjection::Pending)
     ) {
         *started = None;
+        *preparation = PreparationWatchdog::default();
         return;
     }
+    let (Some(stage), Some(projection), Some(target)) = (stage, projection, target) else {
+        receipt.reset();
+        *started = None;
+        if preparation.stalled(stage_info.activation_generation, None, Instant::now()) {
+            stage_info.initial_gpu_projection = Some(InitialGpuProjection::Failed {
+                message: "Initial projection prerequisites did not become available.".to_owned(),
+            });
+        }
+        return;
+    };
     let current_projection = projection.session_id() == Some(stage.session_id());
     let (stage_session, stage_revision) = stage.stage_identity();
     let identity = ProjectionIdentity {
@@ -253,11 +360,26 @@ fn observe_projection(
         && !health
             .as_deref()
             .is_some_and(|health| health.awaiting_payloads);
+    readiness_log.select(identity.activation);
+    if !readiness_log.projection
+        && error.is_none()
+        && current_projection
+        && projection.readiness() == ProjectionReadiness::Ready
+        && projection.native_instance_dependencies_ready()
+    {
+        readiness_log.projection = true;
+        bevy::log::info!(generation = identity.activation, "[project-loading] ProjectionReady");
+    }
     let status = if let Some(error) = error {
         InitialGpuProjection::Failed {
             message: error.to_owned(),
         }
+    } else if current_projection && projection.readiness() == ProjectionReadiness::Failed {
+        InitialGpuProjection::Failed {
+            message: "Initial CPU projection failed.".to_owned(),
+        }
     } else if can_capture {
+        *preparation = PreparationWatchdog::default();
         let started = match *started {
             Some((admitted, at)) if admitted == identity => at,
             _ => {
@@ -279,9 +401,31 @@ fn observe_projection(
             status
         }
     } else {
-        InitialGpuProjection::Pending
+        *started = None;
+        let progress = PreparationProgress {
+            session: projection.session_id(),
+            readiness: projection.readiness(),
+            planned: projection.planning_work_items(),
+            completed: projection.completed(),
+            total: projection.total(),
+            awaiting_payloads: health.as_deref().is_some_and(|health| health.awaiting_payloads),
+        };
+        if preparation.stalled(stage_info.activation_generation, Some(progress), Instant::now()) {
+            InitialGpuProjection::Failed {
+                message: "Initial projection preparation stopped progressing before GPU capture.".to_owned(),
+            }
+        } else {
+            InitialGpuProjection::Pending
+        }
     };
     capture.identity = (can_capture && status == InitialGpuProjection::Pending).then_some(identity);
+    if can_capture && status == InitialGpuProjection::Complete {
+        readiness_log.first_frame(identity.activation, "canonical");
+        if !readiness_log.residency && health.as_deref().is_none_or(|health| !health.incomplete) {
+            readiness_log.residency = true;
+            bevy::log::info!(generation = identity.activation, "[project-loading] ResidencySettled");
+        }
+    }
     // Pending is already installed. Latch only the first terminal result.
     if status != InitialGpuProjection::Pending {
         stage_info.initial_gpu_projection = Some(status);
@@ -295,6 +439,7 @@ fn extract_projection(
     geometry: Extract<
         Query<
             (
+                Entity,
                 &Mesh3d,
                 Option<&MeshMaterial3d<StandardMaterial>>,
                 Option<&WarmPreviewMesh>,
@@ -322,9 +467,9 @@ fn extract_projection(
         })
     });
     input.assets.clear();
-    for (mesh, material, preview) in &geometry {
+    for (entity, mesh, material, preview) in &geometry {
         if input.preview == preview.is_some() {
-            input.assets.push(ProjectionAsset {
+            input.assets.insert(entity, ProjectionAsset {
                 mesh: mesh.id(),
                 material: material.map(|material| material.id().untyped()),
             });
@@ -353,10 +498,11 @@ fn submit_projection_readback(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut submitted: Local<Option<ProjectionIdentity>>,
+    mut waits: Local<ReceiptWaitLog>,
 ) {
-    let (Some(identity), Some(output), Some(owner_camera)) =
-        (input.identity, input.output, input.camera)
-    else {
+    let Some(identity) = input.identity else { return; };
+    let (Some(output), Some(owner_camera)) = (input.output, input.camera) else {
+        waits.waiting(identity, "missing_output_or_active_camera");
         return;
     };
     let receipt = if input.preview {
@@ -364,19 +510,16 @@ fn submit_projection_readback(
     } else {
         &receipt
     };
-    if *submitted == Some(identity)
-        || receipt.is_complete(identity)
-        || !input.assets.iter().all(|asset| {
-            meshes.get(asset.mesh).is_some_and(|mesh| {
-                allocations.mesh_vertex_slice(&asset.mesh).is_some()
-                    && (!mesh.indexed() || allocations.mesh_index_slice(&asset.mesh).is_some())
-            }) && asset
-                .material
-                .is_none_or(|material| materials.get(material).is_some())
-        })
-    {
+    if receipt.is_complete(identity) {
         return;
     }
+    if *submitted == Some(identity) {
+        waits.waiting(identity, "map_callback_pending");
+        return;
+    }
+    // A first-frame receipt concerns the selected camera, not every mesh in
+    // the composed namespace (hidden, culled and non-resident assets included).
+    let mut matched_view = false;
     let mut output_written = false;
     let mut preview_has_geometry = false;
     for (camera, view_target, view, visible) in &views {
@@ -385,6 +528,7 @@ fn submit_projection_readback(
         {
             continue;
         }
+        matched_view = true;
         output_written |= view_target.needs_present();
         let Some(visible) = visible.get::<Mesh3d>() else {
             continue;
@@ -396,37 +540,81 @@ fn submit_projection_readback(
             .map(|(_, entity)| entity)
             .chain(visible.entities_gpu_culling.keys());
         for entity in entities {
-            // Overlay and other custom draws without a Bevy material do not
-            // belong to the initial PBR projection.
-            let Some(material) = material_instances.instances.get(entity) else {
+            // The render world's visible set is scoped to the current view.
+            // Ignore overlays and other non-projection entities, but do not
+            // mistake a not-yet-extracted standard material for a custom draw.
+            let Some(asset) = input.assets.get(&entity.id()) else {
                 continue;
             };
+            let Some(expected_material) = asset.material else {
+                continue;
+            };
+            let Some(material) = material_instances.instances.get(entity) else {
+                waits.waiting(identity, "visible_material_instance_pending");
+                return;
+            };
+            if material.asset_id != expected_material || materials.get(expected_material).is_none() {
+                waits.waiting(identity, "visible_material_pending");
+                return;
+            }
             let Some(mesh) = mesh_instances.render_mesh_queue_data(*entity) else {
+                waits.waiting(identity, "visible_mesh_instance_pending");
                 return;
             };
             let mesh_id = mesh.mesh_asset_id();
+            if mesh_id != asset.mesh {
+                waits.waiting(identity, "visible_mesh_identity_pending");
+                return;
+            }
             let Some(render_mesh) = meshes.get(mesh_id) else {
+                waits.waiting(identity, "visible_mesh_pending");
                 return;
             };
             if allocations.mesh_vertex_slice(&mesh_id).is_none()
                 || (render_mesh.indexed() && allocations.mesh_index_slice(&mesh_id).is_none())
-                || materials.get(material.asset_id).is_none()
-                || !view_pipelines
-                    .and_then(|view| view.get(entity))
-                    .is_some_and(|pipeline| pipelines.0.get_render_pipeline(*pipeline).is_some())
             {
+                waits.waiting(identity, "visible_mesh_allocation_pending");
                 return;
+            }
+            let Some(pipeline) = view_pipelines.and_then(|view| view.get(entity)).copied() else {
+                waits.waiting(identity, "visible_pipeline_specialization_missing");
+                return;
+            };
+            match pipelines.0.get_render_pipeline_state(pipeline) {
+                CachedPipelineState::Ok(_) => {}
+                CachedPipelineState::Queued | CachedPipelineState::Creating(_) => {
+                    waits.waiting(identity, "visible_pipeline_compiling");
+                    return;
+                }
+                CachedPipelineState::Err(error) => {
+                    if waits.first(identity, "visible_pipeline_failed") {
+                        bevy::log::warn!(generation = identity.activation, ?identity, ?pipeline, ?error,
+                            reason = "visible_pipeline_failed", "[project-loading] gpu_receipt_waiting");
+                    }
+                    return;
+                }
             }
             preview_has_geometry = true;
         }
     }
-    if !output_written || (input.preview && !preview_has_geometry) {
+    if !matched_view {
+        waits.waiting(identity, "matching_render_view_pending");
+        return;
+    }
+    if !output_written {
+        waits.waiting(identity, "view_output_not_presented");
+        return;
+    }
+    if input.preview && !preview_has_geometry {
+        waits.waiting(identity, "preview_visible_geometry_pending");
         return;
     }
     let Some(image) = images.get(output) else {
+        waits.waiting(identity, "offscreen_image_pending");
         return;
     };
     if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb {
+        waits.waiting(identity, "unexpected_offscreen_format");
         return;
     }
 
@@ -458,6 +646,8 @@ fn submit_projection_readback(
     );
     queue.submit([encoder.finish()]);
     *submitted = Some(identity);
+    bevy::log::info!(generation = identity.activation, ?identity,
+        "[project-loading] gpu_receipt_submitted");
 
     let receipt = receipt.clone();
     let mapped = buffer.clone();
@@ -466,6 +656,8 @@ fn submit_projection_readback(
         .map_async(MapMode::Read, move |result| match result {
             Ok(()) => {
                 mapped.unmap();
+                bevy::log::info!(generation = identity.activation, ?identity,
+                    "[project-loading] gpu_receipt_mapped");
                 receipt.complete(identity);
             }
             Err(error) => receipt.finish(

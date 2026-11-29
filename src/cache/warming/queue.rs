@@ -44,6 +44,7 @@ pub(super) struct LatestWarmState {
 }
 
 const CACHE_MAINTENANCE_KEY: &str = "cache-maintenance";
+const SCENE_RECOVERY_PREFIX: &str = "recover-scene:";
 const WARM_MAINTENANCE_CAPACITY: usize = WARM_DIRTY_PROJECT_CAPACITY;
 
 #[derive(Default)]
@@ -451,7 +452,16 @@ fn recover_managed_targets_locked(
                 // Acknowledged Scene descriptors may have become corrupt or
                 // disappeared. Rebuild under a new generation in that case.
                 let valid = match scene_id {
-                    Some(id) => matches!(scene_store.load_activation(id), Ok(Some(_))),
+                    Some(id) => {
+                        // Activation requires a persisted source proof. A
+                        // compatible legacy index alone cannot satisfy it.
+                        super::super::identity::load_scene_source_qualification(
+                            project_root, id, RuntimeProfile::NativeMedium, config,
+                        )
+                        .is_ok_and(|proof| {
+                            proof.is_some_and(|(identity, _)| Some(identity.digest()) == actual)
+                        }) && matches!(scene_store.load_activation(id), Ok(Some(_)))
+                    }
                     None => super::ProjectCacheIdentity::for_project(project_root, target.clone(), RuntimeProfile::NativeMedium, config)
                         .and_then(|identity| project_store.load(&identity))
                         .is_ok_and(|descriptor| descriptor.is_some_and(|d| matches!(d.state, super::ProjectCacheState::Ready | super::ProjectCacheState::Empty))),
@@ -578,13 +588,21 @@ impl ProjectCacheWarmQueue {
         self.admit_recovered_targets(project_root, recover_building_scene_targets(project_root))
     }
 
+    /// Advisory bounded admission: no source composition, disk lock, or
+    /// queue-capacity wait on the activation preparation worker.
     pub(crate) fn recover_activated_scene(&self, project_root: &Path, scene_id: usd_project::SceneId) {
-        let target = super::ProjectCacheTarget::Scene { id: scene_id.to_string() };
-        match super::super::sync::with_cache_lock(project_root, "recovery", || {
-            recover_managed_targets_locked(project_root, Some(&target))
-        }) {
-            Ok(targets) => { self.admit_recovered_targets(project_root, targets); }
-            Err(error) => log::warn!("activated Scene cache recovery deferred for {scene_id}: {error:#}"),
+        let key = (project_root.to_path_buf(), format!("{SCENE_RECOVERY_PREFIX}{scene_id}"));
+        let Some(sender) = self.state.sender.lock().ok().and_then(|sender| sender.clone()) else {
+            return;
+        };
+        let Ok(mut inner) = self.state.latest.inner.lock() else { return; };
+        if !inner.scheduled.insert(key.clone()) { return; }
+        // On saturation, retry on the next activation/startup; existing
+        // durable intents remain untouched. No unbounded thread is created.
+        if sender.try_send(super::WarmJob { key: key.clone() }).is_err() {
+            inner.scheduled.remove(&key);
+            self.state.latest.idle.notify_all();
+            log::debug!("activated Scene cache recovery admission deferred for {scene_id}");
         }
     }
 
@@ -684,6 +702,27 @@ fn worker_loop(
         if job.key.1 == CACHE_MAINTENANCE_KEY {
             if latest.take_maintenance(&job.key.0) {
                 run_cache_maintenance(&job.key.0);
+            }
+        } else if let Some(id) = job.key.1.strip_prefix(SCENE_RECOVERY_PREFIX) {
+            // Do not feed this worker's own bounded queue; that could deadlock.
+            let target = super::ProjectCacheTarget::Scene { id: id.to_owned() };
+            match super::super::sync::with_cache_lock(&job.key.0, "recovery", || {
+                recover_managed_targets_locked(&job.key.0, Some(&target))
+            }) {
+                Ok(targets) => {
+                    for target in targets {
+                        if let Err(error) = super::warm_target(&job.key.0, &target) {
+                            super::mark_warm_failure_terminal(&job.key.0, &target);
+                            latest.record_failure(
+                                &(job.key.0.clone(), target.target.key()), format!("{error:#}"),
+                            );
+                            log::warn!("activated Scene cache recovery failed for {id}: {error:#}");
+                        } else {
+                            request_maintenance = true;
+                        }
+                    }
+                }
+                Err(error) => log::warn!("activated Scene cache recovery deferred for {id}: {error:#}"),
             }
         } else if let Some(target) = latest.take_latest(&job.key) {
             if let Err(error) = super::warm_target(&job.key.0, &target) {

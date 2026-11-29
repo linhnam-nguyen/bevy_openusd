@@ -53,7 +53,7 @@ use super::cache::{
 use super::cache_key::source_mesh_key;
 use super::profile::{GeometryProfile, hash_prim_path, record_mesh_sample};
 use super::{DisplayPurposes, PrimRoute, RouteCtx, track_mesh_projection};
-use crate::live::PerformanceCounters;
+use crate::live::{PerformanceCounters, ProgressiveProjectionState};
 use crate::read::geom::{
     VisibilityState, read_effective_purpose, read_mesh, read_mesh_extent, read_visibility_at,
 };
@@ -308,6 +308,9 @@ impl MeshRoute {
             };
             if attached {
                 track_mesh_projection(world, entity, &seed.handle);
+                if let Some(mut state) = world.get_resource_mut::<ProgressiveProjectionState>() {
+                    state.record_mesh_seed_hit();
+                }
             }
             return attached;
         }
@@ -318,6 +321,9 @@ impl MeshRoute {
             counters.animation_read_mesh_calls(1);
         }
         let read_start = profile_enabled.then(Instant::now);
+        if let Some(mut state) = world.get_resource_mut::<ProgressiveProjectionState>() {
+            state.record_source_mesh_read();
+        }
         let read_result = read_mesh(ctx.stage, ctx.path);
         let read_mesh_ms = read_start
             .map(|started| started.elapsed().as_secs_f64() * 1000.0)
@@ -339,6 +345,11 @@ impl MeshRoute {
             .and_then(|key| lookup_source_mesh(world, key));
         let source_cache_lookup = source_key.is_some();
         let source_cache_hit = source_hit.is_some();
+        if source_cache_hit
+            && let Some(mut state) = world.get_resource_mut::<ProgressiveProjectionState>()
+        {
+            state.record_source_mesh_cache_hit();
+        }
         let (mesh_handle, build_metrics, intern_metrics) = if let Some(mesh_handle) = source_hit {
             (mesh_handle, Default::default(), Default::default())
         } else {

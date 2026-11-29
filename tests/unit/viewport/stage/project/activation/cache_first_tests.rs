@@ -271,9 +271,12 @@ fn geometry_cache_hit_without_preview_admits_metadata_and_never_waits_for_it() -
     let mut descriptor = SceneCacheDescriptorV3::invalidated(scene_id, cache_generation, config);
     descriptor.state = SceneCacheState::Ready;
     assert!(build_and_publish_managed_scene_cache_generation(root, &descriptor)?.is_some());
-    let geometry = store
-        .load_activation(scene_id)?
+    let mut qualified_source = None;
+    let (geometry, pin) = store
+        .load_activation_pinned_with_source(scene_id, &mut qualified_source)?
         .expect("qualified Scene cache");
+    let qualified_source = qualified_source.expect("managed activation supplies reusable source proof");
+    drop(pin);
     let host_config = usd_semantic::SemanticConfig::for_nvidia_revit_connector();
     production.app.world_mut().insert_resource(
         crate::semantic::viewport::SemanticSyncState::with_config(host_config.clone()),
@@ -293,8 +296,14 @@ fn geometry_cache_hit_without_preview_admits_metadata_and_never_waits_for_it() -
             command: command.clone(),
         };
         assert!(production.admit(&session.0, &command));
-        let ready = CandidateReadModel::prepare(&target, generation, host_config.clone())
-            .expect("qualified metadata");
+        let mut incompatible = qualified_source.clone();
+        incompatible.0.projection_recipe_digest = usd_model::HashDigest::new([0; usd_model::HashDigest::BYTE_LEN]);
+        assert!(CandidateReadModel::prepare_with_source(
+            &target, generation, host_config.clone(), Some(&incompatible),
+        ).is_none());
+        let ready = CandidateReadModel::prepare_with_source(
+            &target, generation, host_config.clone(), Some(&qualified_source),
+        ).expect("qualified metadata reuses the geometry source proof");
         assert!(ready.has_metadata());
         assert!(ready.semantic.snapshot().is_some());
         let late = CandidateReadModel::prepare(&target, generation, host_config.clone())

@@ -37,7 +37,9 @@ pub use path::{
     property_of, validate_prim_path,
 };
 pub use performance::PerformanceCounters;
-pub use progressive_state::{ProgressiveProjectionState, ProjectionBudget, ProjectionReadiness};
+pub use progressive_state::{
+    InitialProjectionBudget, ProgressiveProjectionState, ProjectionBudget, ProjectionReadiness,
+};
 pub use project_readiness::{ProjectOpenReadiness, ProjectOpenReadinessState};
 pub use projection::{
     ProjectionStats, TargetedRenderPayload, collect_stage_subtree_paths,
@@ -46,7 +48,7 @@ pub use projection::{
 pub use projection_plan::{ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry};
 pub use reconcile::{apply_change_batch, apply_changes};
 pub use stage::{AuthoredSuppressionGuard, LiveStage, VisualContextId};
-pub use visual_stage::OpenedSourceProof;
+pub use visual_stage::{OpenedSourceProof, PreparedDocumentSource, SourceFingerprint};
 
 use bevy::app::{App, Plugin, Update};
 use bevy::prelude::*;

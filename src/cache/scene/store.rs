@@ -498,26 +498,88 @@ impl SceneCacheStore {
         &self,
         scene_id: SceneId,
     ) -> Result<Option<(SceneCacheActivation, CachePinGuard)>> {
+        self.load_activation_pinned_with_source(scene_id, &mut None)
+    }
+
+    /// Return the source evidence even if spatial/blob admission subsequently
+    /// fails: logical metadata has an independent compatibility contract.
+    pub(crate) fn load_activation_pinned_with_source(
+        &self,
+        scene_id: SceneId,
+        qualified_source: &mut Option<super::super::identity::QualifiedSceneSource>,
+    ) -> Result<Option<(SceneCacheActivation, CachePinGuard)>> {
+        *qualified_source = None;
         if super::super::sync::qualified_cache_root(self.layout.root(), false)?.is_none() {
             return Ok(None);
         }
-        self.with_generation_lock(scene_id, || self.load_activation_pinned_locked(scene_id))
+        self.with_generation_lock(scene_id, || {
+            self.load_activation_pinned_locked(scene_id, qualified_source)
+        })
     }
 
     fn load_activation_pinned_locked(
         &self,
         scene_id: SceneId,
+        qualified_source: &mut Option<super::super::identity::QualifiedSceneSource>,
     ) -> Result<Option<(SceneCacheActivation, CachePinGuard)>> {
-        let Some(activation) = self.load_activation(scene_id)? else {
-            return Ok(None);
+        let activation = if self.has_managed_manifest()? {
+            // Managed activation is a cache probe, not another USD open.
+            // A missing/invalid registry row is an ordinary source fallback.
+            let Some(inputs) = self.load_read_metadata_inputs(scene_id)? else {
+                log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=metadata_unavailable");
+                return Ok(None);
+            };
+            let descriptor = &inputs.descriptor;
+            if !self.read_metadata_descriptor_is_current(descriptor) {
+                log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=descriptor_not_current");
+                return Ok(None);
+            }
+            let (identity, proof) = match super::super::identity::load_scene_source_qualification(
+                self.layout.root(), scene_id, viewport_protocol::RuntimeProfile::NativeMedium,
+                descriptor.config_hash,
+            ) {
+                Ok(Some(qualified)) => qualified,
+                Ok(None) => {
+                    log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=source_qualification_missing_or_incompatible");
+                    return Ok(None);
+                }
+                Err(error) => {
+                    log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=source_qualification_rejected error={error:#}");
+                    return Ok(None);
+                }
+            };
+            if descriptor.revision_identity != Some(identity.digest())
+                || descriptor.source_content_hash != Some(identity.source_closure_digest)
+                || !self.read_metadata_descriptor_is_current(descriptor)
+            {
+                log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=source_descriptor_mismatch");
+                return Ok(None);
+            }
+            *qualified_source = Some((identity, proof));
+            if !matches!(self.load_spatial(scene_id), Ok(Some(_)))
+                || !self.read_metadata_descriptor_is_current(descriptor)
+            {
+                log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=spatial_unavailable_or_stale");
+                return Ok(None);
+            }
+            inputs
+        } else {
+            // Preserve the legacy unmanaged repair identity contract.
+            let Some(inputs) = self.load_activation_for_repair(scene_id)? else { return Ok(None); };
+            inputs
         };
+        // The entire function already holds the project transaction. Pin the
+        // known closure before the sole full resource verification below.
         let object_store = self.object_store(scene_id)?;
         let referenced = match ImmutableRevisionStore::collect_referenced_blobs(
             &object_store,
             &activation.index,
         ) {
             Ok(referenced) => referenced,
-            Err(_) => return Ok(None),
+            Err(error) => {
+                log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=blob_closure_rejected error={error:#}");
+                return Ok(None);
+            }
         };
         let revision_keys = activation
             .descriptor
@@ -525,7 +587,8 @@ impl SceneCacheStore {
             .map(|digest| vec![digest.to_hex()])
             .unwrap_or_default();
         let pin = CachePinGuard::acquire(self.layout.root(), revision_keys, referenced.clone())?;
-        if ImmutableRevisionStore::verify_blobs_present(&object_store, &referenced).is_err() {
+        if let Err(error) = ImmutableRevisionStore::verify_blobs_present(&object_store, &referenced) {
+            log::info!("[project-loading] scene_cache_miss scene={scene_id} reason=blob_verification_rejected error={error:#}");
             return Ok(None);
         }
         // Re-verify pointer did not advance while pinning.
@@ -537,6 +600,7 @@ impl SceneCacheStore {
         {
             return Ok(None);
         }
+        log::info!("[project-loading] scene_cache_hit scene={scene_id} blobs={}", referenced.len());
         Ok(Some((activation, pin)))
     }
 
@@ -807,6 +871,21 @@ impl SceneCacheStore {
                 return Ok(None);
             }
             Ok(Some(snapshot))
+        })
+    }
+
+    pub(crate) fn read_source_qualification(&self, scene_id: SceneId) -> Result<Option<Vec<u8>>> {
+        let path = self.layout.scene_cache_dir(scene_id).join("source-qualification.json");
+        if !super::super::sync::qualify_cache_file(&path, false)? {
+            return Ok(None);
+        }
+        Ok(Some(fs::read(path)?))
+    }
+
+    pub(crate) fn write_source_qualification(&self, scene_id: SceneId, bytes: &[u8]) -> Result<()> {
+        self.with_generation_lock(scene_id, || {
+            let path = self.layout.scene_cache_dir(scene_id).join("source-qualification.json");
+            self.publish_scene_bytes(scene_id, "source-qualification", &path, bytes)
         })
     }
 

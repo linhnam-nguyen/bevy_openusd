@@ -225,6 +225,16 @@ impl LiveStage {
         Self::from_document_pair(VisualStage::open_project_pair(path, project_root)?)
     }
 
+    /// Consume detached source buffers on the current Stage owner. The caller
+    /// may fall back to an ordinary open if current source validation fails.
+    pub fn open_prepared_document(
+        path: &std::path::Path,
+        source: super::PreparedDocumentSource,
+        project_root: Option<&std::path::Path>,
+    ) -> anyhow::Result<Self> {
+        Self::from_document_pair(VisualStage::open_prepared_pair(path, source, project_root)?)
+    }
+
     fn from_document_pair(
         (stage, visual): (openusd::usd::Stage, VisualStage),
     ) -> anyhow::Result<Self> {

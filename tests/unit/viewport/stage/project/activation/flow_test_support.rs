@@ -11,6 +11,7 @@ pub(crate) fn apply_prepared_activation_for_test(
             target,
             preview: None,
             _cache_pin: None,
+            source: None,
         })
     });
     match apply_prepared_activation(world, request, target) {
@@ -47,6 +48,7 @@ pub(crate) fn dispatch_target_and_metadata_for_test(
                 target,
                 preview: None,
                 _cache_pin: None,
+                source: None,
             })),
         },
     ))

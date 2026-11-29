@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use openusd::usd::{PrimPredicate, Stage};
 use serde::{Deserialize, Serialize};
 use usd_model::HashDigest;
@@ -89,6 +89,84 @@ pub(crate) fn projection_recipe_digest(
     HashDigest::new(*hasher.finalize().as_bytes())
 }
 
+// A per-Scene source-to-revision registry row. The persisted checksum detects
+// accidental corruption, not a coordinated rewrite of this trusted local cache.
+// This row is an accelerator, not authority to publish a cache generation.
+#[derive(Serialize, Deserialize)]
+struct SceneSourceQualification {
+    schema: u32,
+    identity: CacheRevisionIdentity,
+    proof: usd_bevy::live::SourceFingerprint,
+}
+
+#[derive(Serialize, Deserialize)]
+struct QualificationEnvelope {
+    payload: String,
+    digest: HashDigest,
+}
+
+/// Validated registry evidence scoped to one activation preparation request.
+/// Consumers must still check their descriptor and the publication boundary.
+pub(crate) type QualifiedSceneSource = (CacheRevisionIdentity, usd_bevy::live::SourceFingerprint);
+
+pub(crate) fn load_scene_source_qualification(
+    project_root: &Path,
+    scene_id: SceneId,
+    profile: RuntimeProfile,
+    config_hash: HashDigest,
+) -> Result<Option<(CacheRevisionIdentity, usd_bevy::live::SourceFingerprint)>> {
+    let store = super::SceneCacheStore::new(project_root);
+    let Some(bytes) = store.read_source_qualification(scene_id)? else { return Ok(None); };
+    let envelope: QualificationEnvelope = serde_json::from_slice(&bytes)?;
+    ensure!(envelope.digest == HashDigest::new(*blake3::hash(envelope.payload.as_bytes()).as_bytes()),
+        "source qualification checksum mismatch");
+    let record: SceneSourceQualification = serde_json::from_str(&envelope.payload)?;
+    let target = ProjectCacheTarget::Scene { id: scene_id.to_string() };
+    if record.schema != 1
+        || record.identity.target != target
+        || record.identity.schema_digest != current_cache_schema_digest()
+        || record.identity.projection_recipe_digest != projection_recipe_digest(profile, config_hash)
+    {
+        return Ok(None);
+    }
+    let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
+    let current = target_content_hash(project_root, &target)?;
+    if current != record.identity.source_closure_digest {
+        return Ok(None);
+    }
+    record.proof.validate_current(&scene)?;
+    if target_content_hash(project_root, &target)? != current {
+        return Ok(None);
+    }
+    Ok(Some((record.identity, record.proof)))
+}
+
+// Called only after successful generation publication using the exact sealed,
+// unedited source consumed by extraction. No Git SHA-only shortcuts.
+pub(crate) fn remember_scene_source_qualification(
+    project_root: &Path,
+    scene_id: SceneId,
+    identity: &CacheRevisionIdentity,
+    live: &usd_bevy::LiveStage,
+) -> Result<()> {
+    let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
+    let proof = live.opened_source_proof()?.fingerprint();
+    proof.validate_current(&scene)?;
+    ensure!(target_content_hash(project_root, &identity.target)? == identity.source_closure_digest,
+        "managed source changed before fingerprint publication");
+    let payload = serde_json::to_string(&SceneSourceQualification {
+        schema: 1,
+        identity: identity.clone(),
+        proof,
+    })?;
+    let envelope = QualificationEnvelope {
+        digest: HashDigest::new(*blake3::hash(payload.as_bytes()).as_bytes()),
+        payload,
+    };
+    super::SceneCacheStore::new(project_root)
+        .write_source_qualification(scene_id, &serde_json::to_vec(&envelope)?)
+}
+
 /// Compute a strong, deterministic [`CacheRevisionIdentity`] for a managed
 /// Project Scene.
 ///
@@ -100,6 +178,11 @@ pub(crate) fn compute_scene_revision_identity(
     profile: RuntimeProfile,
     config_hash: HashDigest,
 ) -> Result<CacheRevisionIdentity> {
+    if let Ok(Some((identity, _))) =
+        load_scene_source_qualification(project_root, scene_id, profile, config_hash)
+    {
+        return Ok(identity);
+    }
     let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
     let live = usd_bevy::LiveStage::open_document(&scene)
         .context("capture composed Scene dependency closure")?;
