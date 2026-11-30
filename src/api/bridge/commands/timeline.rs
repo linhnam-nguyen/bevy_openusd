@@ -1,7 +1,6 @@
-use viewport_protocol::{TimelineReadModel, ViewportEvent, ViewportEventEnvelope};
+use viewport_protocol::{TimelinePlaybackReadiness, ViewportEvent, ViewportEventEnvelope};
 
-use super::super::helpers::timeline_read_model;
-use crate::animation::{PlaybackDomainReadiness, UsdStageTime};
+use crate::animation::UsdStageTime;
 use crate::api::ViewportEventOutbox;
 
 pub(super) fn set_playback(
@@ -10,9 +9,15 @@ pub(super) fn set_playback(
     outbox: &mut ViewportEventOutbox,
     clock: &mut UsdStageTime,
 ) {
-    if playing && clock.domain_readiness != PlaybackDomainReadiness::Ready {
-        super::super::helpers::reject(outbox, request_id,
-            format!("playback unavailable: {:?}", clock.domain_readiness));
+    if !matches!(
+        clock.playback_readiness,
+        TimelinePlaybackReadiness::CanonicalReady | TimelinePlaybackReadiness::CachedReady
+    ) {
+        super::super::helpers::reject(
+            outbox,
+            request_id,
+            "playback requires a ready evaluator".to_owned(),
+        );
         return;
     }
     clock.playing = playing;
@@ -25,7 +30,22 @@ pub(super) fn seek(
     outbox: &mut ViewportEventOutbox,
     clock: &mut UsdStageTime,
 ) {
-    clock.seconds = seconds.clamp(0.0, clock.duration_seconds());
+    let duration = clock.duration_seconds();
+    if !matches!(
+        clock.playback_readiness,
+        TimelinePlaybackReadiness::CanonicalReady | TimelinePlaybackReadiness::CachedReady
+    ) || !seconds.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.0
+    {
+        super::super::helpers::reject(
+            outbox,
+            request_id,
+            "seek requires a finite time and a ready playback evaluator".to_owned(),
+        );
+        return;
+    }
+    clock.seconds = seconds.clamp(0.0, duration);
     emit_timeline_changed(request_id, outbox, clock);
 }
 
@@ -34,9 +54,10 @@ fn emit_timeline_changed(
     outbox: &mut ViewportEventOutbox,
     clock: &UsdStageTime,
 ) {
-    let timeline: TimelineReadModel = timeline_read_model(clock);
     outbox.push(ViewportEventEnvelope::new(
         Some(request_id),
-        ViewportEvent::TimelineChanged { timeline },
+        ViewportEvent::TimelineChanged {
+            timeline: clock.read_model(),
+        },
     ));
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{PROTOCOL_VERSION, RequestId};
+use crate::{PROTOCOL_VERSION, RequestId, SessionId};
 
 use super::bim::{BimPropertyMutation, BimSearchQuery, ClassificationRecipe};
 use super::editor::{EditorValue, RuntimeMutationBatch};
@@ -253,6 +253,11 @@ pub enum ViewportCommand {
 pub struct ViewportCommandEnvelope {
     pub protocol_version: u16,
     pub request_id: RequestId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_generation: Option<u64>,
+    /// Set by the server's authenticated transport, never supplied in this wire envelope.
+    #[serde(skip)]
+    pub source_session: Option<SessionId>,
     pub command: ViewportCommand,
 }
 
@@ -261,6 +266,8 @@ impl ViewportCommandEnvelope {
         Self {
             protocol_version: PROTOCOL_VERSION,
             request_id: request_id.into(),
+            stage_generation: None,
+            source_session: None,
             command,
         }
     }

@@ -57,8 +57,7 @@ pub(super) fn process_project_activations(world: &mut World) {
             let reply = stale_completion_reply(&pending.request.command);
             publish_activation_result(&interface, pending.request, reply);
         }
-        let prepare_preview = world.get_non_send::<usd_bevy::LiveStage>().is_some()
-            && world.contains_resource::<crate::app::headless::OffscreenTarget>();
+        let prepare_preview = world.contains_resource::<crate::app::headless::OffscreenTarget>();
         world.insert_resource(input_lock_for(&request));
         let semantic_config = CandidateReadModel::effective_semantic_config(world);
         let submit_result = world.resource::<ProjectStageActivationRuntime>().submit(
@@ -212,13 +211,23 @@ fn activate_prepared_stage(
     let mut seed_preview = None;
     if let Some(preview) = preview {
         if preview.supports_presentation()
-            && world.get_non_send::<usd_bevy::LiveStage>().is_some()
+            && (world.get_non_send::<usd_bevy::LiveStage>().is_some()
+                || preview.has_rigid_playback())
             && scene_cache_qualified(&target)
         {
             match WarmScenePreview::install(world, command.generation, preview) {
                 Ok(()) => {
                     if let Some(candidate) = CandidateReadModel::pending(&target, command.generation) {
                         candidate.install_pending(world);
+                        if let Some(domain) =
+                            WarmScenePreview::cached_domain(world, command.generation)
+                        {
+                            if let Some(mut candidate) =
+                                world.get_resource_mut::<CandidateReadModel>()
+                            {
+                                candidate.install_cached_clock(domain);
+                            }
+                        }
                     }
                     world.insert_resource(super::PendingCanonicalStageActivation {
                         request: request.clone(),
@@ -335,6 +344,28 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
     else {
         return;
     };
+    let activation = pending.request.command.generation;
+    if pending.warm && WarmScenePreview::cached_domain(world, activation).is_some() {
+        // Retire the cached writer before waiting for paint or accepting input.
+        // A superseded request cannot keep presenting its previous pose.
+        if !request_is_current(world, &pending.request) {
+            abort_deferred(world, &pending);
+            release_input_lock(world, &pending.request);
+            if let Some(interface) = world.get_resource::<RenderServerInterface>() {
+                let reply = stale_completion_reply(&pending.request.command);
+                publish_activation_result(&interface.shared(), pending.request, reply);
+            }
+            return;
+        }
+        let descriptor_current = pending.target.scene_cache.as_ref().is_some_and(|cache| {
+            crate::cache::SceneCacheStore::new(&pending.target.project_root)
+                .read_metadata_descriptor_is_current(&cache.descriptor)
+        });
+        if !descriptor_current {
+            WarmScenePreview::take(world, activation);
+            CandidateReadModel::take(world, activation);
+        }
+    }
     if pending.wait_for_next_update {
         pending.wait_for_next_update = false;
         world.insert_resource(pending);
@@ -372,6 +403,18 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
             Ok(Ok(Err(error))) => {
                 log::debug!("prepared USD source unavailable: {error}");
                 None
+            }
+            Ok(Err(std::sync::mpsc::TryRecvError::Empty))
+                if pending.warm
+                    && WarmScenePreview::waiting_for_source(
+                        world,
+                        pending.request.command.generation,
+                    ) =>
+            {
+                // While source capture is in flight, the bounded preview
+                // can play. Never prolong activation past its existing deadline.
+                world.insert_resource(pending);
+                return;
             }
             _ => None,
         },
@@ -486,6 +529,35 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
                 .commit(&pending.request.session_id.0, &command) =>
         {
             if let Some(candidate) = candidate.filter(|_| reads_match) {
+                let cached = candidate.cached_clock().filter(|_| {
+                    geometry_matches && warm_preview.is_some() && candidate.cached_playback_ready()
+                });
+                if let Some(cached) = cached {
+                    let identity = world
+                        .get_non_send::<usd_bevy::LiveStage>()
+                        .map(usd_bevy::LiveStage::stage_identity);
+                    if let Some(mut clock) =
+                        world.get_resource_mut::<crate::animation::UsdStageTime>()
+                    {
+                        clock.prepare_cached_handoff(cached, identity);
+                    }
+                    if let Some(mut stage_time) = world.get_resource_mut::<usd_bevy::StageTime>() {
+                        stage_time.current = cached.current_time_code();
+                    }
+                } else if let Some(domain) = candidate.timeline_domain() {
+                    let identity = world
+                        .get_non_send::<usd_bevy::LiveStage>()
+                        .map(usd_bevy::LiveStage::stage_identity);
+                    if let Some(mut clock) =
+                        world.get_resource_mut::<crate::animation::UsdStageTime>()
+                    {
+                        clock.reset_for_stage(identity);
+                        clock.prepare_domain_preview(Some(domain));
+                    }
+                    if let Some(mut stage_time) = world.get_resource_mut::<usd_bevy::StageTime>() {
+                        stage_time.current = domain.start_time_code;
+                    }
+                }
                 if let Some(mut semantic) =
                     world.get_resource_mut::<crate::semantic::viewport::SemanticSyncState>()
                 {

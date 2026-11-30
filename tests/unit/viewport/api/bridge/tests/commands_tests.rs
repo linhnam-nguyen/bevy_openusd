@@ -55,9 +55,16 @@ mod tests {
     #[test]
     fn commands_update_runtime_state_and_publish_correlated_events() {
         let mut app = command_test_app();
-        app.world_mut()
-            .resource_mut::<UsdStageTime>()
-            .domain_readiness = crate::animation::PlaybackDomainReadiness::Ready;
+        let stage = usd_bevy::LiveStage::new(
+            openusd::usd::Stage::builder()
+                .in_memory("playback-commands.usda")
+                .expect("test stage"),
+        );
+        let mut clock = app.world_mut().resource_mut::<UsdStageTime>();
+        clock.reset_for_stage(Some(stage.stage_identity()));
+        clock.end_time_code = 1.0;
+        clock.playback_readiness = TimelinePlaybackReadiness::CanonicalReady;
+        app.world_mut().insert_non_send(stage);
         let request_ids = {
             let mut inbox = app.world_mut().resource_mut::<ViewportCommandInbox>();
             vec![
@@ -120,6 +127,70 @@ mod tests {
             events[3].event,
             ViewportEvent::PhysicsChanged { running: true }
         ));
+    }
+
+    #[test]
+    fn activation_lock_rejects_playback_commands_for_the_retained_stage() {
+        let mut app = command_test_app();
+        let stage = usd_bevy::LiveStage::new(
+            openusd::usd::Stage::builder()
+                .in_memory("retained-stage.usda")
+                .expect("test stage"),
+        );
+        let mut clock = app.world_mut().resource_mut::<UsdStageTime>();
+        clock.reset_for_stage(Some(stage.stage_identity()));
+        clock.end_time_code = 48.0;
+        clock.playback_readiness = TimelinePlaybackReadiness::CanonicalReady;
+        app.world_mut().insert_non_send(stage);
+        app.world_mut()
+            .insert_resource(crate::viewport::stage::StageActivationInputLock {
+                session: SessionId::new("playback-test"),
+                request_id: "replace-stage".to_owned(),
+            });
+        let mut inbox = app.world_mut().resource_mut::<ViewportCommandInbox>();
+        inbox.send(ViewportCommand::SetPlayback { playing: true });
+        inbox.send(ViewportCommand::Seek { seconds: 1.0 });
+
+        app.update();
+
+        let clock = app.world().resource::<UsdStageTime>();
+        assert!(!clock.playing);
+        assert_eq!(clock.seconds, 0.0);
+        let mut outbox = app.world_mut().resource_mut::<ViewportEventOutbox>();
+        for _ in 0..2 {
+            let event = outbox.pop().expect("commands receive correlated rejection");
+            assert!(matches!(event.event, ViewportEvent::CommandRejected { .. }));
+        }
+    }
+
+    #[test]
+    fn stale_projection_readiness_rejects_playback_before_clock_refresh() {
+        let mut app = command_test_app();
+        let stage = usd_bevy::LiveStage::new(
+            openusd::usd::Stage::builder()
+                .in_memory("unready-projection.usda")
+                .expect("test stage"),
+        );
+        let mut clock = app.world_mut().resource_mut::<UsdStageTime>();
+        clock.reset_for_stage(Some(stage.stage_identity()));
+        clock.end_time_code = 48.0;
+        clock.playback_readiness = TimelinePlaybackReadiness::CanonicalReady;
+        app.world_mut().insert_non_send(stage);
+        app.init_resource::<usd_bevy::ProgressiveProjectionState>();
+        let mut inbox = app.world_mut().resource_mut::<ViewportCommandInbox>();
+        inbox.send(ViewportCommand::SetPlayback { playing: true });
+        inbox.send(ViewportCommand::Seek { seconds: 1.0 });
+
+        app.update();
+
+        let clock = app.world().resource::<UsdStageTime>();
+        assert!(!clock.playing);
+        assert_eq!(clock.seconds, 0.0);
+        let mut outbox = app.world_mut().resource_mut::<ViewportEventOutbox>();
+        for _ in 0..2 {
+            let event = outbox.pop().expect("unready projection rejects commands");
+            assert!(matches!(event.event, ViewportEvent::CommandRejected { .. }));
+        }
     }
 
     #[test]

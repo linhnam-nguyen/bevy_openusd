@@ -253,19 +253,26 @@ mod tests {
         }
         // The default extractor is incompatible with the warmed host sidecar.
         let different = SemanticConfig::default();
-        let mut bim_only = geometry_target.clone();
-        bim_only
+        let mut no_hierarchy = geometry_target.clone();
+        no_hierarchy
             .scene_cache
             .as_mut()
             .expect("cache")
             .index
             .entries
             .clear();
-        let ready = CandidateReadModel::prepare(&bim_only, 3, config.clone())
-            .expect("compatible BIM-only candidate");
+        let ready = CandidateReadModel::prepare(&no_hierarchy, 3, config.clone())
+            .expect("compatible BIM and timeline candidate");
+        let timeline = store
+            .load_timeline_domain(&cache.descriptor)?
+            .expect("warmed timeline sidecar");
         assert!(!ready.index.logical_hierarchy_available());
         assert!(ready.semantic.snapshot().is_some());
-        assert!(CandidateReadModel::prepare(&bim_only, 3, different.clone()).is_none());
+        let timeline_only = CandidateReadModel::prepare(&no_hierarchy, 3, different.clone())
+            .expect("incompatible BIM does not invalidate the timeline");
+        assert!(!timeline_only.index.logical_hierarchy_available());
+        assert!(timeline_only.semantic.snapshot().is_none());
+        assert_eq!(timeline_only.timeline_domain(), Some(timeline));
         let hierarchy_only = CandidateReadModel::prepare(&geometry_target, 3, different.clone())
             .expect("incompatible BIM does not invalidate hierarchy");
         assert!(hierarchy_only.index.logical_hierarchy_available());
@@ -278,9 +285,17 @@ mod tests {
             .expect("pending read plane")
             .install_pending(app.world_mut());
         ready.install_if_pending(app.world_mut());
-        assert!(!app.world().resource::<CandidateReadModel>().has_metadata());
-        let ready = CandidateReadModel::prepare(&geometry_target, 3, config.clone())
+        let admitted = CandidateReadModel::take(app.world_mut(), 3)
+            .expect("read plane retains the timeline after BIM reconciliation");
+        assert!(!admitted.index.logical_hierarchy_available());
+        assert!(admitted.semantic.snapshot().is_none());
+        assert_eq!(admitted.timeline_domain(), Some(timeline));
+
+        let ready = CandidateReadModel::prepare(&geometry_target, 4, config.clone())
             .expect("prepared under previous configuration");
+        CandidateReadModel::pending(&geometry_target, 4)
+            .expect("next pending read plane")
+            .install_pending(app.world_mut());
         ready.install_if_pending(app.world_mut());
         let admitted = app.world().resource::<CandidateReadModel>();
         assert!(admitted.index.logical_hierarchy_available());

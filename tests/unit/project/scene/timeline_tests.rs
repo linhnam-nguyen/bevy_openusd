@@ -209,9 +209,12 @@ fn evaluate_stage_in_live_app(
             .get_non_send::<LiveStage>()
             .expect("live stage")
             .stage
-            .traverse(openusd::usd::PrimPredicate::default(), |path: &sdf::Path| {
-                prim_paths.push(path.as_str().to_owned());
-            });
+            .traverse(
+                openusd::usd::PrimPredicate::default(),
+                |path: &sdf::Path| {
+                    prim_paths.push(path.as_str().to_owned());
+                },
+            );
         for prim_path in prim_paths {
             entries.push(SceneCacheEntry {
                 address: SceneCacheAddress {
@@ -219,7 +222,9 @@ fn evaluate_stage_in_live_app(
                     occurrence: SceneCacheOccurrence::PrimPath(prim_path.clone()),
                 },
                 parent: None,
-                transform: CachedTransform::Placement(usd_project::ScenePlacementTransform::default()),
+                transform: CachedTransform::Placement(
+                    usd_project::ScenePlacementTransform::default(),
+                ),
                 bounds: None,
                 cacheable: true,
                 bim_enabled: false,
@@ -312,6 +317,14 @@ fn evaluate_stage_world_transforms_in_live_app(
     stage_path: &Path,
     sample_seconds: f64,
 ) -> Result<(UsdStageTime, Vec<(String, Vec3)>)> {
+    let (clock, poses) = evaluate_stage_world_poses_in_live_app(stage_path, sample_seconds)?;
+    Ok((clock, poses.into_iter().map(|(path, pose)| (path, pose.translation())).collect()))
+}
+
+fn evaluate_stage_world_poses_in_live_app(
+    stage_path: &Path,
+    sample_seconds: f64,
+) -> Result<(UsdStageTime, Vec<(String, GlobalTransform)>)> {
     let mut app = App::new();
     app.add_plugins(UsdPlugin)
         .add_plugins(LiveStagePlugin)
@@ -366,7 +379,7 @@ fn evaluate_stage_world_transforms_in_live_app(
         .world_mut()
         .query::<(&usd_bevy::UsdPrimRef, &GlobalTransform)>();
     for (prim_ref, global_transform) in query.iter(app.world()) {
-        world_transforms.push((prim_ref.path.clone(), global_transform.translation()));
+        world_transforms.push((prim_ref.path.clone(), *global_transform));
     }
     Ok((clock, world_transforms))
 }
@@ -496,7 +509,11 @@ fn acceptance_example_crane_turbine_bridge_aggregates_to_zero_to_forty_seconds()
         sdf::LayerOffset::new(480.0, 1.0),
     )?;
 
-    let root_stage = Stage::open(scene_path(&project_root, root_id).to_string_lossy().as_ref())?;
+    let root_stage = Stage::open(
+        scene_path(&project_root, root_id)
+            .to_string_lossy()
+            .as_ref(),
+    )?;
     assert!(root_stage.has_authored_time_code_range());
     assert!((root_stage.start_time_code() - 0.0).abs() < 1e-6);
     assert!((root_stage.end_time_code() - 960.0).abs() < 1e-6);
@@ -534,13 +551,24 @@ fn acceptance_example_crane_turbine_bridge_aggregates_to_zero_to_forty_seconds()
         Some(vec![480.0, 960.0])
     );
     // Time-sample presence alone does not establish transform parity.
-    for (attribute, sample, expected) in [(crane_attr.as_str(), 120.0, 5.0),
-        (turbine_attr.as_str(), 480.0, 15.0), (bridge_attr.as_str(), 720.0, 10.0)] {
-        let prim_path = attribute.strip_suffix(".xformOp:translate").expect("fixture attribute path");
-        let xform = usd_bevy::read::xform::read_transform_at(&root_stage, &sdf::path(prim_path)?, Some(sample))?
-            .expect("composed source root transform");
-        assert!((f64::from(xform.translate[0]) - expected).abs() < 1e-4,
-            "source root transform must be evaluated at the mapped time: {prim_path}");
+    for (attribute, sample, expected) in [
+        (crane_attr.as_str(), 120.0, 5.0),
+        (turbine_attr.as_str(), 480.0, 15.0),
+        (bridge_attr.as_str(), 720.0, 10.0),
+    ] {
+        let prim_path = attribute
+            .strip_suffix(".xformOp:translate")
+            .expect("fixture attribute path");
+        let xform = usd_bevy::read::xform::read_transform_at(
+            &root_stage,
+            &sdf::path(prim_path)?,
+            Some(sample),
+        )?
+        .expect("composed source root transform");
+        assert!(
+            (f64::from(xform.translate[0]) - expected).abs() < 1e-4,
+            "source root transform must be evaluated at the mapped time: {prim_path}"
+        );
     }
     Ok(())
 }
@@ -555,11 +583,7 @@ fn nested_propagation_import_linked_sync_and_deletion_update_all_ancestors() -> 
     let root_id = root_scene_id(&project_root)?;
 
     // Root -> MidScene -> (LinkedLeafScene + ModelLeaf)
-    let mid = service.create_scene(
-        project.id,
-        ProjectWriteTarget::Scene(root_id),
-        "MidScene",
-    )?;
+    let mid = service.create_scene(project.id, ProjectWriteTarget::Scene(root_id), "MidScene")?;
     let mid_id = mid.scene_id;
     let mid_placement = mid.placement_id.expect("mid placement");
 
@@ -594,7 +618,11 @@ fn nested_propagation_import_linked_sync_and_deletion_update_all_ancestors() -> 
         (mid_stage.start_time_code(), mid_stage.end_time_code()),
         (0.0, 240.0)
     );
-    let root_stage = Stage::open(scene_path(&project_root, root_id).to_string_lossy().as_ref())?;
+    let root_stage = Stage::open(
+        scene_path(&project_root, root_id)
+            .to_string_lossy()
+            .as_ref(),
+    )?;
     assert_eq!(
         (root_stage.start_time_code(), root_stage.end_time_code()),
         (24.0, 504.0)
@@ -602,18 +630,17 @@ fn nested_propagation_import_linked_sync_and_deletion_update_all_ancestors() -> 
 
     // Linked-source sync: extend leaf.usda to [0, 360] -> MidScene becomes [0, 360], Root becomes [24, 744]
     write_animated_xform_usda(&leaf_src, "Leaf", 0.0, 360.0, 24.0, None, 20.0)?;
-    service.sync_linked_scene(
-        project.id,
-        leaf.scene_id,
-        "op-sync".to_owned(),
-        2,
-    )?;
+    service.sync_linked_scene(project.id, leaf.scene_id, "op-sync".to_owned(), 2)?;
     let mid_stage = Stage::open(scene_path(&project_root, mid_id).to_string_lossy().as_ref())?;
     assert_eq!(
         (mid_stage.start_time_code(), mid_stage.end_time_code()),
         (0.0, 360.0)
     );
-    let root_stage = Stage::open(scene_path(&project_root, root_id).to_string_lossy().as_ref())?;
+    let root_stage = Stage::open(
+        scene_path(&project_root, root_id)
+            .to_string_lossy()
+            .as_ref(),
+    )?;
     assert_eq!(
         (root_stage.start_time_code(), root_stage.end_time_code()),
         (24.0, 744.0)
@@ -645,7 +672,11 @@ fn nested_propagation_import_linked_sync_and_deletion_update_all_ancestors() -> 
         (mid_stage.start_time_code(), mid_stage.end_time_code()),
         (0.0, 120.0)
     );
-    let root_stage = Stage::open(scene_path(&project_root, root_id).to_string_lossy().as_ref())?;
+    let root_stage = Stage::open(
+        scene_path(&project_root, root_id)
+            .to_string_lossy()
+            .as_ref(),
+    )?;
     assert_eq!(
         (root_stage.start_time_code(), root_stage.end_time_code()),
         (24.0, 264.0)
@@ -738,7 +769,15 @@ fn legacy_missing_metadata_repair_is_explicit_idempotent_and_preserves_git_histo
     let root_id = root_scene_id(&project_root)?;
 
     let model_src = dir.path().join("legacy_model.usda");
-    write_animated_xform_usda(&model_src, "LegacyModel", 0.0, 120.0, 30.0, Some(30.0), 10.0)?;
+    write_animated_xform_usda(
+        &model_src,
+        "LegacyModel",
+        0.0,
+        120.0,
+        30.0,
+        Some(30.0),
+        10.0,
+    )?;
     let prep = ProjectModelPreparationQueue::default();
     let prep_result = prep.prepare("op-m".to_owned(), 1, model_src.clone());
     assert!(prep_result.inspection.is_ok(), "model prep succeeded");
@@ -797,8 +836,11 @@ fn legacy_missing_metadata_repair_is_explicit_idempotent_and_preserves_git_histo
         (0.0, 120.0, 30.0, 30.0)
     );
     // 120 tc at 30 tcps = 4s = 96 tc at 24 tcps on Root Scene.
-    let repaired_root =
-        Stage::open(scene_path(&project_root, root_id).to_string_lossy().as_ref())?;
+    let repaired_root = Stage::open(
+        scene_path(&project_root, root_id)
+            .to_string_lossy()
+            .as_ref(),
+    )?;
     assert_eq!(
         (repaired_root.start_time_code(), repaired_root.end_time_code()),
         (0.0, 96.0)
@@ -840,11 +882,8 @@ fn live_evaluator_parity_for_rigid_skeletal_visibility_and_cached_residency() ->
     )?;
 
     // Also publish as Model under a sibling Scene.
-    let sibling = service.create_scene(
-        project.id,
-        ProjectWriteTarget::Scene(root_id),
-        "ModelHost",
-    )?;
+    let sibling =
+        service.create_scene(project.id, ProjectWriteTarget::Scene(root_id), "ModelHost")?;
     let prep = ProjectModelPreparationQueue::default();
     let prep_result = prep.prepare("op-rig-model".to_owned(), 2, source_path.clone());
     assert!(prep_result.inspection.is_ok(), "model prep succeeded");
@@ -870,9 +909,21 @@ fn live_evaluator_parity_for_rigid_skeletal_visibility_and_cached_residency() ->
             scene_path(&project_root, adopted.scene_id),
             false,
         ),
-        ("parent_scene", scene_path(&project_root, sibling.scene_id), false),
-        ("project_root_no_cache", scene_path(&project_root, root_id), false),
-        ("project_root_with_cache", scene_path(&project_root, root_id), true),
+        (
+            "parent_scene",
+            scene_path(&project_root, sibling.scene_id),
+            false,
+        ),
+        (
+            "project_root_no_cache",
+            scene_path(&project_root, root_id),
+            false,
+        ),
+        (
+            "project_root_with_cache",
+            scene_path(&project_root, root_id),
+            true,
+        ),
     ];
 
     for (label, path, cached) in paths {
@@ -921,16 +972,28 @@ fn live_evaluator_parity_for_rigid_skeletal_visibility_and_cached_residency() ->
 
 #[test]
 fn static_and_unavailable_domains_have_distinct_clock_states() -> Result<()> {
-    use crate::animation::PlaybackDomainReadiness;
+    use viewport_protocol::TimelinePlaybackReadiness;
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("static.usda");
-    fs::write(&source, "#usda 1.0\n( defaultPrim = \"Static\" )\ndef Xform \"Static\" {}\n")?;
+    fs::write(
+        &source,
+        "#usda 1.0\n( defaultPrim = \"Static\" )\ndef Xform \"Static\" {}\n",
+    )?;
     let (clock, _, _, _) = evaluate_stage_in_live_app(&source, 0.0, false)?;
-    assert_eq!(clock.domain_readiness, PlaybackDomainReadiness::NoPlayableAnimation);
+    assert_eq!(
+        clock.playback_readiness,
+        TimelinePlaybackReadiness::NoPlayableAnimation
+    );
     let source = dir.path().join("partial.usda");
-    fs::write(&source, "#usda 1.0\n( defaultPrim = \"Partial\" startTimeCode = 0 )\ndef Xform \"Partial\" {}\n")?;
+    fs::write(
+        &source,
+        "#usda 1.0\n( defaultPrim = \"Partial\" startTimeCode = 0 )\ndef Xform \"Partial\" {}\n",
+    )?;
     let (clock, _, _, _) = evaluate_stage_in_live_app(&source, 0.0, false)?;
-    assert_eq!(clock.domain_readiness, PlaybackDomainReadiness::Unavailable);
+    assert_eq!(
+        clock.playback_readiness,
+        TimelinePlaybackReadiness::Unavailable
+    );
     assert!(!clock.playing);
     Ok(())
 }
@@ -955,26 +1018,70 @@ fn adopted_scene_aggregates_source_members_and_local_motion() -> Result<()> {
     let source = dir.path().join("source.usda");
     write_animated_xform_usda(&source, "Crane", 0.0, 240.0, 24.0, None, 10.0)?;
     let inspection = inspect_composition(&source)?;
-    let adopted = service.adopt_scene(project.id, ProjectWriteTarget::Scene(root), &source,
-        &inspection, "Crane".to_owned(), "crane".to_owned(), 1, PlacementSpec::default())?;
+    let adopted = service.adopt_scene(
+        project.id,
+        ProjectWriteTarget::Scene(root),
+        &source,
+        &inspection,
+        "Crane".to_owned(),
+        "crane".to_owned(),
+        1,
+        PlacementSpec::default(),
+    )?;
     let path = scene_path(&project_root, adopted.scene_id);
     let edited = Stage::open(path.to_string_lossy().as_ref())?;
     author_scene_motion(&edited, 480.0)?;
     let manifest = ManifestStore::read_validated(&project_root)?;
-    save_scene_with_timelines_atomic(&edited, &project_root, manifest.raw(), adopted.scene_id, &path)?;
-    assert_eq!(Stage::open(path.to_string_lossy().as_ref())?.end_time_code(), 480.0);
+    save_scene_with_timelines_atomic(
+        &edited,
+        &project_root,
+        manifest.raw(),
+        adopted.scene_id,
+        &path,
+    )?;
+    assert_eq!(
+        Stage::open(path.to_string_lossy().as_ref())?.end_time_code(),
+        480.0
+    );
     let model_source = dir.path().join("long.usda");
     write_animated_xform_usda(&model_source, "Long", 0.0, 900.0, 30.0, None, 20.0)?;
     let preparation = ProjectModelPreparationQueue::default();
-    assert!(preparation.prepare("long".to_owned(), 2, model_source.clone()).inspection.is_ok());
-    let model = service.publish_model(&preparation, project.id, ProjectWriteTarget::Scene(adopted.scene_id),
-        &model_source, "long".to_owned(), 2, PlacementSpec::default())?;
-    assert_eq!(Stage::open(path.to_string_lossy().as_ref())?.end_time_code(), 720.0);
-    assert_eq!(Stage::open(scene_path(&project_root, root).to_string_lossy().as_ref())?.end_time_code(), 720.0);
+    assert!(
+        preparation
+            .prepare("long".to_owned(), 2, model_source.clone())
+            .inspection
+            .is_ok()
+    );
+    let model = service.publish_model(
+        &preparation,
+        project.id,
+        ProjectWriteTarget::Scene(adopted.scene_id),
+        &model_source,
+        "long".to_owned(),
+        2,
+        PlacementSpec::default(),
+    )?;
+    assert_eq!(
+        Stage::open(path.to_string_lossy().as_ref())?.end_time_code(),
+        720.0
+    );
+    assert_eq!(
+        Stage::open(scene_path(&project_root, root).to_string_lossy().as_ref())?.end_time_code(),
+        720.0
+    );
     // The local and source intervals remain after removing the longer member.
-    service.delete_model(project_protocol::ProjectDeleteModelRequest { project_id: project.id, model_id: model.model_id })?;
-    assert_eq!(Stage::open(path.to_string_lossy().as_ref())?.end_time_code(), 480.0);
-    assert_eq!(Stage::open(scene_path(&project_root, root).to_string_lossy().as_ref())?.end_time_code(), 480.0);
+    service.delete_model(project_protocol::ProjectDeleteModelRequest {
+        project_id: project.id,
+        model_id: model.model_id,
+    })?;
+    assert_eq!(
+        Stage::open(path.to_string_lossy().as_ref())?.end_time_code(),
+        480.0
+    );
+    assert_eq!(
+        Stage::open(scene_path(&project_root, root).to_string_lossy().as_ref())?.end_time_code(),
+        480.0
+    );
     Ok(())
 }
 
@@ -1005,8 +1112,16 @@ fn standalone_and_wrapped_fractional_rate_and_inferred_range() -> Result<()> {
     let project_root = dir.path().join("FractionalPlayback");
     let root = root_scene_id(&project_root)?;
     let inspection = inspect_composition(&source)?;
-    let adopted = service.adopt_scene(project.id, ProjectWriteTarget::Scene(root), &source,
-        &inspection, "Slow".to_owned(), "slow".to_owned(), 1, PlacementSpec::default())?;
+    let adopted = service.adopt_scene(
+        project.id,
+        ProjectWriteTarget::Scene(root),
+        &source,
+        &inspection,
+        "Slow".to_owned(),
+        "slow".to_owned(),
+        1,
+        PlacementSpec::default(),
+    )?;
     for id in [adopted.scene_id, root] {
         let (clock, _, _, _) = evaluate_stage_in_live_app(&scene_path(&project_root, id), 5.0, false)?;
         assert!((clock.duration_seconds() - 10.0).abs() < 1e-9, "fractional duration through composition");
@@ -1024,8 +1139,16 @@ fn legacy_wrapper_repair_preserves_explicit_shorter_bounds() -> Result<()> {
     let source = dir.path().join("source.usda");
     write_animated_xform_usda(&source, "SourceRoot", 0.0, 500.0, 24.0, Some(30.0), 10.0)?;
     let inspection = inspect_composition(&source)?;
-    let adopted = service.adopt_scene(project.id, ProjectWriteTarget::Scene(root), &source,
-        &inspection, "Source".to_owned(), "source".to_owned(), 1, PlacementSpec::default())?;
+    let adopted = service.adopt_scene(
+        project.id,
+        ProjectWriteTarget::Scene(root),
+        &source,
+        &inspection,
+        "Source".to_owned(),
+        "source".to_owned(),
+        1,
+        PlacementSpec::default(),
+    )?;
     let path = scene_path(&project_root, adopted.scene_id);
     let wrapper = Stage::open(path.to_string_lossy().as_ref())?;
     wrapper.set_start_time_code(10.0)?;
@@ -1047,9 +1170,24 @@ fn legacy_wrapper_repair_preserves_explicit_shorter_bounds() -> Result<()> {
 fn author_scene_motion(stage: &Stage, end: f64) -> Result<()> {
     let prim = stage.define_prim("/SceneRoot/OwnMotion")?.set_type_name("Xform")?;
     let attr = prim.create_attribute("xformOp:translate", sdf::ValueTypeName::DOUBLE3)?;
-    attr.clone().set_at(Value::Vec3d(openusd::gf::Vec3d { x: 0.0, y: 0.0, z: 0.0 }), openusd::usd::TimeCode::new(0.0))?;
-    attr.set_at(Value::Vec3d(openusd::gf::Vec3d { x: 1.0, y: 0.0, z: 0.0 }), openusd::usd::TimeCode::new(end))?;
-    prim.create_attribute("xformOpOrder", "token[]")?.set(Value::TokenVec(vec!["xformOp:translate".into()]))?;
+    attr.clone().set_at(
+        Value::Vec3d(openusd::gf::Vec3d {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }),
+        openusd::usd::TimeCode::new(0.0),
+    )?;
+    attr.set_at(
+        Value::Vec3d(openusd::gf::Vec3d {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        }),
+        openusd::usd::TimeCode::new(end),
+    )?;
+    prim.create_attribute("xformOpOrder", "token[]")?
+        .set(Value::TokenVec(vec!["xformOp:translate".into()]))?;
     Ok(())
 }
 
@@ -1088,8 +1226,16 @@ fn mismatched_managed_reference_is_rejected_before_aggregation() -> Result<()> {
     let source = dir.path().join("clip.usda");
     write_animated_xform_usda(&source, "Clip", 0.0, 240.0, 24.0, None, 10.0)?;
     let inspection = inspect_composition(&source)?;
-    let child = service.adopt_scene(project.id, ProjectWriteTarget::Scene(root), &source,
-        &inspection, "Clip".to_owned(), "clip".to_owned(), 1, PlacementSpec::default())?;
+    let child = service.adopt_scene(
+        project.id,
+        ProjectWriteTarget::Scene(root),
+        &source,
+        &inspection,
+        "Clip".to_owned(),
+        "clip".to_owned(),
+        1,
+        PlacementSpec::default(),
+    )?;
     let path = scene_path(&project_root, root);
     let before = fs::read(&path)?;
     let stage = Stage::open(path.to_string_lossy().as_ref())?;
@@ -1100,9 +1246,17 @@ fn mismatched_managed_reference_is_rejected_before_aggregation() -> Result<()> {
     let Some(Value::ReferenceListOp(references)) = spec.field("references")? else { anyhow::bail!("member reference missing"); };
     let mut wrong = references.iter().next().expect("reference").clone();
     wrong.prim_path = sdf::path("/WrongRoot")?;
-    stage.prim(member_path.as_str())?.set_metadata("references", Value::ReferenceListOp(sdf::ReferenceListOp::prepended([wrong])))?;
-    let result = crate::project::scene::timeline::recompute_scene_stage_timeline(&stage, &project_root, &path,
-        &members, &crate::project::scene::timeline::TimelineStageOverrides::default());
+    stage.prim(member_path.as_str())?.set_metadata(
+        "references",
+        Value::ReferenceListOp(sdf::ReferenceListOp::prepended([wrong])),
+    )?;
+    let result = crate::project::scene::timeline::recompute_scene_stage_timeline(
+        &stage,
+        &project_root,
+        &path,
+        &members,
+        &crate::project::scene::timeline::TimelineStageOverrides::default(),
+    );
     assert!(result.is_err());
     assert_eq!(fs::read(path)?, before);
     Ok(())
@@ -1118,8 +1272,16 @@ fn required_missing_child_does_not_publish_truncated_domain() -> Result<()> {
     let source = dir.path().join("long.usda");
     write_animated_xform_usda(&source, "Long", 0.0, 960.0, 24.0, None, 10.0)?;
     let inspection = inspect_composition(&source)?;
-    let child = service.adopt_scene(project.id, ProjectWriteTarget::Scene(root), &source,
-        &inspection, "Long".to_owned(), "long".to_owned(), 1, PlacementSpec::default())?;
+    let child = service.adopt_scene(
+        project.id,
+        ProjectWriteTarget::Scene(root),
+        &source,
+        &inspection,
+        "Long".to_owned(),
+        "long".to_owned(),
+        1,
+        PlacementSpec::default(),
+    )?;
     let root_path = scene_path(&project_root, root);
     let before = fs::read(&root_path)?;
     fs::remove_file(scene_path(&project_root, child.scene_id))?;
@@ -1338,6 +1500,470 @@ fn git_branch_switch_restores_historical_unrepaired_timeline_metadata() -> Resul
 }
 
 #[test]
+fn animated_scene_import_branch_restores_its_own_timeline_domain() -> Result<()> {
+    use crate::cache::scene::payload::SceneTimelineDomain;
+
+    const CAPTURE_PROCESS: &str = "USDVIEW_BRANCH_WARM_LOG_CAPTURE";
+    if std::env::var_os(CAPTURE_PROCESS).is_none() {
+        // The log facade installs a process-wide logger that cannot be removed.
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let test =
+            format!("{module}::animated_scene_import_branch_restores_its_own_timeline_domain");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .env(CAPTURE_PROCESS, "1")
+            .args(["--exact", &test, "--nocapture"])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprint!("{stdout}{stderr}");
+        anyhow::ensure!(
+            output.status.success() && stdout.contains(&format!("test {test} ... ok")),
+            "isolated branch restoration test did not pass ({})",
+            output.status
+        );
+        return Ok(());
+    }
+
+    let warm_log = SceneWarmLog::start()?;
+    let dir = tempfile::tempdir()?;
+    let mut service = ProjectApplicationService::open(&dir.path().join("registry.json"))?;
+    let project = service.create_project(dir.path(), "Branch Animation")?;
+    let root = dir.path().join("Branch Animation");
+    // Immutable revisions are byte-bound. Isolate the fixture from the
+    // host's default checkout conversion while preserving product Git policy.
+    project_support::run_git(&root, &["config", "--local", "core.autocrlf", "false"]);
+    let root_id = root_scene_id(&root)?;
+    let repository = usd_git::Repository::open(&root)?;
+    let baseline = repository.current_branch()?.expect("initial branch");
+    service.commit(ProjectCommitRequest {
+        project_id: project.id,
+        target: ProjectCommitTarget::Project,
+        message: "Static project".to_owned(),
+    })?;
+    project_support::run_git(&root, &["branch", "animated-import"]);
+    service.switch_branch(project.id, "animated-import")?;
+
+    let source = dir.path().join("clip.usda");
+    // Use an explicit Mesh so the fixture proves real geometry blob reuse.
+    fs::write(
+        &source,
+        r#"#usda 1.0
+(
+    defaultPrim = "Clip"
+    startTimeCode = 0
+    endTimeCode = 90
+    timeCodesPerSecond = 30
+    framesPerSecond = 30
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "Clip" {
+    double3 xformOp:translate.timeSamples = {0: (0, 0, 0), 90: (10, 0, 0)}
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    def Mesh "Body" {
+        double3 xformOp:rotateXYZ = (0, 0, 30)
+        double3 xformOp:scale = (2, 1.5, 1)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ", "xformOp:scale"]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        uniform token subdivisionScheme = "none"
+    }
+}
+"#,
+    )?;
+    let imported = service.adopt_scene(
+        project.id,
+        ProjectWriteTarget::Scene(root_id),
+        &source,
+        &inspect_composition(&source)?,
+        "Imported clip".to_owned(),
+        "branch-animation-import".to_owned(),
+        1,
+        PlacementSpec::default(),
+    )?;
+    service.commit(ProjectCommitRequest {
+        project_id: project.id,
+        target: ProjectCommitTarget::Project,
+        message: "Import animated scene".to_owned(),
+    })?;
+    let scene = scene_path(&root, imported.scene_id);
+    assert!(scene.is_file());
+    let original_scene_bytes = fs::read(&scene)?;
+    assert!(service.wait_for_cache_idle(&root));
+    let store = crate::cache::SceneCacheStore::new(&root);
+    let original = store
+        .load_descriptor(imported.scene_id)?
+        .expect("initial Scene descriptor");
+    let original_index = store
+        .load_index(imported.scene_id)?
+        .expect("initial Scene index");
+    let geometry_refs = |index: &SceneCacheIndex| {
+        index
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .geometry
+                    .as_ref()
+                    .map(|blob| (entry.address.clone(), blob.clone()))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original_geometry = geometry_refs(&original_index);
+    assert!(
+        !original_geometry.is_empty(),
+        "fixture must have a cached mesh"
+    );
+    let revision = original.revision_identity.expect("initial Scene revision");
+    let source_hash = original
+        .source_content_hash
+        .expect("initial Scene source hash");
+    let blob_ids: Vec<_> = original_geometry
+        .values()
+        .map(|blob| &blob.blob_id.0)
+        .collect();
+    eprintln!(
+        "original Scene {}: generation={}, source={source_hash}, revision={revision}, geometry={blob_ids:?}",
+        imported.scene_id, original.generation,
+    );
+    assert!(store.load_timeline_domain(&original)?.is_some());
+    let original_rigid = store
+        .load_rigid_playback(&original)?
+        .expect("initial rigid playback");
+
+    // Observe the actual normal branch worker, not a later forced promotion.
+    let mut previous_generation = original.generation;
+    for _ in 0..2 {
+        service.switch_branch(project.id, &baseline)?;
+        assert!(
+            !scene.exists(),
+            "the alternate branch has no imported Scene"
+        );
+        assert!(service.wait_for_cache_idle(&root));
+        service.switch_branch(project.id, "animated-import")?;
+        assert_eq!(fs::read(&scene)?, original_scene_bytes);
+        assert!(service.wait_for_cache_idle(&root));
+        let checkout = store
+            .load_descriptor(imported.scene_id)?
+            .expect("normal branch restoration descriptor");
+        assert_eq!(checkout.revision_identity, original.revision_identity);
+        assert_eq!(checkout.source_content_hash, original.source_content_hash);
+        assert!(
+            checkout.generation > previous_generation,
+            "a stale warm completion cannot qualify a new checkout"
+        );
+        let checkout_index = store
+            .load_index(imported.scene_id)?
+            .expect("normal branch restoration index");
+        assert_eq!(geometry_refs(&checkout_index), original_geometry);
+        // The worker emits the record synchronously before releasing the idle barrier.
+        let observed = warm_log.completion(&root, imported.scene_id, checkout.generation)?;
+        assert!(observed.incremental);
+        assert_eq!(
+            observed.geometry_prims_rebuilt, 0,
+            "normal branch restoration must not re-extract unchanged geometry"
+        );
+        assert_eq!(observed.geometry_blobs_reused, original_geometry.len());
+        eprintln!(
+            "ordinary branch worker Scene {}: project={}, generation={}, source={source_hash}, revision={revision}, geometry={blob_ids:?}, incremental={}, rebuilt={}, reused={}",
+            imported.scene_id,
+            root.display(),
+            checkout.generation,
+            observed.incremental,
+            observed.geometry_prims_rebuilt,
+            observed.geometry_blobs_reused,
+        );
+        previous_generation = checkout.generation;
+    }
+    let live = LiveStage::open_document(&scene)?;
+    let domain = SceneTimelineDomain::from_stage(&live.stage, true)?;
+    assert_eq!(domain.start_time_code, 0.0);
+    assert_eq!(domain.end_time_code, 90.0);
+    assert_eq!(domain.time_codes_per_second, 30.0);
+    assert!(service.wait_for_cache_idle(&root));
+    // Observe normal checkout warming before forcing another cache generation.
+    let restored = store
+        .load_descriptor(imported.scene_id)?
+        .expect("restored Scene descriptor");
+    let restored_index = store
+        .load_index(imported.scene_id)?
+        .expect("restored Scene index");
+    assert_eq!(restored.revision_identity, original.revision_identity);
+    assert_eq!(geometry_refs(&restored_index), original_geometry);
+    assert_eq!(store.load_timeline_domain(&restored)?, Some(domain));
+    let restored_rigid = store
+        .load_rigid_playback(&restored)?
+        .expect("restored rigid playback");
+    assert_eq!(original_rigid, restored_rigid);
+    for seconds in [0.0, 0.75, 1.5, 2.25, 3.0] {
+        let (_, canonical) = evaluate_stage_world_poses_in_live_app(&scene, seconds)?;
+        let time = domain.start_time_code + seconds * domain.time_codes_per_second;
+        for entry in restored_index
+            .entries
+            .iter()
+            .filter(|entry| entry.geometry.is_some())
+        {
+            let SceneCacheEntryKind::OwnedPrim { prim_path } = &entry.kind else {
+                panic!("expected owned mesh");
+            };
+            let cached = restored_rigid
+                .sample(prim_path, time)
+                .expect("cached binding");
+            let (_, expected) = canonical
+                .iter()
+                .find(|(path, _)| path == prim_path)
+                .expect("native mesh occurrence");
+            for point in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(
+                    (cached.transform_point(point) - expected.transform_point(point)).length()
+                        < 1e-4,
+                    "cached/native full pose parity: {prim_path} at {time}, point {point:?}"
+                );
+            }
+        }
+    }
+    let mesh_path = restored_index
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            SceneCacheEntryKind::OwnedPrim { prim_path } if entry.geometry.is_some() => {
+                Some(prim_path.as_str())
+            }
+            _ => None,
+        })
+        .expect("restored mesh path");
+    let pose_at = |seconds| {
+        let time = domain.start_time_code + seconds * domain.time_codes_per_second;
+        restored_rigid.sample(mesh_path, time).expect("cached pose")
+    };
+    let initial = pose_at(0.0);
+    assert!((initial.scale - Vec3::ONE).length() > 0.1);
+    assert!((initial.rotation * Vec3::X - Vec3::X).length() > 0.1);
+    let target = service
+        .resolve_stage_activation(
+            project.id,
+            project_protocol::ProjectStageTarget::Scene(imported.scene_id),
+        )?
+        .expect("resolve imported Scene activation");
+    use crate::document::stage_project::activation::production_tests::{
+        PreviewOutcome, ProductionActivationWorld,
+    };
+    for outcome in [
+        PreviewOutcome::PausedHandoff,
+        PreviewOutcome::PlayingHandoff,
+        PreviewOutcome::Superseded,
+    ] {
+        ProductionActivationWorld::verify_rigid_preview_handoff(
+            target.clone(),
+            mesh_path,
+            pose_at,
+            outcome,
+        )?;
+    }
+
+    // Independently exercise immutable revision promotion and inspect rebuild
+    // counters. Equal blob hashes alone do not prove zero extraction work.
+    let config = crate::cache::hydration::default_project_cache_config_hash();
+    let generation = store.advance_generation(imported.scene_id, config)?;
+    let mut descriptor = SceneCacheDescriptorV3::invalidated(imported.scene_id, generation, config);
+    descriptor.state = SceneCacheState::Ready;
+    let (promoted, stats) =
+        crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation_with_delta(
+            &root, &descriptor, None,
+        )?.expect("promote imported Scene revision");
+    assert!(stats.used_incremental);
+    assert_eq!(stats.geometry_prims_rebuilt, 0);
+    assert_eq!(stats.geometry_blobs_reused, original_geometry.len());
+    assert_eq!(geometry_refs(&promoted), original_geometry);
+    eprintln!(
+        "explicit promotion Scene {}: generation={}, incremental={}, rebuilt={}, reused={}",
+        promoted.scene_id,
+        promoted.generation,
+        stats.used_incremental,
+        stats.geometry_prims_rebuilt,
+        stats.geometry_blobs_reused,
+    );
+    let current = store
+        .load_descriptor(imported.scene_id)?
+        .expect("Scene descriptor");
+    assert!(
+        warm_log
+            .completion(&root, imported.scene_id, current.generation)
+            .unwrap_err()
+            .to_string()
+            .contains("missing worker completion"),
+        "direct promotion must not appear as an ordinary worker completion"
+    );
+    assert_eq!(store.load_timeline_domain(&current)?, Some(domain));
+    assert_eq!(store.load_rigid_playback(&current)?, Some(restored_rigid));
+    assert!(
+        store.load_rigid_playback(&restored)?.is_none(),
+        "retired generation must not publish"
+    );
+    Ok(())
+}
+
+const SCENE_WARM_LOG_PREFIX: &str = "[project-cache] scene_warm_complete project=";
+
+struct SceneWarmLog(std::sync::Mutex<Vec<String>>);
+
+impl SceneWarmLog {
+    fn start() -> Result<&'static Self> {
+        static CAPTURE: SceneWarmLog = SceneWarmLog(std::sync::Mutex::new(Vec::new()));
+        log::set_logger(&CAPTURE)
+            .map_err(|error| anyhow::anyhow!("install worker log capture: {error}"))?;
+        log::set_max_level(log::LevelFilter::Info);
+        Ok(&CAPTURE)
+    }
+
+    fn completion(
+        &self,
+        root: &Path,
+        scene_id: SceneId,
+        generation: u64,
+    ) -> Result<SceneWarmStats> {
+        let records = self.0.lock().expect("worker log capture lock");
+        find_scene_warm_completion(&records, root, scene_id, generation)
+    }
+}
+
+impl log::Log for SceneWarmLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Info
+            && metadata.target() == concat!(env!("CARGO_CRATE_NAME"), "::cache::warming::queue")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let message = record.args().to_string();
+            if let Some(fields) = message.strip_prefix(SCENE_WARM_LOG_PREFIX) {
+                let worker = std::thread::current();
+                eprintln!(
+                    "{} {:?} {message}",
+                    worker.name().unwrap_or("unnamed"),
+                    worker.id()
+                );
+                self.0
+                    .lock()
+                    .expect("worker log capture lock")
+                    .push(fields.to_owned());
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SceneWarmStats {
+    incremental: bool,
+    geometry_prims_rebuilt: usize,
+    geometry_blobs_reused: usize,
+}
+
+fn find_scene_warm_completion(
+    records: &[String],
+    root: &Path,
+    scene_id: SceneId,
+    generation: u64,
+) -> Result<SceneWarmStats> {
+    let project = root.display().to_string();
+    let scene = scene_id.to_string();
+    let mut matching = None;
+    for record in records {
+        let (logged_project, details) = record
+            .rsplit_once(" scene=")
+            .ok_or_else(|| anyhow::anyhow!("missing Scene in worker record: {record}"))?;
+        if logged_project != project {
+            continue;
+        }
+        let mut fields = details.split_ascii_whitespace();
+        if fields.next() != Some(scene.as_str()) {
+            continue;
+        }
+        let malformed = || anyhow::anyhow!("malformed Scene warm completion: {record}");
+        let mut field = |key| {
+            fields
+                .next()
+                .and_then(|field| field.strip_prefix(key))
+                .ok_or_else(malformed)
+        };
+        let logged_generation = field("generation=")?
+            .parse::<u64>()
+            .map_err(|_| malformed())?;
+        if logged_generation != generation {
+            continue;
+        }
+        let stats = SceneWarmStats {
+            incremental: field("incremental=")?.parse().map_err(|_| malformed())?,
+            geometry_prims_rebuilt: field("geometry_prims_rebuilt=")?
+                .parse()
+                .map_err(|_| malformed())?,
+            geometry_blobs_reused: field("geometry_blobs_reused=")?
+                .parse()
+                .map_err(|_| malformed())?,
+        };
+        anyhow::ensure!(fields.next().is_none(), "{}", malformed());
+        anyhow::ensure!(
+            matching.as_ref().is_none_or(|previous| previous == &stats),
+            "conflicting worker stats for {project}, Scene {scene}, generation {generation}"
+        );
+        matching = Some(stats);
+    }
+    matching.ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing worker completion for {project}, Scene {scene}, generation {generation}"
+        )
+    })
+}
+
+#[test]
+fn scene_warm_log_requires_current_unambiguous_worker_statistics() -> Result<()> {
+    let root = Path::new("project with spaces");
+    let scene = SceneId::parse("00000000-0000-0000-0000-000000000001")?;
+    let other_scene = SceneId::parse("00000000-0000-0000-0000-000000000002")?;
+    let record = |project: &Path, id, generation, rebuilt| {
+        format!(
+            "{} scene={id} generation={generation} incremental=true geometry_prims_rebuilt={rebuilt} geometry_blobs_reused=1",
+            project.display()
+        )
+    };
+    let mut records = vec![
+        record(Path::new("project with spaces scene=child"), scene, 4, 0),
+        record(root, other_scene, 4, 0),
+        record(root, scene, 3, 0),
+    ];
+    let lookup = |records: &[String]| find_scene_warm_completion(records, root, scene, 4);
+    assert!(
+        lookup(&records)
+            .unwrap_err()
+            .to_string()
+            .contains("missing worker completion")
+    );
+    records.push(record(root, scene, 4, 0));
+    assert_eq!(lookup(&records)?.geometry_blobs_reused, 1);
+    records.push(record(root, scene, 4, 1));
+    assert!(
+        lookup(&records)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting worker stats")
+    );
+    let malformed = format!(
+        "{} scene={scene} generation=4 incremental=true",
+        root.display()
+    );
+    assert!(
+        lookup(&[malformed])
+            .unwrap_err()
+            .to_string()
+            .contains("malformed Scene warm completion")
+    );
+    Ok(())
+}
+
+#[test]
 fn intentional_parent_bounds_still_qualify_required_members_and_wrapper_sources() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut service = ProjectApplicationService::open(&dir.path().join("registry.json"))?;
@@ -1524,12 +2150,7 @@ fn linked_scene_refresh_rejects_single_timestamp_local_samples_and_allows_clean_
 
     // 1. Clean source-only linked Scene syncs and propagates updated 15s (360) domain.
     write_animated_xform_usda(&source, "Crane", 0.0, 360.0, 24.0, Some(24.0), 15.0)?;
-    service.sync_linked_scene(
-        project.id,
-        adopted.scene_id,
-        "op-sync-clean".to_owned(),
-        2,
-    )?;
+    service.sync_linked_scene(project.id, adopted.scene_id, "op-sync-clean".to_owned(), 2)?;
     let child_path = scene_path(&project_root, adopted.scene_id);
     let root_path = scene_path(&project_root, root);
     assert_eq!(Stage::open(child_path.to_string_lossy().as_ref())?.end_time_code(), 360.0);
@@ -1541,7 +2162,11 @@ fn linked_scene_refresh_rejects_single_timestamp_local_samples_and_allows_clean_
         let prim = stage.define_prim("/SceneRoot/LocalKey")?.set_type_name("Xform")?;
         let attr = prim.create_attribute("xformOp:translate", sdf::ValueTypeName::DOUBLE3)?;
         attr.set_at(
-            Value::Vec3d(openusd::gf::Vec3d { x: 1.0, y: 2.0, z: 3.0 }),
+            Value::Vec3d(openusd::gf::Vec3d {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            }),
             openusd::usd::TimeCode::new(120.0),
         )?;
         stage.root_layer().export(child_path.to_string_lossy().as_ref())?;
@@ -1569,8 +2194,13 @@ fn linked_scene_refresh_rejects_single_timestamp_local_samples_and_allows_clean_
         let stage = Stage::open(child_path.to_string_lossy().as_ref())?;
         let prim = stage.prim("/SceneRoot/LocalKey")?;
         let vis = prim.create_attribute("visibility", sdf::ValueTypeName::TOKEN)?;
-        vis.set_at(Value::Token("invisible".into()), openusd::usd::TimeCode::new(120.0))?;
-        stage.root_layer().export(child_path.to_string_lossy().as_ref())?;
+        vis.set_at(
+            Value::Token("invisible".into()),
+            openusd::usd::TimeCode::new(120.0),
+        )?;
+        stage
+            .root_layer()
+            .export(child_path.to_string_lossy().as_ref())?;
     }
     let child_before_two = fs::read(&child_path)?;
     assert!(

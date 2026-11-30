@@ -687,6 +687,23 @@ impl ProjectCacheWarmQueue {
     }
 }
 
+// Record only the outcome of an actual published generation, after the
+// build has released its source, pin and Scene lifecycle guards.
+fn run_warm(root: &Path, target: &super::WarmTarget) -> anyhow::Result<()> {
+    if let Some(completion) = super::warm_target(root, target)? {
+        log::info!(
+            "[project-cache] scene_warm_complete project={} scene={} generation={} incremental={} geometry_prims_rebuilt={} geometry_blobs_reused={}",
+            root.display(),
+            completion.scene_id,
+            completion.generation,
+            completion.stats.used_incremental,
+            completion.stats.geometry_prims_rebuilt,
+            completion.stats.geometry_blobs_reused,
+        );
+    }
+    Ok(())
+}
+
 fn worker_loop(
     receiver: mpsc::Receiver<super::WarmJob>,
     sender: Weak<Mutex<Option<mpsc::SyncSender<super::WarmJob>>>>,
@@ -711,7 +728,7 @@ fn worker_loop(
             }) {
                 Ok(targets) => {
                     for target in targets {
-                        if let Err(error) = super::warm_target(&job.key.0, &target) {
+                        if let Err(error) = run_warm(&job.key.0, &target) {
                             super::mark_warm_failure_terminal(&job.key.0, &target);
                             latest.record_failure(
                                 &(job.key.0.clone(), target.target.key()), format!("{error:#}"),
@@ -725,7 +742,7 @@ fn worker_loop(
                 Err(error) => log::warn!("activated Scene cache recovery deferred for {id}: {error:#}"),
             }
         } else if let Some(target) = latest.take_latest(&job.key) {
-            if let Err(error) = super::warm_target(&job.key.0, &target) {
+            if let Err(error) = run_warm(&job.key.0, &target) {
                 let message = format!("{error:#}");
                 latest.record_failure(&job.key, message.clone());
                 super::mark_warm_failure_terminal(&job.key.0, &target);

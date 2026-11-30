@@ -7,6 +7,22 @@ use super::selection::SelectionReadModel;
 use super::settings::{RendererConfiguration, ViewerSettingsReadModel};
 use crate::PROTOCOL_VERSION;
 
+/// Evaluator availability for the current stage's timeline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TimelinePlaybackReadiness {
+    /// Legacy snapshots omit evaluator state.
+    #[default]
+    Unreported,
+    Preparing,
+    NoPlayableAnimation,
+    /// A generation-local, read-only cache evaluator owns the visible pose.
+    CachedReady,
+    CanonicalReady,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineReadModel {
     pub seconds: f64,
@@ -14,6 +30,25 @@ pub struct TimelineReadModel {
     pub start_time_code: f64,
     pub end_time_code: f64,
     pub time_codes_per_second: f64,
+    #[serde(default)]
+    pub playback_readiness: TimelinePlaybackReadiness,
+}
+
+impl TimelineReadModel {
+    /// Whether the current timeline can accept play and seek commands.
+    pub fn can_play(&self, stage_loaded: bool) -> bool {
+        let duration = (self.end_time_code - self.start_time_code) / self.time_codes_per_second;
+        self.time_codes_per_second > 0.0
+            && duration.is_finite()
+            && duration > 0.0
+            && (self.playback_readiness == TimelinePlaybackReadiness::CachedReady
+                || (stage_loaded
+                    && matches!(
+                        self.playback_readiness,
+                        TimelinePlaybackReadiness::CanonicalReady
+                            | TimelinePlaybackReadiness::Unreported
+                    )))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +110,7 @@ impl ViewportReadModel {
                 start_time_code: 0.0,
                 end_time_code: 0.0,
                 time_codes_per_second: 24.0,
+                playback_readiness: TimelinePlaybackReadiness::Preparing,
             },
             presentation: PresentationReadModel {
                 renderer: RendererConfiguration::default(),

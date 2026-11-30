@@ -1,6 +1,10 @@
 use super::{CachePinGuard, Camera, LiveStage, SceneCacheStore, WarmScenePreview, World};
 use crate::cache::blobs::BlobStore;
 
+pub(crate) fn expire_preview(world: &mut World) {
+    world.resource_mut::<WarmScenePreview>().expires = std::time::Instant::now();
+}
+
 #[test]
 fn only_the_current_preview_can_restore_the_retained_stage_and_camera() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -25,11 +29,14 @@ fn only_the_current_preview_can_restore_the_retained_stage_and_camera() -> anyho
     world.insert_resource(WarmScenePreview {
         activation: 7,
         camera: preview_camera,
-        previous_session: retained,
+        previous_session: Some(retained),
         expires: std::time::Instant::now(),
         cameras: vec![previous_camera],
         entities: vec![preview_camera, preview_geometry],
         meshes: Vec::new(),
+        rigid: None,
+        rigid_bindings: Vec::new(),
+        first_tick: true,
         _pin: pin,
     });
 
@@ -49,7 +56,7 @@ fn only_the_current_preview_can_restore_the_retained_stage_and_camera() -> anyho
 
 #[test]
 fn canonical_seed_admission_is_independent_of_preview_budget() {
-    use super::{admit_canonical_seed, CANONICAL_SEED_BUDGET, PREVIEW_GEOMETRY_BUDGET};
+    use super::{CANONICAL_SEED_BUDGET, PREVIEW_GEOMETRY_BUDGET, admit_canonical_seed};
     let mut bytes = 0;
     assert!(admit_canonical_seed(&mut bytes, PREVIEW_GEOMETRY_BUDGET + 1));
     assert!(!admit_canonical_seed(&mut bytes, CANONICAL_SEED_BUDGET));

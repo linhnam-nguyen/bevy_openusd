@@ -143,6 +143,9 @@ pub struct ClientCommandEnvelope {
     pub session_id: Option<SessionId>,
     pub sequence: SequenceNumber,
     pub causation_id: Option<CausationId>,
+    /// Scene activation whose timeline the client interacted with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_generation: Option<u64>,
     pub command: ClientCommand,
 }
 
@@ -159,6 +162,7 @@ impl ClientCommandEnvelope {
             session_id: None,
             sequence,
             causation_id: None,
+            stage_generation: None,
             command,
         }
     }

@@ -1,7 +1,7 @@
 //! Centralized Scene payload residency for the native viewport.
 
-mod animation;
 pub(crate) mod activation_preview;
+mod animation;
 mod authority;
 mod camera;
 mod catalog;
@@ -448,18 +448,36 @@ pub(crate) fn active_cache_project_root(
 fn pump_residency_uploads(
     mut authority: ResMut<ResidencyAuthority>,
     mut assets: ResMut<Assets<Mesh>>,
+    stage: Option<NonSend<usd_bevy::LiveStage>>,
+    animated: Option<Res<usd_bevy::AnimatedPrims>>,
+    clock: Option<Res<crate::animation::UsdStageTime>>,
     render_budget: Res<RenderAssetBytesPerFrame>,
     mut projection: ResMut<SceneResidencyProjection>,
     mut commands: Commands,
     scene_index: Option<Res<SceneAnchorIndex>>,
     epoch: Res<VisibilityChangeEpoch>,
     visibility: Query<(Option<&Visibility>, Option<&ChildOf>)>,
-    mut last_visibility_revision: Local<Option<(Option<u64>, u64)>>,
+    mut last_visibility_revision: Local<Option<(Option<u64>, u64, bool)>>,
 ) {
+    let canonical_animated = stage.as_ref().is_some_and(|stage| {
+        animated
+            .as_ref()
+            .is_some_and(|animated| !animated.0.is_empty())
+            || clock.as_ref().is_some_and(|clock| {
+                clock.stage_identity() == Some(stage.stage_identity())
+                    && clock.duration_seconds().is_finite()
+                    && clock.duration_seconds() > 0.0
+            })
+    });
     let is_visible = |address: &SceneCacheAddress| {
-        cached_occurrence_visible(address, scene_index.as_deref(), &visibility)
+        !canonical_animated
+            && cached_occurrence_visible(address, scene_index.as_deref(), &visibility)
     };
-    let visibility_revision = (scene_index.as_ref().map(|index| index.revision()), epoch.0);
+    let visibility_revision = (
+        scene_index.as_ref().map(|index| index.revision()),
+        epoch.0,
+        canonical_animated,
+    );
     if *last_visibility_revision != Some(visibility_revision) {
         projection.sync_visibility(&mut commands, &is_visible);
         *last_visibility_revision = Some(visibility_revision);

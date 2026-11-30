@@ -24,6 +24,8 @@ pub(crate) struct CandidateReadModel {
     descriptor: SceneCacheDescriptorV3,
     metadata_prepared: bool,
     source_proof: Option<usd_bevy::live::SourceFingerprint>,
+    timeline: Option<crate::cache::scene::payload::SceneTimelineDomain>,
+    cached_clock: Option<crate::animation::UsdStageTime>,
     pub(crate) info: StageInfo,
     pub(crate) index: SceneAnchorIndex,
     pub(crate) projection: CurrentHierarchyProjection,
@@ -63,6 +65,8 @@ impl CandidateReadModel {
             descriptor,
             metadata_prepared: false,
             source_proof: None,
+            timeline: None,
+            cached_clock: None,
             info,
             index,
             projection: CurrentHierarchyProjection::empty(HierarchySource::Prim, 0),
@@ -165,7 +169,16 @@ impl CandidateReadModel {
                 None
             });
         let semantic = SemanticSyncState::from_cached_read_model(config, snapshot, generation);
-        if !index.logical_hierarchy_available() && semantic.snapshot().is_none() {
+        let timeline = store
+            .load_timeline_domain(&cache.descriptor)
+            .unwrap_or_else(|error| {
+                log::warn!("[project-cache] candidate timeline unavailable: {error:#}");
+                None
+            });
+        if !index.logical_hierarchy_available()
+            && semantic.snapshot().is_none()
+            && timeline.is_none()
+        {
             return None;
         }
         let info = StageInfo {
@@ -179,6 +192,8 @@ impl CandidateReadModel {
             descriptor: cache.descriptor.clone(),
             metadata_prepared: false,
             source_proof: None,
+            timeline,
+            cached_clock: None,
             info,
             index,
             projection,
@@ -199,7 +214,53 @@ impl CandidateReadModel {
     }
 
     pub(crate) fn has_metadata(&self) -> bool {
-        self.index.logical_hierarchy_available() || self.semantic.snapshot().is_some()
+        self.index.logical_hierarchy_available()
+            || self.semantic.snapshot().is_some()
+            || self.timeline.is_some()
+            || self.cached_clock.is_some()
+    }
+
+    pub(crate) fn timeline_domain(
+        &self,
+    ) -> Option<crate::cache::scene::payload::SceneTimelineDomain> {
+        self.timeline
+    }
+
+    pub(crate) fn install_cached_clock(
+        &mut self,
+        domain: crate::cache::scene::payload::SceneTimelineDomain,
+    ) {
+        let mut clock = crate::animation::UsdStageTime::default();
+        clock.prepare_domain_preview(Some(domain));
+        clock.playback_readiness = viewport_protocol::TimelinePlaybackReadiness::CachedReady;
+        clock.initialized = true;
+        clock.playing = true;
+        self.cached_clock = Some(clock);
+    }
+
+    pub(crate) fn cached_clock_mut(&mut self) -> Option<&mut crate::animation::UsdStageTime> {
+        self.cached_clock.as_mut()
+    }
+
+    pub(crate) fn cached_clock(&self) -> Option<crate::animation::UsdStageTime> {
+        self.cached_clock
+    }
+
+    pub(crate) fn cached_playback_ready(&self) -> bool {
+        self.cached_clock.is_some_and(|clock| {
+            clock.playback_readiness == viewport_protocol::TimelinePlaybackReadiness::CachedReady
+        })
+    }
+
+    /// Never publish the retained previous document's mutable clock as the
+    /// candidate's timeline, even when its own cache component is missing.
+    pub(crate) fn timeline_clock(&self) -> crate::animation::UsdStageTime {
+        if let Some(clock) = self.cached_clock {
+            return clock;
+        }
+        let mut clock = crate::animation::UsdStageTime::default();
+        clock.prepare_domain_preview(self.timeline);
+        clock
     }
 
     pub(crate) fn descriptor(&self) -> &SceneCacheDescriptorV3 {
@@ -245,6 +306,8 @@ impl CandidateReadModel {
         if !self.has_metadata() {
             return;
         }
+        // The metadata worker must never restart an already playing preview.
+        self.cached_clock = world.get_resource::<Self>().and_then(Self::cached_clock);
         self.source_proof = None;
         world.insert_resource(self);
     }

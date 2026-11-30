@@ -18,9 +18,13 @@ use crate::cache::SceneCacheStore;
 use crate::cache::blobs;
 use crate::cache::contract::{SceneCacheActivation, SceneCacheEntryKind, SceneCacheState};
 use crate::cache::retention::CachePinGuard;
+use crate::cache::scene::payload::SceneTimelineDomain;
+use crate::cache::scene::rigid_playback::RigidScenePlayback;
 use crate::document::runtime::payload::{RuntimeMaterialBlob, RuntimeTexturePayload};
 use crate::viewport::rendering::offscreen::OffscreenTarget;
+use crate::viewport::stage::CandidateReadModel;
 use crate::viewport::stage::SceneCachePresentation;
+use viewport_protocol::TimelinePlaybackReadiness;
 
 use super::projection;
 use super::spatial::{self, SceneSpatialPayload};
@@ -54,11 +58,18 @@ struct PreparedOccurrence {
     local_extent: ([f32; 3], [f32; 3]),
 }
 
+struct PreparedRigidPlayback {
+    playback: RigidScenePlayback,
+    source: std::path::PathBuf,
+    proof: usd_bevy::live::SourceFingerprint,
+}
+
 pub(crate) struct PreparedCachePreview {
     occurrences: Vec<PreparedOccurrence>,
     materials: Vec<(String, RuntimeMaterialBlob)>,
     textures: Vec<(String, RuntimeTexturePayload)>,
     preview_materials: bool,
+    rigid: Option<PreparedRigidPlayback>,
     pin: CachePinGuard,
 }
 
@@ -69,7 +80,13 @@ impl PreparedCachePreview {
         pin: &mut Option<CachePinGuard>,
         mut preview_materials: bool,
     ) -> Result<Option<Self>> {
-        if pin.is_none() || cache.descriptor.state != SceneCacheState::Ready
+        let ready_descriptor = cache.descriptor.state == SceneCacheState::Ready;
+        // Managed warming normally publishes Partial geometry coverage. A
+        // separately qualified rigid sidecar can still cover the entire pose.
+        let may_have_complete_pose =
+            preview_materials && cache.descriptor.state == SceneCacheState::Partial;
+        if pin.is_none()
+            || !(ready_descriptor || may_have_complete_pose)
             || cache.descriptor.config_hash
                 != crate::cache::hydration::default_project_cache_config_hash()
         {
@@ -128,7 +145,30 @@ impl PreparedCachePreview {
                 "[project-loading] mesh_seed_no_eligible_geometry");
             return Ok(None);
         }
-        let store = SceneCacheStore::new(root).object_store(cache.descriptor.scene_id)?;
+        let scene_store = SceneCacheStore::new(root);
+        let domain = scene_store
+            .load_timeline_domain(&cache.descriptor)
+            .ok()
+            .flatten();
+        let rigid = if preview_materials {
+            prepare_rigid_playback(root, cache, domain, &eligible).unwrap_or_else(|error| {
+                bevy::log::debug!("[project-cache] cached rigid playback unavailable: {error:#}");
+                None
+            })
+        } else {
+            None
+        };
+        if !ready_descriptor && rigid.is_none() {
+            return Ok(None);
+        }
+        // A known animated Scene without a complete supported pose set uses
+        // canonical fallback, not a misleading static warm-preview frame.
+        if domain.is_some_and(|domain| domain.end_time_code > domain.start_time_code)
+            && rigid.is_none()
+        {
+            preview_materials = false;
+        }
+        let store = scene_store.object_store(cache.descriptor.scene_id)?;
         let mut occurrences = Vec::with_capacity(eligible.len());
         let mut descriptors = Vec::with_capacity(eligible.len());
         for (payload, prim_path, geometry, local_extent) in eligible {
@@ -166,6 +206,9 @@ impl PreparedCachePreview {
         } else {
             (Vec::new(), Vec::new())
         };
+        if !ready_descriptor && !preview_materials {
+            return Ok(None);
+        }
         bevy::log::info!(scene = %cache.descriptor.scene_id, seeds = occurrences.len(),
             bytes, preview_materials, "[project-loading] mesh_seeds_prepared");
         Ok(Some(Self {
@@ -173,12 +216,17 @@ impl PreparedCachePreview {
             materials,
             textures,
             preview_materials,
+            rigid: if preview_materials { rigid } else { None },
             pin: pin.take().context("Scene cache pin disappeared")?,
         }))
     }
 
     pub(crate) fn supports_presentation(&self) -> bool {
         self.preview_materials
+    }
+
+    pub(crate) fn has_rigid_playback(&self) -> bool {
+        self.rigid.is_some()
     }
 
     // Only call after canonical revision and installed cache generation match.
@@ -202,6 +250,53 @@ impl PreparedCachePreview {
     }
 }
 
+fn prepare_rigid_playback(
+    root: &Path,
+    cache: &SceneCacheActivation,
+    domain: Option<SceneTimelineDomain>,
+    eligible: &[(
+        SceneSpatialPayload,
+        String,
+        &crate::cache::contract::SceneCacheBlobRef,
+        ([f32; 3], [f32; 3]),
+    )],
+) -> Result<Option<PreparedRigidPlayback>> {
+    let store = SceneCacheStore::new(root);
+    let Some(playback) = store.load_rigid_playback(&cache.descriptor)? else {
+        return Ok(None);
+    };
+    if Some(playback.domain) != domain
+        || playback.track_count() != eligible.len()
+        || !eligible
+            .iter()
+            .all(|(_, path, geometry, _)| playback.matches_geometry(path, &geometry.blob_id.0))
+    {
+        return Ok(None);
+    }
+    let Some((identity, proof)) = crate::cache::identity::load_scene_source_qualification(
+        root,
+        cache.descriptor.scene_id,
+        viewport_protocol::RuntimeProfile::NativeMedium,
+        cache.descriptor.config_hash,
+    )?
+    else {
+        return Ok(None);
+    };
+    if cache.descriptor.revision_identity != Some(identity.digest())
+        || cache.descriptor.source_content_hash != Some(identity.source_closure_digest)
+        || !store.read_metadata_descriptor_is_current(&cache.descriptor)
+    {
+        return Ok(None);
+    }
+    let source = crate::project::scene::authoring::scene_path(root, cache.descriptor.scene_id);
+    proof.validate_current(&source)?;
+    Ok(Some(PreparedRigidPlayback {
+        playback,
+        source,
+        proof,
+    }))
+}
+
 fn visible_in_cache(presentation: &SceneCachePresentation, index: usize) -> bool {
     let mut next = Some(index);
     while let Some(index) = next {
@@ -220,11 +315,14 @@ fn visible_in_cache(presentation: &SceneCachePresentation, index: usize) -> bool
 pub(crate) struct WarmScenePreview {
     pub(crate) activation: u64,
     pub(crate) camera: Entity,
-    previous_session: u64,
+    previous_session: Option<u64>,
     expires: Instant,
     cameras: Vec<Entity>,
     entities: Vec<Entity>,
     meshes: Vec<(String, Handle<Mesh>, ([f32; 3], [f32; 3]))>,
+    rigid: Option<RigidScenePlayback>,
+    rigid_bindings: Vec<(Entity, String)>,
+    first_tick: bool,
     _pin: CachePinGuard,
 }
 
@@ -234,16 +332,30 @@ impl WarmScenePreview {
         activation: u64,
         prepared: PreparedCachePreview,
     ) -> std::result::Result<(), CachePinGuard> {
-        let PreparedCachePreview { occurrences, materials, textures, pin, .. } = prepared;
-        let Some(stage) = world.get_non_send::<LiveStage>() else {
+        let PreparedCachePreview {
+            occurrences,
+            materials,
+            textures,
+            pin,
+            rigid,
+            ..
+        } = prepared;
+        if rigid
+            .as_ref()
+            .is_some_and(|rigid| rigid.proof.validate_current(&rigid.source).is_err())
+        {
             return Err(pin);
-        };
-        let stage_session = stage.session_id();
-        if !world
-            .get_resource::<ProgressiveProjectionState>()
-            .is_some_and(|projection| {
-                projection.session_id() == Some(stage_session)
-                    && projection.readiness() == ProjectionReadiness::Ready
+        }
+        let rigid = rigid.map(|prepared| prepared.playback);
+        let stage_session = world.get_non_send::<LiveStage>().map(LiveStage::session_id);
+        if (stage_session.is_none() && rigid.is_none())
+            || stage_session.is_some_and(|session| {
+                !world
+                    .get_resource::<ProgressiveProjectionState>()
+                    .is_some_and(|projection| {
+                        projection.session_id() == Some(session)
+                            && projection.readiness() == ProjectionReadiness::Ready
+                    })
             })
             || !world.contains_resource::<OffscreenTarget>()
             || !world.contains_resource::<Assets<Image>>()
@@ -263,24 +375,38 @@ impl WarmScenePreview {
         if cameras.is_empty() {
             return Err(pin);
         }
-        let Some(camera_transform) = preview_camera(&occurrences) else {
-            return Err(pin);
-        };
-        let (images, material_values) =
-            match prepare_materials(world, textures, materials) {
-                Ok(values) => values,
-                Err(error) => {
-                    bevy::log::debug!(
-                        "[project-cache] warm material preview unavailable: {error:#}"
-                    );
-                    return Err(pin);
+        // Prepare the actual initial pose before allocating or presenting any
+        // preview entity. Every mesh of a playable preview is pinned together.
+        let initial_poses = occurrences
+            .iter()
+            .map(|occurrence| {
+                if let Some(playback) = rigid.as_ref() {
+                    playback.sample(&occurrence.prim_path, playback.domain.start_time_code)
+                } else {
+                    Some(projection::transform_for_cache(
+                        &occurrence.payload.transform,
+                    ))
                 }
-            };
-        let Some(stage) = world.get_non_send::<LiveStage>() else {
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(initial_poses) = initial_poses else {
             return Err(pin);
         };
-        if !stage.try_freeze_authoring() {
+        let Some(camera_transform) = preview_camera(&occurrences, &initial_poses, rigid.as_ref())
+        else {
             return Err(pin);
+        };
+        let (images, material_values) = match prepare_materials(world, textures, materials) {
+            Ok(values) => values,
+            Err(error) => {
+                bevy::log::debug!("[project-cache] warm material preview unavailable: {error:#}");
+                return Err(pin);
+            }
+        };
+        if let Some(stage) = world.get_non_send::<LiveStage>() {
+            if !stage.try_freeze_authoring() {
+                return Err(pin);
+            }
         }
 
         for &entity in &cameras {
@@ -316,22 +442,25 @@ impl WarmScenePreview {
             })
             .collect();
         let mut meshes = Vec::new();
-        for occurrence in occurrences {
+        let mut rigid_bindings = Vec::new();
+        for (occurrence, initial_pose) in occurrences.into_iter().zip(initial_poses) {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(occurrence.mesh);
             let material = material_handles
                 .remove(&occurrence.prim_path)
                 .unwrap_or_else(|| fallback.clone());
-            entities.push(
-                world
-                    .spawn((
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(material),
-                        WarmPreviewMesh,
-                        projection::transform_for_cache(&occurrence.payload.transform),
-                        layer.clone(),
-                    ))
-                    .id(),
-            );
+            let entity = world
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material),
+                    WarmPreviewMesh,
+                    initial_pose,
+                    layer.clone(),
+                ))
+                .id();
+            entities.push(entity);
+            if rigid.is_some() {
+                rigid_bindings.push((entity, occurrence.prim_path.clone()));
+            }
             meshes.push((occurrence.prim_path, mesh, occurrence.local_extent));
         }
         // The prepared material values and entities own the needed texture handles.
@@ -344,9 +473,87 @@ impl WarmScenePreview {
             cameras,
             entities,
             meshes,
+            rigid,
+            rigid_bindings,
+            first_tick: true,
             _pin: pin,
         });
         Ok(())
+    }
+
+    pub(crate) fn cached_domain(world: &World, activation: u64) -> Option<SceneTimelineDomain> {
+        world
+            .get_resource::<Self>()
+            .filter(|preview| preview.activation == activation)
+            .and_then(|preview| preview.rigid.as_ref().map(|rigid| rigid.domain))
+    }
+
+    pub(crate) fn waiting_for_source(world: &World, activation: u64) -> bool {
+        world.get_resource::<Self>().is_some_and(|preview| {
+            preview.activation == activation
+                && preview.rigid.is_some()
+                && Instant::now() < preview.expires
+        })
+    }
+
+    /// Candidate owns the sole active playhead; only isolated preview entities
+    /// receive these cached writes. All required tracks/meshes are pinned until
+    /// retirement, so there is no mid-preview eviction or partial pose admission.
+    pub(crate) fn update_cached_playback(world: &mut World) {
+        let Some(preview) = world.get_resource::<Self>() else {
+            return;
+        };
+        let Some(playback) = preview.rigid.as_ref() else {
+            return;
+        };
+        let Some(candidate) = world.get_resource::<CandidateReadModel>() else {
+            return;
+        };
+        if candidate.info.activation_generation != preview.activation
+            || !candidate.cached_playback_ready()
+        {
+            return;
+        }
+        let Some(mut clock) = candidate.cached_clock() else {
+            return;
+        };
+        if !preview.first_tick {
+            let delta = world
+                .get_resource::<bevy::prelude::Time>()
+                .map_or(0.0, |time| time.delta_secs_f64());
+            crate::animation::advance_looping_playback(&mut clock, delta);
+        }
+        let poses = preview
+            .rigid_bindings
+            .iter()
+            .map(|(entity, path)| {
+                if world.get::<WarmPreviewMesh>(*entity).is_none()
+                    || world.get::<Transform>(*entity).is_none()
+                {
+                    return None;
+                }
+                playback
+                    .sample(path, clock.current_time_code())
+                    .map(|pose| (*entity, pose))
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(poses) = poses {
+            for (entity, pose) in poses {
+                if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+                    *transform = pose;
+                }
+            }
+        } else {
+            // Fail closed; do not partially write a pose or hand it to source.
+            clock.playing = false;
+            clock.playback_readiness = TimelinePlaybackReadiness::Unavailable;
+        }
+        if let Some(mut candidate) = world.get_resource_mut::<CandidateReadModel>() {
+            if let Some(current) = candidate.cached_clock_mut() {
+                *current = clock;
+            }
+        }
+        world.resource_mut::<Self>().first_tick = false;
     }
 
     pub(crate) fn may_open(world: &World, activation: u64) -> bool {
@@ -379,7 +586,7 @@ impl WarmScenePreview {
             }
         }
         if let Some(stage) = world.get_non_send::<LiveStage>()
-            && stage.session_id() == preview.previous_session
+            && Some(stage.session_id()) == preview.previous_session
         {
             stage.unfreeze_authoring();
         }
@@ -429,17 +636,39 @@ fn prepare_materials(
     Ok((handles, result))
 }
 
-fn preview_camera(occurrences: &[PreparedOccurrence]) -> Option<Transform> {
-    let (min, max) = occurrences.iter().fold(
-        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-        |(min, max), occurrence| {
+fn preview_camera(
+    occurrences: &[PreparedOccurrence],
+    initial_poses: &[Transform],
+    rigid: Option<&RigidScenePlayback>,
+) -> Option<Transform> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for (occurrence, pose) in occurrences.iter().zip(initial_poses) {
+        let (mesh_min, mesh_max) = if let Some(rigid) = rigid {
+            let (translation_min, translation_max) =
+                rigid.translation_bounds(&occurrence.prim_path)?;
+            let (local_min, local_max) = occurrence.local_extent;
+            let center = (Vec3::from_array(local_min) + Vec3::from_array(local_max)) * 0.5;
+            let half = (Vec3::from_array(local_max) - Vec3::from_array(local_min)).abs() * 0.5;
+            let centered = pose.rotation * (pose.scale * center);
+            let scaled_half = pose.scale * half;
+            let world_half = (pose.rotation * Vec3::X).abs() * scaled_half.x
+                + (pose.rotation * Vec3::Y).abs() * scaled_half.y
+                + (pose.rotation * Vec3::Z).abs() * scaled_half.z;
+            (
+                centered - world_half + translation_min,
+                centered + world_half + translation_max,
+            )
+        } else {
             let bounds = occurrence.payload.bounds;
             (
-                min.min(Vec3::from_array(bounds.min.map(|value| value as f32))),
-                max.max(Vec3::from_array(bounds.max.map(|value| value as f32))),
+                Vec3::from_array(bounds.min.map(|v| v as f32)),
+                Vec3::from_array(bounds.max.map(|v| v as f32)),
             )
-        },
-    );
+        };
+        min = min.min(mesh_min);
+        max = max.max(mesh_max);
+    }
     let center = min.midpoint(max);
     let distance = (max - min).length().max(0.1) * 1.5;
     if !center.is_finite() || !distance.is_finite() {
@@ -453,4 +682,4 @@ fn preview_camera(occurrences: &[PreparedOccurrence]) -> Option<Transform> {
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/viewport/residency/activation_preview_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use crate::document::stages::recovery::RecoverySettings;
 use crate::document::stages::recovery::worker::{RecoveryRuntime, drain_recovery_results};
 use crate::animation::UsdStageTime;
-use crate::api::bridge::commands::apply_viewport_commands;
+use crate::api::bridge::commands::{apply_viewport_commands, reject_locked_viewport_commands};
 use crate::api::bridge::plugin::checkpoint_recovery;
 use crate::api::bridge::state::{EditorHistories, RuntimeMutationCoordinator};
 use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox};
@@ -21,8 +21,7 @@ use crate::viewport::stage::{LoaderTuning, ReloadRequest, Spawned, StageInfo};
 
 use super::super::ViewerSettingsState;
 
-pub(super) fn command_test_app() -> App {
-    let mut app = App::new();
+fn init_command_resources(app: &mut App) {
     app.init_resource::<ViewportCommandInbox>()
         .init_resource::<ViewportEventOutbox>()
         .init_resource::<ViewportTreeCommandInbox>()
@@ -45,12 +44,28 @@ pub(super) fn command_test_app() -> App {
         .init_resource::<EditorHistories>()
         .init_resource::<RuntimeMutationCoordinator>()
         .init_resource::<Spawned>()
-        .insert_resource(StageInfo {
-            path: "fixtures/spinner.usda".to_owned(),
-            ..default()
-        })
-        .add_systems(Update, apply_viewport_commands);
+        .init_resource::<StageInfo>();
+}
+
+pub(super) fn command_test_app() -> App {
+    let mut app = App::new();
+    init_command_resources(&mut app);
+    app.insert_resource(StageInfo {
+        path: "fixtures/spinner.usda".to_owned(),
+        ..default()
+    })
+    .add_systems(Update, apply_viewport_commands);
     app
+}
+
+/// Run the actual lock and command systems on an installed preview without
+/// also running the deferred activation update or wall-clock time systems.
+pub(crate) fn cached_playback_command_schedule(app: &mut App) -> bevy::ecs::schedule::Schedule {
+    init_command_resources(app);
+    app.init_resource::<crate::bim::BimClassificationFieldCatalogueState>();
+    let mut schedule = bevy::ecs::schedule::Schedule::default();
+    schedule.add_systems((reject_locked_viewport_commands, apply_viewport_commands).chain());
+    schedule
 }
 
 pub(super) fn runtime_semantic_test_app(project_root: std::path::PathBuf) -> App {

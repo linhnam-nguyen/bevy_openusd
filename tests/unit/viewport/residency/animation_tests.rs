@@ -220,6 +220,83 @@ fn animation_window_is_bounded_and_rotates_fairly() {
 }
 
 #[test]
+fn paused_animation_window_is_bounded_and_stable() {
+    let scene = SceneId::new_v4();
+    let mut authority = ResidencyAuthority::default();
+    authority.install_scene(scene, 7, Vec::new());
+    let mut state = AnimationResidencyState {
+        scene_id: Some(scene),
+        generation: Some(7),
+        candidates: candidates(scene, 96, 7),
+        ..Default::default()
+    };
+
+    state.request_window(&mut authority);
+    assert_eq!(state.active.len(), ANIMATION_LOOKAHEAD);
+    assert_eq!(authority.queue_len(), ANIMATION_LOOKAHEAD);
+    let initial = state.active.clone();
+    for _ in 0..4 {
+        state.request_window(&mut authority);
+        assert_eq!(state.active, initial);
+        assert_eq!(state.cursor, 0);
+        assert_eq!(authority.queue_len(), ANIMATION_LOOKAHEAD);
+    }
+    state.release(&mut authority);
+    assert!(state.active.is_empty());
+    assert!(
+        authority
+            .reasons(&key(scene, 0))
+            .is_none_or(|reasons| reasons.is_empty())
+    );
+}
+
+#[test]
+fn installed_scene_requests_animation_before_play() {
+    let scene = SceneId::new_v4();
+    let entry = animated_entry(
+        scene,
+        1,
+        true,
+        SceneCacheEntryKind::OwnedPrim {
+            prim_path: "/World/Node1".to_owned(),
+        },
+    );
+    let cached_catalog = catalog(scene, 7, Some(entry.address.clone()));
+    let mut authority = ResidencyAuthority::default();
+    authority.install_scene(scene, 7, Vec::new());
+    let mut app = App::new();
+    app.insert_resource(authority)
+        .insert_resource(cached_catalog)
+        .insert_resource(SceneCachePresentation {
+            scene_id: scene,
+            generation: 7,
+            state: SceneCacheState::Ready,
+            entries: vec![entry],
+        })
+        .init_resource::<UsdStageTime>()
+        .init_resource::<AnimationResidencyState>()
+        .add_systems(Update, sync_animation_residency);
+
+    app.update();
+    assert!(!app.world().resource::<UsdStageTime>().playing);
+    assert!(
+        app.world()
+            .resource::<ResidencyAuthority>()
+            .reasons(&key(scene, 1))
+            .is_some_and(|reasons| reasons.contains(&ResidencyReason::AnimationRequired))
+    );
+
+    app.world_mut().remove_resource::<SceneCachePresentation>();
+    app.update();
+    assert!(
+        app.world()
+            .resource::<ResidencyAuthority>()
+            .reasons(&key(scene, 1))
+            .is_none_or(|reasons| reasons.is_empty())
+    );
+}
+
+#[test]
 fn stale_animation_generation_is_rejected_without_a_reason() {
     let scene = SceneId::new_v4();
     let mut authority = ResidencyAuthority::default();

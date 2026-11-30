@@ -241,8 +241,16 @@ fn resolve_project_activation(
     let cache_warm = ProjectCacheWarmQueue::default();
     let cancellation = ActivationCancellation::default();
     cancellation.supersede(request);
-    resolve_project_activation_with_cache(registry_path, request, &cache_warm, &cancellation, false, None, &mut None)
-        .map(|target| target.map(|prepared| prepared.target))
+    resolve_project_activation_with_cache(
+        registry_path,
+        request,
+        &cache_warm,
+        &cancellation,
+        false,
+        None,
+        &mut None,
+    )
+    .map(|target| target.map(|prepared| prepared.target))
 }
 
 fn resolve_project_activation_with_cache(
@@ -375,7 +383,8 @@ pub(super) fn install(app: &mut App) {
             Update,
             flow::continue_deferred_stage_activation
                 .after(flow::process_project_activations)
-                .before(usd_bevy::LiveStageSet::Project),
+                .before(usd_bevy::LiveStageSet::Project)
+                .before(crate::api::ViewportBridgeSet::ApplyCommands),
         )
         .add_systems(
             Update,

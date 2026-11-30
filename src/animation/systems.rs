@@ -4,7 +4,9 @@ use bevy::prelude::*;
 use usd_bevy::{
     AnimatedPrims, LiveStage, ProgressiveProjectionState, ProjectionReadiness, StageTime,
 };
-use viewport_protocol::{TimelineReadModel, ViewportEvent, ViewportEventEnvelope};
+use viewport_protocol::{
+    TimelinePlaybackReadiness, TimelineReadModel, ViewportEvent, ViewportEventEnvelope,
+};
 
 use super::UsdStageTime;
 use crate::api::ViewportEventOutbox;
@@ -27,7 +29,15 @@ pub(crate) fn tick_stage_time(
     stage: Option<NonSend<LiveStage>>,
     animated: Res<AnimatedPrims>,
     projection: Option<Res<ProgressiveProjectionState>>,
+    preview: Option<
+        Res<crate::viewport::rendering::residency::activation_preview::WarmScenePreview>,
+    >,
 ) {
+    // Preserve the retained clock for rollback while the isolated preview owns
+    // the active candidate playhead. The old Stage is never a cache writer.
+    if preview.is_some() {
+        return;
+    }
     let stage_identity = stage.as_ref().map(|stage| stage.stage_identity());
     if clock.stage_identity() != stage_identity {
         clock.reset_for_stage(stage_identity);
@@ -36,10 +46,31 @@ pub(crate) fn tick_stage_time(
         stage_time.current = 0.0;
         return;
     };
-    if projection
-        .as_ref()
-        .is_some_and(|state| state.readiness() != ProjectionReadiness::Ready)
-    {
+    if let Some(projection) = projection.as_ref().filter(|state| {
+        state.session_id() != Some(stage.session_id())
+            || state.readiness() != ProjectionReadiness::Ready
+    }) {
+        clock.clear_observed_stage_range();
+        if !clock.initialized {
+            if !clock.preview_domain_prepared {
+                // Authored range lookup is cheap; infer from composed samples
+                // only when the canonical evaluator can qualify playback.
+                let domain = crate::cache::scene::payload::SceneTimelineDomain::from_stage(
+                    &stage.stage,
+                    false,
+                )
+                .ok();
+                clock.prepare_domain_preview(domain);
+            }
+            stage_time.current = clock.current_time_code();
+        }
+        clock.playback_readiness = if projection.session_id() == Some(stage.session_id())
+            && projection.readiness() == ProjectionReadiness::Failed
+        {
+            TimelinePlaybackReadiness::Unavailable
+        } else {
+            TimelinePlaybackReadiness::Preparing
+        };
         return;
     }
     let has_animated_prims = !animated.0.is_empty();
@@ -50,37 +81,47 @@ pub(crate) fn tick_stage_time(
         has_animated_prims,
         stage.authoring_generation().0,
     );
-    if !clock.initialized || clock.observed_stage_range() != Some(observed) {
+    let first_canonical_sample = !clock.initialized;
+    if first_canonical_sample || clock.observed_stage_range() != Some(observed) {
         let was_initialized = clock.initialized;
         let was_playable = clock.duration_seconds().is_finite() && clock.duration_seconds() > 0.0;
-        let domain = crate::document::stages::metadata::inspect_stage_time_metadata(&stage.stage, true);
+        let previous_time_code = clock.current_time_code();
+        let domain =
+            crate::document::stages::metadata::inspect_stage_time_metadata(&stage.stage, true);
         match domain {
             Ok(metadata) => {
-                let (start, end) = metadata.range.map_or((0.0, 0.0), |range| (range.start, range.end));
+                let (start, end) = metadata
+                    .range
+                    .map_or((0.0, 0.0), |range| (range.start, range.end));
                 clock.start_time_code = start;
                 clock.end_time_code = end;
                 clock.time_codes_per_second = metadata.time_codes_per_second;
                 let duration = clock.duration_seconds();
                 let playable = has_animated_prims && duration.is_finite() && duration > 0.0;
-                clock.domain_readiness = if playable {
-                    super::state::PlaybackDomainReadiness::Ready
+                clock.playback_readiness = if playable {
+                    TimelinePlaybackReadiness::CanonicalReady
                 } else {
-                    super::state::PlaybackDomainReadiness::NoPlayableAnimation
+                    TimelinePlaybackReadiness::NoPlayableAnimation
                 };
                 if !playable {
                     clock.end_time_code = start;
                     clock.seconds = 0.0;
                     clock.playing = false;
-                } else if !was_initialized || !was_playable {
+                } else if !clock.cached_handoff && (!was_initialized || !was_playable) {
                     clock.seconds = 0.0;
                     clock.playing = true;
                 } else {
-                    clock.seconds = if clock.seconds.is_finite() { clock.seconds.clamp(0.0, duration) } else { 0.0 };
+                    clock.seconds = if previous_time_code.is_finite() {
+                        ((previous_time_code - start) / metadata.time_codes_per_second)
+                            .clamp(0.0, duration)
+                    } else {
+                        0.0
+                    };
                 }
             }
             Err(error) => {
                 log::warn!("USD playback domain unavailable: {error:#}");
-                clock.domain_readiness = super::state::PlaybackDomainReadiness::Unavailable;
+                clock.playback_readiness = TimelinePlaybackReadiness::Unavailable;
                 clock.start_time_code = 0.0;
                 clock.end_time_code = 0.0;
                 clock.time_codes_per_second = 24.0;
@@ -88,19 +129,22 @@ pub(crate) fn tick_stage_time(
                 clock.playing = false;
             }
         }
+        clock.cached_handoff = false;
         clock.initialized = true;
         clock.set_observed_stage_range(observed);
     }
 
-    if clock.domain_readiness != super::state::PlaybackDomainReadiness::Ready {
+    if clock.playback_readiness != TimelinePlaybackReadiness::CanonicalReady {
         clock.playing = false;
     }
-    advance_looping_playback(&mut clock, time.delta_secs_f64());
+    if !first_canonical_sample {
+        advance_looping_playback(&mut clock, time.delta_secs_f64());
+    }
     stage_time.current = clock.current_time_code();
 }
 
-fn advance_looping_playback(clock: &mut UsdStageTime, delta_seconds: f64) {
-    if !clock.playing || !delta_seconds.is_finite() {
+pub(crate) fn advance_looping_playback(clock: &mut UsdStageTime, delta_seconds: f64) {
+    if !clock.playing || !delta_seconds.is_finite() || delta_seconds < 0.0 {
         return;
     }
 
@@ -125,25 +169,37 @@ fn advance_looping_playback(clock: &mut UsdStageTime, delta_seconds: f64) {
 pub(crate) fn publish_timeline_state(
     time: Res<Time>,
     clock: Res<UsdStageTime>,
+    candidate: Option<Res<crate::viewport::stage::CandidateReadModel>>,
+    input_lock: Option<Res<crate::viewport::stage::StageActivationInputLock>>,
     mut publication: Local<TimelinePublicationState>,
     mut outbox: ResMut<ViewportEventOutbox>,
 ) {
-    if !clock.initialized {
+    // Never publish the previous Stage clock while a candidate owns the screen.
+    // The preview clock is generation-local and exists only after all bindings
+    // and mesh resources have been installed.
+    let timeline = if let Some(candidate) = candidate.as_deref() {
+        if let Some(clock) = candidate
+            .cached_clock()
+            .filter(|_| candidate.cached_playback_ready())
+        {
+            clock.read_model()
+        } else {
+            publication.elapsed_since_publish = 0.0;
+            publication.last = None;
+            return;
+        }
+    } else if input_lock.is_some() || !clock.initialized {
         publication.elapsed_since_publish = 0.0;
         publication.last = None;
         return;
-    }
+    } else {
+        clock.read_model()
+    };
 
     publication.elapsed_since_publish += time.delta_secs_f64().max(0.0);
-    let timeline = TimelineReadModel {
-        seconds: clock.seconds,
-        playing: clock.playing,
-        start_time_code: clock.start_time_code,
-        end_time_code: clock.end_time_code,
-        time_codes_per_second: clock.time_codes_per_second,
-    };
     let state_changed = publication.last.as_ref().is_none_or(|last| {
         last.playing != timeline.playing
+            || last.playback_readiness != timeline.playback_readiness
             || last.start_time_code != timeline.start_time_code
             || last.end_time_code != timeline.end_time_code
             || last.time_codes_per_second != timeline.time_codes_per_second
@@ -153,7 +209,7 @@ pub(crate) fn publish_timeline_state(
         .as_ref()
         .is_some_and(|last| timeline.playing && timeline.seconds < last.seconds);
     let periodic_update =
-        clock.playing && publication.elapsed_since_publish >= TIMELINE_EVENT_INTERVAL_SECONDS;
+        timeline.playing && publication.elapsed_since_publish >= TIMELINE_EVENT_INTERVAL_SECONDS;
     if !state_changed && !wrapped && !periodic_update {
         return;
     }

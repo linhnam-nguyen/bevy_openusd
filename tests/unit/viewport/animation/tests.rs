@@ -29,7 +29,9 @@ fn playback_app() -> App {
         .init_resource::<UsdStageTime>()
         .add_systems(
             Update,
-            tick_stage_time.after(usd_bevy::LiveStageSet::Reconcile),
+            tick_stage_time
+                .after(usd_bevy::LiveStageSet::Reconcile)
+                .before(usd_bevy::LiveStageSet::Animation),
         );
     app
 }
@@ -190,5 +192,63 @@ fn hummingbird_replacement_resets_and_restarts_real_playback() {
         app.world().resource::<usd_bevy::StageTime>().current,
         before_restart,
         "Hummingbird playback must restart after static replacement"
+    );
+}
+
+#[test]
+fn canonical_playback_starts_at_the_candidate_time_before_ticking() {
+    let mut app = playback_app();
+    let path = usd_support::resolve_asset_path("anim_test_simple.usda");
+    let stage = LiveStage::new(open_stage(&path));
+    let identity = stage.stage_identity();
+    let domain = crate::cache::scene::payload::SceneTimelineDomain::from_stage(&stage.stage, true)
+        .expect("effective timeline domain");
+    app.world_mut().insert_non_send(stage);
+    let mut clock = app.world_mut().resource_mut::<UsdStageTime>();
+    clock.reset_for_stage(Some(identity));
+    clock.prepare_domain_preview(Some(domain));
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(Duration::from_millis(100));
+
+    settle(&mut app);
+
+    assert!(app.world().resource::<UsdStageTime>().playing);
+    assert_eq!(
+        app.world().resource::<usd_bevy::StageTime>().current,
+        domain.start_time_code,
+        "the first canonical sample uses the candidate time",
+    );
+    app.update();
+    assert!(app.world().resource::<usd_bevy::StageTime>().current > domain.start_time_code);
+}
+
+#[test]
+fn cached_handoff_preserves_paused_nonzero_playhead() {
+    let mut app = playback_app();
+    let path = usd_support::resolve_asset_path("anim_test_simple.usda");
+    let stage = LiveStage::new(open_stage(&path));
+    let identity = stage.stage_identity();
+    let domain = crate::cache::scene::payload::SceneTimelineDomain::from_stage(&stage.stage, true)
+        .expect("effective timeline domain");
+    let mut candidate = UsdStageTime::default();
+    candidate.prepare_domain_preview(Some(domain));
+    candidate.playback_readiness = viewport_protocol::TimelinePlaybackReadiness::CachedReady;
+    candidate.seconds = candidate.duration_seconds() * 0.5;
+    candidate.playing = false;
+    let expected = candidate.current_time_code();
+    app.world_mut().insert_non_send(stage);
+    app.world_mut()
+        .resource_mut::<UsdStageTime>()
+        .prepare_cached_handoff(candidate, Some(identity));
+    settle(&mut app);
+    assert_eq!(
+        app.world().resource::<usd_bevy::StageTime>().current,
+        expected
+    );
+    assert!(!app.world().resource::<UsdStageTime>().playing);
+    assert_eq!(
+        app.world().resource::<UsdStageTime>().playback_readiness,
+        viewport_protocol::TimelinePlaybackReadiness::CanonicalReady
     );
 }

@@ -24,6 +24,26 @@ pub(crate) fn continue_deferred_stage_activation_for_test(world: &mut World) {
     continue_deferred_stage_activation(world);
 }
 
+pub(crate) fn apply_cached_preview_for_test(
+    world: &mut World,
+    request: &ProjectActivationRequest,
+    target: crate::project::service::ProjectStageActivationTarget,
+    preview: crate::viewport::rendering::residency::activation_preview::PreparedCachePreview,
+) {
+    world.insert_resource(input_lock_for(request));
+    let progress = apply_prepared_activation(
+        world,
+        request,
+        Ok(Some(PreparedTarget {
+            target,
+            preview: Some(preview),
+            _cache_pin: None,
+            source: None,
+        })),
+    );
+    assert!(matches!(progress, ActivationProgress::Deferred));
+}
+
 pub(crate) fn publish_prepared_metadata_for_test(
     world: &mut World,
     request: &ProjectActivationRequest,

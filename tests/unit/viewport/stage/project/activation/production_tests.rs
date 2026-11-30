@@ -160,7 +160,461 @@ pub(crate) struct ActivationObservation {
     pub(crate) property_rows: usize,
 }
 
+pub(crate) enum PreviewOutcome {
+    PausedHandoff,
+    PlayingHandoff,
+    Superseded,
+}
+
 impl ProductionActivationWorld {
+    pub(crate) fn verify_rigid_preview_handoff(
+        target: ProjectStageActivationTarget,
+        mesh_path: &str,
+        expected_pose_at: impl Fn(f64) -> bevy::prelude::Transform,
+        outcome: PreviewOutcome,
+    ) -> anyhow::Result<()> {
+        use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
+        use crate::cache::SceneCacheStore;
+        use crate::viewport::rendering::offscreen::{OffscreenTarget, new_offscreen_image};
+        use crate::viewport::rendering::residency::activation_preview::tests::expire_preview;
+        use crate::viewport::rendering::residency::activation_preview::{
+            PreparedCachePreview, WarmPreviewMesh, WarmScenePreview,
+        };
+        use crate::viewport::stage::CandidateReadModel;
+        use bevy::asset::Assets;
+        use bevy::camera::{Camera, Camera3d, RenderTarget};
+        use bevy::mesh::VertexAttributeValues;
+        use bevy::prelude::{GlobalTransform, Mesh3d, Time, Transform, Vec3, With};
+        use bevy::time::TimeUpdateStrategy;
+        use viewport_protocol::{
+            SessionId, TimelinePlaybackReadiness, ViewportCommand, ViewportCommandEnvelope,
+            ViewportEvent,
+        };
+
+        fn assert_pose(actual: &GlobalTransform, expected: &Transform) {
+            for point in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(
+                    (actual.transform_point(point) - expected.transform_point(point)).length()
+                        < 1e-4,
+                    "full rigid pose mismatch at {point:?}"
+                );
+            }
+        }
+
+        fn world_mesh_points(
+            world: &World,
+            mesh: &Mesh3d,
+            pose: &GlobalTransform,
+        ) -> anyhow::Result<Vec<Vec3>> {
+            let asset = world
+                .resource::<Assets<Mesh>>()
+                .get(&mesh.0)
+                .ok_or_else(|| anyhow::anyhow!("missing projected mesh asset"))?;
+            let Some(VertexAttributeValues::Float32x3(points)) =
+                asset.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                anyhow::bail!("fixture requires float3 mesh positions");
+            };
+            anyhow::ensure!(!points.is_empty(), "fixture mesh has no points");
+            Ok(points
+                .iter()
+                .map(|p| pose.transform_point(Vec3::from_array(*p)))
+                .collect())
+        }
+
+        fn assert_same_points(a: &[Vec3], b: &[Vec3]) {
+            assert!(!a.is_empty() && !b.is_empty());
+            for (from, to) in [(a, b), (b, a)] {
+                for point in from {
+                    assert!(
+                        to.iter().any(|other| (*point - *other).length() < 1e-4),
+                        "missing equivalent world-space point {point:?}"
+                    );
+                }
+            }
+        }
+
+        let mut target = target;
+        let scene_id = match &target.target {
+            ProjectStageTarget::Scene(id) => *id,
+            _ => panic!("rigid playback fixture must activate a Scene"),
+        };
+        let store = SceneCacheStore::new(&target.project_root);
+        let (cache, pin) = store
+            .load_activation_pinned(scene_id)?
+            .expect("qualified scene cache");
+        let preview =
+            PreparedCachePreview::prepare(&target.project_root, &cache, &mut Some(pin), true)?
+                .expect("prepare actual pinned preview meshes");
+        assert!(
+            preview.has_rigid_playback(),
+            "the real preview must admit its rigid sidecar"
+        );
+        target.scene_cache = Some(cache);
+        let session = viewport_protocol::SessionId::new("cached-preview-handoff");
+        let request = ProjectActivationRequest {
+            session_id: session.clone(),
+            command: ProjectActivationCommand::new(
+                "cached-preview",
+                2,
+                target.project_id,
+                target.target.clone(),
+            ),
+        };
+        let mut production = Self::new();
+        production.app.add_plugins(bevy::transform::TransformPlugin);
+        // Keep the command and handoff fixture deterministic even on slow
+        // machines; the explicit later tick is the only elapsed time.
+        production
+            .app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        let mut command_schedule =
+            crate::api::test_harness::cached_playback_command_schedule(&mut production.app);
+        assert!(production.admit(&session.0, &request.command));
+        let world = production.app.world_mut();
+        let image = world
+            .resource_mut::<Assets<Image>>()
+            .add(new_offscreen_image(16, 16));
+        world.insert_resource(OffscreenTarget {
+            image_handle: image.clone(),
+            width: 16,
+            height: 16,
+            generation: 1,
+        });
+        let camera = world
+            .spawn((Camera3d::default(), RenderTarget::Image(image.into())))
+            .id();
+
+        super::flow::test_support::apply_cached_preview_for_test(world, &request, target, preview);
+        assert!(
+            world.get_non_send::<LiveStage>().is_none(),
+            "preview precedes canonical open"
+        );
+        assert!(!world.get::<Camera>(camera).unwrap().is_active);
+        assert_eq!(
+            world
+                .resource::<CandidateReadModel>()
+                .timeline_clock()
+                .playback_readiness,
+            TimelinePlaybackReadiness::CachedReady,
+        );
+        let mut meshes = world.query_filtered::<(&Transform, &Mesh3d), With<WarmPreviewMesh>>();
+        let (initial_pose, _) = meshes.single(world)?;
+        assert_pose(
+            &GlobalTransform::from(*initial_pose),
+            &expected_pose_at(0.0),
+        );
+
+        // Submit server-stamped commands through the real transport-neutral
+        // interface and actual bridge systems. The WebRTC authentication
+        // handshake itself is outside this CPU fixture.
+        let mut command_number = 0;
+        let mut send = |world: &mut World,
+                        source: Option<SessionId>,
+                        generation: Option<u64>,
+                        command: ViewportCommand,
+                        accepted: bool| {
+            command_number += 1;
+            let request_id = format!("preview-command-{command_number}");
+            let invalid_time = matches!(&command,
+                ViewportCommand::Seek { seconds } if !seconds.is_finite());
+            eprintln!("{request_id}: source={source:?}, generation={generation:?}, {command:?}");
+            let mut envelope = ViewportCommandEnvelope::new(request_id.clone(), command);
+            envelope.source_session = source;
+            envelope.stage_generation = generation;
+            let queued = if invalid_time {
+                // Transport validation may reject this even earlier; also
+                // prove the backend evaluator gate fails closed.
+                envelope
+            } else {
+                let interface = world.resource::<RenderServerInterface>().shared();
+                interface
+                    .submit_viewport_command(envelope)
+                    .expect("queue viewport command");
+                interface
+                    .pop_viewport_command()
+                    .expect("drain viewport command")
+            };
+            world.resource_mut::<ViewportCommandInbox>().push(queued);
+            command_schedule.run(world);
+            let event = world
+                .resource_mut::<ViewportEventOutbox>()
+                .take_published()
+                .into_iter()
+                .find(|event| event.request_id.as_deref() == Some(request_id.as_str()))
+                .expect("correlated command result");
+            if accepted {
+                let ViewportEvent::TimelineChanged { timeline } = event.event else {
+                    panic!(
+                        "expected timeline update for {request_id}: {:?}",
+                        event.event
+                    );
+                };
+                assert_eq!(
+                    timeline,
+                    world
+                        .resource::<CandidateReadModel>()
+                        .timeline_clock()
+                        .read_model()
+                );
+                eprintln!(
+                    "{request_id}: accepted at {}s, playing={}",
+                    timeline.seconds, timeline.playing
+                );
+            } else {
+                let ViewportEvent::CommandRejected { reason, .. } = event.event else {
+                    panic!("expected rejection for {request_id}: {:?}", event.event);
+                };
+                eprintln!("{request_id}: rejected, {reason}");
+            }
+        };
+
+        let retained_clock = world
+            .resource::<crate::animation::UsdStageTime>()
+            .read_model();
+        send(
+            world,
+            Some(session.clone()),
+            Some(2),
+            ViewportCommand::SetPlayback { playing: true },
+            true,
+        );
+        send(
+            world,
+            Some(session.clone()),
+            Some(2),
+            ViewportCommand::SetPlayback { playing: false },
+            true,
+        );
+        let paused = world
+            .resource::<CandidateReadModel>()
+            .timeline_clock()
+            .read_model();
+        assert!(!paused.playing);
+        for (source, generation) in [
+            (Some(SessionId::new("other-session")), Some(2)),
+            (Some(session.clone()), Some(1)),
+            (Some(session.clone()), None),
+            (None, Some(2)),
+        ] {
+            send(
+                world,
+                source,
+                generation,
+                ViewportCommand::Seek { seconds: 0.25 },
+                false,
+            );
+            assert_eq!(
+                world
+                    .resource::<CandidateReadModel>()
+                    .timeline_clock()
+                    .read_model(),
+                paused
+            );
+        }
+        send(
+            world,
+            Some(session.clone()),
+            Some(2),
+            ViewportCommand::Seek { seconds: f64::NAN },
+            false,
+        );
+        assert_eq!(
+            world
+                .resource::<CandidateReadModel>()
+                .timeline_clock()
+                .read_model(),
+            paused
+        );
+        let seconds = 1.5;
+        let duration = world
+            .resource::<CandidateReadModel>()
+            .timeline_clock()
+            .duration_seconds();
+        for position in [seconds, duration, 0.0, seconds] {
+            send(
+                world,
+                Some(session.clone()),
+                Some(2),
+                ViewportCommand::Seek { seconds: position },
+                true,
+            );
+            assert_eq!(
+                world
+                    .resource::<CandidateReadModel>()
+                    .timeline_clock()
+                    .seconds,
+                position
+            );
+            WarmScenePreview::update_cached_playback(world);
+            let (pose, _) = meshes.single(world)?;
+            assert_pose(&GlobalTransform::from(*pose), &expected_pose_at(position));
+        }
+        let playing = !matches!(outcome, PreviewOutcome::PausedHandoff);
+        if playing {
+            send(
+                world,
+                Some(session.clone()),
+                Some(2),
+                ViewportCommand::Seek {
+                    seconds: duration - 0.125,
+                },
+                true,
+            );
+            send(
+                world,
+                Some(session.clone()),
+                Some(2),
+                ViewportCommand::SetPlayback { playing: true },
+                true,
+            );
+            world
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(250));
+            WarmScenePreview::update_cached_playback(world);
+            let wrapped = world
+                .resource::<CandidateReadModel>()
+                .timeline_clock()
+                .seconds;
+            assert_eq!(wrapped, 0.125, "playing preview must wrap its clock");
+            let (pose, _) = meshes.single(world)?;
+            assert_pose(&GlobalTransform::from(*pose), &expected_pose_at(wrapped));
+            world.resource_mut::<Time>().advance_by(Duration::ZERO);
+            send(
+                world,
+                Some(session.clone()),
+                Some(2),
+                ViewportCommand::Seek { seconds },
+                true,
+            );
+            eprintln!("cached loop: {}s + 0.25s -> {wrapped}s", duration - 0.125);
+        }
+        assert_eq!(
+            world
+                .resource::<crate::animation::UsdStageTime>()
+                .read_model(),
+            retained_clock
+        );
+        WarmScenePreview::update_cached_playback(world);
+        let stage_time = world
+            .resource::<CandidateReadModel>()
+            .timeline_clock()
+            .current_time_code();
+        let (actual, mesh) = meshes.single(world)?;
+        let pose = GlobalTransform::from(*actual);
+        let expected = expected_pose_at(seconds);
+        assert_pose(&pose, &expected);
+        let preview_points = world_mesh_points(world, mesh, &pose)?;
+        let authored_points =
+            [Vec3::ZERO, Vec3::X, Vec3::Y].map(|point| expected.transform_point(point));
+        assert_same_points(&preview_points, &authored_points);
+        assert!(world.get_non_send::<LiveStage>().is_none());
+
+        if matches!(outcome, PreviewOutcome::Superseded) {
+            let newer = ProjectActivationCommand::new(
+                "newer-preview",
+                3,
+                request.command.project_id,
+                request.command.target.clone(),
+            );
+            world
+                .resource::<RenderServerInterface>()
+                .shared()
+                .submit_project_activation(ProjectActivationRequest {
+                    session_id: session.clone(),
+                    command: newer,
+                })
+                .expect("queue superseding activation");
+            super::flow::test_support::continue_deferred_stage_activation_for_test(world);
+            assert!(!world.contains_resource::<WarmScenePreview>());
+            assert!(!world.contains_resource::<CandidateReadModel>());
+            assert!(meshes.iter(world).next().is_none());
+            assert!(world.get::<Camera>(camera).unwrap().is_active);
+            assert!(world.get_non_send::<LiveStage>().is_none());
+            send(
+                world,
+                Some(session),
+                Some(2),
+                ViewportCommand::Seek { seconds: 0.25 },
+                false,
+            );
+            assert_eq!(
+                world
+                    .resource::<crate::animation::UsdStageTime>()
+                    .read_model(),
+                retained_clock
+            );
+            eprintln!(
+                "cached generation 2 retired by generation 3: previous preview removed, stale seek rejected"
+            );
+            return Ok(());
+        }
+        expire_preview(world);
+        super::flow::test_support::continue_deferred_stage_activation_for_test(world);
+        super::flow::test_support::continue_deferred_stage_activation_for_test(world);
+        assert!(world.get_resource::<WarmScenePreview>().is_none());
+        assert!(world.get::<Camera>(camera).unwrap().is_active);
+        assert!(meshes.iter(world).next().is_none());
+        assert_eq!(world.resource::<usd_bevy::StageTime>().current, stage_time);
+        assert!(matches!(
+            production
+                .take_activation_reply(&session.0)
+                .expect("canonical activation reply")
+                .result,
+            project_protocol::ProjectActivationResult::Activated { .. },
+        ));
+        for _ in 0..64 {
+            production.update();
+            if production
+                .world()
+                .resource::<crate::animation::UsdStageTime>()
+                .initialized
+            {
+                break;
+            }
+        }
+        production.update();
+        let world = production.app.world_mut();
+        let clock = world.resource::<crate::animation::UsdStageTime>();
+        assert_eq!(
+            clock.playback_readiness,
+            TimelinePlaybackReadiness::CanonicalReady
+        );
+        assert_eq!(clock.seconds, seconds);
+        assert_eq!(clock.playing, playing);
+        let mut prims = world.query::<(&usd_bevy::UsdPrimRef, &GlobalTransform, &Mesh3d)>();
+        let (_, transform, mesh) = prims
+            .iter(world)
+            .find(|(prim, _, _)| prim.path == mesh_path)
+            .expect("native mesh interactive at the handed-off time");
+        assert_pose(transform, &expected);
+        let native_points = world_mesh_points(world, mesh, transform)?;
+        assert_same_points(&native_points, &preview_points);
+        eprintln!(
+            "handoff at {seconds}s / time code {stage_time}, playing={playing}: authored={authored_points:?}, preview={preview_points:?}, canonical={native_points:?}"
+        );
+        if playing {
+            production
+                .app
+                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                    125,
+                )));
+            production.update();
+            let continued = production
+                .world()
+                .resource::<crate::animation::UsdStageTime>()
+                .seconds;
+            assert_eq!(
+                continued,
+                seconds + 0.125,
+                "canonical playback must advance once after the first handed-off sample"
+            );
+            assert!(!production.world().contains_resource::<WarmScenePreview>());
+            eprintln!("canonical playback advanced to {continued}s");
+        }
+        Ok(())
+    }
+
     pub(crate) fn new() -> Self {
         let recipe = ClassificationRecipe::new(vec![ClassificationLevel::new(
             "category",

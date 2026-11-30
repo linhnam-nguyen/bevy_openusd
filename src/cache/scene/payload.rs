@@ -7,6 +7,43 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const SCENE_ANIMATION_VERSION: u16 = 1;
 
+/// Effective composed playback domain, independent of geometry residency.
+/// A valid domain is not evidence that an animation evaluator is ready.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct SceneTimelineDomain {
+    pub(crate) start_time_code: f64,
+    pub(crate) end_time_code: f64,
+    pub(crate) time_codes_per_second: f64,
+}
+
+impl SceneTimelineDomain {
+    pub(crate) fn from_stage(stage: &Stage, infer_from_samples: bool) -> Result<Self> {
+        let metadata = crate::document::stages::metadata::inspect_stage_time_metadata(
+            stage,
+            infer_from_samples,
+        )?;
+        let (start_time_code, end_time_code) = metadata
+            .range
+            .map_or((0.0, 0.0), |range| (range.start, range.end));
+        let domain = Self {
+            start_time_code,
+            end_time_code,
+            time_codes_per_second: metadata.time_codes_per_second,
+        };
+        domain.validate()?;
+        Ok(domain)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        crate::document::stages::metadata::TimeCodeRange::new(
+            self.start_time_code,
+            self.end_time_code,
+        )?
+        .duration_seconds(self.time_codes_per_second)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct SceneAnimationBlob {
     pub(crate) version: u16,
@@ -34,6 +71,25 @@ impl SceneAnimationBlob {
             self.version
         );
         ensure!(!self.samples.is_empty(), "Scene animation has no samples");
+        ensure!(
+            !self.source_path.trim().is_empty(),
+            "Scene animation source is empty"
+        );
+        for names in [&self.joint_order, &self.blend_shape_order] {
+            let mut seen = std::collections::HashSet::new();
+            ensure!(
+                names
+                    .iter()
+                    .all(|name| !name.is_empty() && seen.insert(name)),
+                "Scene animation has empty or duplicate binding names"
+            );
+        }
+        ensure!(
+            self.samples
+                .windows(2)
+                .all(|pair| pair[0].time < pair[1].time),
+            "Scene animation sample times must be strictly increasing"
+        );
         let joint_count = self.joint_order.len();
         let blend_shape_count = self.blend_shape_order.len();
         for sample in &self.samples {
@@ -106,27 +162,25 @@ pub(crate) fn prepare_animation_payload(stage: &Stage, mesh_path: &str) -> Resul
         .iter()
         .map(|time| {
             let tc = TimeCode::new(*time);
-            let (translations, rotations, scales) =
-                if let Some((translations, rotations, scales)) = query.joint_transform_components(tc)?
-                {
-                    (
-                        translations.into_iter().map(Into::into).collect(),
-                        rotations.into_iter().map(Into::into).collect(),
-                        scales.into_iter().map(Into::into).collect(),
-                    )
-                } else if !translations_authored && !rotations_authored && !scales_authored {
-                    let identity_rotation: [f32; 4] = openusd::gf::Quatf::IDENTITY.into();
-                    (
-                        vec![[0.0, 0.0, 0.0]; joint_count],
-                        vec![identity_rotation; joint_count],
-                        vec![[1.0, 1.0, 1.0]; joint_count],
-                    )
-                } else {
-                    anyhow::bail!("animation sample missing joint transform components");
-                };
-            let blend_shape_weights = query
-                .blend_shape_weights(tc)?
-                .unwrap_or_default();
+            let (translations, rotations, scales) = if let Some((translations, rotations, scales)) =
+                query.joint_transform_components(tc)?
+            {
+                (
+                    translations.into_iter().map(Into::into).collect(),
+                    rotations.into_iter().map(Into::into).collect(),
+                    scales.into_iter().map(Into::into).collect(),
+                )
+            } else if !translations_authored && !rotations_authored && !scales_authored {
+                let identity_rotation: [f32; 4] = openusd::gf::Quatf::IDENTITY.into();
+                (
+                    vec![[0.0, 0.0, 0.0]; joint_count],
+                    vec![identity_rotation; joint_count],
+                    vec![[1.0, 1.0, 1.0]; joint_count],
+                )
+            } else {
+                anyhow::bail!("animation sample missing joint transform components");
+            };
+            let blend_shape_weights = query.blend_shape_weights(tc)?.unwrap_or_default();
             Ok(SceneAnimationSample {
                 time: *time,
                 translations,

@@ -32,6 +32,8 @@ pub(super) fn handle_authenticated_command(
             let viewport_command = ViewportCommandEnvelope {
                 protocol_version: envelope.protocol_version,
                 request_id: request_id.clone(),
+                stage_generation: envelope.stage_generation,
+                source_session: Some(state.session_id.clone()),
                 command,
             };
             if let Err(error) = state.interface.submit_viewport_command(viewport_command) {

@@ -22,4 +22,6 @@ pub use settings::{
     SelectionPresentationSettings, ViewerEnvironmentSettings, ViewerSettingsCapabilities,
     ViewerSettingsReadModel,
 };
-pub use viewport::{PresentationReadModel, TimelineReadModel, ViewportReadModel};
+pub use viewport::{
+    PresentationReadModel, TimelinePlaybackReadiness, TimelineReadModel, ViewportReadModel,
+};

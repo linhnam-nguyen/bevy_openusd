@@ -3,23 +3,23 @@ use bevy::prelude::*;
 use usd_bevy::LiveStage;
 
 use super::super::state::{EditorHistories, RuntimeMutationCoordinator};
-use crate::cache::{
-    hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue,
-};
 use crate::animation::UsdStageTime;
 use crate::api::{ViewportTreeCommand, ViewportTreeCommandInbox};
 use crate::app::cadence::RendererCadence;
 use crate::bim::{BimClassificationFieldCatalogueState, ClassificationColorPlan};
-use crate::viewport::navigation::camera::{ArcballCamera, CameraMount, CameraOrientationState, FlyTo};
+use crate::cache::{hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue};
 use crate::physics::PhysicsActive;
+use crate::semantic::viewport::SemanticSyncState;
+use crate::viewport::navigation::camera::{
+    ArcballCamera, CameraMount, CameraOrientationState, FlyTo,
+};
+use crate::viewport::rendering::residency::EditPayloadPins;
 use crate::viewport::rendering::sampling::{
     DlssCameraActivation, DlssCapability, SamplingCoordinatorState,
 };
-use crate::viewport::rendering::residency::EditPayloadPins;
-use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
+use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
 use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets, SolariCapability};
-use crate::semantic::viewport::SemanticSyncState;
 use crate::viewport::stage::{
     LoaderTuning, ReloadRequest, SceneCacheOwnershipContext, Spawned, StageHandle, StageInfo,
 };
@@ -33,6 +33,7 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub selected_prim: ResMut<'w, SelectedPrim>,
     pub selected_targets: ResMut<'w, SelectedTargets>,
     pub candidate: Option<ResMut<'w, crate::viewport::stage::CandidateReadModel>>,
+    pub timeline_interaction: crate::viewport::navigation::input::ViewerInteractionGate<'w>,
     pub classification_color_plan: Option<ResMut<'w, ClassificationColorPlan>>,
     pub viewer_settings: ResMut<'w, super::super::ViewerSettingsState>,
     pub sampling: ResMut<'w, SamplingCoordinatorState>,
@@ -55,6 +56,7 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub runtime_mutations: ResMut<'w, RuntimeMutationCoordinator>,
     pub configuration: ParamSet<'w, 's, (Res<'w, StageInfo>, Option<ResMut<'w, RendererCadence>>)>,
     pub stage: Option<NonSend<'w, LiveStage>>,
+    pub timeline_projection: Option<Res<'w, usd_bevy::ProgressiveProjectionState>>,
     pub stage_handle: Option<Res<'w, StageHandle>>,
     pub active_project_cache: Option<Res<'w, ActiveProjectCacheContext>>,
     pub scene_cache_owner: Option<Res<'w, SceneCacheOwnershipContext>>,
@@ -65,6 +67,16 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
 }
 
 impl<'w, 's> ApplyViewportCommandState<'w, 's> {
+    pub(super) fn timeline_is_current(&self) -> bool {
+        self.stage.as_ref().is_some_and(|stage| {
+            self.clock.stage_identity() == Some(stage.stage_identity())
+                && self.timeline_projection.as_ref().is_none_or(|projection| {
+                    projection.session_id() == Some(stage.session_id())
+                        && projection.readiness() == usd_bevy::ProjectionReadiness::Ready
+                })
+        }) && !self.timeline_interaction.locked()
+    }
+
     pub(super) fn queue_tree_command(&mut self, command: ViewportTreeCommand) {
         self.tree_commands.push(command);
     }

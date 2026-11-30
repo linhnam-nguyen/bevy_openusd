@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use usd_project::SceneId;
 
-use crate::cache::contract::SceneCacheEntryKind;
 use crate::animation::UsdStageTime;
+use crate::cache::contract::SceneCacheEntryKind;
 use crate::viewport::stage::SceneCachePresentation;
 
 use super::{ResidencyAuthority, ResidencyReason, ScenePayloadCatalog, ScenePayloadKey};
@@ -54,11 +54,13 @@ pub(crate) fn sync_animation_residency(
         authority.register_scene_generation(presentation.scene_id, presentation.generation);
     }
 
-    if !clock.is_some_and(|clock| clock.playing) {
-        state.release(&mut authority);
-        return;
+    // Request the initial bounded window as soon as the Scene cache is installed.
+    // While paused, retry the same window without rotating or advertising readiness.
+    if clock.is_some_and(|clock| clock.playing) {
+        state.advance(&mut authority);
+    } else {
+        state.request_window(&mut authority);
     }
-    state.advance(&mut authority);
 }
 
 impl AnimationResidencyState {
@@ -118,6 +120,13 @@ impl AnimationResidencyState {
     }
 
     fn advance(&mut self, authority: &mut ResidencyAuthority) {
+        self.request_window(authority);
+        if !self.candidates.is_empty() {
+            self.cursor = (self.cursor + 1) % self.candidates.len();
+        }
+    }
+
+    fn request_window(&mut self, authority: &mut ResidencyAuthority) {
         if self.candidates.is_empty() {
             self.release(authority);
             return;
@@ -160,7 +169,6 @@ impl AnimationResidencyState {
                 self.active.insert(candidate.key, candidate.generation);
             }
         }
-        self.cursor = (self.cursor + 1) % self.candidates.len();
     }
 
     fn release(&mut self, authority: &mut ResidencyAuthority) {

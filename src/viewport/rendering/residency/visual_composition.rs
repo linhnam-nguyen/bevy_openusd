@@ -264,6 +264,8 @@ pub(super) fn synchronize_visual_composition(
     stage: Option<NonSend<LiveStage>>,
     progressive: Option<Res<ProgressiveProjectionState>>,
     presentation: Option<Res<SceneCachePresentation>>,
+    animated: Option<Res<usd_bevy::AnimatedPrims>>,
+    clock: Option<Res<crate::animation::UsdStageTime>>,
     verified: Option<Res<VerifiedSceneVisualInputs>>,
     selected: Option<Res<SelectedTargets>>,
     mount: Option<Res<CameraMount>>,
@@ -312,7 +314,19 @@ pub(super) fn synchronize_visual_composition(
             cache.generation,
         )
     });
-    let retiring = ready.is_none() || !enabled.0 || stage.has_manual_visual_payloads();
+    // Static cache bounds and unloaded owners are not evidence of animated
+    // visibility or pose. Keep canonical animated owners loaded; the bounded
+    // cached preview has its own fully pinned resources instead.
+    let time_dependent = animated
+        .as_ref()
+        .is_some_and(|animated| !animated.0.is_empty())
+        || clock.as_ref().is_some_and(|clock| {
+            clock.stage_identity() == Some(stage.stage_identity())
+                && clock.duration_seconds().is_finite()
+                && clock.duration_seconds() > 0.0
+        });
+    let retiring =
+        ready.is_none() || !enabled.0 || stage.has_manual_visual_payloads() || time_dependent;
     let changing = state.identity != identity;
     if (state.recovering || retiring || changing) && state.recovery_delay > 0 {
         state.recovery_delay -= 1;

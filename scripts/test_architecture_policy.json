@@ -402,6 +402,12 @@
       "target": "tests/unit/project/cache/scene/payload_tests.rs"
     },
     {
+      "owner_file": "src/cache/scene/rigid_playback.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/cache/scene/rigid_playback_tests.rs"
+    },
+    {
       "owner_file": "src/cache/scene/prim_count.rs",
       "module_path": "",
       "mod_name": "tests",

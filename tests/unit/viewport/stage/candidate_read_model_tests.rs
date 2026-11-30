@@ -16,6 +16,8 @@ fn candidate(
         ),
         metadata_prepared: true,
         source_proof: None,
+        timeline: None,
+        cached_clock: None,
         info: StageInfo {
             activation_generation: generation,
             ..Default::default()
@@ -26,6 +28,31 @@ fn candidate(
         selected_prim: SelectedPrim::default(),
         semantic: SemanticSyncState::from_cached_read_model(config, snapshot, generation),
     }
+}
+
+#[test]
+fn candidate_timeline_is_read_only_and_generation_local() {
+    let mut model = candidate(3, SemanticConfig::default(), None);
+    let missing = model.timeline_clock();
+    assert_eq!(missing.end_time_code, missing.start_time_code);
+    assert!(!missing.playing);
+    assert!(!model.has_metadata());
+    model.timeline = Some(crate::cache::scene::payload::SceneTimelineDomain {
+        start_time_code: 10.0,
+        end_time_code: 58.0,
+        time_codes_per_second: 24.0,
+    });
+    let preview = model.timeline_clock();
+    assert!(model.has_metadata());
+    assert_eq!(preview.duration_seconds(), 2.0);
+    assert_eq!(preview.current_time_code(), 10.0);
+    assert!(!preview.playing);
+    assert!(!preview.initialized);
+    assert_eq!(
+        preview.playback_readiness,
+        viewport_protocol::TimelinePlaybackReadiness::Preparing
+    );
+    assert!(!preview.read_model().can_play(true));
 }
 
 #[test]

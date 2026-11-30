@@ -2,6 +2,7 @@
 // Split by concern to stay within the 400-line per-file budget.
 
 pub(crate) use super::query::refresh_active_hierarchy_projection;
+pub(crate) use support::cached_playback_command_schedule;
 
 #[path = "bim/bim_edit_tests.rs"]
 mod bim_edit_test;

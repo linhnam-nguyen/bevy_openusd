@@ -23,6 +23,21 @@ use super::super::sync::{
 use crate::project::storage::ProjectStorageLayout;
 
 const BIM_SNAPSHOT_SCHEMA: u16 = 1;
+const TIMELINE_DOMAIN_SCHEMA: u16 = 1;
+// Version 2 narrows admission to the explicit Mesh geometry route.
+const RIGID_PLAYBACK_SCHEMA: u16 = 2;
+const MAX_RIGID_PLAYBACK_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedSceneTimeline {
+    schema: u16,
+    revision: HashDigest,
+    generation: u64,
+    index_digest: HashDigest,
+    config_hash: HashDigest,
+    payload_digest: HashDigest,
+    payload: String,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedBimSnapshot {
@@ -871,6 +886,166 @@ impl SceneCacheStore {
                 return Ok(None);
             }
             Ok(Some(snapshot))
+        })
+    }
+
+    /// Optional timeline metadata. Reuse the Scene generation lock and the
+    /// same publication boundary as the existing BIM sidecar.
+    pub(crate) fn publish_timeline_domain(
+        &self,
+        descriptor: &SceneCacheDescriptorV3,
+        domain: &super::payload::SceneTimelineDomain,
+    ) -> Result<()> {
+        domain.validate()?;
+        let Some(revision) = descriptor.revision_identity else {
+            return Ok(());
+        };
+        self.with_generation_lock(descriptor.scene_id, || {
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(());
+            }
+            let payload = serde_json::to_string(domain)?;
+            let record = CachedSceneTimeline {
+                schema: TIMELINE_DOMAIN_SCHEMA,
+                revision,
+                generation: descriptor.generation,
+                index_digest: descriptor.index_digest,
+                config_hash: descriptor.config_hash,
+                payload_digest: HashDigest::new(*blake3::hash(payload.as_bytes()).as_bytes()),
+                payload,
+            };
+            let path = self
+                .layout
+                .scene_cache_index_path(descriptor.scene_id)
+                .with_extension("timeline.json");
+            self.publish_scene_bytes(
+                descriptor.scene_id,
+                "timeline",
+                &path,
+                &serde_json::to_vec(&record)?,
+            )
+        })
+    }
+
+    /// A valid sidecar is only a temporal read model, never playback authority.
+    /// Callers must also qualify the source closure before publication.
+    pub(crate) fn load_timeline_domain(
+        &self,
+        descriptor: &SceneCacheDescriptorV3,
+    ) -> Result<Option<super::payload::SceneTimelineDomain>> {
+        let Some(revision) = descriptor.revision_identity else {
+            return Ok(None);
+        };
+        self.with_generation_lock(descriptor.scene_id, || {
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(None);
+            }
+            let path = self
+                .layout
+                .scene_cache_index_path(descriptor.scene_id)
+                .with_extension("timeline.json");
+            if !super::super::sync::qualify_cache_file(&path, false)? {
+                return Ok(None);
+            }
+            let record: CachedSceneTimeline = serde_json::from_slice(&fs::read(path)?)?;
+            if record.schema != TIMELINE_DOMAIN_SCHEMA
+                || record.revision != revision
+                || record.generation != descriptor.generation
+                || record.index_digest != descriptor.index_digest
+                || record.config_hash != descriptor.config_hash
+                || record.payload_digest
+                    != HashDigest::new(*blake3::hash(record.payload.as_bytes()).as_bytes())
+            {
+                return Ok(None);
+            }
+            let domain: super::payload::SceneTimelineDomain =
+                serde_json::from_str(&record.payload)?;
+            domain.validate()?;
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(None);
+            }
+            Ok(Some(domain))
+        })
+    }
+
+    /// Optional, complete rigid preview resource. Its identity is independent
+    /// of geometry objects and it is never authoritative for authored USD.
+    pub(crate) fn publish_rigid_playback(
+        &self,
+        descriptor: &SceneCacheDescriptorV3,
+        playback: &super::rigid_playback::RigidScenePlayback,
+    ) -> Result<()> {
+        playback.validate()?;
+        let Some(revision) = descriptor.revision_identity else {
+            return Ok(());
+        };
+        self.with_generation_lock(descriptor.scene_id, || {
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(());
+            }
+            let payload = serde_json::to_string(playback)?;
+            let record = CachedSceneTimeline {
+                schema: RIGID_PLAYBACK_SCHEMA,
+                revision,
+                generation: descriptor.generation,
+                index_digest: descriptor.index_digest,
+                config_hash: descriptor.config_hash,
+                payload_digest: HashDigest::new(*blake3::hash(payload.as_bytes()).as_bytes()),
+                payload,
+            };
+            let bytes = serde_json::to_vec(&record)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_RIGID_PLAYBACK_BYTES,
+                "rigid playback sidecar too large"
+            );
+            let path = self
+                .layout
+                .scene_cache_index_path(descriptor.scene_id)
+                .with_extension("rigid-playback.json");
+            self.publish_scene_bytes(descriptor.scene_id, "rigid-playback", &path, &bytes)
+        })
+    }
+
+    pub(crate) fn load_rigid_playback(
+        &self,
+        descriptor: &SceneCacheDescriptorV3,
+    ) -> Result<Option<super::rigid_playback::RigidScenePlayback>> {
+        let Some(revision) = descriptor.revision_identity else {
+            return Ok(None);
+        };
+        self.with_generation_lock(descriptor.scene_id, || {
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(None);
+            }
+            let path = self
+                .layout
+                .scene_cache_index_path(descriptor.scene_id)
+                .with_extension("rigid-playback.json");
+            if !super::super::sync::qualify_cache_file(&path, false)? {
+                return Ok(None);
+            }
+            ensure!(
+                fs::metadata(&path)?.len() <= MAX_RIGID_PLAYBACK_BYTES,
+                "rigid playback sidecar too large"
+            );
+            let record: CachedSceneTimeline = serde_json::from_slice(&fs::read(path)?)?;
+            if record.schema != RIGID_PLAYBACK_SCHEMA
+                || record.revision != revision
+                || record.generation != descriptor.generation
+                || record.index_digest != descriptor.index_digest
+                || record.config_hash != descriptor.config_hash
+                || record.payload_digest
+                    != HashDigest::new(*blake3::hash(record.payload.as_bytes()).as_bytes())
+            {
+                return Ok(None);
+            }
+            let playback: super::rigid_playback::RigidScenePlayback =
+                serde_json::from_str(&record.payload)?;
+            playback.validate()?;
+            if self.load_descriptor(descriptor.scene_id)?.as_ref() != Some(descriptor) {
+                return Ok(None);
+            }
+            Ok(Some(playback))
         })
     }
 

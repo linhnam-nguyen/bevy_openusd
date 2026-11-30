@@ -73,7 +73,12 @@ pub(crate) fn build_and_publish_managed_scene_cache_generation_with_delta(
     project_root: &Path,
     descriptor: &SceneCacheDescriptorV3,
     delta_hint: Option<&super::super::changes::SceneDeltaHint>,
-) -> Result<Option<(SceneCacheIndex, super::super::scene::update::IncrementalBuildStats)>> {
+) -> Result<
+    Option<(
+        SceneCacheIndex,
+        super::super::scene::update::IncrementalBuildStats,
+    )>,
+> {
     build_and_publish_scene_cache_generation_inner(
         project_root,
         descriptor,
@@ -102,7 +107,12 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
     managed: bool,
     delta_hint: Option<&super::super::changes::SceneDeltaHint>,
     observer: &O,
-) -> Result<Option<(SceneCacheIndex, super::super::scene::update::IncrementalBuildStats)>> {
+) -> Result<
+    Option<(
+        SceneCacheIndex,
+        super::super::scene::update::IncrementalBuildStats,
+    )>,
+> {
     let store = SceneCacheStore::new(project_root);
     let caller_source_content_hash = descriptor.source_content_hash;
     let caller_state = descriptor.state;
@@ -143,9 +153,14 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
     }
     let revision_store = super::super::retention::ImmutableRevisionStore::new(project_root);
     let reused = super::super::sync::with_cache_lock(project_root, "revision", || {
-        let Some(verified) = revision_store.load_verified_revision(&revision_identity)? else { return Ok(None); };
-        let pin = super::super::retention::CachePinGuard::acquire(project_root,
-            vec![verified.record.revision_key.clone()], verified.record.referenced_blobs.clone())?;
+        let Some(verified) = revision_store.load_verified_revision(&revision_identity)? else {
+            return Ok(None);
+        };
+        let pin = super::super::retention::CachePinGuard::acquire(
+            project_root,
+            vec![verified.record.revision_key.clone()],
+            verified.record.referenced_blobs.clone(),
+        )?;
         let scene_objects = store.object_store(descriptor.scene_id)?;
         revision_store.materialize_blobs_to(&verified.record.referenced_blobs, &scene_objects)?;
         let mut index = verified.index;
@@ -283,6 +298,22 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             "Scene source changed during cache build"
         );
     }
+    // Build the temporal domain from the same sealed source on every
+    // publication, including immutable revision reuse and incremental updates.
+    let timeline = super::super::scene::payload::SceneTimelineDomain::from_stage(&live.stage, true)
+        .map_err(|error| log::warn!("[project-cache] timeline component unavailable: {error:#}"))
+        .ok();
+    let rigid_playback = timeline.and_then(|domain| {
+        super::super::scene::rigid_playback::RigidScenePlayback::prepare(
+            &live.stage,
+            &index,
+            domain,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("[project-cache] rigid playback requires canonical source: {error:#}");
+            None
+        })
+    });
     // Use the host's semantic profile for this optional sidecar. The
     // geometry descriptor and its runtime configuration are independent.
     let semantic = SemanticExtractor::new(SemanticConfig::for_nvidia_revit_connector())
@@ -298,8 +329,12 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
     // The test/production observer runs outside every cache transaction.
     observer.before_publish(project_root);
     let committed = super::super::sync::with_cache_lock(project_root, "publish", || {
-        let target = super::super::ProjectCacheTarget::Scene { id: descriptor.scene_id.to_string() };
-        if super::super::sync::TombstoneStore::new(project_root).is_retired_at(&target, descriptor.generation)? {
+        let target = super::super::ProjectCacheTarget::Scene {
+            id: descriptor.scene_id.to_string(),
+        };
+        if super::super::sync::TombstoneStore::new(project_root)
+            .is_retired_at(&target, descriptor.generation)?
+        {
             return Ok(false);
         }
         if managed && store.load_descriptor(descriptor.scene_id)?.as_ref() != expected_descriptor.as_ref() {
@@ -312,11 +347,25 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         if requires_desired && !store.matches_desired_revision(&descriptor)? {
             return Ok(false);
         }
-        let latest = super::super::identity::compute_scene_revision_identity(project_root,
-            descriptor.scene_id, viewport_protocol::RuntimeProfile::NativeMedium, descriptor.config_hash)?;
-        ensure!(latest == revision_identity, "Scene source or composition changed during cache build");
+        let latest = super::super::identity::compute_scene_revision_identity(
+            project_root,
+            descriptor.scene_id,
+            viewport_protocol::RuntimeProfile::NativeMedium,
+            descriptor.config_hash,
+        )?;
+        ensure!(
+            latest == revision_identity,
+            "Scene source or composition changed during cache build"
+        );
         let scene_objects = store.object_store(descriptor.scene_id)?;
-        revision_store.store_verified_revision_for_build(&revision_identity, &descriptor, &index, &spatial, &scene_objects, &build_pin)?;
+        revision_store.store_verified_revision_for_build(
+            &revision_identity,
+            &descriptor,
+            &index,
+            &spatial,
+            &scene_objects,
+            &build_pin,
+        )?;
         let published = if let Some(expected) = expected_descriptor.as_ref() {
             let Some(published) = store.publish_generation_if_current(expected, &descriptor, &index, &spatial)? else {
                 return Ok(false);
@@ -325,6 +374,16 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         } else {
             store.publish_generation(&descriptor, &index, &spatial)?
         };
+        if let Some(domain) = timeline.as_ref() {
+            if let Err(error) = store.publish_timeline_domain(&published, domain) {
+                log::warn!("[project-cache] timeline component publication failed: {error:#}");
+            }
+        }
+        if let Some(playback) = rigid_playback.as_ref() {
+            if let Err(error) = store.publish_rigid_playback(&published, playback) {
+                log::warn!("[project-cache] rigid playback publication failed: {error:#}");
+            }
+        }
         if let Some(snapshot) = semantic.as_ref() {
             if let Err(error) = store.publish_bim_snapshot(&published, snapshot) {
                 log::warn!("[project-cache] BIM component publication failed: {error:#}");
@@ -337,7 +396,11 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             // roll back a successfully published, independently verified cache.
             log::warn!("[project-cache] source qualification record unavailable: {error:#}");
         }
-        pending.acknowledge_if_generation(&target, descriptor.generation, descriptor.revision_identity)?;
+        pending.acknowledge_if_generation(
+            &target,
+            descriptor.generation,
+            descriptor.revision_identity,
+        )?;
         Ok(true)
     })?;
     drop(build_pin);
@@ -422,5 +485,8 @@ pub(crate) fn load_published_project_cache_lookup(
         || persisted.rows != expected.persistent_rows() {
         return Ok(None);
     }
-    Ok(Some(ProjectCacheLookup::from_persistent_rows(persisted.generations, persisted.rows)?))
+    Ok(Some(ProjectCacheLookup::from_persistent_rows(
+        persisted.generations,
+        persisted.rows,
+    )?))
 }

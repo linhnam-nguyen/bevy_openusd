@@ -428,19 +428,20 @@ fn geometry_cache_hit_without_preview_admits_metadata_and_never_waits_for_it() -
     );
     std::fs::remove_dir(&transaction)?;
 
+    let superseding = ProjectActivationRequest {
+        session_id: session.clone(),
+        command: ProjectActivationCommand::new(
+            "metadata-superseding",
+            7,
+            project_id,
+            target.target.clone(),
+        ),
+    };
     production
         .world()
         .resource::<crate::api::RenderServerInterface>()
         .shared()
-        .submit_project_activation(ProjectActivationRequest {
-            session_id: session.clone(),
-            command: ProjectActivationCommand::new(
-                "metadata-superseding",
-                7,
-                project_id,
-                target.target.clone(),
-            ),
-        })
+        .submit_project_activation(superseding.clone())
         .expect("queue newer request before metadata admission");
     publish_prepared_metadata_for_test(production.app.world_mut(), &request, stale);
     assert!(
@@ -455,12 +456,38 @@ fn geometry_cache_hit_without_preview_admits_metadata_and_never_waits_for_it() -
         .as_mut()
         .expect("geometry descriptor remains available");
     empty.index.entries.clear();
-    let bim_sidecar = crate::project::storage::ProjectStorageLayout::new(root)
-        .scene_cache_index_path(scene_id)
-        .with_extension("bim.json");
-    if bim_sidecar.exists() {
-        std::fs::remove_file(bim_sidecar)?;
-    }
+    let timeline = store
+        .load_timeline_domain(&empty.descriptor)?
+        .expect("warmed timeline sidecar");
+    let index_path = crate::project::storage::ProjectStorageLayout::new(root)
+        .scene_cache_index_path(scene_id);
+    std::fs::remove_file(index_path.with_extension("bim.json"))?;
+    let timeline_only = CandidateReadModel::prepare(&target, 7, host_config.clone())
+        .expect("timeline is independently usable");
+    dispatch_target_and_metadata_for_test(
+        production.app.world_mut(),
+        superseding,
+        target.clone(),
+        timeline_only,
+    );
+    let admitted = production.world().resource::<CandidateReadModel>();
+    assert_eq!(admitted.info.activation_generation, 7);
+    assert_eq!(admitted.timeline_domain(), Some(timeline));
+    assert!(!admitted.index.logical_hierarchy_available());
+    assert!(admitted.semantic.snapshot().is_none());
+    let clock = admitted.timeline_clock();
+    assert_eq!(
+        clock.playback_readiness,
+        viewport_protocol::TimelinePlaybackReadiness::Preparing,
+    );
+    assert!(!clock.read_model().can_play(true));
+    assert_eq!(production.active().expect("retained authority").generation, 5);
+    production.update();
+    production.update();
+    assert_eq!(production.active().expect("canonical authority").generation, 7);
+    assert!(!production.world().contains_resource::<CandidateReadModel>());
+
+    std::fs::remove_file(index_path.with_extension("timeline.json"))?;
     assert!(CandidateReadModel::prepare(&target, 7, host_config).is_none());
     Ok(())
 }

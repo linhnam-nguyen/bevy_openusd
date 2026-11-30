@@ -9,7 +9,7 @@ pub(super) use events::{
     emit_presentation_changed, emit_runtime_mutation_accepted, emit_selection_delta, emit_snapshot,
     emit_viewer_settings_changed, reject,
 };
-pub(super) use read_model::{build_read_model, presentation_read_model, timeline_read_model};
+pub(super) use read_model::{build_read_model, presentation_read_model};
 
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::visualization::DisplayToggles;

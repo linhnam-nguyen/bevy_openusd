@@ -1,12 +1,12 @@
 use crate::animation::UsdStageTime;
 use crate::viewport::navigation::camera::CameraMount;
-use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
+use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
 use crate::viewport::stage::{LoaderTuning, StageInfo};
 use viewport_protocol::{
     CameraOrientationReadModel, CameraSource, CurveTuning as ProtocolCurveTuning, HierarchySource,
     PROTOCOL_VERSION, PresentationReadModel, RenderMode, SelectionReadModel, StageReadModel,
-    TimelineReadModel, ViewerSettingsReadModel, ViewportReadModel,
+    ViewerSettingsReadModel, ViewportReadModel,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -51,21 +51,9 @@ pub(in crate::api::bridge) fn build_read_model(
             },
         },
         camera_orientation: *camera_orientation,
-        timeline: timeline_read_model(clock),
+        timeline: clock.read_model(),
         presentation: presentation_read_model(toggles, tuning),
         physics_running,
-    }
-}
-
-pub(in crate::api::bridge) fn timeline_read_model(
-    clock: &UsdStageTime,
-) -> TimelineReadModel {
-    TimelineReadModel {
-        seconds: clock.seconds,
-        playing: clock.playing,
-        start_time_code: clock.start_time_code,
-        end_time_code: clock.end_time_code,
-        time_codes_per_second: clock.time_codes_per_second,
     }
 }
 

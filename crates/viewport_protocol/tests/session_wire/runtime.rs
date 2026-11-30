@@ -33,6 +33,8 @@ impl ViewportProtocolViewportSnapshot {
                     start_time_code: 0.0,
                     end_time_code: 1.0,
                     time_codes_per_second: 24.0,
+                    playback_readiness:
+                        viewport_protocol::TimelinePlaybackReadiness::CanonicalReady,
                 },
                 presentation: viewport_protocol::PresentationReadModel {
                     renderer: viewport_protocol::RendererConfiguration::default(),
@@ -56,6 +58,84 @@ impl ViewportProtocolViewportSnapshot {
             }),
         }
     }
+}
+
+#[test]
+fn timeline_readiness_distinguishes_preview_from_playback_and_decodes_legacy() {
+    use viewport_protocol::{TimelinePlaybackReadiness, TimelineReadModel};
+
+    let old = serde_json::json!({
+        "seconds": 0.0, "playing": false, "start_time_code": 10.0,
+        "end_time_code": 58.0, "time_codes_per_second": 24.0
+    });
+    let mut timeline: TimelineReadModel = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        timeline.playback_readiness,
+        TimelinePlaybackReadiness::Unreported
+    );
+    assert!(timeline.can_play(true));
+    assert!(!timeline.can_play(false));
+
+    timeline.playback_readiness = TimelinePlaybackReadiness::Preparing;
+    let encoded = serde_json::to_value(&timeline).unwrap();
+    assert_eq!(encoded["playback_readiness"], "preparing");
+    assert_eq!(
+        serde_json::from_value::<TimelineReadModel>(encoded).unwrap(),
+        timeline
+    );
+    assert!(!timeline.can_play(true));
+    for readiness in [
+        TimelinePlaybackReadiness::NoPlayableAnimation,
+        TimelinePlaybackReadiness::Unavailable,
+    ] {
+        timeline.playback_readiness = readiness;
+        assert!(!timeline.can_play(true));
+        let encoded = serde_json::to_value(&timeline).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TimelineReadModel>(encoded).unwrap(),
+            timeline
+        );
+    }
+    timeline.playback_readiness = TimelinePlaybackReadiness::CachedReady;
+    assert!(timeline.can_play(false));
+    let encoded = serde_json::to_value(&timeline).unwrap();
+    assert_eq!(encoded["playback_readiness"], "cached_ready");
+    assert_eq!(
+        serde_json::from_value::<TimelineReadModel>(encoded).unwrap(),
+        timeline
+    );
+    timeline.playback_readiness = TimelinePlaybackReadiness::CanonicalReady;
+    assert!(timeline.can_play(true));
+    assert!(!timeline.can_play(false));
+}
+
+#[test]
+fn timeline_command_carries_optional_stage_generation() {
+    let command = ClientCommand::Viewport(ViewportCommand::Seek { seconds: 2.5 });
+    let mut envelope =
+        ClientCommandEnvelope::for_session("seek", SessionId::new("timeline"), 3, command);
+    let legacy = encode_client_json_line(&envelope).unwrap();
+    assert!(!legacy.contains("stage_generation"));
+    assert_eq!(decode_client_json_line(&legacy).unwrap(), envelope);
+    envelope.stage_generation = Some(12);
+    let bound = encode_client_json_line(&envelope).unwrap();
+    assert!(bound.contains(r#""stage_generation":12"#));
+    assert_eq!(decode_client_json_line(&bound).unwrap(), envelope);
+}
+
+#[test]
+fn viewport_timeline_session_is_not_client_serializable() {
+    use viewport_protocol::{SessionId, ViewportCommand, ViewportCommandEnvelope};
+
+    let mut envelope = ViewportCommandEnvelope::new("seek", ViewportCommand::Seek { seconds: 1.0 });
+    envelope.stage_generation = Some(7);
+    envelope.source_session = Some(SessionId::new("server-owner"));
+    let mut encoded = serde_json::to_value(&envelope).unwrap();
+    assert!(encoded.get("source_session").is_none());
+    encoded["source_session"] = serde_json::json!("spoofed-owner");
+    let decoded: ViewportCommandEnvelope = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.stage_generation, Some(7));
+    assert!(decoded.source_session.is_none());
 }
 
 #[test]

@@ -28,7 +28,17 @@ pub(crate) struct ViewerInteractionGate<'w> {
 impl ViewerInteractionGate<'_> {
     pub(crate) fn locked(&self) -> bool {
         self.activation.is_some()
-            || interaction_locked(self.stage.as_deref(), self.projection.as_deref(), self.stage_info.as_deref())
+            || interaction_locked(
+                self.stage.as_deref(),
+                self.projection.as_deref(),
+                self.stage_info.as_deref(),
+            )
+    }
+
+    pub(crate) fn owns_activation(&self, session: Option<&viewport_protocol::SessionId>) -> bool {
+        self.activation
+            .as_ref()
+            .is_some_and(|activation| session == Some(&activation.session))
     }
 
     pub(crate) fn transition(&self) -> bool {

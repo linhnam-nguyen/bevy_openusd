@@ -44,6 +44,14 @@ struct WarmJob {
     key: (PathBuf, String),
 }
 
+/// Statistics from an actual successfully published Scene warm generation.
+#[derive(Clone, Debug)]
+pub(crate) struct SceneWarmCompletion {
+    pub(crate) scene_id: SceneId,
+    pub(crate) generation: u64,
+    pub(crate) stats: super::scene::update::IncrementalBuildStats,
+}
+
 static SCENE_LIFECYCLE_LOCKS: LazyLock<Mutex<HashMap<(PathBuf, SceneId), Weak<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -177,7 +185,7 @@ pub(super) fn project_cache_targets(
     targets
 }
 
-fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<()> {
+fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<Option<SceneWarmCompletion>> {
     if let ProjectCacheTarget::Scene { id } = &target.target {
         let generation = target
             .scene_generation
@@ -192,12 +200,12 @@ fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<()> {
             .load_descriptor(scene_id)?
             .is_some_and(|descriptor| descriptor.generation == generation)
         {
-            return Ok(());
+            return Ok(None);
         }
         if super::sync::qualified_cache_root(project_root, false)?.is_none() {
-        return Ok(());
-    }
-    let identity = ProjectCacheIdentity::for_project(
+            return Ok(None);
+        }
+        let identity = ProjectCacheIdentity::for_project(
             project_root,
             target.target.clone(),
             RuntimeProfile::NativeMedium,
@@ -209,7 +217,7 @@ fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<()> {
             .load_descriptor(scene_id)?
             .is_some_and(|descriptor| descriptor.generation == generation)
         {
-            return Ok(());
+            return Ok(None);
         }
         log::debug!(
             "[project-loading] scene_cache_build scene={id} generation={generation} build_generation={}",
@@ -224,19 +232,35 @@ fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<()> {
         );
     }
 
-    if super::sync::qualified_cache_root(project_root, false)?.is_none() { return Ok(()); }
-    let generation = target.scene_generation.context("managed Project target missing desired generation")?;
+    if super::sync::qualified_cache_root(project_root, false)?.is_none() {
+        return Ok(None);
+    }
+    let generation = target
+        .scene_generation
+        .context("managed Project target missing desired generation")?;
     let store = ProjectCacheStore::new(project_root);
     let pending = super::sync::PendingIntentStore::new(project_root);
-    let Some(desired) = pending.load_record(&target.target)? else { return Ok(()); };
+    let Some(desired) = pending.load_record(&target.target)? else {
+        return Ok(None);
+    };
     if desired.generation != generation
-        || super::sync::TombstoneStore::new(project_root).is_retired_at(&target.target, generation)? {
-        return Ok(());
+        || super::sync::TombstoneStore::new(project_root)
+            .is_retired_at(&target.target, generation)?
+    {
+        return Ok(None);
     }
-    let identity = ProjectCacheIdentity::for_project(project_root, target.target.clone(), RuntimeProfile::NativeMedium, desired.config_hash)?;
+    let identity = ProjectCacheIdentity::for_project(
+        project_root,
+        target.target.clone(),
+        RuntimeProfile::NativeMedium,
+        desired.config_hash,
+    )?;
     let captured = (|| -> Result<_> {
         let path = target_stage_path(project_root, &target.target)?;
-        let live = path.as_deref().map(usd_bevy::LiveStage::open_document).transpose()?;
+        let live = path
+            .as_deref()
+            .map(usd_bevy::LiveStage::open_document)
+            .transpose()?;
         let revision = identity.revision_digest_from_snapshot(project_root, live.as_ref())?;
         Ok((path, live, revision))
     })();
@@ -248,25 +272,36 @@ fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<()> {
                 &ProjectCacheDescriptor::new(identity, ProjectCacheState::FallbackRequired, None)?,
                 generation,
             )?;
-            return Ok(());
+            return Ok(None);
         }
     };
     if desired.desired_revision_identity != Some(revision)
-        || desired.desired_source_hash != Some(identity.target_content_hash) {
+        || desired.desired_source_hash != Some(identity.target_content_hash)
+    {
         // Recovery will establish a newer desired identity. Never acknowledge
         // a different source using this worker's generation.
-        return Ok(());
+        return Ok(None);
     }
-    if store.reuse_generation(&identity, generation, revision)? { return Ok(()); }
-    if !store.publish_generation(&ProjectCacheDescriptor::new(identity.clone(), ProjectCacheState::Building, None)?, generation, revision)? {
-        return Ok(());
+    if store.reuse_generation(&identity, generation, revision)? {
+        return Ok(None);
+    }
+    if !store.publish_generation(
+        &ProjectCacheDescriptor::new(identity.clone(), ProjectCacheState::Building, None)?,
+        generation,
+        revision,
+    )? {
+        return Ok(None);
     }
     // Legacy object pools are deliberately unswept; a build lease also
     // protects shared history and staging from retirement/GC.
     let _pin = super::retention::CachePinGuard::acquire(project_root, Vec::new(), Vec::new())?;
     let (state, runtime) = match live.as_ref() {
         None => (ProjectCacheState::Empty, None),
-        Some(live) => match super::preparation::build_runtime_cache_from_snapshot(project_root, live, &identity) {
+        Some(live) => match super::preparation::build_runtime_cache_from_snapshot(
+            project_root,
+            live,
+            &identity,
+        ) {
             Ok(manifest) => (ProjectCacheState::Ready, Some(manifest)),
             Err(error) => {
                 log::warn!("canonical Project stage could not be fully warmed: {error:#}");
@@ -274,11 +309,15 @@ fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<()> {
             }
         },
     };
-    if store.publish_generation(&ProjectCacheDescriptor::new(identity, state, runtime)?, generation, revision)?
-        && let Some(path) = source_path.as_deref() {
+    if store.publish_generation(
+        &ProjectCacheDescriptor::new(identity, state, runtime)?,
+        generation,
+        revision,
+    )? && let Some(path) = source_path.as_deref()
+    {
         super::preparation::prepare_document_assembly(project_root, path);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn mark_warm_failure_terminal(project_root: &Path, target: &WarmTarget) {
@@ -314,18 +353,22 @@ fn warm_scene_target(
     generation: u64,
     identity: &ProjectCacheIdentity,
     delta_hint: Option<&super::changes::SceneDeltaHint>,
-) -> Result<()> {
+) -> Result<Option<SceneWarmCompletion>> {
     let scene_id = SceneId::parse(id).context("parse Scene cache target id")?;
     let mut descriptor =
         SceneCacheDescriptorV3::invalidated(scene_id, generation, identity.config_hash);
     descriptor.source_content_hash = Some(identity.target_content_hash);
     descriptor.state = SceneCacheState::Partial;
-    let _ = runtime::build_and_publish_managed_scene_cache_generation_with_delta(
+    let completed = runtime::build_and_publish_managed_scene_cache_generation_with_delta(
         project_root,
         &descriptor,
         delta_hint,
     )?;
-    Ok(())
+    Ok(completed.map(|(index, stats)| SceneWarmCompletion {
+        scene_id: index.scene_id,
+        generation: index.generation,
+        stats,
+    }))
 }
 
 pub(crate) fn cache_targets_for_changed_paths(

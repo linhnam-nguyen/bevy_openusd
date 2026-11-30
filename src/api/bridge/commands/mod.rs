@@ -5,10 +5,10 @@ use super::helpers::{
 };
 use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommand};
 use crate::viewport::navigation::input::ViewerInteractionGate;
+use crate::viewport::rendering::residency::EditPayloadPins;
 use crate::viewport::rendering::sampling::{
     ActiveUpscaler, SamplingCapabilities, SamplingSelectionError, choose_upscaler,
 };
-use crate::viewport::rendering::residency::EditPayloadPins;
 use bevy::prelude::*;
 use viewport_protocol::{PROTOCOL_VERSION, ViewportCommand};
 mod cadence;
@@ -29,12 +29,20 @@ pub(super) fn reject_locked_viewport_commands(
     mut inbox: ResMut<ViewportCommandInbox>,
     mut outbox: ResMut<ViewportEventOutbox>,
     gate: ViewerInteractionGate,
+    candidate: Option<Res<crate::viewport::stage::CandidateReadModel>>,
 ) {
     if !gate.locked() {
         return;
     }
     inbox.retain(|envelope| {
         let permitted = envelope.protocol_version != PROTOCOL_VERSION
+            || (candidate
+                .as_ref()
+                .is_some_and(|candidate| candidate.cached_playback_ready())
+                && matches!(
+                    &envelope.command,
+                    ViewportCommand::SetPlayback { .. } | ViewportCommand::Seek { .. }
+                ))
             || matches!(
                 envelope.command,
                 ViewportCommand::RequestSnapshot
@@ -65,11 +73,7 @@ pub(super) fn reject_locked_viewport_commands(
             } else {
                 VIEWER_BINDING_PENDING
             };
-            reject(
-                &mut outbox,
-                envelope.request_id.clone(),
-                reason.to_owned(),
-            );
+            reject(&mut outbox, envelope.request_id.clone(), reason.to_owned());
         }
         permitted
     });
@@ -94,18 +98,59 @@ pub(super) fn apply_viewport_commands(
             continue;
         }
         if let Some(candidate) = state.candidate.as_deref_mut() {
+            let cached_playback_current = candidate.cached_playback_ready()
+                && envelope.stage_generation == Some(candidate.info.activation_generation)
+                && state
+                    .timeline_interaction
+                    .owns_activation(envelope.source_session.as_ref());
             match &envelope.command {
                 ViewportCommand::RequestSnapshot => {
-                    emit_snapshot(&mut outbox, request_id, &candidate.info, &crate::viewport::stage::Spawned(false),
-                        &candidate.selection.0, candidate.selection.revision(), &state.viewer_settings.0,
-                        &candidate.index, candidate.index.logical_hierarchy_available().then_some(&candidate.projection), &state.camera_mount,
-                        &state.camera_orientation.latest, &state.clock, &state.toggles, &state.tuning, false);
+                    emit_snapshot(
+                        &mut outbox,
+                        request_id,
+                        &candidate.info,
+                        &crate::viewport::stage::Spawned(false),
+                        &candidate.selection.0,
+                        candidate.selection.revision(),
+                        &state.viewer_settings.0,
+                        &candidate.index,
+                        candidate
+                            .index
+                            .logical_hierarchy_available()
+                            .then_some(&candidate.projection),
+                        &state.camera_mount,
+                        &state.camera_orientation.latest,
+                        &candidate.timeline_clock(),
+                        &state.toggles,
+                        &state.tuning,
+                        false,
+                    );
+                }
+                ViewportCommand::SetPlayback { playing } if cached_playback_current => {
+                    if let Some(clock) = candidate.cached_clock_mut() {
+                        timeline::set_playback(request_id, *playing, &mut outbox, clock);
+                    }
+                }
+                ViewportCommand::Seek { seconds } if cached_playback_current => {
+                    if let Some(clock) = candidate.cached_clock_mut() {
+                        timeline::seek(request_id, *seconds, &mut outbox, clock);
+                    }
                 }
                 command if candidate_selection_allowed(command, candidate) => {
-                    let _ = selection_dispatch::apply_selection_command(envelope.command, request_id,
-                        &mut outbox, &mut candidate.selected_prim, &mut candidate.selection, &candidate.index);
+                    let _ = selection_dispatch::apply_selection_command(
+                        envelope.command,
+                        request_id,
+                        &mut outbox,
+                        &mut candidate.selected_prim,
+                        &mut candidate.selection,
+                        &candidate.index,
+                    );
                 }
-                _ => reject(&mut outbox, request_id, "Candidate presentation is read-only until canonical activation".to_owned()),
+                _ => reject(
+                    &mut outbox,
+                    request_id,
+                    "Candidate presentation is read-only until canonical activation".to_owned(),
+                ),
             }
             continue;
         }
@@ -275,6 +320,18 @@ pub(super) fn apply_viewport_commands(
                     &mut state.camera_mount,
                     &mut state.fly_to,
                     &state.cameras,
+                );
+            }
+            ViewportCommand::SetPlayback { .. } | ViewportCommand::Seek { .. }
+                if !state.timeline_is_current()
+                    || envelope.stage_generation.is_some_and(|generation| {
+                        state.configuration.p0().activation_generation != generation
+                    }) =>
+            {
+                reject(
+                    &mut outbox,
+                    request_id,
+                    "playback requires the current stage".to_owned(),
                 );
             }
             ViewportCommand::SetPlayback { playing } => {
@@ -461,7 +518,6 @@ pub(super) fn apply_viewport_commands(
     }
 }
 
-
 fn candidate_selection_allowed(
     command: &ViewportCommand,
     candidate: &crate::viewport::stage::CandidateReadModel,
@@ -470,8 +526,9 @@ fn candidate_selection_allowed(
     match command {
         ViewportCommand::SelectTarget { target } => target.as_ref().is_none_or(contains),
         ViewportCommand::ReplaceSelection { targets, primary }
-        | ViewportCommand::AddSelectionTargets { targets, primary } =>
-            targets.iter().all(contains) && primary.as_ref().is_none_or(contains),
+        | ViewportCommand::AddSelectionTargets { targets, primary } => {
+            targets.iter().all(contains) && primary.as_ref().is_none_or(contains)
+        }
         ViewportCommand::AddSelectionTarget { target, .. } => contains(target),
         ViewportCommand::RemoveSelectionTarget { target } => contains(target),
         ViewportCommand::RemoveSelectionTargets { targets } => targets.iter().all(contains),
