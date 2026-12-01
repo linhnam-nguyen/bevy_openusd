@@ -16,11 +16,14 @@ pub(crate) use crate::viewport::navigation::selection::{
     CoarseSelectionPresentation, CoarseSelectionProxyState, HoverColorMaterial, HoveredTarget,
     ProjectedWorldBounds, SelectedRenderableProjection, SelectionBaseMaterial,
     SelectionColorMaterial, SelectionColorOverride, SelectionColorOverrideState, SelectionOutline,
-    SelectionOutlineState, SelectionPresentationPolicy, draw_coarse_selection_proxy,
-    register_selection_projection_observers, sync_coarse_selection_proxy,
-    sync_selected_renderable_projection, sync_selection_color_overrides, sync_selection_outlines,
+    SelectionOutlinePlugin, SelectionOutlineState, SelectionPresentationPolicy,
+    draw_coarse_selection_proxy, register_selection_projection_observers,
+    sync_coarse_selection_proxy, sync_selected_renderable_projection,
+    sync_selection_color_overrides, sync_selection_outlines,
 };
-pub(crate) use crate::viewport::navigation::selection::{SelectedPrim, SelectedTargets, sync_selected_instance_identity};
+pub(crate) use crate::viewport::navigation::selection::{
+    SelectedPrim, SelectedTargets, sync_selected_instance_identity,
+};
 pub(crate) use crate::viewport::rendering::debug::skeleton::{
     HideMeshesFlag, ShowJointGizmosFlag, SkeletonGizmos, hide_meshes_on_startup,
     setup_skeleton_gizmos_on_top,

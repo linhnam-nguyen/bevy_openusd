@@ -60,6 +60,7 @@ pub(crate) struct SceneAnchorIndex {
     derived_dirty: bool,
     admission_revision: u64,
     published_revision: u64,
+    resident_binding_revision: u64,
     active_activation_generation: Option<u64>,
     published_activation_generation: Option<u64>,
     rebuild_count: u64,

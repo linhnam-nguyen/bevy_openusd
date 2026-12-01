@@ -1,0 +1,34 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Xform "GroupA"
+    {
+        def Mesh "PlateA"
+        {
+            uniform bool doubleSided = true
+            uniform token subdivisionScheme = "none"
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(-2, -1, 0), (1, -1, 0), (1, 1, 0), (-2, 1, 0)]
+            float3[] extent = [(-2, -1, 0), (1, 1, 0)]
+        }
+    }
+    def Xform "GroupB"
+    {
+        def Mesh "PlateB"
+        {
+            uniform bool doubleSided = true
+            uniform token subdivisionScheme = "none"
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(-1, -0.5, 0), (2, -0.5, 0), (2, 1.5, 0), (-1, 1.5, 0)]
+            float3[] extent = [(-1, -0.5, 0), (2, 1.5, 0)]
+        }
+    }
+}

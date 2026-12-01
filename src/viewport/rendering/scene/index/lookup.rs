@@ -108,6 +108,11 @@ impl SceneAnchorIndex {
             .saturating_add(self.point_occurrences.revision)
     }
 
+    /// Invalidates renderer-side resolutions independently of the logical tree.
+    pub(crate) fn resident_binding_revision(&self) -> u64 {
+        self.resident_binding_revision
+    }
+
     pub(crate) fn has_pending_initial_publication(&self, activation_generation: u64) -> bool {
         self.published_activation_generation != Some(activation_generation)
             && (self.derived_dirty

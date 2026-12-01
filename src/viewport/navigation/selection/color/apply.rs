@@ -3,7 +3,7 @@ use bevy::prelude::*;
 
 use super::{
     MAX_PRESENTATION_ENTITIES_PER_UPDATE, PresentationOwner, SelectionBaseMaterial,
-    SelectionColorOverride, SelectionColorOverrideState, presentation_owner,
+    SelectionColorOverride, SelectionColorOverrideState, SelectionColorPolicy, presentation_owner,
 };
 
 pub(super) fn apply_pending_color_work(
@@ -17,6 +17,7 @@ pub(super) fn apply_pending_color_work(
     )>,
     selection_handle: &Handle<StandardMaterial>,
     hover_handle: &Handle<StandardMaterial>,
+    selection: &SelectionColorPolicy,
 ) {
     let Some(mut work) = state.pending.take() else {
         return;
@@ -36,6 +37,7 @@ pub(super) fn apply_pending_color_work(
                 meshes,
                 selection_handle,
                 hover_handle,
+                selection,
             );
             processed += 1;
         }
@@ -69,6 +71,7 @@ pub(super) fn apply_pending_color_work(
                 meshes,
                 selection_handle,
                 hover_handle,
+                selection,
             );
             processed += 1;
             if phase == 0 && !state.applied_owners.contains_key(&entity) {
@@ -95,6 +98,7 @@ pub(super) fn apply_pending_color_work(
         state.last_selection_revision = Some(work.key.selection_revision);
         state.last_scene_revision = work.key.scene_revision;
         state.last_projection_generation = work.key.projection_generation;
+        state.last_fallback_revision = work.key.fallback_revision;
         state.last_presentation = Some(work.key.presentation);
         return;
     }
@@ -105,7 +109,8 @@ pub(super) fn apply_pending_color_work(
         let entity = *entity;
         let Ok((_, material, base, marker)) = meshes.get_mut(entity) else {
             if state.applied_owners.remove(&entity).is_some() {
-                debug_assert!(state.applied_order.remove(entity));
+                let removed = state.applied_order.remove(entity);
+                debug_assert!(removed);
             }
             continue;
         };
@@ -118,6 +123,7 @@ pub(super) fn apply_pending_color_work(
             marker,
             selection_handle,
             hover_handle,
+            selection,
         );
     }
     work.offset = end;
@@ -129,6 +135,7 @@ pub(super) fn apply_pending_color_work(
     state.last_selection_revision = Some(work.key.selection_revision);
     state.last_scene_revision = work.key.scene_revision;
     state.last_projection_generation = work.key.projection_generation;
+    state.last_fallback_revision = work.key.fallback_revision;
     state.last_presentation = Some(work.key.presentation);
 }
 
@@ -144,10 +151,12 @@ fn apply_color_entity(
     )>,
     selection_handle: &Handle<StandardMaterial>,
     hover_handle: &Handle<StandardMaterial>,
+    selection: &SelectionColorPolicy,
 ) {
     let Ok((_, material, base, marker)) = meshes.get_mut(entity) else {
         if state.applied_owners.remove(&entity).is_some() {
-            debug_assert!(state.applied_order.remove(entity));
+            let removed = state.applied_order.remove(entity);
+            debug_assert!(removed);
         }
         return;
     };
@@ -160,6 +169,7 @@ fn apply_color_entity(
         marker,
         selection_handle,
         hover_handle,
+        selection,
     );
 }
 
@@ -172,9 +182,13 @@ fn apply_color_entity_with_parts(
     marker: Option<&SelectionColorOverride>,
     selection_handle: &Handle<StandardMaterial>,
     hover_handle: &Handle<StandardMaterial>,
+    selection: &SelectionColorPolicy,
 ) {
+    let force_color = selection
+        .fallback
+        .is_some_and(|fallback| fallback.contains_mesh(selection.projection, entity));
     let desired_owner = presentation_owner(
-        state.selected_meshes.contains(&entity),
+        force_color || (selection.enabled && state.selected_meshes.contains(&entity)),
         state.hovered_meshes.contains(&entity),
     );
     if let Some(desired_owner) = desired_owner {
@@ -203,7 +217,8 @@ fn apply_color_entity_with_parts(
             material.0 = desired_handle.clone();
         }
         if state.applied_owners.insert(entity, desired_owner).is_none() {
-            debug_assert!(state.applied_order.insert(entity));
+            let inserted = state.applied_order.insert(entity);
+            debug_assert!(inserted);
         }
     } else if let (Some(base), Some(_marker)) = (base, marker) {
         material.0 = base.0.clone();
@@ -211,9 +226,11 @@ fn apply_color_entity_with_parts(
             .entity(entity)
             .remove::<(SelectionColorOverride, SelectionBaseMaterial)>();
         if state.applied_owners.remove(&entity).is_some() {
-            debug_assert!(state.applied_order.remove(entity));
+            let removed = state.applied_order.remove(entity);
+            debug_assert!(removed);
         }
     } else if state.applied_owners.remove(&entity).is_some() {
-        debug_assert!(state.applied_order.remove(entity));
+        let removed = state.applied_order.remove(entity);
+        debug_assert!(removed);
     }
 }

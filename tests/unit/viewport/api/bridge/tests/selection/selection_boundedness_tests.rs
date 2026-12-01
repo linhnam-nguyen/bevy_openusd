@@ -175,7 +175,10 @@ fn automatic_coarse_proxy_appears_while_logical_selection_finishes_exactly() {
         .init_resource::<SelectedTargets>()
         .init_resource::<ViewerSettingsState>()
         .init_resource::<SelectedRenderableProjection>()
-        .init_resource::<SelectionPresentationPolicy>()
+        .insert_resource(SelectionPresentationPolicy {
+            automatic_renderable_limit: Some(2_048),
+            ..default()
+        })
         .init_resource::<CoarseSelectionProxyState>();
     register_selection_projection_observers(&mut app);
     app.add_systems(

@@ -337,12 +337,17 @@ impl UsdInstancedDraw {
     }
 }
 
+/// Transient viewport selection color for all rows in a packed draw.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct UsdInstancedSelectionColor(pub LinearRgba);
+
 #[derive(Component)]
 struct ExtractedDraw {
     mesh: AssetId<Mesh>,
     world: Mat4,
     part: Mat4,
     material: InstancedMaterial,
+    selection_color: Option<LinearRgba>,
     chunk: Arc<InstanceChunk>,
     instancer: Arc<str>,
     pick_mesh: Arc<picking::PickMesh>,
@@ -350,14 +355,22 @@ struct ExtractedDraw {
 
 fn extract_draws(
     mut commands: Commands,
-    draws: Extract<Query<(RenderEntity, &UsdInstancedDraw, &GlobalTransform)>>,
+    draws: Extract<
+        Query<(
+            RenderEntity,
+            &UsdInstancedDraw,
+            &GlobalTransform,
+            Option<&UsdInstancedSelectionColor>,
+        )>,
+    >,
 ) {
-    for (entity, draw, transform) in &draws {
+    for (entity, draw, transform, selection_color) in &draws {
         commands.entity(entity).insert(ExtractedDraw {
             mesh: draw.mesh.id(),
             world: transform.to_matrix(),
             part: draw.part,
             material: draw.material,
+            selection_color: selection_color.map(|color| color.0),
             chunk: draw.chunk.clone(),
             instancer: draw.instancer.clone(),
             pick_mesh: draw.pick_mesh.clone(),
@@ -869,7 +882,10 @@ fn prepare_bind_groups(
         let uniform = DrawUniform {
             world_from_instancer: draw.world.to_cols_array_2d(),
             part: draw.part.to_cols_array_2d(),
-            base_color: draw.material.base_color.to_f32_array(),
+            base_color: draw
+                .selection_color
+                .unwrap_or(draw.material.base_color)
+                .to_f32_array(),
             emissive: draw.material.emissive.to_f32_array(),
             roughness: draw.material.roughness,
             metallic: draw.material.metallic,

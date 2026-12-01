@@ -12,9 +12,11 @@ use viewport_protocol::{ColorRgb8, RenderMode, SceneAnchor};
 
 use super::super::selection::{
     HoverColorMaterial, SelectedRenderableProjection, SelectionBaseMaterial,
-    SelectionColorMaterial, SelectionColorOverride,
+    SelectionBoundaryFallback, SelectionColorMaterial, SelectionColorOverride,
 };
-use crate::viewport::rendering::scene::visualization::{OriginalRenderMaterial, UniformRenderMaterial};
+use crate::viewport::rendering::scene::visualization::{
+    OriginalRenderMaterial, UniformRenderMaterial,
+};
 
 mod support;
 
@@ -72,8 +74,7 @@ impl SectionClipExtension {
     }
 }
 
-pub(crate) type SectionClipMaterial =
-    ExtendedMaterial<StandardMaterial, SectionClipExtension>;
+pub(crate) type SectionClipMaterial = ExtendedMaterial<StandardMaterial, SectionClipExtension>;
 
 impl MaterialExtension for SectionClipExtension {
     fn fragment_shader() -> ShaderRef {
@@ -92,9 +93,7 @@ impl MaterialExtension for SectionClipExtension {
 /// The StandardMaterial route that remains visible below the clipping wrapper.
 /// It is the composition boundary for the frozen B2/B5 presentation systems.
 #[derive(Component, Debug, Clone)]
-pub(crate) struct SectionClipUnderlyingMaterial(
-    pub(crate) Handle<StandardMaterial>,
-);
+pub(crate) struct SectionClipUnderlyingMaterial(pub(crate) Handle<StandardMaterial>);
 
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SectionClipProjectionState {
@@ -122,6 +121,7 @@ impl SectionClipProjectionState {
 struct SectionClipPresentationKey {
     render_mode: RenderMode,
     selection_color_enabled: bool,
+    boundary_fallback_revision: u64,
     selection_color: ColorRgb8,
     hover_color_enabled: bool,
     hover_color: ColorRgb8,
@@ -142,6 +142,7 @@ pub(crate) struct SectionClipSystemParam<'w, 's> {
     uniform_material: Option<Res<'w, UniformRenderMaterial>>,
     projection: ResMut<'w, SectionClipProjectionState>,
     selected_projection: Option<Res<'w, SelectedRenderableProjection>>,
+    boundary_fallback: Option<Res<'w, SelectionBoundaryFallback>>,
     diagnostics: ResMut<'w, SectionClipDiagnostics>,
     standard_materials: Res<'w, Assets<StandardMaterial>>,
     clip_materials: ResMut<'w, Assets<SectionClipMaterial>>,

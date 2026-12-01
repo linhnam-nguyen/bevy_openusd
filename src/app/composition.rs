@@ -11,7 +11,6 @@ use bevy_glacial::prelude::{
     AxisGizmoPlugin, GizmoAutoScale, GroundGrid, GroundGridPlugin, TransformGizmoPlugin,
     auto_scale_gizmo_to_target,
 };
-use bevy_mod_outline::OutlinePlugin;
 use usd_bevy::{LiveStagePlugin, LiveStageSet, UsdPlugin};
 use usd_semantic::SemanticConfig;
 
@@ -34,7 +33,8 @@ use crate::viewport::presentation::{DisplayToggles, OverlaysPlugin};
 use crate::viewport::rendering::sampling::{DlssProviderPlugin, SamplingCoordinatorPlugin};
 use crate::viewport::rendering::scene::{
     HideMeshesFlag, SceneAnchorIndex, SectionClipMaterial, SelectedPrim, SelectedTargets,
-    SelectionOutlineState, ShowJointGizmosFlag, SkeletonGizmos, SolariCapabilityPlugin,
+    SelectionOutlinePlugin, SelectionOutlineState, ShowJointGizmosFlag, SkeletonGizmos,
+    SolariCapabilityPlugin,
     hide_meshes_on_startup, setup_skeleton_gizmos_on_top, sync_selected_instance_identity,
     sync_selected_renderable_projection, sync_selection_outlines,
 };
@@ -252,8 +252,8 @@ pub(crate) fn configure_generic_viewport_render(app: &mut App) {
         });
         app.add_plugins(UsdGpuInstancingPlugin);
     }
-    if !app.is_plugin_added::<OutlinePlugin>() {
-        app.add_plugins(OutlinePlugin::JUMP_FLOOD);
+    if !app.is_plugin_added::<SelectionOutlinePlugin>() {
+        app.add_plugins(SelectionOutlinePlugin);
     }
 
     #[cfg(feature = "solari")]

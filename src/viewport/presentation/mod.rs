@@ -11,7 +11,6 @@ use viewport_protocol::{
 
 use crate::viewport::ViewportFrameSet;
 use crate::viewport::navigation::camera::ArcballCamera;
-use crate::viewport::rendering::scene::SelectionPresentationPolicy;
 use crate::viewport::navigation::section_box::{
     SectionBoxState, SectionClipDiagnostics, SectionClipProjectionState,
     capture_section_box_gizmo_transform, draw_section_box, register_embedded_shaders,
@@ -19,10 +18,13 @@ use crate::viewport::navigation::section_box::{
 };
 use crate::viewport::navigation::selection::{
     CoarseSelectionProxyState, HoverPickStats, HoveredTarget, SelectedRenderableProjection,
-    SelectionColorOverrideState, draw_coarse_selection_proxy, init_selection_color_material,
-    register_selection_projection_observers, sync_coarse_selection_proxy,
-    sync_selected_renderable_projection, sync_selection_color_overrides, update_hover_target,
+    SelectionBoundaryFallback, SelectionColorOverrideState, draw_coarse_selection_proxy,
+    init_selection_color_material, register_selection_projection_observers,
+    sync_coarse_selection_proxy, sync_selected_renderable_projection,
+    sync_selection_boundary_fallback, sync_selection_color_overrides,
+    sync_skin_selection_color_overrides, update_hover_target,
 };
+use crate::viewport::rendering::scene::SelectionPresentationPolicy;
 
 mod edge;
 mod environment;
@@ -91,6 +93,7 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<SectionBoxState>()
             .init_resource::<SelectedRenderableProjection>()
             .init_resource::<SectionClipProjectionState>()
+            .init_resource::<SelectionBoundaryFallback>()
             .init_resource::<SectionClipDiagnostics>()
             .init_resource::<render_mode::RenderModeProjectionState>()
             .init_resource::<ShadowProjectionState>()
@@ -162,7 +165,9 @@ impl Plugin for OverlaysPlugin {
                         crate::viewport::navigation::selection::select_point_click,
                     )
                         .chain(),
+                    sync_selection_boundary_fallback,
                     sync_selection_color_overrides,
+                    sync_skin_selection_color_overrides,
                     sync_section_box_clipping,
                     apply_wireframe_toggle,
                     sync_edge_overlays,
@@ -178,7 +183,10 @@ impl Plugin for OverlaysPlugin {
     }
 }
 
-pub(crate) fn sync_point_instancing_policy(world: &mut World, mut last: Local<Option<(u64, u64, bool)>>) {
+pub(crate) fn sync_point_instancing_policy(
+    world: &mut World,
+    mut last: Local<Option<(u64, u64, bool)>>,
+) {
     if !world.contains_resource::<usd_bevy::route::gpu_instancing::UsdGpuInstancing>() {
         return;
     }

@@ -116,6 +116,85 @@ def Xform "SceneRoot" {
 }
 
 #[test]
+fn selection_projects_late_residency_without_republishing_the_logical_tree() {
+    use crate::viewport::presentation::ViewerSettingsState;
+    use crate::viewport::rendering::scene::{
+        SelectedRenderableProjection, sync_selected_renderable_projection,
+    };
+    use viewport_protocol::SelectionReadModel;
+
+    let stage = usd_bevy::UsdSnippet::new(
+        r#"#usda 1.0
+def Xform "World" {
+    def Mesh "Part" {}
+}
+"#,
+    )
+    .open_stage()
+    .expect("open selection fixture");
+    let candidate = build_logical_hierarchy_from_stage(&stage, None).expect("build logical rows");
+    let root_anchor = SceneAnchor::active_session("/World");
+    let mut index = SceneAnchorIndex::default();
+    index.install_logical_hierarchy(candidate, 1);
+    let logical_revision = index.revision();
+    let mut selection = SelectedTargets::default();
+    selection
+        .replace(SelectionReadModel {
+            primary: Some(root_anchor.clone()),
+            targets: vec![root_anchor.clone()],
+        })
+        .expect("select the logical parent");
+
+    let mut app = App::new();
+    app.insert_resource(index)
+        .insert_resource(selection)
+        .init_resource::<ViewerSettingsState>()
+        .init_resource::<SelectedRenderableProjection>()
+        .add_systems(Update, sync_selected_renderable_projection);
+    app.update();
+    assert!(
+        app.world()
+            .resource::<SelectedRenderableProjection>()
+            .renderables()
+            .is_empty()
+    );
+
+    let root = app.world_mut().spawn_empty().id();
+    let part = app
+        .world_mut()
+        .spawn((Mesh3d::default(), ChildOf(root)))
+        .id();
+    let mut index = app.world_mut().resource_mut::<SceneAnchorIndex>();
+    let (_, unmapped) = index.bind_resident_entities_to_logical([
+        (root, "/World".to_owned(), false),
+        (part, "/World/Part".to_owned(), false),
+    ]);
+    assert!(unmapped.is_empty());
+    assert_eq!(index.revision(), logical_revision);
+    app.update();
+    let projection = app.world().resource::<SelectedRenderableProjection>();
+    assert_eq!(
+        projection.outline_groups(part).collect::<Vec<_>>(),
+        vec![&root_anchor]
+    );
+
+    app.world_mut()
+        .resource_mut::<SceneAnchorIndex>()
+        .evict_resident_entity(root);
+    app.update();
+    assert!(
+        app.world()
+            .resource::<SelectedRenderableProjection>()
+            .renderables()
+            .is_empty()
+    );
+    assert_eq!(
+        app.world().resource::<SceneAnchorIndex>().revision(),
+        logical_revision
+    );
+}
+
+#[test]
 fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
     let temp = TempDir::new().expect("create temp project");
     let root = temp.path();

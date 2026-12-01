@@ -3,8 +3,8 @@
 //! handwritten Rust source-size gate.
 
 use super::*;
-use bevy_mod_outline::OutlineVolume;
-use viewport_protocol::ColorRgb8;
+use crate::viewport::rendering::scene::SelectionOutline;
+use bevy::mesh::MeshTag;
 
 #[test]
 fn superseded_outline_restarts_after_swap_remove_and_updates_every_live_entity() {
@@ -65,12 +65,17 @@ fn superseded_outline_restarts_after_swap_remove_and_updates_every_live_entity()
         }
     }
 
-    let expected = ColorRgb8::new(0xE1, 0x42, 0x7A);
+    let original_mesh_tag = MeshTag::new(123);
+    let removed = meshes[0];
+    app.world_mut()
+        .entity_mut(removed)
+        .insert(original_mesh_tag.clone());
+    // Reconcile the membership after disabling and re-enabling the boundary.
     app.world_mut()
         .resource_mut::<ViewerSettingsState>()
         .0
         .selection
-        .boundary_color = expected;
+        .boundary_enabled = false;
 
     // One update advances only a prefix of the 1k boundary reconciliation.
     app.update();
@@ -83,8 +88,12 @@ fn superseded_outline_restarts_after_swap_remove_and_updates_every_live_entity()
     // Remove an early dense-order entry while the old job is in flight. The
     // applied EntityOrder swap-removes its last member into an already-passed
     // slot, exactly the stale-cursor case from Owner Review.
-    let removed = meshes[0];
     app.world_mut().entity_mut(removed).insert(ChildOf(outside));
+    app.world_mut()
+        .resource_mut::<ViewerSettingsState>()
+        .0
+        .selection
+        .boundary_enabled = true;
 
     for _ in 0..128 {
         app.update();
@@ -101,13 +110,15 @@ fn superseded_outline_restarts_after_swap_remove_and_updates_every_live_entity()
         }
     }
 
-    assert!(app.world().get::<OutlineVolume>(removed).is_none());
-    let expected_rgba = [expected.r, expected.g, expected.b, 0xFF];
+    assert!(app.world().get::<SelectionOutline>(removed).is_none());
+    assert_eq!(
+        app.world().get::<MeshTag>(removed),
+        Some(&original_mesh_tag)
+    );
+    let expected_tag = app.world().get::<MeshTag>(meshes[1]).cloned();
+    assert!(expected_tag.as_ref().is_some_and(|tag| tag.value != 0));
     for entity in meshes.into_iter().skip(1) {
-        let outline = app
-            .world()
-            .get::<OutlineVolume>(entity)
-            .expect("every live selected mesh keeps an outline");
-        assert_eq!(outline.colour.to_srgba().to_u8_array(), expected_rgba);
+        assert!(app.world().get::<SelectionOutline>(entity).is_some());
+        assert_eq!(app.world().get::<MeshTag>(entity), expected_tag.as_ref());
     }
 }

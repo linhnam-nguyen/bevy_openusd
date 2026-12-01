@@ -10,15 +10,15 @@ use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
 use viewport_protocol::{ColorRgb8, SceneAnchor};
 
-use crate::viewport::presentation::ViewerSettingsState;
-use crate::viewport::rendering::scene::EntityOrder;
-use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::navigation::selection::{
     SelectedRenderableProjection, SelectedTargets, SelectionPresentationPolicy,
 };
+use crate::viewport::presentation::ViewerSettingsState;
+use crate::viewport::rendering::scene::EntityOrder;
+use crate::viewport::rendering::scene::SceneAnchorIndex;
 
 use super::hover::HoveredTarget;
-use super::outline::collect_mesh_descendants;
+use super::outline::{SelectionBoundaryFallback, collect_mesh_descendants};
 
 mod apply;
 use apply::apply_pending_color_work;
@@ -29,9 +29,7 @@ pub(crate) struct SelectionColorOverride;
 
 /// Material route underneath [`SelectionColorOverride`].
 #[derive(Component, Debug, Clone)]
-pub(crate) struct SelectionBaseMaterial(
-    pub(crate) Handle<StandardMaterial>,
-);
+pub(crate) struct SelectionBaseMaterial(pub(crate) Handle<StandardMaterial>);
 
 const MAX_PRESENTATION_ENTITIES_PER_UPDATE: usize = 256;
 type PresentationKey = (bool, ColorRgb8, bool, ColorRgb8, Option<SceneAnchor>, bool);
@@ -43,6 +41,7 @@ struct ColorWorkKey {
     /// is irrelevant until that authority is absent.
     scene_revision: Option<u64>,
     projection_generation: Option<u64>,
+    fallback_revision: u64,
     presentation: PresentationKey,
 }
 
@@ -57,9 +56,7 @@ struct PendingColorWork {
 }
 
 #[derive(Resource, Debug, Clone)]
-pub(crate) struct SelectionColorMaterial(
-    pub(crate) Handle<StandardMaterial>,
-);
+pub(crate) struct SelectionColorMaterial(pub(crate) Handle<StandardMaterial>);
 
 #[derive(Resource, Debug, Default, Clone)]
 pub(crate) struct SelectionColorOverrideState {
@@ -73,6 +70,7 @@ pub(crate) struct SelectionColorOverrideState {
     applied_owners: HashMap<Entity, PresentationOwner>,
     applied_order: EntityOrder,
     last_projection_generation: Option<u64>,
+    last_fallback_revision: u64,
     pending: Option<PendingColorWork>,
     pub(crate) last_affected_entities: usize,
 }
@@ -90,6 +88,12 @@ pub(crate) struct HoverColorMaterial(pub(crate) Handle<StandardMaterial>);
 enum PresentationOwner {
     Selection,
     Hover,
+}
+
+struct SelectionColorPolicy<'a> {
+    enabled: bool,
+    fallback: Option<&'a SelectionBoundaryFallback>,
+    projection: &'a SelectedRenderableProjection,
 }
 
 fn presentation_owner(selected: bool, hovered: bool) -> Option<PresentationOwner> {
@@ -134,6 +138,7 @@ pub(crate) fn sync_selection_color_overrides(
     policy: Option<Res<SelectionPresentationPolicy>>,
     hovered_target: Res<HoveredTarget>,
     projection: Res<SelectedRenderableProjection>,
+    fallback: Option<Res<SelectionBoundaryFallback>>,
     color_material: Option<Res<SelectionColorMaterial>>,
     hover_material: Option<Res<HoverColorMaterial>>,
     mut state: ResMut<SelectionColorOverrideState>,
@@ -151,6 +156,11 @@ pub(crate) fn sync_selection_color_overrides(
         return;
     };
     let presentation = settings.selection();
+    let selection_color_policy = SelectionColorPolicy {
+        enabled: presentation.color_change_enabled,
+        fallback: fallback.as_deref(),
+        projection: &projection,
+    };
     let coarse = policy
         .as_deref()
         .is_some_and(|policy| policy.uses_coarse(projection.renderables().len()));
@@ -167,6 +177,9 @@ pub(crate) fn sync_selection_color_overrides(
         selection_revision: selection.revision(),
         scene_revision: None,
         projection_generation,
+        fallback_revision: fallback
+            .as_deref()
+            .map_or(0, SelectionBoundaryFallback::revision),
         presentation: presentation_key,
     };
     state.last_affected_entities = 0;
@@ -181,6 +194,7 @@ pub(crate) fn sync_selection_color_overrides(
             &mut meshes,
             &color_material.0,
             &hover_material.0,
+            &selection_color_policy,
         );
         return;
     }
@@ -188,6 +202,7 @@ pub(crate) fn sync_selection_color_overrides(
         && state.last_selection_revision == Some(key.selection_revision)
         && state.last_scene_revision == key.scene_revision
         && state.last_projection_generation == key.projection_generation
+        && state.last_fallback_revision == key.fallback_revision
         && state.last_presentation.as_ref() == Some(&key.presentation)
     {
         return;
@@ -212,19 +227,30 @@ pub(crate) fn sync_selection_color_overrides(
 
     let projection_changed = state.last_projection_generation != projection_generation;
     let mut full_reconcile = false;
-    if coarse {
+    if projection_changed
+        && state
+            .last_projection_generation
+            .and_then(|previous| previous.checked_add(1))
+            != projection_generation
+    {
         state.selected_meshes.clear();
         state.selected_order.clear();
+        for &entity in projection.renderables() {
+            state.selected_meshes.insert(entity);
+            state.selected_order.insert(entity);
+        }
         full_reconcile = true;
     } else if projection_changed {
         for added in projection.added_renderables() {
             if state.selected_meshes.insert(*added) {
-                debug_assert!(state.selected_order.insert(*added));
+                let inserted = state.selected_order.insert(*added);
+                debug_assert!(inserted);
             }
         }
         for removed in projection.removed_renderables() {
             if state.selected_meshes.remove(removed) {
-                debug_assert!(state.selected_order.remove(*removed));
+                let removed = state.selected_order.remove(*removed);
+                debug_assert!(removed);
             }
         }
     }
@@ -240,17 +266,24 @@ pub(crate) fn sync_selection_color_overrides(
     if hovered_meshes != state.hovered_meshes {
         state.hovered_order.clear();
         for entity in hovered_meshes.iter().copied() {
-            debug_assert!(state.hovered_order.insert(entity));
+            state.hovered_order.insert(entity);
         }
         state.hovered_meshes = hovered_meshes;
         full_reconcile = true;
     }
     let mut affected = HashSet::new();
     if projection_changed {
-        affected.extend(projection.added_renderables().iter().copied());
-        affected.extend(projection.removed_renderables().iter().copied());
+        affected.extend(projection.changed_renderables().iter().copied());
     }
-    full_reconcile |= selection_color_changed || hover_color_changed;
+    let selection_color_toggled = state
+        .last_presentation
+        .as_ref()
+        .is_none_or(|last| last.0 != presentation.color_change_enabled);
+    full_reconcile |= selection_color_changed
+        || hover_color_changed
+        || selection_color_toggled
+        || state.last_fallback_revision != key.fallback_revision
+        || superseded_pending;
     let mut affected = affected.into_iter().collect::<Vec<_>>();
     affected.sort_unstable();
     state.pending = Some(PendingColorWork {
@@ -270,6 +303,7 @@ pub(crate) fn sync_selection_color_overrides(
         &mut meshes,
         &color_material.0,
         &hover_material.0,
+        &selection_color_policy,
     );
 }
 

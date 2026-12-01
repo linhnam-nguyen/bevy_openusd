@@ -14,10 +14,12 @@ use bevy::prelude::*;
 use usd_bevy::UsdLocalExtent;
 use viewport_protocol::SceneAnchor;
 
+use crate::viewport::navigation::selection::{
+    SelectedPrim, SelectedTargets, SelectionPresentationPolicy,
+};
 use crate::viewport::presentation::ViewerSettingsState;
 use crate::viewport::rendering::scene::EntityOrder;
 use crate::viewport::rendering::scene::SceneAnchorIndex;
-use crate::viewport::navigation::selection::{SelectedPrim, SelectedTargets, SelectionPresentationPolicy};
 
 mod bounds;
 mod membership;
@@ -47,9 +49,11 @@ pub(crate) struct SelectedRenderableProjection {
     renderable_refcounts: HashMap<Entity, usize>,
     added_renderables: HashSet<Entity>,
     removed_renderables: HashSet<Entity>,
+    /// Membership changes include moves between groups while the union stays selected.
+    changed_renderables: HashSet<Entity>,
     aggregate_bounds: Option<ProjectedWorldBounds>,
     last_selection_revision: Option<u64>,
-    last_scene_revision: Option<u64>,
+    last_scene_revision: Option<(u64, u64)>,
     bounds_requested: Option<bool>,
     generation: u64,
     bounds_generation: u64,
@@ -107,6 +111,39 @@ impl SelectedRenderableProjection {
 
     pub(crate) fn removed_renderables(&self) -> &HashSet<Entity> {
         &self.removed_renderables
+    }
+
+    pub(crate) fn changed_renderables(&self) -> &HashSet<Entity> {
+        &self.changed_renderables
+    }
+
+    /// Returns every explicit occurrence whose current projection covers this mesh.
+    pub(crate) fn outline_groups(&self, entity: Entity) -> impl Iterator<Item = &SceneAnchor> {
+        self.renderable_targets
+            .get(&entity)
+            .into_iter()
+            .flatten()
+            .filter(move |target| {
+                // A queued retirement can leave stale reverse membership behind.
+                self.target_renderables
+                    .get(*target)
+                    .is_some_and(|members| members.contains(&entity))
+            })
+    }
+
+    /// Bounds work is independent; outline admission waits only for coherent
+    /// selection membership and topology, including late resident bindings.
+    pub(crate) fn outline_memberships_ready(
+        &self,
+        selection_revision: u64,
+        scene_revision: (u64, u64),
+    ) -> bool {
+        self.last_selection_revision == Some(selection_revision)
+            && self.last_scene_revision == Some(scene_revision)
+            && self.pending_targets.is_empty()
+            && self.pending_removals.is_empty()
+            && self.pending_topology.is_none()
+            && self.topology_queue.is_empty()
     }
 
     pub(crate) fn aggregate_bounds(&self) -> Option<ProjectedWorldBounds> {
@@ -222,13 +259,17 @@ pub(crate) fn sync_selected_renderable_projection(
         || policy
             .as_deref()
             .is_some_and(|policy| policy.uses_coarse(projection.renderables.len()));
-    let scene_revision = scene_index.revision();
+    let scene_revision = (
+        scene_index.revision(),
+        scene_index.resident_binding_revision(),
+    );
     let scene_changed = projection.last_scene_revision != Some(scene_revision);
     let selection_changed = projection.last_selection_revision != Some(selection.revision());
     let bounds_request_changed = projection.bounds_requested != Some(bounds_requested);
     let geometry_mutated = bounds_requested && geometry_changed.iter().next().is_some();
     projection.added_renderables.clear();
     projection.removed_renderables.clear();
+    projection.changed_renderables.clear();
     projection.last_cursor_work = 0;
     projection.last_topology_work = 0;
 

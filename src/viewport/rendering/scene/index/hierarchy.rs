@@ -75,6 +75,9 @@ impl SceneAnchorIndex {
             self.nodes.clear();
             self.node_index_by_anchor.clear();
             self.dense = DenseSceneIndex::default();
+            if !self.by_anchor.is_empty() {
+                self.resident_binding_revision = self.resident_binding_revision.wrapping_add(1);
+            }
             self.by_anchor.clear();
             self.by_entity.clear();
             self.occurrence_index = Default::default();
@@ -318,6 +321,7 @@ impl SceneAnchorIndex {
         if let Some(anchor) = self.by_entity.remove(&entity) {
             self.occurrence_index.remove(&anchor.prim_path, entity);
             if self.by_anchor.get(&anchor) == Some(&entity) {
+                self.resident_binding_revision = self.resident_binding_revision.wrapping_add(1);
                 self.by_anchor.remove(&anchor);
                 if let Some(replacement) = self.occurrence_index.resolve(&anchor.prim_path)
                     .iter().copied().find(|candidate| self.by_entity.get(candidate) == Some(&anchor))
@@ -345,7 +349,10 @@ impl SceneAnchorIndex {
             if self.by_entity.get(&entity).is_some_and(|previous| previous != &anchor) {
                 self.evict_resident_entity(entity);
             }
-            let representative = *self.by_anchor.entry(anchor.clone()).or_insert(entity);
+            let representative = *self.by_anchor.entry(anchor.clone()).or_insert_with(|| {
+                self.resident_binding_revision = self.resident_binding_revision.wrapping_add(1);
+                entity
+            });
             if self.by_entity.insert(entity, anchor.clone()).is_none() {
                 self.occurrence_index.insert(&anchor.prim_path, entity);
             }

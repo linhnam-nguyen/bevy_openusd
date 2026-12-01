@@ -231,8 +231,8 @@ rfd = "0.17.2"
 # Native Mara UI host (window + ribbons/panes) embedding the shared Bevy viewport.
 mara = { git = "https://github.com/dave-gray101/mara", rev = "0ba23f4de3971a965d54fbe8cb01deb7b9c76741", default-features = false, features = ["window", "bevy"] }
 egui = { version = "0.37", default-features = false }
-# Renderer-owned arbitrary-mesh selection silhouettes; 0.14 targets Bevy 0.20.
-bevy_mod_outline = "0.14.0"
+# Bevy's sorted render phase API exposes this collection in its trait methods.
+indexmap = "2"
 # Reusable 3D-scene gizmos adapted for Bevy 0.20.1 (transitional until UP-C02-S04).
 bevy_glacial = { path = "vendor/bevy_glacial" }
 # `build.rs` bakes a sample USDZ (USDA + procedural PNG) into

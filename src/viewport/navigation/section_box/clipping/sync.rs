@@ -33,6 +33,7 @@ pub(crate) fn sync_section_box_clipping(
         uniform_material,
         mut projection,
         selected_projection,
+        boundary_fallback,
         mut diagnostics,
         standard_materials,
         mut clip_materials,
@@ -42,9 +43,18 @@ pub(crate) fn sync_section_box_clipping(
         mut standard_material_events,
     } = params;
     let selection = settings.selection();
+    let force_color = |entity| {
+        boundary_fallback
+            .as_deref()
+            .zip(selected_projection.as_deref())
+            .is_some_and(|(fallback, projection)| fallback.contains_mesh(projection, entity))
+    };
     let presentation = SectionClipPresentationKey {
         render_mode: toggles.renderer.render_mode,
         selection_color_enabled: selection.color_change_enabled,
+        boundary_fallback_revision: boundary_fallback
+            .as_deref()
+            .map_or(0, |fallback| fallback.revision()),
         selection_color: selection.selection_color,
         hover_color_enabled: selection.hover_color_change_enabled,
         hover_color: selection.hover_color,
@@ -143,7 +153,7 @@ pub(crate) fn sync_section_box_clipping(
                 original,
                 selection_base,
                 selection_override.is_some(),
-                selection.color_change_enabled,
+                selection.color_change_enabled || force_color(entity),
                 selection_handle,
                 projection.selected_meshes.contains(&entity),
                 selection.hover_color_change_enabled,
@@ -195,7 +205,7 @@ pub(crate) fn sync_section_box_clipping(
             original,
             selection_base,
             selection_override.is_some(),
-            selection.color_change_enabled,
+            selection.color_change_enabled || force_color(*entity),
             selection_handle,
             projection.selected_meshes.contains(entity),
             selection.hover_color_change_enabled,

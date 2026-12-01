@@ -24,6 +24,7 @@ fn schedule_target(
     projection: &mut SelectedRenderableProjection,
 ) {
     let Some(root) = scene_index.resolve(target) else {
+        trace!(target = %target.prim_path, "selection projection target has no resident entity");
         return;
     };
     if projection.target_roots.get(target) == Some(&root) {
@@ -49,6 +50,7 @@ fn schedule_target(
         stack: vec![HierarchyCursor::new(root)],
         visited: HashSet::new(),
     });
+    trace!(target = %target.prim_path, ?root, "scheduled selection projection target");
 }
 
 pub(super) fn reconcile_targets(
@@ -136,8 +138,16 @@ pub(super) fn advance_pending_removals(
             continue;
         };
         budget -= 1;
-        remove_renderable_membership(projection, &target, entity);
-        changed = true;
+        // A target may have been re-admitted before its old bounded removal
+        // cursor reached this entity. Do not remove the new membership.
+        if projection
+            .target_renderables
+            .get(&target)
+            .is_some_and(|members| members.contains(&entity))
+        {
+            continue;
+        }
+        changed |= remove_renderable_membership(projection, &target, entity);
     }
     changed
 }
@@ -266,11 +276,16 @@ pub(super) fn add_target_renderable(
         ordered,
         "new target membership must have exactly one order entry"
     );
-    projection
+    projection.changed_renderables.insert(entity);
+    let new_reverse_membership = projection
         .renderable_targets
         .entry(entity)
         .or_default()
         .insert(target.clone());
+    if !new_reverse_membership {
+        // Re-admission cancels the outstanding retirement for this membership.
+        return true;
+    }
     let count = projection.renderable_refcounts.entry(entity).or_default();
     let was_unselected = *count == 0;
     *count += 1;
@@ -312,15 +327,19 @@ fn remove_renderable_membership(
     projection: &mut SelectedRenderableProjection,
     target: &SceneAnchor,
     entity: Entity,
-) {
-    if let Some(targets) = projection.renderable_targets.get_mut(&entity) {
-        targets.remove(target);
-        if targets.is_empty() {
-            projection.renderable_targets.remove(&entity);
-        }
+) -> bool {
+    let Some(targets) = projection.renderable_targets.get_mut(&entity) else {
+        return false;
+    };
+    if !targets.remove(target) {
+        return false;
     }
+    if targets.is_empty() {
+        projection.renderable_targets.remove(&entity);
+    }
+    projection.changed_renderables.insert(entity);
     let Some(count) = projection.renderable_refcounts.get_mut(&entity) else {
-        return;
+        return false;
     };
     *count -= 1;
     if *count == 0 {
@@ -330,4 +349,5 @@ fn remove_renderable_membership(
             projection.removed_renderables.insert(entity);
         }
     }
+    true
 }

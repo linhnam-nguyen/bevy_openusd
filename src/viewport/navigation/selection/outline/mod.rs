@@ -4,71 +4,80 @@
 //! anchors through the session-local index and attaches only transient outline
 //! components to the current projected mesh entities.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use bevy::mesh::MeshTag;
 use bevy::prelude::*;
-use viewport_protocol::ColorRgb8;
+use viewport_protocol::{ColorRgb8, SceneAnchor};
 
 mod apply;
+mod coverage;
+mod fallback;
+mod render;
+mod skin_color;
 mod tree;
 use apply::apply_pending_outline_work;
+pub(crate) use fallback::{SelectionBoundaryFallback, sync_selection_boundary_fallback};
+pub(crate) use render::SelectionOutlinePlugin;
+pub(crate) use skin_color::sync_skin_selection_color_overrides;
 pub(crate) use tree::collect_mesh_descendants;
 
-use crate::viewport::presentation::ViewerSettingsState;
-use crate::viewport::rendering::scene::EntityOrder;
-use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::navigation::selection::{
     CoarseSelectionPresentation, SelectedRenderableProjection, SelectedTargets,
     SelectionPresentationPolicy,
 };
+use crate::viewport::presentation::ViewerSettingsState;
+use crate::viewport::rendering::scene::EntityOrder;
+use crate::viewport::rendering::scene::SceneAnchorIndex;
 
 const SELECTION_OUTLINE_WIDTH: f32 = 3.0;
 const MAX_PRESENTATION_ENTITIES_PER_UPDATE: usize = 256;
+const MAX_OUTLINE_GROUP_ID: u32 = 0xff_ffff;
 
 /// Marks outline components owned by the selection presentation path.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SelectionOutline;
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectionOutline {
+    id: u32,
+    previous_tag: Option<MeshTag>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct OutlineWorkKey {
     selection_revision: u64,
-    /// A cached projection already owns target resolution. Global scene churn
-    /// is irrelevant until that authority is absent.
-    scene_revision: Option<u64>,
-    projection_generation: Option<u64>,
-    boundary: (bool, ColorRgb8),
+    projection_generation: u64,
+    boundary_enabled: bool,
     coarse: bool,
 }
 
 #[derive(Debug)]
 struct PendingOutlineWork {
     key: OutlineWorkKey,
-    added: HashSet<Entity>,
-    removed: Vec<Entity>,
-    updated: Vec<Entity>,
-    removed_offset: usize,
-    updated_offset: usize,
+    changed: Vec<Entity>,
+    next_changed: usize,
     reconcile_all: bool,
     reconcile_phase: u8,
     reconcile_offset: usize,
 }
 
+#[derive(Debug)]
+struct OutlineMembership {
+    id: u32,
+    entities: usize,
+}
+
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SelectionOutlineState {
-    /// The desired set is updated immediately from projection deltas and is
-    /// never discarded when an in-flight work item is superseded.
-    desired_entities: HashSet<Entity>,
     desired_order: EntityOrder,
-    /// The entities that currently have outline work physically applied. A
-    /// bounded work item can be interrupted after a prefix has been queued,
-    /// so cancellation must reconcile from this set rather than `entities`.
-    applied_entities: HashSet<Entity>,
+    applied_entities: HashMap<Entity, Arc<[u32]>>,
     applied_order: EntityOrder,
-    last_boundary: Option<(bool, ColorRgb8)>,
-    last_projection_generation: Option<u64>,
-    last_selection_revision: Option<u64>,
-    last_scene_revision: Option<u64>,
-    last_coarse: Option<bool>,
+    // Observed projection input is distinct from partially applied output.
+    observed_key: Option<OutlineWorkKey>,
+    groups: HashMap<SceneAnchor, u32>,
+    last_group_id: u32,
+    memberships: HashMap<Arc<[u32]>, OutlineMembership>,
+    free_membership_ids: Vec<u32>,
+    last_membership_id: u32,
     coarse_roots: HashSet<Entity>,
     pending: Option<PendingOutlineWork>,
     pub(crate) last_added: usize,
@@ -80,11 +89,72 @@ impl SelectionOutlineState {
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
+
+    fn sync_groups(&mut self, targets: &[SceneAnchor]) {
+        let current: HashSet<_> = targets.iter().collect();
+        self.groups.retain(|anchor, _| current.contains(anchor));
+        let mut used: HashSet<_> = self.groups.values().copied().collect();
+        for target in targets {
+            if self.groups.contains_key(target) {
+                continue;
+            }
+            // Keep stable logical group IDs independently of the per-view pass slots.
+            // The protocol caps simultaneous selection well below this ID space.
+            loop {
+                self.last_group_id = self.last_group_id % MAX_OUTLINE_GROUP_ID + 1;
+                if used.insert(self.last_group_id) {
+                    break;
+                }
+            }
+            self.groups.insert(target.clone(), self.last_group_id);
+        }
+    }
+
+    fn admit_membership(&mut self, groups: Vec<u32>) -> Option<(u32, Arc<[u32]>)> {
+        if let Some((groups, membership)) = self.memberships.get_key_value(groups.as_slice()) {
+            let groups = Arc::clone(groups);
+            let id = membership.id;
+            self.memberships.get_mut(&groups)?.entities += 1;
+            return Some((id, groups));
+        }
+        let id = if let Some(id) = self.free_membership_ids.pop() {
+            id
+        } else {
+            if self.last_membership_id == MAX_OUTLINE_GROUP_ID {
+                return None;
+            }
+            self.last_membership_id += 1;
+            self.last_membership_id
+        };
+        let groups: Arc<[u32]> = groups.into();
+        self.memberships
+            .insert(Arc::clone(&groups), OutlineMembership { id, entities: 1 });
+        Some((id, groups))
+    }
+
+    fn retire_membership(&mut self, groups: &[u32]) {
+        let Some(membership) = self.memberships.get_mut(groups) else {
+            return;
+        };
+        membership.entities -= 1;
+        if membership.entities == 0 {
+            self.free_membership_ids.push(membership.id);
+            self.memberships.remove(groups);
+        }
+    }
+
+    fn mesh_groups(
+        &self,
+        projection: &SelectedRenderableProjection,
+        entity: Entity,
+    ) -> impl Iterator<Item = u32> {
+        projection
+            .outline_groups(entity)
+            .filter_map(|anchor| self.groups.get(anchor).copied())
+    }
 }
 
-/// Applies the selected targets' boundary settings to transient projected
-/// mesh entities. The scene index is the only bridge from stable selection
-/// identity to ECS entities; no Entity is stored in protocol state.
+/// Reconciles transient outline ownership against the current logical membership.
 pub(crate) fn sync_selection_outlines(
     selection: Res<SelectedTargets>,
     settings: Res<ViewerSettingsState>,
@@ -93,160 +163,111 @@ pub(crate) fn sync_selection_outlines(
     projection: Res<SelectedRenderableProjection>,
     mut state: ResMut<SelectionOutlineState>,
     mut commands: Commands,
-    owned_outlines: Query<(), With<SelectionOutline>>,
+    entities: Query<(Option<&Mesh3d>, Option<&MeshTag>, Option<&SelectionOutline>)>,
 ) {
     let presentation = settings.selection();
-    let boundary = (presentation.boundary_enabled, presentation.boundary_color);
     let coarse = policy
         .as_deref()
         .is_some_and(|policy| policy.uses_coarse(projection.renderables().len()));
-    let projection_generation = Some(projection.generation());
     let key = OutlineWorkKey {
         selection_revision: selection.revision(),
-        scene_revision: None,
-        projection_generation,
-        boundary,
+        projection_generation: projection.generation(),
+        boundary_enabled: presentation.boundary_enabled,
         coarse,
     };
     state.last_added = 0;
     state.last_removed = 0;
     state.last_updated = 0;
 
-    if coarse {
-        let desired_coarse_roots = selection
+    if state.observed_key.as_ref() == Some(&key) {
+        apply_pending_outline_work(&mut state, &mut commands, &projection, &entities);
+        return;
+    }
+
+    let previous = state.observed_key.as_ref();
+    let selection_changed =
+        previous.is_none_or(|old| old.selection_revision != key.selection_revision);
+    let projection_changed =
+        previous.is_none_or(|old| old.projection_generation != key.projection_generation);
+    let missed_delta = projection_changed
+        && previous.is_none_or(|old| {
+            old.projection_generation.checked_add(1) != Some(key.projection_generation)
+        });
+    let presentation_changed = previous
+        .is_none_or(|old| old.boundary_enabled != key.boundary_enabled || old.coarse != key.coarse);
+    let superseded = state.pending.is_some();
+    if selection_changed {
+        state.sync_groups(&selection.0.targets);
+    }
+
+    if missed_delta {
+        state.desired_order.clear();
+        for entity in projection.renderables().iter().copied() {
+            state.desired_order.insert(entity);
+        }
+    } else if projection_changed {
+        for entity in projection.removed_renderables().iter().copied() {
+            state.desired_order.remove(entity);
+        }
+        for entity in projection.added_renderables().iter().copied() {
+            state.desired_order.insert(entity);
+        }
+    }
+
+    let desired_coarse_roots = if coarse {
+        selection
             .0
             .targets
             .iter()
             .filter_map(|target| scene_index.resolve(target))
-            .collect::<HashSet<_>>();
-        for root in state
-            .coarse_roots
-            .difference(&desired_coarse_roots)
-            .copied()
-            .collect::<Vec<_>>()
-        {
+            .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
+    for root in state
+        .coarse_roots
+        .difference(&desired_coarse_roots)
+        .copied()
+    {
+        if entities.get(root).is_ok() {
             commands
                 .entity(root)
                 .remove::<CoarseSelectionPresentation>();
         }
-        for root in desired_coarse_roots
-            .difference(&state.coarse_roots)
-            .copied()
-        {
+    }
+    for root in desired_coarse_roots
+        .difference(&state.coarse_roots)
+        .copied()
+    {
+        if entities.get(root).is_ok() {
             commands.entity(root).insert(CoarseSelectionPresentation);
         }
-        state.coarse_roots = desired_coarse_roots;
-    } else if !state.coarse_roots.is_empty() {
-        for root in state.coarse_roots.drain() {
-            commands
-                .entity(root)
-                .remove::<CoarseSelectionPresentation>();
-        }
     }
+    state.coarse_roots = desired_coarse_roots;
 
-    if coarse {
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.key == key)
-        {
-            apply_pending_outline_work(&mut state, &mut commands, &owned_outlines);
-            return;
-        }
-        if state.pending.is_none()
-            && state.last_selection_revision == Some(key.selection_revision)
-            && state.last_scene_revision == key.scene_revision
-            && state.last_projection_generation == key.projection_generation
-            && state.last_boundary == Some(key.boundary)
-            && state.last_coarse == Some(key.coarse)
-        {
-            return;
-        }
-        state.desired_entities.clear();
-        state.desired_order.clear();
-        state.pending = Some(PendingOutlineWork {
-            key,
-            added: HashSet::new(),
-            removed: state.applied_entities.iter().copied().collect(),
-            updated: Vec::new(),
-            removed_offset: 0,
-            updated_offset: 0,
-            reconcile_all: true,
-            reconcile_phase: 0,
-            reconcile_offset: 0,
-        });
-        apply_pending_outline_work(&mut state, &mut commands, &owned_outlines);
-        return;
-    }
-
-    let superseded_pending = state
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.key != key);
-    if state.pending.is_some() && !superseded_pending {
-        apply_pending_outline_work(&mut state, &mut commands, &owned_outlines);
-        return;
-    }
-    if state.last_selection_revision == Some(key.selection_revision)
-        && state.last_scene_revision == key.scene_revision
-        && state.last_projection_generation == key.projection_generation
-        && state.last_boundary == Some(key.boundary)
-        && state.last_coarse == Some(key.coarse)
-    {
-        return;
-    }
-
-    let boundary_changed = state.last_boundary != Some(key.boundary);
-    let projection_changed = state.last_projection_generation != key.projection_generation;
-    // Selection replacement remains bounded because projection membership is
-    // the sole desired-set authority. Its added/removed deltas are themselves
-    // produced by the resumable projection cursor.
-    let can_use_projection_delta = projection_changed;
-
-    let (added, removed) = if can_use_projection_delta {
-        let added = projection
-            .added_renderables()
+    // Restart bounded reconciliation when pending work is superseded. The
+    // authoritative desired order was already updated for every observed delta.
+    let reconcile_all = missed_delta || presentation_changed || superseded;
+    let mut changed = if projection_changed && !missed_delta {
+        projection
+            .changed_renderables()
             .iter()
             .copied()
-            .collect::<Vec<_>>();
-        let removed = projection
-            .removed_renderables()
-            .intersection(&state.applied_entities)
-            .copied()
-            .collect::<Vec<_>>();
-        for entity in added.iter().copied() {
-            if state.desired_entities.insert(entity) {
-                debug_assert!(state.desired_order.insert(entity));
-            }
-        }
-        for entity in removed.iter().copied() {
-            if state.desired_entities.remove(&entity) {
-                debug_assert!(state.desired_order.remove(entity));
-            }
-        }
-        (added, removed)
+            .collect::<Vec<_>>()
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
-    let mut to_update = added.clone();
-    to_update.sort_unstable();
-    let mut removed = removed;
-    removed.sort_unstable();
+    changed.sort_unstable();
+    state.observed_key = Some(key.clone());
     state.pending = Some(PendingOutlineWork {
         key,
-        added: added.into_iter().collect(),
-        removed,
-        updated: to_update,
-        removed_offset: 0,
-        updated_offset: 0,
-        reconcile_all: boundary_changed,
-        // EntityOrder removes with swap_remove. A superseding job may have
-        // changed the dense order behind an old numeric cursor, so every new
-        // reconciliation starts from the beginning of the current order.
+        changed,
+        next_changed: 0,
+        reconcile_all,
         reconcile_phase: 0,
         reconcile_offset: 0,
     });
-    apply_pending_outline_work(&mut state, &mut commands, &owned_outlines);
+    apply_pending_outline_work(&mut state, &mut commands, &projection, &entities);
 }
 
 fn color_from_rgb8(color: ColorRgb8) -> Color {

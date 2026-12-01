@@ -9,7 +9,7 @@ use crate::viewport::rendering::scene::{
     sync_selection_outlines,
 };
 use bevy_glacial::prelude::BoundsGizmoTarget;
-use viewport_protocol::{ColorRgb8, SelectionReadModel};
+use viewport_protocol::SelectionReadModel;
 
 #[test]
 fn selection_projection_reuses_unchanged_targets_and_deltas_only_touch_the_change() {
@@ -93,9 +93,15 @@ fn interrupted_outline_work_reconciles_entities_applied_before_selection_changes
         .resource_mut::<crate::api::ViewerSettingsState>()
         .0
         .selection
-        .boundary_color = ColorRgb8::new(0x10, 0x20, 0x30);
+        .boundary_enabled = false;
     app.update();
     assert!(app.world().resource::<SelectionOutlineState>().is_pending());
+
+    app.world_mut()
+        .resource_mut::<crate::api::ViewerSettingsState>()
+        .0
+        .selection
+        .boundary_enabled = true;
 
     set_selection(
         &mut app,
