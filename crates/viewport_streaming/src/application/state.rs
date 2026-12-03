@@ -9,10 +9,11 @@ use super::types::{ProjectActivationRequest, ProjectActivationResult, SemanticSy
 
 #[derive(Debug, Default)]
 pub(super) struct PendingMessages {
+    pub(super) handoff_sealed: bool,
+    pub(super) handoff_controller: Option<SessionId>,
     pub(super) commands: VecDeque<ClientCommandEnvelope>,
     pub(super) viewport_commands: VecDeque<ViewportCommandEnvelope>,
-    pub(super) input_commands: VecDeque<InputCommand>,
-    pub(super) latest_pointer_motion: Option<PointerMotion>,
+    pub(super) input_commands: VecDeque<InputCommand>,    pub(super) latest_pointer_motion: Option<PointerMotion>,
     pub(super) last_pointer_sequence: u64,
     pub(super) input_reset: bool,
     pub(super) viewport_events: VecDeque<ViewportEventEnvelope>,

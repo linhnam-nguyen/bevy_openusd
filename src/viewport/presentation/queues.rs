@@ -16,6 +16,10 @@ pub(crate) struct ViewportCommandInbox {
 }
 
 impl ViewportCommandInbox {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// Queues a command with a monotonically increasing in-process request ID.
     pub(crate) fn send(&mut self, command: ViewportCommand) -> RequestId {
         self.next_request_id = self.next_request_id.saturating_add(1);
@@ -67,6 +71,12 @@ pub(crate) struct ViewportEventOutbox {
 }
 
 impl ViewportEventOutbox {
+    /// Only pending transport deliveries matter for owner shutdown. The
+    /// published copy belongs to the in-world event reducer.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn push(&mut self, event: ViewportEventEnvelope) {
         self.published.push_back(event.clone());
         self.pending.push_back(event);

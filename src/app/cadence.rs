@@ -14,6 +14,7 @@ struct PendingCadence {
     fps: Option<u32>,
     generation: u64,
     request_id: Option<String>,
+    encoded: bool,
 }
 
 /// Bevy-main-thread state for requested and applied renderer cadence.
@@ -77,6 +78,7 @@ impl RendererCadence {
             fps,
             generation: self.local_generation,
             request_id: Some(request_id),
+            encoded: false,
         });
         true
     }
@@ -84,6 +86,14 @@ impl RendererCadence {
     /// Queues a newer stream-generation cadence request. A stale request is
     /// rejected before it can affect either the effective target or runner.
     pub(crate) fn request_stream(&mut self, fps: Option<u32>, generation: u64) -> bool {
+        self.request_output(fps, generation, true)
+    }
+
+    pub(crate) fn request_native(&mut self, fps: Option<u32>, generation: u64) -> bool {
+        self.request_output(fps, generation, false)
+    }
+
+    fn request_output(&mut self, fps: Option<u32>, generation: u64, encoded: bool) -> bool {
         if generation <= self.latest_stream_generation {
             return false;
         }
@@ -93,6 +103,7 @@ impl RendererCadence {
             fps,
             generation,
             request_id: None,
+            encoded,
         });
         true
     }
@@ -108,11 +119,13 @@ impl RendererCadence {
         let changed = self.effective_renderer_target_fps != pending.fps;
         self.effective_renderer_target_fps = pending.fps;
         self.applied_generation = pending.generation;
-        if pending.request_id.is_none() {
+        if pending.encoded {
             // The streaming router uses 60 FPS for an uncapped transport
             // request; expose that encoder target separately from renderer
             // cadence rather than conflating the two values.
             self.effective_encoded_fps = Some(pending.fps.unwrap_or(60));
+        } else if pending.request_id.is_none() {
+            self.effective_encoded_fps = None;
         }
         Some(AppliedCadence {
             fps: pending.fps,
@@ -139,9 +152,52 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
         app.cleanup();
     }
 
+    let managed = std::env::var_os("USDHUB_HANDOFF_DIR").is_some();
+    let mut announced = false;
+    let mut published_controller = None;
     loop {
         let start = Instant::now();
         app.update();
+        if managed {
+            use super::hosts::native::mode_handoff::{self, Mode};
+            if !announced {
+                announced = mode_handoff::ready(Mode::Remote).is_ok();
+            }
+            if announced {
+                if let Err(error) = mode_handoff::advance_restoration(app.world_mut(), Mode::Remote) {
+                    bevy::log::error!("Target workspace restoration failed: {error}");
+                }
+                if let Some(bus) = app.world().get_resource::<crate::api::RenderServerInterface>() {
+                    if let Ok(controller) = bus.shared().handoff_controller() {
+                        if controller != published_controller
+                            && mode_handoff::controller_ready(controller.as_ref()).is_ok() {
+                            published_controller = controller;
+                        }
+                    }
+                }
+            }
+            if mode_handoff::target_abort_requested(Mode::Remote).unwrap_or(false)
+                && mode_handoff::workspace_quiescent(app.world()) {
+                let clean = app.world().get_non_send::<usd_bevy::LiveStage>().is_none_or(|stage|
+                    !stage.is_authoring_frozen() && stage.snapshot_persisted_changes().is_empty())
+                    && !crate::api::owner_document_is_dirty(app.world());
+                let sealed = clean && app.world().get_resource::<crate::api::RenderServerInterface>()
+                    .is_some_and(|bus| bus.shared().try_seal_idle_handoff().unwrap_or(false));
+                if sealed {
+                    if mode_handoff::seal_target_abort(Mode::Remote).is_ok() { return AppExit::Success; }
+                    if let Some(bus) = app.world().get_resource::<crate::api::RenderServerInterface>() {
+                        let _ = bus.shared().cancel_idle_handoff();
+                    }
+                }
+            }
+            if let Ok(Some(request)) = mode_handoff::pending(Mode::Remote) {
+                match mode_handoff::resolve_remote_handoff(app.world_mut(), &request) {
+                    Ok(true) => return AppExit::Success,
+                    Ok(false) => {}, // allow accepted work to settle before sealing
+                    Err(error) => { let _ = mode_handoff::finish(&request, false, Some(error.to_string())); }
+                }
+            }
+        }
 
         if let Some(exit) = app.should_exit() {
             return exit;

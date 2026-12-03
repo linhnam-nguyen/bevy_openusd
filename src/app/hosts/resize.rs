@@ -11,6 +11,7 @@ use crate::viewport::navigation::input::ViewportNavigationInput;
 
 pub(crate) fn apply_stream_configuration(
     interface: Option<Res<RenderServerInterface>>,
+    native: Option<Res<super::native::NativePresentation>>,
     mut target: ResMut<OffscreenTarget>,
     mut images: ResMut<Assets<Image>>,
     mut navigation: Option<ResMut<ViewportNavigationInput>>,
@@ -47,7 +48,11 @@ pub(crate) fn apply_stream_configuration(
     target.height = height;
     target.generation = metrics.generation;
     if let Some(cadence) = cadence.as_deref_mut() {
-        cadence.request_stream(metrics.preferred_fps, metrics.generation);
+        if native.is_some() {
+            cadence.request_native(metrics.preferred_fps, metrics.generation);
+        } else {
+            cadence.request_stream(metrics.preferred_fps, metrics.generation);
+        }
     }
     if let Some(navigation) = navigation.as_deref_mut() {
         navigation.viewport_size = Vec2::new(width as f32, height as f32);

@@ -158,4 +158,9 @@ pub(super) fn handle_handshake(
             status: semantic_sync_status,
         }),
     );
+    // The local owner publishes a receipt for this exact controller. The
+    // frontend must still reduce Ready and the complete snapshot before commit.
+    if requested_role == SessionRole::Controller {
+        state.interface.note_handoff_controller(session_id);
+    }
 }

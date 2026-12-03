@@ -39,6 +39,11 @@ pub(super) struct ProjectStageActivationRuntime {
 #[derive(Resource, Default)]
 pub(super) struct ProjectActivationAuthorityRuntime(ProjectActivationAuthority);
 
+/// Canonical loaded target identity used by the local renderer handoff.
+pub(crate) fn active_project_stage(world: &bevy::prelude::World) -> Option<crate::project::service::ActiveProjectStage> {
+    world.get_resource::<ProjectActivationAuthorityRuntime>()?.0.active().cloned()
+}
+
 struct ProjectActivationPreparation {
     requests: Arc<LatestActivationQueue>,
     receiver: Mutex<Receiver<PreparedActivationUpdate>>,
@@ -371,7 +376,11 @@ fn recover_cache_after_projection(
 pub(super) fn install(app: &mut App) {
     cache_presentation::install(app);
     crate::viewport::rendering::offscreen::projection_readback::install(app);
-    app.insert_resource(ProjectStageActivationRuntime::from_environment())
+    let activation_runtime = match app.world().get_resource::<crate::app::hosts::owner::HostProjectRegistry>() {
+        Some(registry) => ProjectStageActivationRuntime::with_registry_path(Some(registry.0.clone())),
+        None => ProjectStageActivationRuntime::from_environment(),
+    };
+    app.insert_resource(activation_runtime)
         .insert_resource(ProjectActivationAuthorityRuntime::default())
         .add_systems(
             Update,

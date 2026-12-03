@@ -25,6 +25,10 @@ impl RenderServerInterface {
         self.0.pop_input()
     }
 
+    pub(crate) fn pop_coalesced_native_input(&self) -> Option<(viewport_protocol::InputCommand, usize)> {
+        self.0.pop_coalesced_native_input()
+    }
+
     pub(crate) fn submit_project_activation(
         &self,
         request: viewport_streaming::ProjectActivationRequest,

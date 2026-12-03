@@ -13,6 +13,7 @@ pub(super) struct EditorHistories {
     pub undo_domains: Vec<EditorHistoryDomain>,
     pub redo_domains: Vec<EditorHistoryDomain>,
     pub is_dirty: bool,
+    pub(super) decision_revision: u64,
 }
 
 /// Main-thread admission control for connector-originated writes.
@@ -99,14 +100,16 @@ impl EditorHistories {
     pub fn record(&mut self, domain: EditorHistoryDomain) {
         self.undo_domains.push(domain);
         self.redo_domains.clear();
-        self.is_dirty = true;
+        self.mark_dirty();
     }
 
     pub fn mark_dirty(&mut self) {
+        self.decision_revision = self.decision_revision.saturating_add(1);
         self.is_dirty = true;
     }
 
     pub fn mark_saved(&mut self) {
+        self.decision_revision = self.decision_revision.saturating_add(1);
         self.is_dirty = false;
     }
 

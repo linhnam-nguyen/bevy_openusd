@@ -9440,6 +9440,7 @@ name = "usdview"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "ash",
  "bevy",
  "bevy_glacial",
  "blake3",
@@ -9476,6 +9477,9 @@ dependencies = [
  "viewport_protocol",
  "viewport_streaming",
  "viewport_support",
+ "wgpu",
+ "wgpu-hal",
+ "windows",
  "zip 8.6.0",
 ]
 

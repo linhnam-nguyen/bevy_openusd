@@ -19,6 +19,7 @@ pub mod envelope;
 pub mod events;
 pub mod handshake;
 pub mod input;
+pub mod native;
 pub mod runtime_client;
 pub mod semantic_sync;
 pub mod stream;

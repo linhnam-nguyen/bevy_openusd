@@ -29,6 +29,7 @@ mod tree;
 pub(super) mod tests;
 
 pub(crate) use convert::editor_value_to_usd;
+pub(crate) use editor::{owner_document_is_dirty, owner_document_revision, save_owner_document};
 pub(crate) use plugin::ViewportBridgePlugin;
 pub(crate) use settings::ViewerSettingsState;
 pub(crate) use state::ViewportBridgeSet;

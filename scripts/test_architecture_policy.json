@@ -1026,6 +1026,36 @@
       "target": "tests/unit/viewport/app/test_harness.rs"
     },
     {
+      "owner_file": "src/app/hosts/native/control.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/app/native_control_tests.rs"
+    },
+    {
+      "owner_file": "src/app/hosts/native/document_recovery.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/app/native_document_recovery_tests.rs"
+    },
+    {
+      "owner_file": "src/app/hosts/native/mode_handoff/workspace.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/app/mode_workspace_tests.rs"
+    },
+    {
+      "owner_file": "src/app/hosts/native/retirement.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/app/native_retirement_tests.rs"
+    },
+    {
+      "owner_file": "src/app/hosts/owner.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/app/render_owner_tests.rs"
+    },
+    {
       "owner_file": "src/app/hosts/resize.rs",
       "module_path": "",
       "mod_name": "tests",

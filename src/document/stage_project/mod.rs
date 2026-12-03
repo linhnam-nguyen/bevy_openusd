@@ -13,6 +13,14 @@ pub(crate) fn install(app: &mut App) {
     activation::install(app);
 }
 
+/// The renderer may not relinquish its workspace lease while a deferred
+/// canonical activation or a Project publication lease still has authority.
+pub(crate) fn renderer_authority_released(world: &bevy::prelude::World) -> bool {
+    !world.contains_resource::<activation::PendingCanonicalStageActivation>()
+        && world.get_resource::<live_stage_runtime::ProjectRuntimeAuthorityRuntime>()
+            .is_none_or(|runtime| runtime.active_lease.is_none())
+}
+
 pub(crate) fn stage_presentation_context_from_project(
     context: crate::project::service::ProjectStagePresentationContext,
 ) -> crate::viewport::stage::StagePresentationContext {

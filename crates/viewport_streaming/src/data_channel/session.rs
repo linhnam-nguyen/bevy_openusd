@@ -77,6 +77,7 @@ impl ApplicationSession {
     pub(crate) fn release_admission(&self) {
         if let Ok(state) = self.state.lock() {
             state.admission.unregister(&state.session_id);
+            state.interface.clear_handoff_controller(&state.session_id);
             if state.handshaken {
                 let request = SemanticSyncRequest {
                     request_id: format!("disconnect-{}", state.session_id.0),

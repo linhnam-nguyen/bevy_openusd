@@ -36,6 +36,10 @@ pub(crate) struct ViewportTreeCommandInbox {
 }
 
 impl ViewportTreeCommandInbox {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.pending_focus.is_none()
+    }
+
     pub(crate) fn push(&mut self, command: ViewportTreeCommand) {
         match command {
             ViewportTreeCommand::Focus {

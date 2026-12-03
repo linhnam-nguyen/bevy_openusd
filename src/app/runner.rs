@@ -23,8 +23,29 @@ pub(crate) fn run() {
             crate::diagnostics::performance::BenchmarkScenarioId::S8NativeNoLiveStage,
         );
 
+    // Hold one renderer owner for this workspace until the selected host exits.
+    let _workspace_owner = match std::env::var_os("USDHUB_PROJECT_WORKSPACE_REGISTRY") {
+        Some(path) => match hosts::owner::RenderOwnerLease::acquire(std::path::Path::new(&path)) {
+            Ok(lease) => Some(lease),
+            Err(error) => { eprintln!("usdview: {error}"); return; }
+        },
+        None => None,
+    };
     if launch_options.headless {
         hosts::headless::run(&launch_options, &asset_path, asset_root, is_s8);
+        // The headless App and its resources are gone. Explicitly release the
+        // workspace lease before publishing the qualified source handoff.
+        if let Ok(Some(request)) = hosts::native::mode_handoff::sealed_remote_request() {
+            drop(_workspace_owner);
+            if let Err(error) = hosts::native::mode_handoff::finish(&request, true, None) {
+                eprintln!("usdview: cannot publish source release: {error}");
+            }
+        } else if hosts::native::mode_handoff::target_abort_sealed(hosts::native::mode_handoff::Mode::Remote).unwrap_or(false) {
+            drop(_workspace_owner);
+            if let Err(error) = hosts::native::mode_handoff::finish_target_abort(hosts::native::mode_handoff::Mode::Remote) {
+                eprintln!("usdview: cannot publish target release: {error}");
+            }
+        }
     } else {
         hosts::mara::run(&launch_options, &asset_path, asset_root, is_s8);
     }

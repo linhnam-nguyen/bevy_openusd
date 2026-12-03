@@ -5,6 +5,7 @@
 pub(crate) mod animation;
 pub(crate) mod api;
 pub(crate) mod app;
+pub use app::hosts::native;
 pub(crate) mod authoring;
 pub(crate) mod bim;
 pub(crate) mod cache;

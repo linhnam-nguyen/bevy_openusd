@@ -3,6 +3,7 @@
 //! The shared `viewport_protocol` crate owns public data types. This module
 //! owns in-process queues and will translate them into private ECS state.
 
+mod application_bus;
 mod bridge;
 mod interface;
 mod query;
@@ -10,7 +11,8 @@ mod queues;
 mod read_model;
 mod session_registry;
 
-pub(crate) use bridge::editor_value_to_usd;
+pub(crate) use application_bus::{apply_remote_navigation_input, drain_remote_commands, install_application_bus, publish_authoritative_events};
+pub(crate) use bridge::{editor_value_to_usd, owner_document_is_dirty, owner_document_revision, save_owner_document};
 pub(crate) use bridge::{
     ViewerSettingsState, ViewportBridgePlugin, ViewportBridgeSet, reset_document_edit_state,
 };

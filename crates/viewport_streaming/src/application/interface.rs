@@ -19,6 +19,28 @@ pub struct RenderServerInterface {
 }
 
 impl RenderServerInterface {
+    /// A managed launcher can qualify the actual controller that completed the
+    /// application handshake. No frontend or network caller can set this value.
+    pub(crate) fn note_handoff_controller(&self, session: viewport_protocol::SessionId) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.handoff_controller = Some(session);
+        }
+    }
+
+    pub(crate) fn clear_handoff_controller(&self, session: &viewport_protocol::SessionId) {
+        if let Ok(mut pending) = self.pending.lock() {
+            if pending.handoff_controller.as_ref() == Some(session) {
+                pending.handoff_controller = None;
+            }
+        }
+    }
+
+    /// Read the current authenticated controller identity without consuming work.
+    pub fn handoff_controller(&self) -> Result<Option<viewport_protocol::SessionId>, RenderServerPortError> {
+        self.pending.lock().map(|pending| pending.handoff_controller.clone())
+            .map_err(|_| RenderServerPortError::QueueClosed)
+    }
+
     pub fn pending_command_count(&self) -> usize {
         self.pending
             .lock()
@@ -52,6 +74,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
+        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
         if pending.commands.len() >= MAX_PENDING_MESSAGES {
             return Err(RenderServerPortError::QueueFull);
         }
@@ -78,6 +101,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
+        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
         if pending.viewport_commands.len() >= MAX_PENDING_MESSAGES {
             return Err(RenderServerPortError::QueueFull);
         }
@@ -99,7 +123,7 @@ impl RenderServerInterface {
     }
 
     /// Reliable control may carry the event position of the following button edge.
-    pub(crate) fn submit_reliable_input(
+    pub fn submit_reliable_input(
         &self,
         command: InputCommand,
     ) -> Result<(), RenderServerPortError> {
@@ -119,6 +143,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
+        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
         if coalesce_motion && let InputCommand::PointerMotion(motion) = command {
             if motion.sequence <= pending.last_pointer_sequence {
                 return Ok(());
@@ -142,6 +167,60 @@ impl RenderServerInterface {
             .pop_front()
     }
 
+    /// Pops one Native input item, coalescing any immediately following
+    /// compatible nonzero `PointerMotion` samples from the same stream
+    /// generation and viewport extent without ever crossing a reliable edge,
+    /// zero-delta edge-position snapshot, or generation boundary.
+    pub fn pop_coalesced_native_input(&self) -> Option<(InputCommand, usize)> {
+        let mut pending = self
+            .pending
+            .lock()
+            .expect("render-server interface queue is not poisoned");
+        let first = pending.input_commands.pop_front()?;
+        let InputCommand::PointerMotion(mut agg) = first else {
+            return Some((first, 1));
+        };
+        let is_nonzero = |m: &viewport_protocol::PointerMotion| {
+            m.dx_css_pixels != 0.0
+                || m.dy_css_pixels != 0.0
+                || m.wheel_x != 0.0
+                || m.wheel_y != 0.0
+        };
+        if !is_nonzero(&agg) {
+            return Some((InputCommand::PointerMotion(agg), 1));
+        }
+        let mut count = 1usize;
+        while let Some(InputCommand::PointerMotion(next)) = pending.input_commands.front() {
+            if !is_nonzero(next)
+                || next.stream_generation != agg.stream_generation
+                || next.sequence <= agg.sequence
+                || next.viewport_css_width != agg.viewport_css_width
+                || next.viewport_css_height != agg.viewport_css_height
+            {
+                break;
+            }
+            let dx = agg.dx_css_pixels + next.dx_css_pixels;
+            let dy = agg.dy_css_pixels + next.dy_css_pixels;
+            let wx = agg.wheel_x + next.wheel_x;
+            let wy = agg.wheel_y + next.wheel_y;
+            if !dx.is_finite() || !dy.is_finite() || !wx.is_finite() || !wy.is_finite() {
+                break;
+            }
+            let Some(InputCommand::PointerMotion(next)) = pending.input_commands.pop_front() else {
+                break;
+            };
+            agg.dx_css_pixels = dx;
+            agg.dy_css_pixels = dy;
+            agg.wheel_x = wx;
+            agg.wheel_y = wy;
+            agg.x_css_pixels = next.x_css_pixels;
+            agg.y_css_pixels = next.y_css_pixels;
+            agg.sequence = next.sequence;
+            count += 1;
+        }
+        Some((InputCommand::PointerMotion(agg), count))
+    }
+
     pub fn submit_project_activation(
         &self,
         request: ProjectActivationRequest,
@@ -154,6 +233,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
+        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
         if pending.project_activations.len() >= MAX_PENDING_MESSAGES {
             return Err(RenderServerPortError::QueueFull);
         }
@@ -236,11 +316,106 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
+        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
         let next_generation = pending.latest_stream_generation.saturating_add(1);
         metrics.generation = metrics.generation.max(next_generation);
         pending.latest_stream_generation = metrics.generation;
         pending.pending_stream_configuration = Some(metrics.clone());
         Ok(metrics)
+    }
+
+    /// Native uses the exact generation assigned by its sole controller.
+    /// A competing configuration writer is rejected without changing the queue.
+    pub fn submit_native_configuration(
+        &self,
+        metrics: ViewportMetrics,
+    ) -> Result<(), RenderServerPortError> {
+        metrics.validate().map_err(|_| RenderServerPortError::InvalidPayload)?;
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        if metrics.generation <= pending.latest_stream_generation {
+            return Err(RenderServerPortError::InvalidPayload);
+        }
+        pending.latest_stream_generation = metrics.generation;
+        pending.pending_stream_configuration = Some(metrics);
+        Ok(())
+    }
+
+    /// Consume the final neutral input reset after closing Native admission.
+    pub fn clear_retired_native_input(&self) -> Result<(), RenderServerPortError> {
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        pending.input_commands.clear();
+        pending.latest_pointer_motion = None;
+        pending.input_reset = false;
+        Ok(())
+    }
+
+    /// Reject only commands still in the ingress queues after the sole Native
+    /// controller has retired. Transfer each request to its correlated failure
+    /// queue atomically; backpressure retains unprocessed requests in place.
+    /// Never fabricate outcomes for commands already dequeued by the owner.
+    pub fn reject_unstarted_native_work(&self, reason: &str) -> Result<(), RenderServerPortError> {
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        if !pending.commands.is_empty() { return Err(RenderServerPortError::InvalidPayload); }
+        while pending.viewport_events.len() < MAX_PENDING_MESSAGES {
+            let Some(command) = pending.viewport_commands.pop_front() else { break; };
+            let request_id = command.request_id;
+            pending.viewport_events.push_back(viewport_protocol::ViewportEventEnvelope::new(
+                Some(request_id.clone()), viewport_protocol::ViewportEvent::CommandRejected {
+                    request_id, reason: reason.to_owned(),
+                },
+            ));
+        }
+        while pending.project_activation_results.len() < MAX_PENDING_MESSAGES {
+            let Some(request) = pending.project_activations.pop_front() else { break; };
+            pending.project_activation_results.push_back(ProjectActivationResult {
+                session_id: request.session_id,
+                reply: project_protocol::ProjectActivationReply::failed(&request.command, reason),
+            });
+        }
+        pending.pending_stream_configuration = None;
+        pending.input_commands.clear();
+        pending.latest_pointer_motion = None;
+        pending.input_reset = false;
+        Ok(())
+    }
+
+    /// Abort a failed local handoff decision before owner teardown.
+    pub fn cancel_idle_handoff(&self) -> Result<(), RenderServerPortError> {
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        pending.handoff_sealed = false;
+        Ok(())
+    }
+
+    /// Atomically fence idle Remote application admission. The owner must
+    /// independently establish empty ECS/document state before calling.
+    pub fn try_seal_idle_handoff(&self) -> Result<bool, RenderServerPortError> {
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        if !pending.commands.is_empty() || !pending.viewport_commands.is_empty()
+            || !pending.project_activations.is_empty() || !pending.project_activation_results.is_empty()
+            || !pending.semantic_sync_requests.is_empty() || !pending.semantic_sync_control_requests.is_empty()
+            || !pending.viewport_events.is_empty() { return Ok(false); }
+        pending.handoff_sealed = true;
+        pending.input_commands.clear();
+        pending.latest_pointer_motion = None;
+        pending.pending_stream_configuration = None;
+        pending.input_reset = false;
+        Ok(true)
+    }
+
+    /// Checks the application boundary without consuming commands or results.
+    /// This does not certify ECS or document-owner quiescence. The native host
+    /// must close admission first and separately inspect its application world.
+    pub fn application_queues_empty(&self) -> Result<bool, RenderServerPortError> {
+        let pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        Ok(pending.commands.is_empty()
+            && pending.viewport_commands.is_empty()
+            && pending.viewport_events.is_empty()
+            && pending.project_activations.is_empty()
+            && pending.project_activation_results.is_empty()
+            && pending.pending_stream_configuration.is_none()
+            && pending.input_commands.is_empty()
+            && pending.latest_pointer_motion.is_none()
+            && !pending.input_reset)
     }
 
     pub fn take_stream_configuration(&self) -> Option<ViewportMetrics> {
@@ -261,14 +436,18 @@ impl RenderServerInterface {
 
     /// Clears all remote input when a peer/channel disappears.
     pub fn clear_remote_input(&self) {
-        let mut pending = self
-            .pending
-            .lock()
+        self.try_clear_remote_input()
             .expect("render-server interface queue is not poisoned");
+    }
+
+    /// Fallible reset for an owner that must remain fail-closed on shutdown.
+    pub fn try_clear_remote_input(&self) -> Result<(), RenderServerPortError> {
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
         pending.input_commands.clear();
         pending.latest_pointer_motion = None;
         pending.last_pointer_sequence = 0;
         pending.input_reset = true;
+        Ok(())
     }
 
     pub fn take_input_reset(&self) -> bool {

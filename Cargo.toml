@@ -173,6 +173,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 viewport_streaming = { workspace = true }
+wgpu = { version = "=30.0.2", default-features = false, features = ["wgsl"] }
 turso = { workspace = true }
 blake3 = { workspace = true }
 regex = { workspace = true }
@@ -238,6 +239,21 @@ bevy_glacial = { path = "vendor/bevy_glacial" }
 # `build.rs` bakes a sample USDZ (USDA + procedural PNG) into
 # `assets/external/` so `cargo run -- usdz_sample.usdz` always has
 # something real to show.
+[target.'cfg(windows)'.dependencies]
+ash = "=0.38.0"
+wgpu-hal = { version = "=30.0.2", default-features = false, features = ["vulkan"] }
+windows = { version = "=0.62.2", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
+
 [build-dependencies]
 zip = { workspace = true, features = ["deflate"] }
 image = { workspace = true, features = ["png"] }

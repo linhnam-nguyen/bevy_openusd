@@ -109,6 +109,51 @@ fn persist(
     emit_editor_completed(outbox, request_id, operation, Vec::new(), histories);
 }
 
+
+/// Also consult the existing editor history: not every dirty change has a notice.
+pub(crate) fn owner_document_is_dirty(world: &bevy::prelude::World) -> bool {
+    world.get_resource::<EditorHistories>().is_some_and(|history| history.is_dirty)
+}
+
+/// Independent editor-history revision qualifies document decision stamps.
+pub(crate) fn owner_document_revision(world: &bevy::prelude::World) -> u64 {
+    world.get_resource::<EditorHistories>().map_or(0, |history| history.decision_revision)
+}
+
+/// Reuse the canonical save implementation on the original document owner.
+/// No application schedule, rendering or client-supplied path is involved.
+/// The caller must fence ordinary writes and reconcile accepted operations.
+pub(crate) fn save_owner_document(
+    world: &mut bevy::prelude::World,
+    cache_warm: &ProjectCacheWarmQueue,
+) -> Result<()> {
+    let stage = world.get_non_send::<LiveStage>()
+        .ok_or_else(|| anyhow::anyhow!("No active document"))?;
+    let handle = world.get_resource::<crate::viewport::stage::StageHandle>()
+        .filter(|handle| handle.error.is_none())
+        .ok_or_else(|| anyhow::anyhow!("Active document has no verified save path"))?;
+    let filename = handle.path.to_str()
+        .ok_or_else(|| anyhow::anyhow!("Active document path is not representable as UTF-8"))?;
+    anyhow::ensure!(stage.try_freeze_authoring(), "Document is already leased for publication");
+    let result = persist_with_owned_timelines(
+        stage, filename, &EditorOperation::SaveStage,
+        world.get_resource::<ActiveProjectCacheContext>(),
+        world.get_resource::<SceneCacheOwnershipContext>(), cache_warm,
+    );
+    stage.unfreeze_authoring();
+    result?;
+    // Managed saves may already have installed a qualified notice baseline.
+    // Standalone saves invalidate the prior incremental interval rather than
+    // invent a qualified baseline. This is only after successful persistence.
+    if !stage.snapshot_persisted_changes().is_empty() {
+        stage.complete_persisted_save(None);
+    }
+    if let Some(mut history) = world.get_resource_mut::<EditorHistories>() {
+        history.mark_saved();
+    }
+    Ok(())
+}
+
 fn persist_with_owned_timelines(
     stage: &LiveStage,
     filename: &str,

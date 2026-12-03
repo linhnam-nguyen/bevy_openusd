@@ -15,6 +15,7 @@ mod matrix_probe;
 #[path = "matrix/report.rs"]
 mod matrix_report;
 mod render_profile;
+pub(crate) mod native_profile;
 pub mod runner;
 #[path = "runner/finalize.rs"]
 mod runner_finalize;

@@ -218,9 +218,13 @@ impl InitialReadinessLog {
 pub(crate) fn install(app: &mut App) {
     let receipt = ProjectionReadback::default();
     let preview_receipt = PreviewReadback::default();
+    let native = app.world().contains_resource::<crate::app::hosts::native::NativePresentation>();
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
+    if native {
+        render.insert_resource(crate::app::hosts::native::NativePresentation);
+    }
     render
         .insert_resource(receipt.clone())
         .insert_resource(preview_receipt.clone())
@@ -479,6 +483,7 @@ fn extract_projection(
 
 #[allow(clippy::too_many_arguments)]
 fn submit_projection_readback(
+    native: Option<Res<crate::app::hosts::native::NativePresentation>>,
     input: Res<ExtractedProjection>,
     receipt: Res<ProjectionReadback>,
     preview_receipt: Res<PreviewReadback>,
@@ -615,6 +620,15 @@ fn submit_projection_readback(
     };
     if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb {
         waits.waiting(identity, "unexpected_offscreen_format");
+        return;
+    }
+
+    // Native uses the same positive render-graph eligibility checks above,
+    // then registers completion on the actual Bevy queue without mapping pixels.
+    if native.is_some() {
+        *submitted = Some(identity);
+        let receipt = receipt.clone();
+        queue.on_submitted_work_done(move || receipt.complete(identity));
         return;
     }
 

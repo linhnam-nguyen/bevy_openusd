@@ -52,8 +52,12 @@ impl Default for ProjectRuntimeAuthorityRuntime {
 }
 
 pub(super) fn install(app: &mut App) {
+    let mut authority = ProjectRuntimeAuthorityRuntime::default();
+    if let Some(registry) = app.world().get_resource::<crate::app::hosts::owner::HostProjectRegistry>() {
+        authority.queue = ProjectRuntimeAuthorityQueue::with_workspace_registry_path(registry.0.clone());
+    }
     app.insert_resource(ProjectStageMutationRuntime::default())
-        .insert_resource(ProjectRuntimeAuthorityRuntime::default())
+        .insert_resource(authority)
         .add_systems(
             Update,
             (

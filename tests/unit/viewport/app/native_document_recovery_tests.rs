@@ -1,0 +1,104 @@
+use super::{DocumentRecovery, DocumentRecoveryStatus, DocumentRevision};
+use bevy::prelude::World;
+
+#[test]
+fn empty_world_requires_no_document_decision_but_unsettled_operations_do() {
+    let owner = DocumentRecovery::default();
+    let world = World::new();
+    assert_eq!(owner.status(&world, false), DocumentRecoveryStatus::WaitingForOperations);
+    assert_eq!(owner.status(&world, true), DocumentRecoveryStatus::Resolved);
+}
+
+#[test]
+fn document_authorization_includes_stage_identity_not_only_revision() {
+    let original = DocumentRevision { stage: (1, 2), revision: 0, history_dirty: false, history_revision: 0 };
+    let replacement = DocumentRevision { stage: (1, 3), revision: 0, history_dirty: false, history_revision: 0 };
+    assert_ne!(original, replacement);
+}
+
+#[test]
+fn dirty_history_status_participates_in_the_decision_stamp() {
+    let clean = DocumentRevision { stage: (1, 2), revision: 3, history_dirty: false, history_revision: 0 };
+    let dirty = DocumentRevision { history_dirty: true, ..clean };
+    assert_ne!(clean, dirty);
+}
+
+#[test]
+fn original_owner_save_error_preserves_context_and_source() {
+    use std::error::Error;
+    use super::{NativeError, NativeErrorKind};
+    let original = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fixture denied"))
+        .context("canonical layer save");
+    let error = NativeError::boxed_cause(NativeErrorKind::Retirement,
+        "Original-owner Save failed", original.into_boxed_dyn_error());
+    assert_eq!(error.kind(), NativeErrorKind::Retirement);
+    let source = error.source().expect("save context retained");
+    assert!(source.to_string().contains("canonical layer save"));
+    assert!(source.source().expect("original I/O cause retained").to_string().contains("fixture denied"));
+}
+
+fn dirty_document() -> World {
+    let mut world = World::new();
+    let stage = openusd::usd::Stage::builder().in_memory("native_recovery_fixture.usda").expect("fixture stage");
+    world.insert_non_send(usd_bevy::LiveStage::new(stage));
+    world.get_non_send::<usd_bevy::LiveStage>().expect("original stage")
+        .stage.define_prim("/RecoveryFixture").expect("author fixture prim")
+        .set_type_name("Xform").expect("author fixture type");
+    world
+}
+
+fn decision_revision(owner: &DocumentRecovery, world: &World) -> DocumentRevision {
+    match owner.status(world, true) {
+        DocumentRecoveryStatus::DecisionRequired { revision } |
+        DocumentRecoveryStatus::Cancelled { revision } => revision,
+        other => panic!("expected a dirty original document, got {other:?}"),
+    }
+}
+
+#[test]
+fn original_owner_failed_save_retains_stage_then_retry_persists() {
+    use std::error::Error;
+    use super::{DocumentDecision, NativeErrorKind};
+    let mut owner = DocumentRecovery::default();
+    let mut world = dirty_document();
+    let revision = decision_revision(&owner, &world);
+    // No StageHandle: the existing canonical persistence entry point fails.
+    let error = owner.resolve(&mut world, true, DocumentDecision::Save, Some(revision)).expect_err("no verified save path");
+    assert_eq!(error.kind(), NativeErrorKind::Retirement);
+    assert!(error.source().is_some());
+    assert_eq!(owner.status(&world, true), DocumentRecoveryStatus::DecisionRequired { revision });
+    assert!(!world.get_non_send::<usd_bevy::LiveStage>().expect("owner retained").is_authoring_frozen());
+    let dir = tempfile::tempdir().expect("temporary save fixture");
+    let path = dir.path().join("recovered.usda");
+    world.insert_resource(crate::viewport::stage::StageHandle { path: path.clone(), error: None });
+    owner.resolve(&mut world, true, DocumentDecision::Save, Some(revision)).expect("save on original owner");
+    assert!(path.is_file());
+    assert_eq!(owner.status(&world, true), DocumentRecoveryStatus::Resolved);
+    assert!(world.get_non_send::<usd_bevy::LiveStage>().is_some());
+}
+
+#[test]
+fn cancel_and_discard_do_not_destroy_the_original_stage_and_stale_decision_fails() {
+    use super::DocumentDecision;
+    let mut owner = DocumentRecovery::default();
+    let mut world = dirty_document();
+    let revision = decision_revision(&owner, &world);
+    let stale = DocumentRevision { revision: revision.revision.wrapping_add(1), ..revision };
+    assert!(owner.resolve(&mut world, true, DocumentDecision::Discard, Some(stale)).is_err());
+    owner.resolve(&mut world, true, DocumentDecision::Cancel, Some(revision)).expect("explicit cancel");
+    assert_eq!(owner.status(&world, true), DocumentRecoveryStatus::Cancelled { revision });
+    assert!(world.get_non_send::<usd_bevy::LiveStage>().is_some());
+    owner.resolve(&mut world, true, DocumentDecision::Discard, Some(revision)).expect("revision-bound discard");
+    assert_eq!(owner.status(&world, true), DocumentRecoveryStatus::Resolved);
+    // Discard grants permission to retire, not permission to drop GPU resources.
+    assert!(world.get_non_send::<usd_bevy::LiveStage>().is_some());
+    owner.clear_decision();
+    assert_eq!(owner.status(&world, true), DocumentRecoveryStatus::DecisionRequired { revision });
+}
+
+#[test]
+fn history_mutation_invalidates_even_a_still_dirty_decision_stamp() {
+    let captured = DocumentRevision { stage: (1, 2), revision: 3, history_dirty: true, history_revision: 10 };
+    let modified = DocumentRevision { history_revision: 11, ..captured };
+    assert_ne!(captured, modified);
+}

@@ -25,7 +25,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
-        if pending.closed_sessions.contains(&request.session_id) {
+        if pending.handoff_sealed || pending.closed_sessions.contains(&request.session_id) {
             return Err(RenderServerPortError::SessionClosed);
         }
         if pending.semantic_sync_requests.len() >= MAX_PENDING_MESSAGES {
@@ -62,6 +62,7 @@ impl RenderServerInterface {
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
 
+        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
         let session_id = request.session_id.clone();
         if matches!(
             request.kind,
