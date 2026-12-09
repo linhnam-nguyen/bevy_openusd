@@ -13,6 +13,12 @@ pub(crate) fn install(app: &mut App) {
     activation::install(app);
 }
 
+/// Terminal owners may resolve an existing publication lease without updating
+/// the application or running a render system. New leases remain forbidden.
+pub(crate) fn advance_terminal_publication(world: &mut bevy::prelude::World) {
+    runtime_authority::consume_terminal_project_runtime_authority(world);
+}
+
 /// The renderer may not relinquish its workspace lease while a deferred
 /// canonical activation or a Project publication lease still has authority.
 pub(crate) fn renderer_authority_released(world: &bevy::prelude::World) -> bool {

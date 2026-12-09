@@ -1,6 +1,6 @@
 //! Remote source owner: seal ingress, resolve dirty edits on the same World,
 //! and publish release only through the existing runner/lease boundary.
-use std::{io, thread, time::Duration};
+use std::{io, thread, time::{Duration, Instant}};
 use bevy::prelude::World;
 use serde::{Deserialize, Serialize};
 use super::{Request, read, write, capture, mark_sealed};
@@ -19,6 +19,7 @@ pub fn remote_document_request(request: &Request) -> io::Result<Option<RemoteDoc
     Ok(value)
 }
 pub fn submit_remote_document_decision(request: &Request, document: RemoteDocumentRequest, decision: DocumentDecision) -> io::Result<()> {
+    if super::outcome(request)?.is_some() { return Err(io::Error::other("Remote mode switch already resolved")); }
     if remote_document_request(request)?.as_ref() != Some(&document) { return Err(io::Error::other("Stale remote document decision")); }
     write(&decision_name(&request.id), &RemoteDocumentDecision { request: document, decision })
 }
@@ -39,7 +40,15 @@ pub(crate) fn resolve_remote_handoff(world: &mut World, request: &Request) -> io
             DocumentRecoveryStatus::DecisionRequired { revision } => {
                 let prompt = RemoteDocumentRequest { handoff_id: request.id.clone(), revision };
                 write(&request_name(&request.id), &prompt)?;
+                // A lost host callback or failed publication must never hold
+                // the healthy source indefinitely. Timeout cancels this exact
+                // transaction; no document is changed and the caller unseals.
+                let deadline = Instant::now() + Duration::from_secs(120);
                 let decision = loop {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut,
+                            "Remote document decision expired; original owner retained. Retry the mode switch."));
+                    }
                     if let Some(decision) = read::<RemoteDocumentDecision>(&decision_name(&request.id))? {
                         if decision.request != prompt { return Err(io::Error::other("Remote document decision does not match the retained revision")); }
                         break decision.decision;

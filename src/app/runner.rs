@@ -27,7 +27,14 @@ pub(crate) fn run() {
     let _workspace_owner = match std::env::var_os("USDHUB_PROJECT_WORKSPACE_REGISTRY") {
         Some(path) => match hosts::owner::RenderOwnerLease::acquire(std::path::Path::new(&path)) {
             Ok(lease) => Some(lease),
-            Err(error) => { eprintln!("usdview: {error}"); return; }
+            Err(error) => {
+                if launch_options.headless {
+                    if let Err(receipt_error) = hosts::native::mode_handoff::record_preownership_failure(hosts::native::mode_handoff::Mode::Remote) {
+                        eprintln!("usdview: cannot record pre-ownership failure: {receipt_error}");
+                    }
+                }
+                eprintln!("usdview: {error}"); return;
+            }
         },
         None => None,
     };

@@ -30,3 +30,20 @@ fn invalid_camera_cannot_authorize_workspace_transfer() {
     invalid.projection = ProjectionPose::Orthographic { scale: 0.0 };
     assert!(invalid.validate().is_err());
 }
+
+#[test]
+fn applied_camera_must_still_match_at_the_final_receipt_boundary() {
+    use bevy::{camera::{PerspectiveProjection, Projection}, prelude::*};
+    use crate::viewport::navigation::camera::{ArcballCamera, CameraMount};
+    let mut world = World::new();
+    world.insert_resource(CameraMount::Arcball);
+    let original = pose();
+    let entity = world.spawn((ArcballCamera::default(), Transform::IDENTITY,
+        Projection::Perspective(PerspectiveProjection::default()))).id();
+    original.apply(&mut world).expect("apply authoritative pose");
+    assert!(original.matches(&mut world).expect("inspect actual camera"));
+    world.entity_mut(entity).get_mut::<Transform>().unwrap().translation.x += 1.0;
+    assert!(!original.matches(&mut world).expect("detect changed camera"));
+    original.apply(&mut world).unwrap();
+    assert!(original.matches(&mut world).unwrap());
+}

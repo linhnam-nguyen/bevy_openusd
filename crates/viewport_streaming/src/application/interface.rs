@@ -18,7 +18,50 @@ pub struct RenderServerInterface {
     pub(super) pending: Arc<Mutex<PendingMessages>>,
 }
 
+/// Only the trusted local launcher may configure this gate, before publishing
+/// the application interface to network threads. The opaque launch identity
+/// is delivered to the main WebView over local IPC, not over signaling.
+#[derive(Debug)]
+pub(super) struct TargetRestorationAdmission {
+    client_identity: String,
+    expected: Option<project_protocol::ProjectActivationCommand>,
+    activation_admitted: bool,
+}
+
+fn restoration_read(command: &viewport_protocol::ViewportCommand) -> bool {
+    use viewport_protocol::ViewportCommand;
+    matches!(command, ViewportCommand::RequestSnapshot | ViewportCommand::RequestSceneChildren { .. }
+        | ViewportCommand::RequestHierarchyChildren { .. } | ViewportCommand::RequestBimClassificationFieldCatalogue { .. }
+        | ViewportCommand::RequestBimProperties | ViewportCommand::RequestBimPropertyProvenance { .. }
+        | ViewportCommand::SearchScene { .. } | ViewportCommand::SearchHierarchy { .. } | ViewportCommand::SearchBim { .. })
+}
+
 impl RenderServerInterface {
+    /// Fence a managed target before any Remote session is admitted.
+    pub fn begin_target_restoration(&self, client_identity: String,
+        expected: Option<project_protocol::ProjectActivationCommand>) -> Result<(), RenderServerPortError> {
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        if client_identity.is_empty() || pending.target_restoration.is_some() || pending.handoff_controller.is_some() {
+            return Err(RenderServerPortError::InvalidPayload);
+        }
+        pending.target_restoration = Some(TargetRestorationAdmission { client_identity, expected, activation_admitted: false });
+        Ok(())
+    }
+
+    /// Check the local launch capability before registering a controller.
+    pub(crate) fn target_controller_allowed(&self, client_identity: &str) -> bool {
+        self.pending.lock().is_ok_and(|pending| pending.target_restoration.as_ref()
+            .is_none_or(|target| target.client_identity == client_identity))
+    }
+
+    /// Called only by the owning render loop after verifying the atomically
+    /// committed preference against the current launch and owner identity.
+    pub fn commit_target_restoration(&self) -> Result<(), RenderServerPortError> {
+        let mut pending = self.pending.lock().map_err(|_| RenderServerPortError::QueueClosed)?;
+        pending.target_restoration = None;
+        Ok(())
+    }
+
     /// A managed launcher can qualify the actual controller that completed the
     /// application handshake. No frontend or network caller can set this value.
     pub(crate) fn note_handoff_controller(&self, session: viewport_protocol::SessionId) {
@@ -74,7 +117,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
-        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
+        if pending.handoff_sealed || pending.target_restoration.is_some() { return Err(RenderServerPortError::SessionClosed); }
         if pending.commands.len() >= MAX_PENDING_MESSAGES {
             return Err(RenderServerPortError::QueueFull);
         }
@@ -101,7 +144,9 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
-        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
+        if pending.handoff_sealed || (pending.target_restoration.is_some() && !restoration_read(&command.command)) {
+            return Err(RenderServerPortError::SessionClosed);
+        }
         if pending.viewport_commands.len() >= MAX_PENDING_MESSAGES {
             return Err(RenderServerPortError::QueueFull);
         }
@@ -143,7 +188,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
-        if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
+        if pending.handoff_sealed || pending.target_restoration.is_some() { return Err(RenderServerPortError::SessionClosed); }
         if coalesce_motion && let InputCommand::PointerMotion(motion) = command {
             if motion.sequence <= pending.last_pointer_sequence {
                 return Ok(());
@@ -236,6 +281,16 @@ impl RenderServerInterface {
         if pending.handoff_sealed { return Err(RenderServerPortError::SessionClosed); }
         if pending.project_activations.len() >= MAX_PENDING_MESSAGES {
             return Err(RenderServerPortError::QueueFull);
+        }
+        let controller_matches = pending.handoff_controller.as_ref() == Some(&request.session_id);
+        if let Some(target) = pending.target_restoration.as_mut() {
+            let matches = target.expected.as_ref().is_some_and(|expected|
+                expected.project_id == request.command.project_id && expected.target == request.command.target
+                    && expected.generation == request.command.generation);
+            if !controller_matches || !matches || target.activation_admitted {
+                return Err(RenderServerPortError::SessionClosed);
+            }
+            target.activation_admitted = true;
         }
         pending.project_activations.push_back(request);
         Ok(())

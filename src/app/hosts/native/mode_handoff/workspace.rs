@@ -79,6 +79,21 @@ impl CameraPose {
         }
         Ok(())
     }
+    fn matches(&self, world: &mut World) -> io::Result<bool> {
+        let actual = Self::capture(world)?;
+        let near = |a: f32, b: f32| (a - b).abs() <= 1.0e-5 * a.abs().max(b.abs()).max(1.0);
+        let vector_near = |a: [f32; 3], b: [f32; 3]| a.into_iter().zip(b).all(|(a,b)| near(a,b));
+        let rotation_near = Quat::from_array(actual.rotation).dot(Quat::from_array(self.rotation)).abs() >= 1.0 - 1.0e-6;
+        let projection_near = match (&self.projection, &actual.projection) {
+            (ProjectionPose::Perspective { fov: a }, ProjectionPose::Perspective { fov: b }) => near(*a,*b),
+            (ProjectionPose::Orthographic { scale: a }, ProjectionPose::Orthographic { scale: b }) => near(*a,*b),
+            _ => false,
+        };
+        Ok(actual.source == self.source && vector_near(actual.focus, self.focus)
+            && vector_near(actual.translation, self.translation) && rotation_near
+            && near(actual.yaw, self.yaw) && near(actual.elevation, self.elevation)
+            && near(actual.distance, self.distance) && projection_near)
+    }
     fn apply(&self, world: &mut World) -> io::Result<()> {
         self.validate()?;
         if let Some(mut fly) = world.get_resource_mut::<FlyTo>() { fly.cancel(); }
@@ -155,6 +170,21 @@ pub(crate) fn capture(world: &mut World, request: &Request) -> io::Result<()> {
     // revision-qualified document decision has already been resolved.
     super::replace("workspace.json", &transfer)
 }
+pub(crate) fn validate_source_capture(request: &Request) -> io::Result<()> {
+    let transfer: WorkspaceTransfer = read("workspace.json")?.ok_or_else(|| blocked("Missing prepared source descriptor"))?;
+    if transfer.version != 1 || &transfer.request != request {
+        return Err(blocked("Prepared descriptor belongs to another transition"));
+    }
+    match (&transfer.activation, &transfer.camera, &transfer.settings) {
+        (Some(activation), Some(camera), Some(_)) => {
+            activation.validate().map_err(io::Error::other)?;
+            camera.validate()?;
+        }
+        (None, None, None) => {},
+        _ => return Err(blocked("Incomplete prepared descriptor")),
+    }
+    Ok(())
+}
 fn target_transfer() -> io::Result<Option<WorkspaceTransfer>> {
     let Some(id) = target_transition()? else { return Ok(None); };
     let transfer: WorkspaceTransfer = read("workspace.json")?.ok_or_else(|| blocked("Missing workspace restoration descriptor"))?;
@@ -171,7 +201,10 @@ pub fn target_activation() -> io::Result<Option<ProjectActivationCommand>> {
 /// camera pose is applied on the owning thread after canonical GPU projection.
 pub(crate) fn advance_restoration(world: &mut World, mode: Mode) -> io::Result<()> {
     if world.get_resource::<RestoreProgress>().is_some_and(|progress| progress.finished) { return Ok(()); }
-    let Some(transfer) = target_transfer()? else { return Ok(()); };
+    let Some(transfer) = target_transfer()? else {
+        world.insert_resource(RestoreProgress { finished: true, ..Default::default() });
+        return Ok(());
+    };
     if transfer.request.target != mode { return Err(blocked("Restoration target mode mismatch")); }
     let Some(expected) = transfer.activation else { return Ok(()); };
     if restoration_ready(mode)? { return Ok(()); }
@@ -206,8 +239,13 @@ pub(crate) fn advance_restoration(world: &mut World, mode: Mode) -> io::Result<(
         world.resource_mut::<RestoreProgress>().applied_camera = true;
         return Ok(());
     }
-    // The following owner iteration has consumed the settings and pose. The
-    // frontend must also accept the activation and its authoritative snapshot.
+    // Prove the actual settled camera after at least one subsequent owner update.
+    // Never attest a pose that a framing, animation or navigation system replaced.
+    if !camera.matches(world)? {
+        camera.apply(world)?;
+        return Ok(());
+    }
+    // The frontend must also accept the activation and its authoritative snapshot.
     write("restored.json", &RestoredReceipt { transition_id: transfer.request.id, launch_id: super::launch_id()?,
         owner_pid: std::process::id(), mode, generation: expected.generation })?;
     world.resource_mut::<RestoreProgress>().finished = true;

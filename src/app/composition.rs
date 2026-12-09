@@ -366,6 +366,11 @@ pub(crate) fn configure_product_services(
                 process_semantic_sync_requests.after(synchronize_live_stage),
             );
         let application_interface = app.world().resource::<RenderServerInterface>().shared();
+        if let Err(error) = super::hosts::native::mode_handoff::prepare_remote_target(&application_interface) {
+            bevy::log::error!("Managed Remote target admission could not be established: {error}");
+            app.world_mut().write_message(AppExit::error());
+            return;
+        }
         let (stream_frame_tx, stream_frame_rx) =
             std::sync::mpsc::sync_channel::<viewport_streaming::VideoFrame>(4);
         let frame_metrics = viewport_streaming::FrameTransportMetrics::default();

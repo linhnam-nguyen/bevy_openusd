@@ -155,6 +155,7 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
     let managed = std::env::var_os("USDHUB_HANDOFF_DIR").is_some();
     let mut announced = false;
     let mut published_controller = None;
+    let mut target_admission_committed = false;
     loop {
         let start = Instant::now();
         app.update();
@@ -164,6 +165,11 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
                 announced = mode_handoff::ready(Mode::Remote).is_ok();
             }
             if announced {
+                if !target_admission_committed && mode_handoff::remote_target_committed().unwrap_or(false) {
+                    if let Some(bus) = app.world().get_resource::<crate::api::RenderServerInterface>() {
+                        target_admission_committed = bus.shared().commit_target_restoration().is_ok();
+                    }
+                }
                 if let Err(error) = mode_handoff::advance_restoration(app.world_mut(), Mode::Remote) {
                     bevy::log::error!("Target workspace restoration failed: {error}");
                 }
@@ -190,7 +196,8 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
                     }
                 }
             }
-            if let Ok(Some(request)) = mode_handoff::pending(Mode::Remote) {
+            if (mode_handoff::target_transition().is_ok_and(|target| target.is_none()) || target_admission_committed)
+                && let Ok(Some(request)) = mode_handoff::pending(Mode::Remote) {
                 match mode_handoff::resolve_remote_handoff(app.world_mut(), &request) {
                     Ok(true) => return AppExit::Success,
                     Ok(false) => {}, // allow accepted work to settle before sealing

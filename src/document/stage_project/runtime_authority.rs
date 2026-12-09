@@ -24,6 +24,21 @@ mod lease_tests;
 
 /// Answer host-side Commit/Export requests from the exact LiveStage owner.
 pub(super) fn consume_project_runtime_authority(world: &mut World) {
+    consume_authority(world, AuthorityAdmission::Normal);
+}
+
+/// Continue only revision-qualified existing publication operations when the
+/// render schedule is no longer safe. New publication leases are prohibited.
+pub(super) fn consume_terminal_project_runtime_authority(world: &mut World) {
+    if world.contains_resource::<ProjectRuntimeAuthorityRuntime>() {
+        consume_authority(world, AuthorityAdmission::ExistingLeaseOnly);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorityAdmission { Normal, ExistingLeaseOnly }
+
+fn consume_authority(world: &mut World, admission: AuthorityAdmission) {
     expire_runtime_lease(world);
     let queue = world
         .resource::<ProjectRuntimeAuthorityRuntime>()
@@ -66,7 +81,8 @@ pub(super) fn consume_project_runtime_authority(world: &mut World) {
             let scene_id = manifest_scene_for_stage(stage_path, &project_root, &manifest)?;
             Some((scene_id, manifest))
         });
-        let response = if expired || cancelled {
+        let new_lease = matches!(&request, ProjectRuntimeRequest::BeginCommit { .. } | ProjectRuntimeRequest::ExportScene { .. });
+        let response = if expired || cancelled || (admission == AuthorityAdmission::ExistingLeaseOnly && new_lease) {
             runtime_failed(&request_id, project_protocol::ProjectWriteErrorCode::Busy)
         } else if let Some((active_scene_id, manifest)) = active_request {
             let project_id = &registered_project_id;

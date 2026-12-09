@@ -64,6 +64,10 @@ pub(super) fn handle_handshake(
     }
 
     let requested_role = hello.requested_role;
+    if requested_role == SessionRole::Controller && !state.interface.target_controller_allowed(&hello.client_id) {
+        send_handshake_rejection(channel, state, HandshakeRejectionReason::InvalidClientIdentity);
+        return;
+    }
     state.client_name = hello.client_id.clone();
     if let Err(error) = state
         .admission

@@ -88,8 +88,12 @@ impl RendererState {
         let benchmark = NativeBenchmarkOverrides::from_environment().map_err(|error| NativeError::new(NativeErrorKind::InvalidConfiguration, error))?;
         let config = benchmark.normalize(options.initial_configuration)?;
         let profile = NativeProfile::new("owner", diagnostic_mode);
-        let lease = RenderOwnerLease::acquire(&options.registry_path).map_err(|error|
-            NativeError::caused_by(NativeErrorKind::AdmissionFailed, "Acquire workspace renderer ownership", error))?;
+        let lease = RenderOwnerLease::acquire(&options.registry_path).map_err(|error| {
+            if let Err(receipt_error) = mode_handoff::record_preownership_failure(mode_handoff::Mode::Native) {
+                bevy::log::warn!("Cannot record pre-ownership failure: {receipt_error}");
+            }
+            NativeError::caused_by(NativeErrorKind::AdmissionFailed, "Acquire workspace renderer ownership", error)
+        })?;
         let mut app = App::new();
         configure_dlss(&mut app);
         let plugins = DefaultPlugins.build()
@@ -197,15 +201,25 @@ impl RendererState {
         }
         let generation = world.get_resource::<StageInfo>().map_or(0, |s| s.activation_generation)
             .checked_add(1).ok_or("Native stage generation exhausted")?;
-        if std::env::var_os("USDHUB_HANDOFF_DIR").is_some() {
-            let request = mode_handoff::pending(mode_handoff::Mode::Native).map_err(|error|
-                NativeError::caused_by(NativeErrorKind::Retirement, "Read managed handoff", error))?;
-            if let Some(request) = request {
-                mode_handoff::capture(self.app.world_mut(), &request).map_err(|error|
-                    NativeError::caused_by(NativeErrorKind::Retirement, "Capture active workspace", error))?;
+        let handoff = self.pending_mode_handoff()?;
+        if let Some(request) = handoff {
+            if self.control.is_retired() {
+                // A dirty decision already validated and persisted the descriptor
+                // under its reversible admission fence. Never recapture after retirement.
+                mode_handoff::validate_source_capture(&request).map_err(|error|
+                    NativeError::caused_by(NativeErrorKind::Retirement, "Validate retained workspace", error))?;
+            } else {
+                if !self.control.try_begin_document_decision()? { return Ok(false); }
+                let result = mode_handoff::capture(self.app.world_mut(), &request).map_err(|error|
+                    NativeError::caused_by(NativeErrorKind::Retirement, "Capture active workspace", error))
+                    .and_then(|_| self.control.retire_after_document_decision());
+                if let Err(error) = result {
+                    self.recovery_document.clear_decision();
+                    if self.control.finish_document_decision().is_err() { self.control.retire(); }
+                    return Err(error);
+                }
             }
-        }
-        if !self.control.try_retire_if_idle()? { return Ok(false); }
+        } else if !self.control.try_retire_if_idle()? { return Ok(false); }
         if self.app.world().get_non_send::<usd_bevy::LiveStage>().is_some() {
             crate::viewport::stage::clear_active_stage_for_generation(self.app.world_mut(), generation);
         }
@@ -241,6 +255,7 @@ impl RendererState {
 
     /// Terminal recovery deliberately does not run an ECS or render schedule.
     fn advance_terminal_document(&mut self) -> Result<(), NativeError> {
+        crate::document::stage_project::advance_terminal_publication(self.app.world_mut());
         document_recovery::reject_unstarted(self.app.world_mut())?;
         if self.unreconciled_shutdown_replies.is_empty() { self.retain_retired_results()?; }
         Ok(())
@@ -270,7 +285,16 @@ impl RendererState {
         // this synchronous original-World operation. No render schedule runs.
         // Every ordinary error leaves through the temporary-fence release.
         let drained = self.control.idle_for_document_decision() && self.unreconciled_shutdown_replies.is_empty();
-        let result = self.recovery_document.resolve(self.app.world_mut(), drained, decision, revision);
+        // Preflight and persist the source descriptor before resolving a dirty
+        // decision. Save changes canonical bytes but not the captured identity
+        // or camera/settings; Discard only authorizes the exact revision.
+        let result = (|| {
+            if let Some(request) = self.pending_mode_handoff()? {
+                mode_handoff::capture(self.app.world_mut(), &request).map_err(|error|
+                    NativeError::caused_by(NativeErrorKind::Retirement, "Capture workspace before document decision", error))?;
+            }
+            self.recovery_document.resolve(self.app.world_mut(), drained, decision, revision)
+        })();
         match result {
             Ok(()) => {
                 // No admission gap between a successful decision and retirement.
@@ -289,6 +313,12 @@ impl RendererState {
                 Err(error)
             }
         }
+    }
+
+    fn pending_mode_handoff(&self) -> Result<Option<mode_handoff::Request>, NativeError> {
+        if std::env::var_os("USDHUB_HANDOFF_DIR").is_none() { return Ok(None); }
+        mode_handoff::pending(mode_handoff::Mode::Native).map_err(|error|
+            NativeError::caused_by(NativeErrorKind::Retirement, "Read managed handoff", error))
     }
 
     fn mode_handoff_quiescent(&self) -> bool {
@@ -374,8 +404,9 @@ impl RendererState {
     /// readback. The returned interval is a scheduling hint, not measured FPS.
     pub fn step(&mut self) -> Result<Option<Duration>, NativeError> {
         if self.gpu_retired { return Err(NativeError::new(NativeErrorKind::Retirement, "Native renderer is retired")); }
-        if let Some(reason) = &self.terminal_gpu_failure {
-            return Err(NativeError::new(NativeErrorKind::TerminalDeviceLoss, reason.clone()));
+        if let Some(reason) = self.terminal_gpu_failure.clone() {
+            self.advance_terminal_document()?;
+            return Err(NativeError::new(NativeErrorKind::TerminalDeviceLoss, reason));
         }
         let started = Instant::now();
         if let Some(previous_end) = self.last_step_end.take() {

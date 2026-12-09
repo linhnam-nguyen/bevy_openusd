@@ -101,6 +101,40 @@ pub fn target_transition() -> io::Result<Option<String>> {
     Ok(Some(value))
 }
 
+/// Local capability used only while the managed target is uncommitted.
+pub fn target_client_identity() -> io::Result<Option<String>> {
+    if target_transition()?.is_none() { return Ok(None); }
+    Ok(Some(format!("managed-target-{}", launch_id()?)))
+}
+
+pub(crate) fn prepare_remote_target(bus: &viewport_streaming::RenderServerInterface) -> io::Result<()> {
+    if let Some(identity) = target_client_identity()? {
+        bus.begin_target_restoration(identity, target_activation()?)
+            .map_err(|error| io::Error::other(format!("Configure target ingress: {error:?}")))?;
+    }
+    Ok(())
+}
+
+/// The preference file is the durable commit record used by the supervisor.
+/// The Remote owner independently verifies its own PID and exact launch.
+pub(crate) fn remote_target_committed() -> io::Result<bool> {
+    let Some(transition) = target_transition()? else { return Ok(false); };
+    let registry = std::env::var_os("USDHUB_PROJECT_WORKSPACE_REGISTRY").map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("Missing target workspace registry"))?;
+    let path = registry.parent().ok_or_else(|| io::Error::other("Invalid target workspace registry"))?.join("viewport_mode.json");
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&data).map_err(io::Error::other)?;
+    let launch = launch_id()?;
+    Ok(value["mode"].as_str() == Some("remote") && value["launch_id"].as_str() == Some(launch.as_str())
+        && value["transition_id"].as_str() == Some(transition.as_str())
+        && value["owner_pid"].as_u64() == Some(u64::from(std::process::id()))
+        && value["session"].as_str().is_some_and(|session| !session.trim().is_empty()))
+}
+
 pub fn launch_id() -> io::Result<String> {
     let dir = directory()?;
     let id = dir.file_name().and_then(|name| name.to_str())
@@ -193,7 +227,7 @@ pub(crate) fn workspace_empty(world: &World) -> bool {
 
 mod workspace;
 pub use workspace::target_activation;
-pub(crate) use workspace::{capture, advance_restoration, restoration_ready};
+pub(crate) use workspace::{capture, advance_restoration, restoration_ready, validate_source_capture};
 
 mod remote;
 pub use remote::{remote_document_request, submit_remote_document_decision};
@@ -235,8 +269,24 @@ pub fn finish_target_abort(mode: Mode) -> io::Result<()> {
     let release = TargetRelease { abort, owner_pid: std::process::id() };
     write("target-released.json", &release)
 }
+/// A receipt for an exact managed target that never acquired the workspace
+/// lease. Call only at the failed acquisition boundary, before GPU creation.
+pub(crate) fn record_preownership_failure(mode: Mode) -> io::Result<()> {
+    let Some(transition_id) = target_transition()? else { return Ok(()); };
+    let receipt = RendererReceipt { launch_id: launch_id()?, transition_id: Some(transition_id), mode, owner_pid: std::process::id() };
+    write("target-never-owned.json", &receipt)
+}
+
+pub fn target_never_owned(mode: Mode) -> io::Result<bool> {
+    let Some(transition_id) = target_transition()? else { return Ok(false); };
+    let Some(receipt): Option<RendererReceipt> = read("target-never-owned.json")? else { return Ok(false); };
+    Ok(receipt.mode == mode && receipt.launch_id == launch_id()? && receipt.transition_id == Some(transition_id)
+        && receipt.owner_pid != 0 && read::<RendererReceipt>("ready.json")?.is_none())
+}
+
 pub fn target_release_confirmed(mode: Mode) -> io::Result<bool> {
     if !target_abort_requested(mode)? { return Ok(false); }
+    if target_never_owned(mode)? { return Ok(true); }
     let Some(release): Option<TargetRelease> = read("target-released.json")? else { return Ok(false); };
     let receipt: RendererReceipt = read("ready.json")?.ok_or_else(|| io::Error::other("Missing target renderer identity"))?;
     Ok(Some(release.abort.clone()) == read::<TargetAbort>("target-abort.json")? && release.owner_pid == receipt.owner_pid
