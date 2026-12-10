@@ -67,10 +67,24 @@ pub(super) fn author_model_wrapper(
         authored_layer_path,
         source_path,
     )?;
+    let wrapper_type_names = crate::project::assets::spatial::referenced_wrapper_type_names(
+        source_metadata_path,
+        source_prims,
+    )?;
+    let source_type_name = match wrapper_type_names.as_slice() {
+        [single] => single.as_str(),
+        _ => "Xform",
+    };
     let source_prim = stage
         .define_prim(format!("/{MODEL_ROOT_PRIM}/{SOURCE_PRIM}").as_str())?
-        .set_type_name("Xform")?;
-    author_source_references(&stage, &source_prim, &source_path, source_prims)?;
+        .set_type_name(source_type_name)?;
+    author_source_references(
+        &stage,
+        &source_prim,
+        &source_path,
+        source_prims,
+        &wrapper_type_names,
+    )?;
     crate::project::assets::spatial::author_referenced_source_normalization(
         &source_prim, spatial, source_metadata_path, source_prims,
     )?;
@@ -87,10 +101,15 @@ fn author_source_references(
     source_prim: &openusd::usd::Prim,
     source_path: &str,
     source_prims: &[String],
+    wrapper_type_names: &[String],
 ) -> Result<()> {
     ensure!(
         !source_prims.is_empty(),
         "Model source has no entrypoint prims"
+    );
+    ensure!(
+        wrapper_type_names.len() == source_prims.len(),
+        "Model wrapper prim type names must match source entrypoint count"
     );
     if source_prims.len() == 1 {
         source_prim.clone().set_metadata(
@@ -104,10 +123,14 @@ fn author_source_references(
         return Ok(());
     }
 
-    for (index, source_path_name) in source_prims.iter().enumerate() {
+    for (index, (source_path_name, type_name)) in source_prims
+        .iter()
+        .zip(wrapper_type_names.iter())
+        .enumerate()
+    {
         stage
             .define_prim(format!("/{MODEL_ROOT_PRIM}/{SOURCE_PRIM}/Root_{index}").as_str())?
-            .set_type_name("Xform")?
+            .set_type_name(type_name.as_str())?
             .set_metadata(
                 REFERENCES_FIELD,
                 Value::ReferenceListOp(sdf::ReferenceListOp::prepended([sdf::Reference {

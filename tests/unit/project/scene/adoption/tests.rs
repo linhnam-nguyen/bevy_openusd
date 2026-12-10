@@ -309,3 +309,110 @@ def Xform "Assembly" (
     );
     Ok(())
 }
+
+#[test]
+fn skel_root_adoption_preserves_type_name_standalone_and_in_parent_scene() -> Result<()> {
+    let project = tempdir()?;
+    let source = project.path().join("hummingbird.usda");
+    fs::write(
+        &source,
+        r#"#usda 1.0
+(
+    defaultPrim = "Bird"
+)
+def SkelRoot "Bird" {
+    def Skeleton "Skel" {}
+    def Mesh "Body" {}
+}
+"#,
+    )?;
+    let parent_id = SceneId::new_v4();
+    author_scene_atomic(project.path(), parent_id)?;
+    let base = manifest(
+        ProjectId::new_v4(),
+        vec![scene_manifest(parent_id)],
+        ProjectRoot::Scene(parent_id),
+    );
+    ManifestStore::write_manifest_atomic(project.path(), &base)?;
+    let inspection = inspect_composition(&source)?;
+    let graph = SceneCompositionGraph::default();
+    let mut nested_request = request(project.path(), &source, &inspection, &base, &graph);
+    nested_request.parent_scene_id = Some(parent_id);
+    nested_request.set_as_root = false;
+
+    let adopted = adopt_scene_atomic(nested_request)?;
+    let member = adopted
+        .member
+        .expect("nested SkelRoot adoption should return a placement");
+
+    let child_stage = Stage::open(&adopted.scene_path.to_string_lossy())?;
+    assert_eq!(
+        child_stage
+            .prim("/SceneRoot/Source")?
+            .type_name()?
+            .as_deref(),
+        Some("SkelRoot")
+    );
+
+    let parent_path = crate::project::scene::authoring::scene_path(project.path(), parent_id);
+    let parent_stage = Stage::open(&parent_path.to_string_lossy())?;
+    let member_source_path = format!(
+        "{}/Source",
+        crate::project::scene::authoring::scene_member_path(member.id)
+    );
+    assert_eq!(
+        parent_stage
+            .prim(member_source_path.as_str())?
+            .type_name()?
+            .as_deref(),
+        Some("SkelRoot")
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_root_skel_root_adoption_preserves_root_type_name() -> Result<()> {
+    let project = tempdir()?;
+    let source = project.path().join("multi-skel.usda");
+    fs::write(
+        &source,
+        r#"#usda 1.0
+def SkelRoot "Actor" {
+    def Skeleton "Skel" {}
+}
+def Scope "Looks" {}
+"#,
+    )?;
+    let base = manifest(ProjectId::new_v4(), vec![], ProjectRoot::Empty);
+    ManifestStore::write_manifest_atomic(project.path(), &base)?;
+    let inspection = inspect_composition(&source)?;
+
+    let adopted = adopt_scene_atomic(request(
+        project.path(),
+        &source,
+        &inspection,
+        &base,
+        &SceneCompositionGraph::default(),
+    ))?;
+
+    let stage = Stage::open(&adopted.scene_path.to_string_lossy())?;
+    assert_eq!(
+        stage.prim("/SceneRoot/Source")?.type_name()?.as_deref(),
+        Some("Xform")
+    );
+    assert_eq!(
+        stage
+            .prim("/SceneRoot/Source/Root_0")?
+            .type_name()?
+            .as_deref(),
+        Some("SkelRoot")
+    );
+    assert_eq!(
+        stage
+            .prim("/SceneRoot/Source/Root_1")?
+            .type_name()?
+            .as_deref(),
+        Some("Scope")
+    );
+    Ok(())
+}

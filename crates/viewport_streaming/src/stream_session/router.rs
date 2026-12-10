@@ -1,5 +1,5 @@
 use anyhow::Result;
-use log::{debug, warn};
+use log::warn;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -334,7 +334,7 @@ fn spawn_encoder_worker(
 
                 if let Err(error) = result {
                     metrics.record_encoder_failure();
-                    debug!("[viewport-frame-pump] frame push failed: {error:?}");
+                    warn!("[viewport-frame-pump] frame push failed: {error:?}");
                     if request.expected.is_some() {
                         reset_configuration_in_flight(&state, connection_id);
                     }

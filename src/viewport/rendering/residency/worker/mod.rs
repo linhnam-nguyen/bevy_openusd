@@ -55,6 +55,8 @@ pub(crate) struct LoadedScenePayloads {
 #[derive(Resource, Default)]
 pub(crate) struct LoadedScenePayloadQueue {
     completions: VecDeque<LoadedScenePayloadCompletion>,
+    installed_scene: Option<(usd_project::SceneId, u64)>,
+    installed_textures: std::collections::HashMap<String, bevy::asset::Handle<bevy::image::Image>>,
 }
 
 struct LoadedScenePayloadCompletion {
@@ -86,9 +88,11 @@ impl WorkerRequest {
         }
     }
 
-    fn prepare(self) -> WorkerCompletion {
+    fn prepare(self, installed_textures: &InstalledTextureIndex) -> WorkerCompletion {
         match self {
-            Self::Cached(request) => WorkerCompletion::Cached(prepare_cached_request(request)),
+            Self::Cached(request) => {
+                WorkerCompletion::Cached(prepare_cached_request(request, installed_textures))
+            }
             Self::Source(input) => {
                 let bytes = input.estimated_bytes();
                 let identity = input.identity;
@@ -103,6 +107,13 @@ impl WorkerRequest {
         }
     }
 }
+
+type InstalledTextureIndex = Arc<
+    Mutex<(
+        Option<(usd_project::SceneId, u64)>,
+        std::collections::HashSet<String>,
+    )>,
+>;
 
 type SequencedRequest = (u64, WorkerRequest);
 type SequencedCompletion = (u64, WorkerCompletion);
@@ -127,6 +138,7 @@ pub(crate) struct CachedResidencyWorker {
     completions: Option<Mutex<Receiver<SequencedCompletion>>>,
     threads: Vec<JoinHandle<()>>,
     window: Mutex<WorkerWindow>,
+    installed_textures: InstalledTextureIndex,
     available: AtomicBool,
 }
 
@@ -143,15 +155,20 @@ impl CachedResidencyWorker {
         let requests = Arc::new(Mutex::new(request_rx));
         let (completion_tx, completion_rx) =
             mpsc::sync_channel::<SequencedCompletion>(WORKER_QUEUE_CAPACITY);
+        let installed_textures: InstalledTextureIndex = Arc::default();
         let mut threads = Vec::with_capacity(WORKER_THREADS);
         for slot in 0..WORKER_THREADS {
             let requests = Arc::clone(&requests);
             let completions = completion_tx.clone();
+            let installed = Arc::clone(&installed_textures);
             let worker = thread::Builder::new()
                 .name(format!("viewport-residency-cache-{slot}"))
                 .spawn(move || {
                     while let Ok((sequence, request)) = receive_request(&requests) {
-                        if completions.send((sequence, request.prepare())).is_err() {
+                        if completions
+                            .send((sequence, request.prepare(&installed)))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -169,7 +186,37 @@ impl CachedResidencyWorker {
             completions: Some(Mutex::new(completion_rx)),
             threads,
             window: Mutex::default(),
+            installed_textures,
             available: AtomicBool::new(available),
+        }
+    }
+
+    fn reset_installed_textures(&self, scene_id: usd_project::SceneId, generation: u64) {
+        if let Ok(mut guard) = self.installed_textures.lock() {
+            guard.0 = Some((scene_id, generation));
+            guard.1.clear();
+        }
+    }
+
+    fn clear_installed_textures(&self) {
+        if let Ok(mut guard) = self.installed_textures.lock() {
+            guard.0 = None;
+            guard.1.clear();
+        }
+    }
+
+    fn record_installed_textures(
+        &self,
+        scene_id: usd_project::SceneId,
+        generation: u64,
+        ids: impl IntoIterator<Item = String>,
+    ) {
+        if let Ok(mut guard) = self.installed_textures.lock() {
+            if guard.0 != Some((scene_id, generation)) {
+                guard.0 = Some((scene_id, generation));
+                guard.1.clear();
+            }
+            guard.1.extend(ids);
         }
     }
 
@@ -294,7 +341,16 @@ fn receive_request(
     receiver.lock().map_err(|_| mpsc::RecvError)?.recv()
 }
 
-fn prepare_cached_request(request: LoadRequest) -> LoadCompletion {
+fn prepare_cached_request(
+    request: LoadRequest,
+    installed_textures: &InstalledTextureIndex,
+) -> LoadCompletion {
+    let skip_textures = installed_textures
+        .lock()
+        .ok()
+        .filter(|guard| guard.0 == Some((request.job.key.scene_id, request.job.generation)))
+        .map(|guard| guard.1.clone())
+        .unwrap_or_default();
     // A bad payload must still occupy its sequence so later work can publish in order.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mesh = if request.mask.geometry {
@@ -307,6 +363,7 @@ fn prepare_cached_request(request: LoadRequest) -> LoadCompletion {
                 &request.project_root,
                 request.mask,
                 &request.descriptors,
+                &skip_textures,
             )?)
         } else {
             None
@@ -395,6 +452,7 @@ fn acknowledge_scene_payload(
 pub(crate) fn install_loaded_scene_payloads(
     mut queue: bevy::prelude::ResMut<LoadedScenePayloadQueue>,
     presentation: Option<bevy::prelude::Res<crate::viewport::stage::SceneCachePresentation>>,
+    worker: Option<bevy::prelude::Res<CachedResidencyWorker>>,
     render_device: Option<bevy::prelude::Res<bevy::render::renderer::RenderDevice>>,
     mut images: Option<bevy::prelude::ResMut<bevy::asset::Assets<bevy::image::Image>>>,
     mut materials: Option<bevy::prelude::ResMut<bevy::asset::Assets<bevy::pbr::StandardMaterial>>>,
@@ -406,11 +464,25 @@ pub(crate) fn install_loaded_scene_payloads(
     mut commands: bevy::prelude::Commands,
 ) {
     let Some(presentation) = presentation else {
+        if queue.installed_scene.take().is_some() {
+            queue.installed_textures.clear();
+            if let Some(worker) = worker.as_deref() {
+                worker.clear_installed_textures();
+            }
+        }
         while let Some(completion) = queue.completions.pop_front() {
             let _ = authority.defer_load(completion.job);
         }
         return;
     };
+    let scene_key = (presentation.scene_id, presentation.generation);
+    if queue.installed_scene != Some(scene_key) {
+        queue.installed_scene = Some(scene_key);
+        queue.installed_textures.clear();
+        if let Some(worker) = worker.as_deref() {
+            worker.reset_installed_textures(presentation.scene_id, presentation.generation);
+        }
+    }
     let mut new_animation_payloads: Option<SceneAnimationPayloads> = None;
     while let Some(completion) = queue.completions.pop_front() {
         if completion.job.key.scene_id != presentation.scene_id
@@ -444,12 +516,18 @@ pub(crate) fn install_loaded_scene_payloads(
                 );
                 continue;
             };
-            // Validate every decoded texture against the active device before
+            // Drop stale handles if an image asset was evicted externally.
+            queue
+                .installed_textures
+                .retain(|_, handle| images.contains(handle.id()));
+            // Validate every newly decoded texture against the active device before
             // allocating assets or acknowledging any part of this completion.
+            let mut texture_handles = queue.installed_textures.clone();
             let prepared = completion
                 .payloads
                 .textures
                 .into_iter()
+                .filter(|(id, _)| !texture_handles.contains_key(id))
                 .map(|(id, texture)| {
                     let axes = texture.authored_black_axes();
                     let image = texture
@@ -470,11 +548,12 @@ pub(crate) fn install_loaded_scene_payloads(
                     continue;
                 }
             };
-            let mut texture_handles = std::collections::HashMap::with_capacity(prepared.len());
+            let mut newly_added = Vec::with_capacity(prepared.len());
             let mut authored_axes = Vec::with_capacity(prepared.len());
             for (id, image, axes) in prepared {
                 let handle = images.add(image);
                 authored_axes.push((handle.clone(), axes));
+                newly_added.push((id.clone(), handle.clone()));
                 texture_handles.insert(id, handle);
             }
             // Construct every material before publishing seeds. On failure, drop
@@ -514,6 +593,18 @@ pub(crate) fn install_loaded_scene_payloads(
                     let _ = images.remove(handle.id());
                 }
                 continue;
+            }
+            if !newly_added.is_empty() {
+                if let Some(worker) = worker.as_deref() {
+                    worker.record_installed_textures(
+                        presentation.scene_id,
+                        presentation.generation,
+                        newly_added.iter().map(|(id, _)| id.clone()),
+                    );
+                }
+                for (id, handle) in newly_added {
+                    queue.installed_textures.insert(id, handle);
+                }
             }
             texture_cache.prune_authored_black_borders(images);
             for (handle, axes) in authored_axes {

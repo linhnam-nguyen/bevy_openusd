@@ -12,6 +12,7 @@ pub(in crate::viewport::rendering::residency) fn load_cached_scene_payloads(
     project_root: &std::path::Path,
     mask: PayloadLoadMask,
     descriptors: &[ScenePayloadDescriptor],
+    skip_textures: &std::collections::HashSet<String>,
 ) -> Result<LoadedScenePayloads, String> {
     let store = SceneCacheStore::new(project_root);
     let mut materials = Vec::new();
@@ -61,6 +62,9 @@ pub(in crate::viewport::rendering::residency) fn load_cached_scene_payloads(
     }
     let mut textures = Vec::new();
     for texture_id in texture_ids {
+        if skip_textures.contains(&texture_id) {
+            continue;
+        }
         let reference = SceneCacheBlobRef {
             blob_id: usd_model::BlobId(texture_id.clone()),
             byte_size: 0,
@@ -76,7 +80,7 @@ pub(in crate::viewport::rendering::residency) fn load_cached_scene_payloads(
             .get_bounded(&reference.blob_id, MAX_TEXTURE_BLOB_BYTES)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("Scene material references missing texture {texture_id}"))?;
-        let texture = RuntimeTexturePayload::decode(&bytes)
+        let texture = RuntimeTexturePayload::decode_owned(bytes)
             .map_err(|error| format!("decode Scene texture payload: {error:#}"))?;
         textures.push((texture_id, texture));
     }

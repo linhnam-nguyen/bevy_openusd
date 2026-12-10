@@ -550,6 +550,7 @@ fn disconnected_worker_becomes_unavailable_instead_of_requeueing_forever() {
         completions: None,
         threads: Vec::new(),
         window: Mutex::default(),
+        installed_textures: Arc::default(),
         available: std::sync::atomic::AtomicBool::new(true),
     };
     let root = tempfile::tempdir().expect("temporary cache root");

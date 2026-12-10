@@ -201,3 +201,82 @@ fn packaged_instance_source_can_be_wrapped_as_one_model() -> Result<()> {
     assert!(published.wrapper_path.is_file());
     Ok(())
 }
+
+#[test]
+fn skel_root_model_wrapper_preserves_type_name_standalone_and_placed() -> Result<()> {
+    let project = tempdir()?;
+    let original = project.path().join("bird-model.usda");
+    fs::write(
+        &original,
+        r#"#usda 1.0
+(
+    defaultPrim = "Bird"
+)
+def SkelRoot "Bird" (
+    kind = "component"
+) {
+    def Skeleton "Skel" {}
+    def Mesh "Body" {}
+}
+"#,
+    )?;
+    let parent_id = SceneId::new_v4();
+    let base = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "SkelRoot Model Project",
+        ProjectRoot::Scene(parent_id),
+        vec![usd_project::SceneManifestEntry {
+            id: parent_id,
+            storage_key: StorageKey::new(parent_id.to_string())?,
+            display_name: "Parent".to_owned(),
+        }],
+        vec![],
+    );
+    ManifestStore::write_manifest_atomic(project.path(), &base)?;
+    scene_authoring::author_scene_atomic(project.path(), parent_id)?;
+    let importer = UsdModelImporter;
+    let inspection = importer.inspect(&original)?;
+    let prepared = importer.prepare(ModelImportRequest {
+        source: original,
+        inspection,
+    })?;
+
+    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+        project_root: project.path(),
+        base_manifest: &base,
+        prepared: &prepared,
+        set_as_root: false,
+        placement: Some(ModelPlacement {
+            parent_scene_id: parent_id,
+            parent_members: &[],
+            transform: ScenePlacementTransform::IDENTITY,
+        }),
+    })?;
+    let placement = published
+        .placement
+        .expect("placed SkelRoot model should return a parent placement");
+
+    let wrapper_stage = Stage::open(&published.wrapper_path.to_string_lossy())?;
+    assert_eq!(
+        wrapper_stage
+            .prim("/ModelRoot/Source")?
+            .type_name()?
+            .as_deref(),
+        Some("SkelRoot")
+    );
+
+    let parent_path = scene_authoring::scene_path(project.path(), parent_id);
+    let parent_stage = Stage::open(&parent_path.to_string_lossy())?;
+    let member_source_path = format!(
+        "{}/Source",
+        scene_authoring::scene_member_path(placement.id)
+    );
+    assert_eq!(
+        parent_stage
+            .prim(member_source_path.as_str())?
+            .type_name()?
+            .as_deref(),
+        Some("SkelRoot")
+    );
+    Ok(())
+}

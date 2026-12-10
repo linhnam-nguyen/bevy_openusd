@@ -8,6 +8,7 @@ impl CachedResidencyWorker {
             completions: None,
             threads: Vec::new(),
             window: Mutex::default(),
+            installed_textures: Arc::default(),
             available: AtomicBool::new(false),
         }
     }
@@ -28,6 +29,7 @@ impl CachedResidencyWorker {
                 reserved_bytes,
                 ..Default::default()
             }),
+            installed_textures: Arc::default(),
             available: AtomicBool::new(false),
         }
     }

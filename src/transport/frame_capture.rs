@@ -45,21 +45,18 @@ impl FrameReadbackCorrelation {
 
     pub(crate) fn push_render_trace(&mut self) {
         self.in_flight_readbacks = self.in_flight_readbacks.saturating_add(1);
-        if self.unmatched_readbacks > 0 {
-            self.unmatched_readbacks = self.unmatched_readbacks.saturating_add(1);
-            return;
-        }
         if self.pending.len() >= MAX_PENDING_READBACK_TRACES {
             self.metrics.record_readback_correlation_overflow();
             self.metrics
                 .record_readback_correlation_high_water(self.pending.len());
-            // A bounded FIFO cannot safely identify any completion already in
-            // flight after overflow. Fail closed until the outstanding GPU
-            // submissions drain instead of pairing later pixels with a wrong
-            // render identity.
-            self.pending.clear();
-            self.unmatched_readbacks = self.in_flight_readbacks;
-            return;
+            // Keep the FIFO bounded by evicting only the oldest tracked trace
+            // into `unmatched_readbacks`. Evicted completions fail closed
+            // (`None`) so pixels are never paired with the wrong render
+            // identity, while newer submissions remain tracked so exact FIFO
+            // correlation recovers automatically once the overflow drains.
+            if self.pending.pop_front().is_some() {
+                self.unmatched_readbacks = self.unmatched_readbacks.saturating_add(1);
+            }
         }
         self.pending.push_back(self.metrics.next_render_trace());
         self.metrics
@@ -106,55 +103,87 @@ fn setup_frame_readback(
     let metrics = metrics.0.clone();
     commands
         .spawn(Readback::texture(target.image_handle.clone()))
-        .observe(move |mut event: On<ReadbackComplete>, sink: Res<FrameCaptureSink>, target: Res<OffscreenTarget>, mut correlation: ResMut<FrameReadbackCorrelation>, mut counters: Option<ResMut<crate::diagnostics::performance::RendererCounters>>| {
-            let Some(trace) = correlation.take_readback_trace() else {
-                metrics.record_readback_identity_miss();
-                return;
-            };
-            metrics.record_readback_completion();
-            if event.data.is_empty() {
-                metrics.record_invalid_readback();
-                return;
-            }
-
-            let readback_bytes = event.data.len();
-            let data = std::mem::take(&mut event.event_mut().data);
-            let Some((rgba, repacked)) = unpack_rgba_readback(data, target.width, target.height) else {
-                let row_bytes = (target.width as usize).saturating_mul(4);
-                let aligned_row_bytes = RenderDevice::align_copy_bytes_per_row(row_bytes);
-                metrics.record_invalid_readback();
-                bevy::log::debug!(
-                    "[viewport-frame-capture] dropping {}-byte readback for {}x{} target (expected {} padded bytes)",
-                    readback_bytes,
-                    target.width,
-                    target.height,
-                    aligned_row_bytes.saturating_mul(target.height as usize)
+        .observe(
+            move |mut event: On<ReadbackComplete>,
+                  sink: Res<FrameCaptureSink>,
+                  target: Res<OffscreenTarget>,
+                  mut correlation: ResMut<FrameReadbackCorrelation>,
+                  mut counters: Option<
+                ResMut<crate::diagnostics::performance::RendererCounters>,
+            >| {
+                let data = std::mem::take(&mut event.event_mut().data);
+                dispatch_readback_frame(
+                    data,
+                    &sink,
+                    &target,
+                    &mut correlation,
+                    &metrics,
+                    counters.as_deref_mut(),
                 );
-                return;
-            };
+            },
+        );
+}
 
-            metrics.record_captured(readback_bytes, repacked);
-            let frame = VideoFrame {
-                rgba: Arc::new(rgba),
-                width: target.width,
-                height: target.height,
-                generation: target.generation,
-                trace,
-            };
+fn dispatch_readback_frame(
+    data: Vec<u8>,
+    sink: &FrameCaptureSink,
+    target: &OffscreenTarget,
+    correlation: &mut FrameReadbackCorrelation,
+    metrics: &FrameTransportMetrics,
+    mut counters: Option<&mut crate::diagnostics::performance::RendererCounters>,
+) {
+    let trace = match correlation.take_readback_trace() {
+        Some(trace) => trace,
+        None => {
+            metrics.record_readback_identity_miss();
+            // Forward rendered pixels even when trace correlation missed or is
+            // draining an overflow, without fabricating a render-to-readback
+            // latency sample (`readback_timestamp_ns` stays `None`).
+            metrics.next_render_trace()
+        }
+    };
+    metrics.record_readback_completion();
+    if data.is_empty() {
+        metrics.record_invalid_readback();
+        return;
+    }
 
-            if let Some(ref mut c) = counters {
-                c.captured_frames += 1;
-            }
+    let readback_bytes = data.len();
+    let Some((rgba, repacked)) = unpack_rgba_readback(data, target.width, target.height) else {
+        let row_bytes = (target.width as usize).saturating_mul(4);
+        let aligned_row_bytes = RenderDevice::align_copy_bytes_per_row(row_bytes);
+        metrics.record_invalid_readback();
+        bevy::log::debug!(
+            "[viewport-frame-capture] dropping {}-byte readback for {}x{} target (expected {} padded bytes)",
+            readback_bytes,
+            target.width,
+            target.height,
+            aligned_row_bytes.saturating_mul(target.height as usize)
+        );
+        return;
+    };
 
-            if sink.sender.try_send(frame).is_err() {
-                metrics.record_queue_full_drop();
-                if let Some(ref mut c) = counters {
-                    c.frame_queue_drops += 1;
-                }
-            } else {
-                metrics.record_queued(trace);
-            }
-        });
+    metrics.record_captured(readback_bytes, repacked);
+    let frame = VideoFrame {
+        rgba: Arc::new(rgba),
+        width: target.width,
+        height: target.height,
+        generation: target.generation,
+        trace,
+    };
+
+    if let Some(counters) = counters.as_deref_mut() {
+        counters.captured_frames += 1;
+    }
+
+    if sink.sender.try_send(frame).is_err() {
+        metrics.record_queue_full_drop();
+        if let Some(counters) = counters {
+            counters.frame_queue_drops += 1;
+        }
+    } else {
+        metrics.record_queued(trace);
+    }
 }
 
 fn unpack_rgba_readback(mut data: Vec<u8>, width: u32, height: u32) -> Option<(Vec<u8>, bool)> {

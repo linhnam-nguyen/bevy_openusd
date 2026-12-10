@@ -155,12 +155,31 @@ impl RuntimeTexturePayload {
                 data: old.rgba8,
             });
         }
+        let mut out = Self::decode_ntex_header(b)?;
+        out.data = b[HEADER..].to_vec();
+        Ok(out)
+    }
+
+    /// Decode an owned NTEX v2 buffer in-place without duplicating large mip
+    /// payloads in memory.
+    pub(crate) fn decode_owned(mut b: Vec<u8>) -> Result<Self> {
+        ensure!(b.len() <= LIMIT + HEADER, "texture payload exceeds limit");
+        if !b.starts_with(b"NTEX") {
+            return Self::decode(&b);
+        }
+        let mut out = Self::decode_ntex_header(&b)?;
+        b.drain(..HEADER);
+        out.data = b;
+        Ok(out)
+    }
+
+    fn decode_ntex_header(b: &[u8]) -> Result<Self> {
         ensure!(
             b.len() >= HEADER && b[4..6] == 2u16.to_le_bytes() && b[7] <= 16,
             "unsupported NTEX header"
         );
         let n = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        let mut out = Self {
+        let out = Self {
             version: 2,
             wrap: b[7],
             format: b[6],
@@ -173,7 +192,6 @@ impl RuntimeTexturePayload {
             out.expected_len()? == n(20) as usize && b.len() - HEADER == n(20) as usize,
             "invalid NTEX payload length"
         );
-        out.data = b[HEADER..].to_vec();
         Ok(out)
     }
     /// Authored Black intent is part of the durable payload, even if the

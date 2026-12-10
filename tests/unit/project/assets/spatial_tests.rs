@@ -83,6 +83,55 @@ fn canonical_stage_is_explicit_and_native_source_needs_no_second_correction() ->
     Ok(())
 }
 
+#[test]
+fn referenced_wrapper_type_names_preserve_xformable_and_multi_root_schemas() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("schemas.usda");
+    std::fs::write(
+        &source,
+        r#"#usda 1.0
+def SkelRoot "Bird" {}
+def Mesh "Prop" {}
+def Xform "Rig" {}
+def Scope "Materials" {}
+def "Untyped" {}
+"#,
+    )?;
+
+    assert_eq!(
+        referenced_wrapper_type_names(&source, &["/Bird".to_owned()])?,
+        vec!["SkelRoot"]
+    );
+    assert_eq!(
+        referenced_wrapper_type_names(&source, &["/Prop".to_owned()])?,
+        vec!["Mesh"]
+    );
+    assert_eq!(
+        referenced_wrapper_type_names(&source, &["/Rig".to_owned()])?,
+        vec!["Xform"]
+    );
+    assert_eq!(
+        referenced_wrapper_type_names(&source, &["/Materials".to_owned()])?,
+        vec!["Xform"]
+    );
+    assert_eq!(
+        referenced_wrapper_type_names(&source, &["/Untyped".to_owned()])?,
+        vec!["Xform"]
+    );
+    assert_eq!(
+        referenced_wrapper_type_names(
+            &source,
+            &[
+                "/Bird".to_owned(),
+                "/Materials".to_owned(),
+                "/Untyped".to_owned(),
+            ]
+        )?,
+        vec!["SkelRoot", "Scope", "Xform"]
+    );
+    Ok(())
+}
+
 fn transform_point(matrix: Mat4d, point: [f64; 4]) -> [f64; 3] {
     [
         point[0] * matrix.0[0]

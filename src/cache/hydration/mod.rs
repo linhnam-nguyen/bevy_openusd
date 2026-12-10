@@ -138,7 +138,7 @@ pub(crate) fn hydrate_project_cache(
                 RuntimePayloadKind::Texture,
                 reference.payload_version,
             )?;
-            let texture = RuntimeTexturePayload::decode(&bytes)
+            let texture = RuntimeTexturePayload::decode_owned(bytes)
                 .with_context(|| format!("decode cached runtime texture {texture_id}"))?;
             ensure!(
                 texture.version == reference.payload_version,

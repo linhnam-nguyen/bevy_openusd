@@ -1,5 +1,11 @@
-use super::{FrameReadbackCorrelation, MAX_PENDING_READBACK_TRACES, unpack_rgba_readback};
+use super::{
+    FrameCaptureSink, FrameReadbackCorrelation, MAX_PENDING_READBACK_TRACES,
+    dispatch_readback_frame, unpack_rgba_readback,
+};
+use crate::app::headless::OffscreenTarget;
+use bevy::prelude::Handle;
 use bevy::render::renderer::RenderDevice;
+use std::sync::mpsc::sync_channel;
 use viewport_streaming::FrameTransportMetrics;
 
 #[test]
@@ -100,4 +106,75 @@ fn keeps_aligned_rgba_readback_unchanged() {
         unpack_rgba_readback(data.clone(), width, height),
         Some((data, false))
     );
+}
+
+#[test]
+fn correlation_recovers_after_overflow_while_rendering_continues() {
+    let metrics = FrameTransportMetrics::default();
+    let mut correlation = FrameReadbackCorrelation::new(metrics);
+
+    for _ in 0..(MAX_PENDING_READBACK_TRACES + 3) {
+        correlation.push_render_trace();
+    }
+
+    // Drain the 3 evicted completions while rendering keeps submitting new
+    // frames once backlog drops below capacity.
+    assert!(correlation.take_readback_trace().is_none());
+    assert!(correlation.take_readback_trace().is_none());
+    assert!(correlation.take_readback_trace().is_none());
+
+    // Continue rendering while prior frames are still in flight.
+    let recovered = correlation
+        .take_readback_trace()
+        .expect("correlation must recover after evicted readbacks drain");
+    assert_eq!(recovered.sequence, 4);
+    assert!(recovered.readback_timestamp_ns.is_some());
+
+    correlation.push_render_trace();
+    let next = correlation
+        .take_readback_trace()
+        .expect("subsequent completions remain correlated while rendering continues");
+    assert_eq!(next.sequence, 5);
+}
+
+#[test]
+fn dispatch_readback_frame_delivers_video_frame_on_identity_miss() {
+    let metrics = FrameTransportMetrics::default();
+    let mut correlation = FrameReadbackCorrelation::new(metrics.clone());
+    for _ in 0..=MAX_PENDING_READBACK_TRACES {
+        correlation.push_render_trace();
+    }
+
+    let (sender, receiver) = sync_channel(2);
+    let sink = FrameCaptureSink { sender };
+    let target = OffscreenTarget {
+        image_handle: Handle::default(),
+        width: 64,
+        height: 2,
+        generation: 2,
+    };
+    let rgba = vec![9u8; 64 * 2 * 4];
+
+    dispatch_readback_frame(
+        rgba.clone(),
+        &sink,
+        &target,
+        &mut correlation,
+        &metrics,
+        None,
+    );
+
+    let frame = receiver
+        .try_recv()
+        .expect("uncorrelated readback must still deliver rendered pixels");
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 2);
+    assert_eq!(frame.generation, 2);
+    assert_eq!(&*frame.rgba, rgba.as_slice());
+    assert_eq!(frame.trace.readback_timestamp_ns, None);
+
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.readback_identity_misses, 1);
+    assert_eq!(snapshot.queued_frames, 1);
+    assert_eq!(snapshot.render_to_readback_avg_ms, None);
 }

@@ -193,6 +193,7 @@ impl PreparedCachePreview {
                 root,
                 PayloadLoadMask::for_reason(ResidencyReason::CameraNear),
                 &descriptors,
+                &std::collections::HashSet::new(),
             ) {
                 Ok(loaded) => (loaded.materials, loaded.textures),
                 Err(error) => {

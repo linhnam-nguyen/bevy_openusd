@@ -18,6 +18,54 @@ pub(crate) const USDHUB_TRANSPARENT_SOURCE_ROLE: &str = usd_bevy::USDHUB_TRANSPA
 pub(crate) const USDHUB_SOURCE_BINDING_METADATA: &str = "usdhub:sourceBinding";
 pub(crate) const USDHUB_LINKED_SOURCE_BINDING: &str = "linked";
 const OPENUSD_UNAUTHORED_METERS_PER_UNIT: f64 = 0.01;
+const DEFAULT_WRAPPER_TYPE_NAME: &str = "Xform";
+
+/// Return the USD `typeName` each referenced wrapper prim should declare.
+///
+/// Single-root wrappers author spatial normalization `xformOp`s directly on
+/// `Source`, so they preserve the referenced prim's `typeName` when that schema
+/// is a `UsdGeomXformable` (such as `SkelRoot`, `Mesh`, or `Xform`) and fall
+/// back to `"Xform"` for untyped or non-xformable roots (such as `Scope`).
+/// Multi-root wrappers normalize the parent `Source` `Xform`, so each
+/// `Root_{index}` preserves its referenced prim's concrete `typeName` (falling
+/// back to `"Xform"` only when untyped).
+pub(crate) fn referenced_wrapper_type_names(
+    source_metadata_path: &Path,
+    source_prims: &[String],
+) -> Result<Vec<String>> {
+    if source_prims.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stage = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .load(openusd::usd::InitialLoadSet::LoadNone)
+        .open(
+            source_metadata_path
+                .to_str()
+                .context("source metadata path is not UTF-8")?,
+        )
+        .context("open USD source to resolve wrapper prim typeName")?;
+    let require_xformable = source_prims.len() == 1;
+    let mut type_names = Vec::with_capacity(source_prims.len());
+    for source_path in source_prims {
+        let prim = stage.prim(source_path.as_str())?;
+        let type_name = prim
+            .type_name()?
+            .map(|token| token.as_str().to_owned())
+            .filter(|name| !name.is_empty());
+        let preserved = match type_name {
+            Some(name)
+                if !require_xformable
+                    || openusd_schemas::geom::Xformable::from_prim(prim)?.is_some() =>
+            {
+                name
+            }
+            _ => DEFAULT_WRAPPER_TYPE_NAME.to_owned(),
+        };
+        type_names.push(preserved);
+    }
+    Ok(type_names)
+}
 
 /// Read composed Stage metrics without carrying a Stage handle across a
 /// protocol boundary. The fallback values match OpenUSD's metric semantics.
