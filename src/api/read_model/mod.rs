@@ -115,6 +115,7 @@ pub(crate) enum BimCatalogueLoadState<'a> {
 #[derive(Resource, Debug, Clone, Default)]
 pub(crate) struct ViewportReadModelState {
     snapshot: Option<ViewportReadModel>,
+    interaction: Option<viewport_protocol::viewport::interaction::InteractionReadModel>,
     stage_epoch: u64,
     scene_nodes: HashMap<SceneAnchor, PrimNodeReadModel>,
     loaded_scene_pages: HashSet<ScenePageKey>,
@@ -237,9 +238,7 @@ impl ViewportReadModelState {
         BimPropertiesLoadState::NotRequested
     }
 
-    pub(crate) fn bim_classification_catalogue(
-        &self,
-    ) -> Option<&BimClassificationFieldCatalogue> {
+    pub(crate) fn bim_classification_catalogue(&self) -> Option<&BimClassificationFieldCatalogue> {
         let snapshot = self.snapshot.as_ref()?;
         snapshot
             .stage
@@ -412,7 +411,13 @@ impl ViewportReadModelState {
 
     pub(crate) fn apply(&mut self, envelope: &ViewportEventEnvelope) {
         match &envelope.event {
-            ViewportEvent::Snapshot { state } => self.apply_snapshot(state.as_ref().clone()),
+            ViewportEvent::Snapshot { state } => {
+                self.interaction = None;
+                self.apply_snapshot(state.as_ref().clone());
+            }
+            ViewportEvent::InteractionChanged { state } => {
+                self.interaction = Some(state.clone());
+            }
             ViewportEvent::SceneChildren { page } => self.apply_scene_children(page),
             ViewportEvent::SearchResults {
                 query,
@@ -802,11 +807,7 @@ impl ViewportReadModelState {
         self.bim_properties_error = None;
     }
 
-    fn apply_bim_properties_page(
-        &mut self,
-        request_id: Option<&str>,
-        page: &BimPropertiesPage,
-    ) {
+    fn apply_bim_properties_page(&mut self, request_id: Option<&str>, page: &BimPropertiesPage) {
         if !self.is_current_pending_bim(request_id) {
             return;
         }
@@ -846,18 +847,18 @@ impl ViewportReadModelState {
         let pending_rev = pending.selection_revision;
         let pending_targets = pending.targets.clone();
 
-        let assembly = self.bim_properties_assembly.get_or_insert_with(|| {
-            BimPropertiesPageAssembly {
-                request_id: pending_id.clone(),
-                stage_epoch: pending_epoch,
-                activation_generation: pending_gen,
-                selection_revision: pending_rev,
-                targets: pending_targets.clone(),
-                page_count: page.page_count,
-                total_properties: page.total_properties,
-                pages: HashMap::new(),
-            }
-        });
+        let assembly =
+            self.bim_properties_assembly
+                .get_or_insert_with(|| BimPropertiesPageAssembly {
+                    request_id: pending_id.clone(),
+                    stage_epoch: pending_epoch,
+                    activation_generation: pending_gen,
+                    selection_revision: pending_rev,
+                    targets: pending_targets.clone(),
+                    page_count: page.page_count,
+                    total_properties: page.total_properties,
+                    pages: HashMap::new(),
+                });
 
         if assembly.request_id != pending_id
             || assembly.stage_epoch != pending_epoch
@@ -895,9 +896,7 @@ impl ViewportReadModelState {
             return;
         };
         if page0.targets != snapshot.selection.targets {
-            self.fail_bim_properties_request(
-                "BIM properties page 0 targets mismatch".to_owned(),
-            );
+            self.fail_bim_properties_request("BIM properties page 0 targets mismatch".to_owned());
             return;
         }
 
@@ -1078,17 +1077,17 @@ impl ViewportReadModelState {
         let stage_epoch = self.stage_epoch;
         let activation_generation = snapshot.stage.activation_generation;
 
-        let assembly = self.bim_catalogue_assembly.get_or_insert_with(|| {
-            BimCataloguePageAssembly {
-                request_id: req_owned.clone(),
-                stage_epoch,
-                activation_generation,
-                semantic_revision: page.semantic_revision,
-                page_count: page.page_count,
-                total_fields: page.total_fields,
-                pages: HashMap::new(),
-            }
-        });
+        let assembly =
+            self.bim_catalogue_assembly
+                .get_or_insert_with(|| BimCataloguePageAssembly {
+                    request_id: req_owned.clone(),
+                    stage_epoch,
+                    activation_generation,
+                    semantic_revision: page.semantic_revision,
+                    page_count: page.page_count,
+                    total_fields: page.total_fields,
+                    pages: HashMap::new(),
+                });
 
         if assembly.request_id != req_owned
             || assembly.stage_epoch != stage_epoch

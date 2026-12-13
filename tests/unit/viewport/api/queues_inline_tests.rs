@@ -98,7 +98,7 @@ fn stale_focus_is_removed_when_selection_revision_changes() {
         generation: 0,
     });
 
-    inbox.cancel_focus_if_stale(8, 3);
+    let _ = inbox.cancel_focus_if_stale(8, 3);
 
     assert_eq!(inbox.pending_focus_count(), 0);
     assert!(inbox.pop().is_none());

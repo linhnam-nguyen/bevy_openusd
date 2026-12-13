@@ -7,14 +7,16 @@ use viewport_protocol::InitialGpuProjection;
 
 use crate::viewport::stage::{StageActivationInputLock, StageInfo};
 
+mod gesture;
 mod headless_gizmo;
 pub(crate) mod navigation;
+
+pub(crate) use gesture::{GestureOwner, NavigationMotion};
 
 pub(crate) use headless_gizmo::sync_headless_gizmo_input;
 pub(crate) use navigation::{
     HostUiInputCapture, ViewportNavigationInput, apply_local_navigation_input,
-    reset_navigation_frame, ui_wants_keyboard_input,
-    ui_wants_pointer_input,
+    reset_navigation_frame, ui_wants_keyboard_input, ui_wants_pointer_input,
 };
 
 #[derive(SystemParam)]
@@ -42,13 +44,18 @@ impl ViewerInteractionGate<'_> {
     }
 
     pub(crate) fn transition(&self) -> bool {
-        self.activation.is_some() || self.stage_info.as_ref()
-            .and_then(|info| info.initial_gpu_projection.as_ref())
-            .is_some_and(|status| *status != InitialGpuProjection::Complete)
+        self.activation.is_some()
+            || self
+                .stage_info
+                .as_ref()
+                .and_then(|info| info.initial_gpu_projection.as_ref())
+                .is_some_and(|status| *status != InitialGpuProjection::Complete)
     }
 
     pub(crate) fn projection_error(&self) -> Option<&str> {
-        if let Some(InitialGpuProjection::Failed { message }) = self.stage_info.as_ref()
+        if let Some(InitialGpuProjection::Failed { message }) = self
+            .stage_info
+            .as_ref()
             .and_then(|info| info.initial_gpu_projection.as_ref())
         {
             return Some(message);
@@ -62,11 +69,12 @@ impl ViewerInteractionGate<'_> {
 }
 
 pub(crate) fn viewer_interaction_locked(world: &World) -> bool {
-    world.contains_resource::<StageActivationInputLock>() || interaction_locked(
-        world.get_non_send::<LiveStage>(),
-        world.get_resource::<ProgressiveProjectionState>(),
-        world.get_resource::<StageInfo>(),
-    )
+    world.contains_resource::<StageActivationInputLock>()
+        || interaction_locked(
+            world.get_non_send::<LiveStage>(),
+            world.get_resource::<ProgressiveProjectionState>(),
+            world.get_resource::<StageInfo>(),
+        )
 }
 
 fn interaction_locked(
@@ -74,7 +82,8 @@ fn interaction_locked(
     projection: Option<&ProgressiveProjectionState>,
     stage_info: Option<&StageInfo>,
 ) -> bool {
-    if stage_info.and_then(|info| info.initial_gpu_projection.as_ref())
+    if stage_info
+        .and_then(|info| info.initial_gpu_projection.as_ref())
         .is_some_and(|status| *status != InitialGpuProjection::Complete)
     {
         return true;

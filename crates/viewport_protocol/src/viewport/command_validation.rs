@@ -90,6 +90,7 @@ impl ViewportCommand {
                 validate_selection_delta(targets, "selection.targets")?;
             }
             Self::ClearSelection => {}
+            Self::Interaction { request } => request.validate()?,
             Self::SetEnvironmentSettings { .. }
             | Self::SetSamplingPreference { .. }
             | Self::SetSectionBox { .. } => {}

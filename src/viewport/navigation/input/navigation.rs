@@ -13,7 +13,10 @@ use viewport_protocol::{
 };
 
 use super::ViewerInteractionGate;
+use super::gesture::{GestureArbitration, GestureOwner, NavigationMotion};
+use crate::viewport::presentation::queues::CommandOrigin;
 use crate::viewport::rendering::offscreen::HeadlessInputWindow;
+use viewport_protocol::viewport::interaction::DRAG_THRESHOLD_LOGICAL_PIXELS;
 
 const REMOTE_INPUT_TIMEOUT: Duration = Duration::from_millis(750);
 const REMOTE_PAN_MULTIPLIER: f32 = 2.0;
@@ -35,8 +38,7 @@ pub(crate) struct NativeOrderedInput {
 impl NativeOrderedInput {
     fn reset_pointer(&mut self, input: &mut ViewportNavigationInput) {
         self.cursor = None;
-        input.cancel_primary_input();
-        input.buttons.primary = false;
+        input.release_input();
     }
 
     fn modifiers(&self) -> InputModifiers {
@@ -82,6 +84,16 @@ impl NativeOrderedInput {
         match event {
             WindowEvent::CursorMoved(moved) if moved.window == window && self.focused => {
                 self.cursor = moved.position.is_finite().then_some(moved.position);
+                if enabled {
+                    input.record_ordered_position(self.cursor);
+                }
+            }
+            WindowEvent::MouseWheel(wheel) if enabled && wheel.window == window && self.focused => {
+                let scale = match wheel.unit {
+                    MouseScrollUnit::Line => 1.0,
+                    MouseScrollUnit::Pixel => 1.0 / 32.0,
+                };
+                input.record_ordered_scroll(Vec2::new(wheel.x, wheel.y) * scale);
             }
             WindowEvent::CursorLeft(left) if left.window == window => {
                 self.reset_pointer(input);
@@ -106,9 +118,7 @@ impl NativeOrderedInput {
             WindowEvent::WindowScaleFactorChanged(change) if change.window == window => {
                 self.reset_pointer(input);
             }
-            WindowEvent::MouseButtonInput(edge)
-                if enabled && edge.window == window && edge.button == MouseButton::Left =>
-            {
+            WindowEvent::MouseButtonInput(edge) if enabled && edge.window == window => {
                 if !self.focused {
                     return;
                 }
@@ -126,22 +136,63 @@ impl NativeOrderedInput {
                     );
                     return;
                 };
-                input.record_primary_edge_at(
-                    edge.state.is_pressed(),
-                    Some(position),
-                    self.modifiers(),
-                );
+                let mut buttons = input.buttons;
+                match edge.button {
+                    MouseButton::Left => buttons.primary = edge.state.is_pressed(),
+                    MouseButton::Right => buttons.secondary = edge.state.is_pressed(),
+                    MouseButton::Middle => buttons.auxiliary = edge.state.is_pressed(),
+                    _ => return,
+                }
+                input.record_button_state_at(buttons, Some(position), self.modifiers());
             }
             _ => {}
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NavigationSample {
+    pub(crate) motion: NavigationMotion,
+    pub(crate) gesture_id: u64,
+    pub(crate) delta: Vec2,
+    pub(crate) wheel: Vec2,
+    pub(crate) pan_multiplier: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum GesturePhase {
+    Press,
+    Release,
+    Cancel,
+    Escape,
+    Navigation(NavigationSample),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum FocusAdmission {
+    #[default]
+    Armed,
+    MenuTransfer,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickGestureKind {
+    Selection,
+    Context,
+}
+
 /// Ordered, renderer-neutral button edge. The pointer location is sampled at
 /// the edge, not from the last coalesced motion received in this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PrimaryButtonEdge {
-    pub(crate) pressed: bool,
+pub(crate) struct GestureEdge {
+    pub(crate) phase: GesturePhase,
+    /// Physical button levels immediately after this ordered transition.
+    pub(crate) buttons: PointerButtons,
+    pub(crate) kind: PickGestureKind,
+    pub(crate) dragged: bool,
+    /// Press-time identity, stable even when ownership invalidates action tokens.
+    pub(crate) gesture_revision: u64,
     pub(crate) position: Option<Vec2>,
     pub(crate) modifiers: InputModifiers,
     pub(crate) viewport_size: Vec2,
@@ -178,9 +229,29 @@ pub(crate) struct ViewportNavigationInput {
     /// are not the same interaction scale as a native Bevy window. Native
     /// input resets this to `1.0` and is therefore unchanged.
     pub(crate) pan_multiplier: f32,
-    primary_edges: VecDeque<PrimaryButtonEdge>,
+    gesture: GestureArbitration,
+    // The live invocation revision is independent of the admitted tool press.
+    gesture_revision: u64,
+    physical_gesture_id: u64,
+    // Exclusive gesture identity survives chord cancellation until all-up.
+    tool_gesture_id: Option<u64>,
+    travel_start: Option<Vec2>,
+    travel_dragged: bool,
+    tool_owns_pointer: bool,
+    focus_admission: FocusAdmission,
+    pub(crate) logical_pixels_per_input_unit: f32,
+    primary_edges: VecDeque<GestureEdge>,
+    // Only the interaction dispatcher may qualify a gesture for ordinary picking.
+    selection_owner: Option<u64>,
+    // Motion and button transactions share the FIFO. Only the dispatcher can
+    // expose its navigation head to the existing camera executor.
+    ordered_camera: bool,
+    camera_authorized: bool,
+    ordered_pointer_anchor: Option<Vec2>,
+    last_reliable_motion_sequence: u64,
     primary_edges_overflowed: bool,
     primary_epoch: u64,
+    command_origin: CommandOrigin,
     reliable_pointer: Option<PointerMotion>,
     last_input_sequence: u64,
     last_motion_sequence: u64,
@@ -199,9 +270,24 @@ impl Default for ViewportNavigationInput {
             focused: true,
             generation: 0,
             pan_multiplier: 1.0,
+            gesture: GestureArbitration::default(),
+            gesture_revision: 0,
+            physical_gesture_id: 0,
+            tool_gesture_id: None,
+            travel_start: None,
+            travel_dragged: false,
+            tool_owns_pointer: false,
+            focus_admission: FocusAdmission::Armed,
+            logical_pixels_per_input_unit: 1.0,
             primary_edges: VecDeque::new(),
+            selection_owner: None,
+            ordered_camera: false,
+            camera_authorized: false,
+            ordered_pointer_anchor: None,
+            last_reliable_motion_sequence: 0,
             primary_edges_overflowed: false,
             primary_epoch: 0,
+            command_origin: CommandOrigin::TrustedLocal,
             reliable_pointer: None,
             last_input_sequence: 0,
             last_motion_sequence: 0,
@@ -211,6 +297,18 @@ impl Default for ViewportNavigationInput {
 }
 
 impl ViewportNavigationInput {
+    /// Every retained edge in this input epoch belongs to the latched origin.
+    pub(crate) fn bind_command_origin(&mut self, origin: CommandOrigin) {
+        if self.command_origin != origin {
+            self.clear_remote_state();
+            self.command_origin = origin;
+        }
+    }
+
+    pub(crate) fn command_origin(&self) -> &CommandOrigin {
+        &self.command_origin
+    }
+
     pub(crate) fn with_viewport_size(width: u32, height: u32) -> Self {
         Self {
             viewport_size: Vec2::new(width.max(1) as f32, height.max(1) as f32),
@@ -221,26 +319,485 @@ impl ViewportNavigationInput {
     pub(crate) fn reset_frame_motion(&mut self) {
         self.pointer_delta = Vec2::ZERO;
         self.wheel_delta = Vec2::ZERO;
+        self.camera_authorized = false;
     }
 
-    /// Capture every primary edge in arrival order, including a whole tap
-    /// delivered between two renderer Update invocations. Only one bounded
-    /// queue is authoritative; button levels remain for camera navigation.
-    pub(crate) fn record_primary_edge(&mut self, pressed: bool) {
-        self.record_primary_edge_at(pressed, self.pointer_position, self.modifiers);
+    /// The current owner is shared by the pick and camera consumers.
+    pub(crate) fn gesture_owner(&self) -> GestureOwner {
+        self.gesture.owner()
     }
 
-    fn record_primary_edge_at(
+    pub(crate) fn navigation_motion(&self) -> NavigationMotion {
+        if self.tool_owns_pointer
+            || self
+                .held_gesture_id()
+                .is_some_and(|id| self.tool_gesture_id == Some(id))
+        {
+            NavigationMotion::None
+        } else {
+            self.gesture.navigation(self.buttons)
+        }
+    }
+
+    pub(crate) fn pick_admitted(&self) -> bool {
+        !self.tool_owns_pointer
+    }
+
+    /// An idle focus transfer preserves released gestures for resolution.
+    pub(crate) fn can_resolve_pick(&self) -> bool {
+        self.focused || self.focus_admission == FocusAdmission::MenuTransfer
+    }
+
+    pub(crate) fn idle_for_actions(&self) -> bool {
+        self.buttons == PointerButtons::default()
+            && self.wheel_delta == Vec2::ZERO
+            && !self.has_selection_owner()
+            && self.primary_edges.is_empty()
+    }
+
+    pub(crate) fn set_tool_ownership(&mut self, owned: bool) {
+        if self.tool_owns_pointer != owned {
+            self.tool_owns_pointer = owned;
+            // Per-frame legacy deltas are not authoritative ordered samples.
+            // Never retire independent queued navigation on lease transfer.
+            self.reset_frame_motion();
+        }
+    }
+
+    pub(crate) fn enable_ordered_camera(&mut self) {
+        self.ordered_camera = true;
+    }
+
+    /// Ingest positions while the historical button state is still current.
+    /// A later release cannot turn its motion into a different camera mode.
+    pub(crate) fn record_ordered_position(&mut self, position: Option<Vec2>) {
+        let position = position.filter(|position| position.is_finite());
+        let delta = self
+            .ordered_pointer_anchor
+            .zip(position)
+            .map_or(Vec2::ZERO, |(previous, current)| current - previous);
+        self.ordered_pointer_anchor = position;
+        self.observe_gesture_position(position);
+        self.record_navigation_sample(delta, Vec2::ZERO);
+    }
+
+    pub(crate) fn record_ordered_scroll(&mut self, wheel: Vec2) {
+        self.record_navigation_sample(Vec2::ZERO, wheel);
+    }
+
+    fn record_navigation_sample(&mut self, delta: Vec2, wheel: Vec2) {
+        if !self.ordered_camera || self.primary_edges_overflowed {
+            return;
+        }
+        // The live tool flag can still describe an earlier gesture in this
+        // batch. Suppress only the physical sequence claimed by that tool.
+        let gesture_id = self.held_gesture_id().unwrap_or(0);
+        if self.tool_gesture_id == Some(gesture_id) {
+            return;
+        }
+        let motion = self.gesture.navigation(self.buttons);
+        let delta = if motion != NavigationMotion::None && delta.is_finite() {
+            delta
+        } else {
+            Vec2::ZERO
+        };
+        // A wheel event during a potential pick/tool gesture is not an
+        // independent navigation transaction. Do not zoom the retired tool.
+        let wheel = if matches!(
+            self.gesture.owner(),
+            GestureOwner::Idle | GestureOwner::Navigation
+        ) && wheel.is_finite()
+        {
+            wheel
+        } else {
+            Vec2::ZERO
+        };
+        if delta == Vec2::ZERO && wheel == Vec2::ZERO {
+            return;
+        }
+        let sample = NavigationSample {
+            motion,
+            gesture_id,
+            delta,
+            wheel,
+            pan_multiplier: self.pan_multiplier,
+        };
+        // Adjacent movement in one historical mode may be accumulated, never
+        // across an edge, different gesture, viewport, or a scroll transaction.
+        if wheel == Vec2::ZERO
+            && let Some(last) = self.primary_edges.back_mut()
+            && let GesturePhase::Navigation(previous) = &mut last.phase
+            && previous.wheel == Vec2::ZERO
+            && previous.motion == sample.motion
+            && previous.gesture_id == sample.gesture_id
+            && previous.pan_multiplier == sample.pan_multiplier
+            && last.buttons == self.buttons
+            && last.modifiers == self.modifiers
+            && last.generation == self.generation
+            && last.viewport_size == self.viewport_size
+        {
+            let sum = previous.delta + delta;
+            if sum.is_finite() {
+                previous.delta = sum;
+                last.position = self.ordered_pointer_anchor;
+                return;
+            }
+        }
+        self.record_pick_edge(
+            GesturePhase::Navigation(sample),
+            PickGestureKind::Selection,
+            self.ordered_pointer_anchor,
+            self.modifiers,
+            self.buttons,
+        );
+    }
+
+    pub(crate) fn navigation_at_head(&self) -> bool {
+        self.primary_edges
+            .front()
+            .is_some_and(|edge| matches!(edge.phase, GesturePhase::Navigation(_)))
+    }
+
+    /// A navigation sample is admitted only after all older transactions.
+    pub(crate) fn authorize_navigation_head(&mut self, camera_free: bool) -> bool {
+        if !self.navigation_at_head()
+            || self.tool_owns_pointer
+            || self.has_selection_owner()
+            || self.primary_edges_overflowed
+        {
+            return false;
+        }
+        if !camera_free || !self.focused {
+            self.primary_edges.pop_front();
+            bevy::log::debug!(target: "viewport::input", "rejected navigation without free focused camera");
+        } else {
+            self.camera_authorized = true;
+        }
+        true
+    }
+
+    pub(crate) fn take_camera_sample(&mut self) -> NavigationSample {
+        let idle = NavigationSample {
+            motion: NavigationMotion::None,
+            gesture_id: 0,
+            delta: Vec2::ZERO,
+            wheel: Vec2::ZERO,
+            pan_multiplier: self.pan_multiplier,
+        };
+        // Compatibility for level-only test/standalone native input. All
+        // product adapters opt in to ordered input before accepting events.
+        if !self.ordered_camera {
+            return NavigationSample {
+                motion: self.navigation_motion(),
+                gesture_id: self.physical_gesture_id,
+                delta: self.pointer_delta,
+                wheel: self.wheel_delta,
+                pan_multiplier: self.pan_multiplier,
+            };
+        }
+        if !std::mem::take(&mut self.camera_authorized) || !self.navigation_at_head() {
+            return idle;
+        }
+        let Some(edge) = self.primary_edges.pop_front() else {
+            return idle;
+        };
+        if edge.generation != self.generation || edge.viewport_size != self.viewport_size {
+            bevy::log::debug!(target: "viewport::input", gesture = edge.gesture_revision,
+                "rejected stale camera motion");
+            return idle;
+        }
+        let GesturePhase::Navigation(sample) = edge.phase else {
+            return idle;
+        };
+        sample
+    }
+
+    /// Claim the physical sequence, including any navigation already recorded
+    /// after a chord in this batch. Do not remove independent idle wheel or
+    /// later gestures. The claim outlives the lease until this sequence is up.
+    pub(crate) fn claim_tool_gesture(&mut self, id: u64) {
+        self.primary_edges.retain(|edge| {
+            !matches!(edge.phase, GesturePhase::Navigation(sample) if sample.gesture_id == id)
+        });
+        if self.held_gesture_id() == Some(id) {
+            self.tool_gesture_id = Some(id);
+        }
+        self.camera_authorized = false;
+    }
+
+    /// Transfer only the qualified FIFO-head press. The continuation and all
+    /// independent later gestures remain in the same chronological queue.
+    pub(crate) fn adopt_tool_gesture(&mut self, press_id: u64) -> bool {
+        if self
+            .fresh_section_presses()
+            .next()
+            .map(|edge| edge.gesture_revision)
+            != Some(press_id)
+        {
+            return false;
+        }
+        self.primary_edges.pop_front();
+        self.claim_tool_gesture(press_id);
+        self.set_tool_ownership(true);
+        if self.gesture_revision == press_id {
+            self.gesture_revision = self.gesture_revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// A later press cannot overtake earlier normal input. A held selection
+    /// whose press was already dispatched cannot be promoted in a later frame.
+    pub(crate) fn fresh_section_presses(&self) -> impl Iterator<Item = GestureEdge> + '_ {
+        self.primary_edges
+            .front()
+            .copied()
+            .into_iter()
+            .filter(|press| {
+                !self.primary_edges_overflowed
+                    && press.phase == GesturePhase::Press
+                    && press.kind == PickGestureKind::Selection
+            })
+    }
+
+    /// With no older owner, discard end edges left at the head. Preserve
+    /// each pending press for geometric classification before its later
+    /// chord or Escape can decide which authority must handle cancellation.
+    pub(crate) fn prune_unowned_prefix(&mut self) {
+        while self.primary_edges.front().is_some_and(|edge| {
+            matches!(
+                edge.phase,
+                GesturePhase::Escape | GesturePhase::Cancel | GesturePhase::Release
+            )
+        }) {
+            self.primary_edges.pop_front();
+        }
+    }
+
+    /// The unclassified presses stay in the shared FIFO. The ordinary pick
+    /// consumer cannot read any of them until this dispatcher grants ownership.
+    pub(crate) fn queued_presses(&self) -> impl Iterator<Item = GestureEdge> + '_ {
+        self.primary_edges.iter().copied().filter(|edge| {
+            edge.phase == GesturePhase::Press && self.selection_owner != Some(edge.gesture_revision)
+        })
+    }
+
+    pub(crate) fn has_selection_owner(&self) -> bool {
+        self.selection_owner.is_some()
+    }
+
+    pub(crate) fn classify_normal_head(&mut self) -> bool {
+        if self.selection_owner.is_some() || self.tool_owns_pointer || self.primary_edges_overflowed
+        {
+            return false;
+        }
+        let Some(edge) = self.primary_edges.front() else {
+            return false;
+        };
+        if edge.phase != GesturePhase::Press {
+            return false;
+        }
+        self.selection_owner = Some(edge.gesture_revision);
+        true
+    }
+
+    /// Retire the rejected gesture only. In particular, a later held button
+    /// sequence must not be retired by the rejection of a completed gesture.
+    pub(crate) fn reject_unclassified_gesture(&mut self, id: u64) {
+        if self.selection_owner == Some(id) {
+            return;
+        }
+        self.primary_edges.retain(|edge| {
+            edge.gesture_revision != id || matches!(edge.phase, GesturePhase::Navigation(_))
+        });
+        if self.held_gesture_id() == Some(id)
+            && matches!(
+                self.gesture.owner(),
+                GestureOwner::Selection | GestureOwner::Context
+            )
+        {
+            self.gesture.retire(self.buttons);
+            self.travel_start = None;
+            self.travel_dragged = false;
+            self.reset_frame_motion();
+        }
+        bevy::log::debug!(target: "viewport::interaction", gesture = id, "rejected unqualified gesture");
+    }
+
+    /// Drain exactly one classified normal gesture's ordered continuation.
+    /// A later press, even in the same frame, remains inaccessible here.
+    pub(crate) fn take_selection_edges(&mut self) -> (Vec<GestureEdge>, bool) {
+        if self.primary_edges_overflowed {
+            self.retire_ordered_input();
+            return (Vec::new(), true);
+        }
+        let Some(id) = self.selection_owner else {
+            return (Vec::new(), false);
+        };
+        let mut edges = Vec::new();
+        while self.primary_edges.front().is_some_and(|edge| {
+            edge.gesture_revision == id && !matches!(edge.phase, GesturePhase::Navigation(_))
+        }) {
+            let Some(edge) = self.primary_edges.pop_front() else {
+                break;
+            };
+            let terminal = matches!(
+                edge.phase,
+                GesturePhase::Release | GesturePhase::Cancel | GesturePhase::Escape
+            );
+            edges.push(edge);
+            if terminal {
+                self.selection_owner = None;
+                break;
+            }
+        }
+        (edges, false)
+    }
+
+    pub(crate) fn ordered_edges_overflowed(&self) -> bool {
+        self.primary_edges_overflowed
+    }
+
+    pub(crate) fn pop_ordered_edge(&mut self) -> Option<GestureEdge> {
+        self.primary_edges.pop_front()
+    }
+
+    pub(crate) fn held_gesture_id(&self) -> Option<u64> {
+        (self.buttons != PointerButtons::default()).then_some(self.physical_gesture_id)
+    }
+
+    pub(crate) fn tool_drag_admitted(&self, gesture_id: u64) -> bool {
+        self.tool_owns_pointer
+            && self.held_gesture_id() == Some(gesture_id)
+            && self.gesture.owner() == GestureOwner::Selection
+            && self.focused
+            && self.buttons.primary
+            && !self.buttons.secondary
+            && !self.buttons.auxiliary
+    }
+
+    pub(crate) fn moved_beyond_threshold(&self, start: Vec2, end: Vec2) -> bool {
+        (start - end).length_squared() * self.logical_pixels_per_input_unit.powi(2)
+            > DRAG_THRESHOLD_LOGICAL_PIXELS.powi(2)
+    }
+
+    /// Escape is an ordered cancellation barrier, not capture loss. Keep
+    /// earlier completed gestures and later independent gestures intact.
+    pub(crate) fn cancel_gesture(&mut self) {
+        let kind = if self.gesture.owner() == GestureOwner::Context {
+            PickGestureKind::Context
+        } else {
+            PickGestureKind::Selection
+        };
+        self.record_pick_edge(
+            GesturePhase::Escape,
+            kind,
+            self.pointer_position,
+            self.modifiers,
+            self.buttons,
+        );
+        self.gesture_revision = self.gesture_revision.wrapping_add(1);
+        self.gesture.retire(self.buttons);
+        self.travel_start = None;
+        self.travel_dragged = false;
+        self.reset_frame_motion();
+    }
+
+    /// A discontinuity (not an ordinary tool handoff) retires all unresolved
+    /// input. Never synthesize a press from an unordered button snapshot.
+    pub(crate) fn retire_unordered_buttons(&mut self, buttons: PointerButtons) {
+        self.buttons = buttons;
+        self.gesture.retire(buttons);
+        self.gesture_revision = self.gesture_revision.wrapping_add(1);
+        self.travel_start = None;
+        self.travel_dragged = false;
+        self.cancel_primary_input();
+        self.reset_frame_motion();
+    }
+
+    pub(crate) fn retire_ordered_input(&mut self) {
+        self.retire_unordered_buttons(self.buttons);
+    }
+
+    /// Native and reliable remote adapters enter through this same ordered
+    /// boundary. A completed all-up edge never starts a second gesture.
+    pub(crate) fn record_button_state(&mut self, buttons: PointerButtons) {
+        self.record_button_state_at(buttons, self.pointer_position, self.modifiers);
+    }
+
+    fn record_button_state_at(
         &mut self,
-        pressed: bool,
+        buttons: PointerButtons,
         position: Option<Vec2>,
         modifiers: InputModifiers,
     ) {
-        let previous = self
-            .primary_edges
-            .back()
-            .map_or(self.buttons.primary, |edge| edge.pressed);
-        if previous == pressed || self.primary_edges_overflowed {
+        if self.ordered_camera {
+            self.record_ordered_position(position);
+        }
+        let before = self.gesture.owner();
+        if self.gesture.update(buttons) {
+            let kind = match before {
+                GestureOwner::Selection => Some(PickGestureKind::Selection),
+                GestureOwner::Context => Some(PickGestureKind::Context),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                self.record_pick_edge(GesturePhase::Cancel, kind, position, modifiers, buttons);
+            }
+            self.reset_frame_motion();
+        }
+        let after = self.gesture.owner();
+        if before == GestureOwner::Idle && after != GestureOwner::Idle {
+            self.gesture_revision = self.gesture_revision.wrapping_add(1);
+            self.physical_gesture_id = self.gesture_revision;
+            self.tool_gesture_id = None;
+            self.travel_start = position;
+            self.travel_dragged = false;
+        }
+        self.observe_gesture_position(position);
+        let pick_owner = |owner| matches!(owner, GestureOwner::Selection | GestureOwner::Context);
+        if before == GestureOwner::Idle && pick_owner(after) {
+            let kind = if after == GestureOwner::Context {
+                PickGestureKind::Context
+            } else {
+                PickGestureKind::Selection
+            };
+            self.record_pick_edge(GesturePhase::Press, kind, position, modifiers, buttons);
+        } else if after == GestureOwner::Idle && pick_owner(before) {
+            let kind = if before == GestureOwner::Context {
+                PickGestureKind::Context
+            } else {
+                PickGestureKind::Selection
+            };
+            self.record_pick_edge(GesturePhase::Release, kind, position, modifiers, buttons);
+        }
+        if after == GestureOwner::Idle {
+            self.tool_gesture_id = None;
+            self.travel_start = None;
+            self.travel_dragged = false;
+        }
+        self.buttons = buttons;
+        self.ordered_pointer_anchor = position;
+    }
+
+    pub(crate) fn gesture_revision(&self) -> u64 {
+        self.gesture_revision
+    }
+
+    pub(crate) fn observe_gesture_position(&mut self, position: Option<Vec2>) {
+        if let Some((start, current)) = self.travel_start.zip(position) {
+            self.travel_dragged |= self.moved_beyond_threshold(start, current);
+        }
+    }
+
+    fn record_pick_edge(
+        &mut self,
+        phase: GesturePhase,
+        kind: PickGestureKind,
+        position: Option<Vec2>,
+        modifiers: InputModifiers,
+        buttons: PointerButtons,
+    ) {
+        if self.primary_edges_overflowed {
             return;
         }
         if self.primary_edges.len() >= PRIMARY_EDGE_CAPACITY {
@@ -249,8 +806,12 @@ impl ViewportNavigationInput {
             bevy::log::warn!(target: "viewport::input", "primary button edge queue overflow; cancelling gesture");
             return;
         }
-        self.primary_edges.push_back(PrimaryButtonEdge {
-            pressed,
+        self.primary_edges.push_back(GestureEdge {
+            phase,
+            buttons,
+            kind,
+            dragged: self.travel_dragged,
+            gesture_revision: self.physical_gesture_id,
             position,
             modifiers,
             viewport_size: self.viewport_size,
@@ -258,18 +819,15 @@ impl ViewportNavigationInput {
         });
     }
 
-    /// Draining is explicit: never clear edges with the per-frame motion reset.
-    pub(crate) fn take_primary_edges(&mut self) -> (Vec<PrimaryButtonEdge>, bool) {
-        let overflowed = std::mem::take(&mut self.primary_edges_overflowed);
-        let edges = self.primary_edges.drain(..).collect();
-        (edges, overflowed)
-    }
-
     pub(crate) fn primary_epoch(&self) -> u64 {
         self.primary_epoch
     }
 
     fn cancel_primary_input(&mut self) {
+        self.selection_owner = None;
+        self.tool_gesture_id = None;
+        self.camera_authorized = false;
+        self.ordered_pointer_anchor = None;
         self.primary_edges.clear();
         self.primary_edges_overflowed = false;
         self.primary_epoch = self.primary_epoch.wrapping_add(1);
@@ -284,16 +842,12 @@ impl ViewportNavigationInput {
         if generation == 0 || self.generation == generation {
             return;
         }
-        self.pointer_delta = Vec2::ZERO;
-        self.wheel_delta = Vec2::ZERO;
-        self.pointer_position = None;
-        self.buttons = PointerButtons::default();
-        self.cancel_primary_input();
-        self.modifiers = InputModifiers::default();
-        self.focused = false;
+        self.release_input();
+        self.focus_admission = FocusAdmission::Armed;
         self.generation = generation;
         self.pan_multiplier = 1.0;
         self.last_input_sequence = 0;
+        self.last_reliable_motion_sequence = 0;
         self.last_motion_sequence = 0;
         self.remote_last_activity = None;
     }
@@ -301,8 +855,32 @@ impl ViewportNavigationInput {
     pub(crate) fn apply_remote_command(&mut self, command: InputCommand) {
         match command {
             InputCommand::PointerMotion(motion) => {
-                if motion.sequence != 0 && self.accept_generation(motion.stream_generation) {
+                if motion.sequence != 0
+                    && motion.sequence > self.last_reliable_motion_sequence
+                    && self.accept_generation(motion.stream_generation)
+                {
+                    self.last_reliable_motion_sequence = motion.sequence;
+                    let extent = Vec2::new(motion.viewport_css_width, motion.viewport_css_height)
+                        .max(Vec2::ONE);
+                    let position = Vec2::new(motion.x_css_pixels, motion.y_css_pixels)
+                        .clamp(Vec2::ZERO, extent);
                     self.reliable_pointer = Some(motion);
+                    if self.focus_admission == FocusAdmission::Armed {
+                        if self.viewport_size != extent {
+                            self.ordered_pointer_anchor = None;
+                        }
+                        self.viewport_size = extent;
+                        self.pan_multiplier = REMOTE_PAN_MULTIPLIER;
+                        self.record_ordered_position(Some(position));
+                        self.record_ordered_scroll(Vec2::new(motion.wheel_x, motion.wheel_y));
+                        if (self.ordered_camera && self.buttons != PointerButtons::default())
+                            || self.pointer_position.is_none()
+                        {
+                            self.pointer_position = Some(position);
+                        }
+                        self.focused = true;
+                        self.note_remote_activity();
+                    }
                     self.apply_pointer_motion(motion);
                 }
             }
@@ -312,10 +890,20 @@ impl ViewportNavigationInput {
                 modifiers,
                 stream_generation,
             }) => {
-                if !self.accept_sequence(sequence) || !self.accept_generation(stream_generation) {
+                if !self.accept_generation(stream_generation) || !self.accept_sequence(sequence) {
                     return;
                 }
+                // Only an explicit focus event or a fresh reliable press with
+                // its edge-position snapshot can rearm cancelled input.
+                if (self.focus_admission != FocusAdmission::Armed)
+                    && (buttons == PointerButtons::default() || self.reliable_pointer.is_none())
+                {
+                    return;
+                }
+                let rearming = self.focus_admission != FocusAdmission::Armed;
                 self.modifiers = modifiers;
+                self.focus_admission = FocusAdmission::Armed;
+                self.logical_pixels_per_input_unit = 1.0;
                 self.focused = true;
                 // Edge coordinates are independent of a newer unordered packet.
                 let pointer = self.pointer_position;
@@ -328,11 +916,22 @@ impl ViewportNavigationInput {
                         Vec2::new(snapshot.x_css_pixels, snapshot.y_css_pixels)
                             .clamp(Vec2::ZERO, self.viewport_size),
                     );
+                } else {
+                    self.pointer_position = None;
                 }
-                self.record_primary_edge(buttons.primary);
-                self.pointer_position = pointer;
-                self.viewport_size = viewport;
-                self.buttons = buttons;
+                let edge_position = self.pointer_position;
+                let edge_viewport = self.viewport_size;
+                self.record_button_state(buttons);
+                self.pointer_position = if rearming {
+                    edge_position
+                } else {
+                    pointer.or(edge_position)
+                };
+                self.viewport_size = if rearming && edge_position.is_some() {
+                    edge_viewport
+                } else {
+                    viewport
+                };
                 self.pan_multiplier = REMOTE_PAN_MULTIPLIER;
                 self.note_remote_activity();
             }
@@ -340,13 +939,22 @@ impl ViewportNavigationInput {
                 sequence,
                 modifiers,
                 stream_generation,
+                code,
+                pressed,
+                repeat,
                 ..
             }) => {
-                if !self.accept_sequence(sequence) || !self.accept_generation(stream_generation) {
+                if !self.accept_generation(stream_generation) || !self.accept_sequence(sequence) {
+                    return;
+                }
+                if self.focus_admission != FocusAdmission::Armed {
                     return;
                 }
                 self.modifiers = modifiers;
                 self.focused = true;
+                if pressed && !repeat && code == "Escape" {
+                    self.cancel_gesture();
+                }
                 self.note_remote_activity();
             }
             InputCommand::FocusChanged(FocusState { focused, sequence }) => {
@@ -355,14 +963,15 @@ impl ViewportNavigationInput {
                 }
                 self.focused = focused;
                 if focused {
+                    self.focus_admission = FocusAdmission::Armed;
                     self.note_remote_activity();
                 } else {
-                    self.clear_remote_state();
+                    self.transfer_focus();
                 }
             }
             InputCommand::ReleaseAll(release) => {
                 if self.accept_sequence(release.sequence) {
-                    self.clear_remote_state();
+                    self.release_input();
                 }
             }
             InputCommand::SetModifiers(modifiers) => {
@@ -380,8 +989,24 @@ impl ViewportNavigationInput {
             return;
         }
         self.last_motion_sequence = motion.sequence;
-        self.pointer_delta = Vec2::new(motion.dx_css_pixels, motion.dy_css_pixels);
-        self.wheel_delta = Vec2::new(motion.wheel_x, motion.wheel_y);
+        if self.focus_admission != FocusAdmission::Armed {
+            return;
+        }
+        if self.ordered_camera && self.buttons != PointerButtons::default() {
+            // The reliable stream owns the held gesture's position. A late
+            // unordered packet can neither move the tool nor the camera.
+            return;
+        }
+        self.pointer_delta = if self.ordered_camera {
+            Vec2::ZERO
+        } else {
+            Vec2::new(motion.dx_css_pixels, motion.dy_css_pixels)
+        };
+        self.wheel_delta = if self.ordered_camera {
+            Vec2::ZERO
+        } else {
+            Vec2::new(motion.wheel_x, motion.wheel_y)
+        };
         self.pan_multiplier = REMOTE_PAN_MULTIPLIER;
         self.viewport_size = Vec2::new(
             motion.viewport_css_width.max(1.0),
@@ -395,19 +1020,50 @@ impl ViewportNavigationInput {
         self.note_remote_activity();
     }
 
-    pub(crate) fn clear_remote_state(&mut self) {
-        self.pointer_delta = Vec2::ZERO;
-        self.wheel_delta = Vec2::ZERO;
+    /// Capture loss is not a new stream. Keep the sequence and generation
+    /// fences so late packets cannot rebind the viewport to an obsolete stream.
+    pub(crate) fn transfer_focus(&mut self) {
+        if self.buttons != PointerButtons::default() {
+            self.release_input();
+            return;
+        }
+        // A completed context request may transfer focus to its menu. Do not
+        // revoke the authority stamp merely for leaving the viewport surface.
+        self.reset_frame_motion();
+        self.focused = false;
+        if self.focus_admission != FocusAdmission::Cancelled {
+            self.focus_admission = FocusAdmission::MenuTransfer;
+        }
+        self.reliable_pointer = None;
+        self.pointer_position = None;
+        self.modifiers = InputModifiers::default();
+    }
+
+    pub(crate) fn release_input(&mut self) {
+        self.gesture_revision = self.gesture_revision.wrapping_add(1);
+        self.focus_admission = FocusAdmission::Cancelled;
+        self.reset_frame_motion();
         self.buttons = PointerButtons::default();
+        self.gesture = GestureArbitration::default();
+        self.travel_start = None;
+        self.travel_dragged = false;
         self.cancel_primary_input();
         self.modifiers = InputModifiers::default();
         self.pointer_position = None;
         self.focused = false;
-        self.generation = 0;
         self.pan_multiplier = 1.0;
+        self.remote_last_activity = None;
+    }
+
+    /// Only actual transport/session replacement resets ordering fences.
+    pub(crate) fn clear_remote_state(&mut self) {
+        self.release_input();
+        self.focus_admission = FocusAdmission::Armed;
+        self.gesture_revision = self.gesture_revision.wrapping_add(1);
+        self.generation = 0;
         self.last_input_sequence = 0;
         self.last_motion_sequence = 0;
-        self.remote_last_activity = None;
+        self.last_reliable_motion_sequence = 0;
     }
 
     pub(crate) fn expire_remote_input(&mut self) {
@@ -415,11 +1071,10 @@ impl ViewportNavigationInput {
             .remote_last_activity
             .is_some_and(|last| last.elapsed() >= REMOTE_INPUT_TIMEOUT)
         {
-            // Explicit blur/disconnect resets the intent queue. The idle
-            // watchdog only needs to release held input; a completed click may
-            // still be traversing multiple GPU batches after input goes quiet.
+            // The watchdog retires held input but preserves sequence fences.
+            // A completed click may still be traversing multiple GPU batches.
             if self.buttons != PointerButtons::default() {
-                self.clear_remote_state();
+                self.release_input();
             } else {
                 self.modifiers = InputModifiers::default();
                 self.remote_last_activity = None;
@@ -469,6 +1124,7 @@ pub(crate) fn apply_local_navigation_input(
     mut orbit_anchor: Local<Option<Vec2>>,
     mut input: ResMut<ViewportNavigationInput>,
     gate: ViewerInteractionGate,
+    capture: Option<Res<HostUiInputCapture>>,
 ) {
     let Ok((window_entity, window)) = window.single() else {
         if let Some(events) = window_events.as_deref() {
@@ -529,22 +1185,32 @@ pub(crate) fn apply_local_navigation_input(
     // The combined WindowEvent stream preserves OS order across CursorMoved,
     // KeyboardInput and MouseButtonInput. Never sample the end-of-frame cursor
     // for more than one edge, even if press/release happened in one Update.
-    let locked = gate.locked();
+    let locked = gate.locked()
+        || capture
+            .as_ref()
+            .is_some_and(|capture| capture.wants_pointer);
     if let Some(events) = window_events.as_deref() {
+        input.enable_ordered_camera();
         for event in window_event_cursor.read(events) {
-            ordered_native.apply_event(
-                event,
-                window_entity,
-                input.viewport_size,
-                !locked,
-                &mut input,
-            );
+            if !locked
+                && !capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.wants_keyboard)
+                && matches!(event, WindowEvent::KeyboardInput(key)
+                    if key.window == window_entity && key.key_code == KeyCode::Escape
+                        && key.state.is_pressed() && !key.repeat)
+            {
+                input.cancel_gesture();
+            }
+            let viewport_size = input.viewport_size;
+            ordered_native.apply_event(event, window_entity, viewport_size, !locked, &mut input);
         }
     } else {
-        // Headless/test applications may omit WindowEvent registration. It is
-        // unsafe to reconstruct click positions from level-only ButtonInput.
+        // A level-only sample can drive navigation, never a selection edge.
         ordered_native.modifier_keys.clear();
-        ordered_native.reset_pointer(&mut input);
+        input.cancel_primary_input();
+        input.gesture.update(sampled_buttons);
+        input.buttons = sampled_buttons;
     }
     if ordered_native.focused != window.focused {
         ordered_native.focused = window.focused;
@@ -559,15 +1225,14 @@ pub(crate) fn apply_local_navigation_input(
         return;
     }
     input.focused = window.focused;
-    input.buttons = sampled_buttons;
-
-    let pan_drag = !input.modifiers.control
-        && (input.buttons.auxiliary
-            || (input.modifiers.shift && (input.buttons.primary || input.buttons.secondary)));
-    let orbit_drag = !input.modifiers.shift
-        && !input.modifiers.control
-        && input.buttons.primary
-        && input.buttons.secondary;
+    if window_events.is_some() {
+        *pan_anchor = None;
+        *orbit_anchor = None;
+        return;
+    }
+    let navigation = input.navigation_motion();
+    let pan_drag = navigation == NavigationMotion::Pan;
+    let orbit_drag = navigation == NavigationMotion::Orbit;
     let cursor = window.cursor_position();
 
     if !pan_drag {

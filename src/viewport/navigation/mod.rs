@@ -2,5 +2,6 @@
 
 pub(crate) mod camera;
 pub(crate) mod input;
+pub(crate) mod interaction;
 pub(crate) mod section_box;
 pub(crate) mod selection;

@@ -4,10 +4,10 @@ use super::counters::RendererCounters;
 use super::runner::BenchmarkRunState;
 use super::scenario::BenchmarkScenarioId;
 use crate::api::RenderServerInterface;
+use crate::transport::webrtc::WebRtcTransportState;
 use crate::viewport::navigation::camera::ArcballCameraSet;
 use crate::viewport::navigation::input::ViewportNavigationInput;
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
-use crate::transport::webrtc::WebRtcTransportState;
 use bevy::prelude::*;
 use bevy_glacial::prelude::GroundGrid;
 use viewport_protocol::{
@@ -125,7 +125,7 @@ pub fn scenario_action_driver_system(
                     offset: 0,
                     limit: 50,
                 };
-                let _ = iface.submit_viewport_command(ViewportCommandEnvelope::new(
+                let _ = iface.submit_trusted_local_viewport_command(ViewportCommandEnvelope::new(
                     format!("s19-q-{frame}"),
                     cmd,
                 ));
@@ -210,7 +210,7 @@ pub fn scenario_action_driver_system(
                     offset: 0,
                     limit: 20,
                 };
-                let _ = iface.submit_viewport_command(ViewportCommandEnvelope::new(
+                let _ = iface.submit_trusted_local_viewport_command(ViewportCommandEnvelope::new(
                     format!("s22-q-{frame}"),
                     q,
                 ));
@@ -218,7 +218,7 @@ pub fn scenario_action_driver_system(
                     overlay: OverlayKind::GroundGrid,
                     enabled: true,
                 };
-                let _ = iface.submit_viewport_command(ViewportCommandEnvelope::new(
+                let _ = iface.submit_trusted_local_viewport_command(ViewportCommandEnvelope::new(
                     format!("s22-c-{frame}"),
                     cmd,
                 ));
@@ -240,7 +240,7 @@ pub fn scenario_action_driver_system(
                     offset: 0,
                     limit: 20,
                 };
-                let _ = iface.submit_viewport_command(ViewportCommandEnvelope::new(
+                let _ = iface.submit_trusted_local_viewport_command(ViewportCommandEnvelope::new(
                     if failure_probe {
                         "s23-failure-probe".into()
                     } else {

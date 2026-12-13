@@ -1,7 +1,7 @@
 //! Orbit/pan/zoom camera controller backed by Bevy's `PanOrbitCamera`.
 //!
 //! - Scroll            → focus-centered exponential zoom
-//! - Middle/Shift drag → pixel-locked screen-space pan
+//! - Middle drag       → pixel-locked screen-space pan
 //! - Left + Right drag → orbit around focus (fixed +Y up)
 //!
 //! Run conditions yield to host UI when a panel wants the pointer, so orbiting
@@ -35,7 +35,9 @@ use crate::viewport::navigation::input::{
     ViewportNavigationInput, apply_local_navigation_input, reset_navigation_frame,
     ui_wants_pointer_input,
 };
+use crate::viewport::navigation::interaction::ControllerAuthority;
 use crate::viewport::presentation::ViewportEventOutbox;
+use crate::viewport::presentation::queues::CommandOrigin;
 
 pub(crate) use framing::{
     FramingFit, FramingOutcome, apply_framing_fit, effective_viewport_size,
@@ -97,15 +99,14 @@ impl Plugin for ArcballCameraPlugin {
             .init_resource::<ViewportNavigationInput>()
             .init_resource::<CameraNavigationConfig>()
             .init_resource::<CameraOrientationState>()
+            .init_resource::<PreparedCameraMotion>()
             .configure_sets(
                 Update,
                 (ArcballCameraSet::PrepareInput, ArcballCameraSet::ApplyInput).chain(),
             )
             .add_systems(
                 PreUpdate,
-                PanOrbitCamera::update_camera_positions
-                    .run_if(arcball_is_active)
-                    .in_set(SyncCameraPosition),
+                integrate_pan_orbit_camera.in_set(SyncCameraPosition),
             )
             .add_systems(
                 PreUpdate,
@@ -227,17 +228,78 @@ enum ActiveMotion {
     Orbit,
 }
 
+/// Origin and input epoch of the motion staged in the Bevy controller. The
+/// actual pose is committed in PreUpdate, after a fresh authority check.
+#[derive(Resource, Default)]
+struct PreparedCameraMotion {
+    origin: Option<CommandOrigin>,
+    epoch: u64,
+    mode: ActiveMotion,
+    gesture: Option<u64>,
+    supersedes_fly_to: bool,
+}
+
+fn integrate_pan_orbit_camera(
+    mut camera_set: ParamSet<(
+        Query<(&Transform, Entity), With<PanOrbitCamera>>,
+        Query<(&mut PanOrbitCamera, &Camera, Mut<Projection>)>,
+        Query<&mut Transform, With<PanOrbitCamera>>,
+    )>,
+    event: MessageWriter<bevy::window::RequestRedraw>,
+    time: Res<Time<Real>>,
+    input: Res<ViewportNavigationInput>,
+    mount: Res<CameraMount>,
+    mut prepared: ResMut<PreparedCameraMotion>,
+    mut fly_to: Option<ResMut<FlyTo>>,
+    controller: ControllerAuthority,
+) {
+    let active = matches!(*mount, CameraMount::Arcball);
+    let permit = prepared
+        .origin
+        .as_ref()
+        .map(|origin| controller.acquire(origin));
+    if !active
+        || prepared.origin.as_ref().is_some_and(|origin| {
+            prepared.epoch != input.primary_epoch() || origin != input.command_origin()
+        })
+        || permit.as_ref().is_some_and(Result::is_err)
+    {
+        if prepared.origin.is_some() {
+            for (mut pan_orbit, _, _) in &mut camera_set.p1() {
+                // end_move can turn unconsumed input into momentum. Retired
+                // motion has no remaining authorized integration to preserve.
+                pan_orbit.current_motion = CurrentMotion::Stationary;
+            }
+        }
+        *prepared = PreparedCameraMotion::default();
+        return;
+    }
+    if std::mem::take(&mut prepared.supersedes_fly_to) {
+        cancel_manual_fly_to(fly_to.as_deref_mut());
+    }
+    PanOrbitCamera::update_camera_positions(camera_set, event, time);
+}
+
+fn cancel_manual_fly_to(fly_to: Option<&mut FlyTo>) {
+    if let Some(fly) = fly_to
+        && (fly.remaining > 0.0 || fly.framing_intent.is_some())
+    {
+        fly.cancel();
+    }
+}
+
 /// Routes unified native and remote `ViewportNavigationInput` into native
 /// `PanOrbitCamera` pan/orbit and projection-appropriate exponential zoom
 /// (camera-to-focus dolly for perspective; decoupled log-scale magnification
 /// for orthographic without gratuitous depth translation).
 fn drive_pan_orbit_camera(
-    input: Res<ViewportNavigationInput>,
+    mut input: ResMut<ViewportNavigationInput>,
     capture: Option<Res<crate::viewport::navigation::input::HostUiInputCapture>>,
     gate: crate::viewport::navigation::input::ViewerInteractionGate,
     config: Res<CameraNavigationConfig>,
     mut fly_to: Option<ResMut<FlyTo>>,
-    mut active: Local<ActiveMotion>,
+    mut prepared: ResMut<PreparedCameraMotion>,
+    controller: ControllerAuthority,
     mut cameras: Query<(
         &mut Transform,
         &mut ArcballCamera,
@@ -246,41 +308,54 @@ fn drive_pan_orbit_camera(
         Option<&Camera>,
     )>,
 ) {
-    if gate.locked() || !input.focused || ui_wants_pointer_input(capture) {
-        if *active != ActiveMotion::None {
+    if gate.locked() || !input.focused || ui_wants_pointer_input(capture) || !input.pick_admitted()
+    {
+        if prepared.origin.as_ref() == Some(input.command_origin())
+            && prepared.mode != ActiveMotion::None
+        {
             for (_, _, mut pan_orbit, _, _) in cameras.iter_mut() {
-                pan_orbit.end_move();
+                pan_orbit.current_motion = CurrentMotion::Stationary;
             }
-            *active = ActiveMotion::None;
+            *prepared = PreparedCameraMotion::default();
         }
         return;
     }
 
-    let pan_drag = !input.modifiers.control
-        && (input.buttons.auxiliary
-            || (input.modifiers.shift && (input.buttons.primary || input.buttons.secondary)));
-    let both_lr = !input.modifiers.shift
-        && !input.modifiers.control
-        && input.buttons.primary
-        && input.buttons.secondary;
-    let pan_multiplier = if input.pan_multiplier.is_finite() && input.pan_multiplier > 0.0 {
-        input.pan_multiplier
+    let sample = input.take_camera_sample();
+    let origin = input.command_origin();
+    let Ok(_permit) = controller.acquire(origin) else {
+        return;
+    };
+    if prepared.origin.as_ref() != Some(origin) || prepared.epoch != input.primary_epoch() {
+        if prepared.origin.is_some() {
+            for (_, _, mut pan_orbit, _, _) in cameras.iter_mut() {
+                pan_orbit.current_motion = CurrentMotion::Stationary;
+            }
+        }
+        *prepared = PreparedCameraMotion::default();
+    }
+    let pan_drag = sample.motion == super::input::NavigationMotion::Pan;
+    let both_lr = sample.motion == super::input::NavigationMotion::Orbit;
+    let pan_multiplier = if sample.pan_multiplier.is_finite() && sample.pan_multiplier > 0.0 {
+        sample.pan_multiplier
     } else {
         1.0
     };
-    let scroll_delta = if input.wheel_delta.y.is_finite() {
-        input.wheel_delta.y
+    let scroll_delta = if sample.wheel.y.is_finite() {
+        sample.wheel.y
     } else {
         0.0
     };
 
-    // Active user navigation supersedes any in-flight programmatic FlyTo tween
-    // so manual gestures and focus transitions never compete.
-    if (pan_drag || both_lr || scroll_delta != 0.0)
-        && let Some(fly) = fly_to.as_deref_mut()
-        && (fly.remaining > 0.0 || fly.framing_intent.is_some())
-    {
-        fly.cancel();
+    // Wheel is synchronous. Pan/orbit cancel an existing transition only
+    // when the later Bevy integrator can commit the admitted motion.
+    if scroll_delta != 0.0 {
+        cancel_manual_fly_to(fly_to.as_deref_mut());
+    }
+    if pan_drag || both_lr {
+        prepared.origin = Some(origin.clone());
+        prepared.epoch = input.primary_epoch();
+        prepared.supersedes_fly_to = true;
     }
 
     for (mut transform, mut cam, mut pan_orbit, mut projection, camera) in cameras.iter_mut() {
@@ -351,26 +426,29 @@ fn drive_pan_orbit_camera(
         let focus_anchor = DVec3::new(0.0, 0.0, -active_distance);
 
         if pan_drag {
-            if *active != ActiveMotion::Pan {
+            if prepared.mode != ActiveMotion::Pan || prepared.gesture != Some(sample.gesture_id) {
                 pan_orbit.start_pan(Some(focus_anchor));
-                *active = ActiveMotion::Pan;
+                prepared.mode = ActiveMotion::Pan;
+                prepared.gesture = Some(sample.gesture_id);
             }
             if let Some(final_pan) =
-                validated_pan_delta(input.pointer_delta, pan_multiplier, cam.pan_sensitivity)
+                validated_pan_delta(sample.delta, pan_multiplier, cam.pan_sensitivity)
             {
                 pan_orbit.send_screenspace_input(final_pan);
             }
         } else if both_lr {
-            if *active != ActiveMotion::Orbit {
+            if prepared.mode != ActiveMotion::Orbit || prepared.gesture != Some(sample.gesture_id) {
                 pan_orbit.start_orbit(Some(focus_anchor));
-                *active = ActiveMotion::Orbit;
+                prepared.mode = ActiveMotion::Orbit;
+                prepared.gesture = Some(sample.gesture_id);
             }
-            if let Some(final_orbit) = validated_orbit_delta(input.pointer_delta) {
+            if let Some(final_orbit) = validated_orbit_delta(sample.delta) {
                 pan_orbit.send_screenspace_input(final_orbit);
             }
-        } else if *active != ActiveMotion::None {
+        } else if prepared.mode != ActiveMotion::None {
             pan_orbit.end_move();
-            *active = ActiveMotion::None;
+            prepared.mode = ActiveMotion::None;
+            prepared.gesture = None;
         }
     }
 }

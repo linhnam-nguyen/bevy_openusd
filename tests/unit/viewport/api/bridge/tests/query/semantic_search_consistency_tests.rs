@@ -12,11 +12,11 @@ use crate::api::bridge::query::{
 use crate::api::bridge::state::{SceneSearchRequest, SceneSearchRequests};
 use crate::api::query::SceneQueryService;
 use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
+use crate::semantic::viewport::SemanticDiffState;
+use crate::semantic::viewport::SemanticSyncState;
 use crate::viewport::rendering::scene::{
     ActiveHierarchyProvider, BimClassificationRecipeState, CurrentHierarchyProjection,
 };
-use crate::semantic::viewport::SemanticDiffState;
-use crate::semantic::viewport::SemanticSyncState;
 use crate::viewport::stage::StageInfo;
 
 use super::semantic_edit_integration_support::*;
@@ -207,13 +207,13 @@ fn live_edit_converges_into_bim_classification_search_and_diff() -> Result<()> {
 
 #[test]
 fn stale_bim_search_result_is_dropped_after_project_activation() {
-    let semantic =
-        SemanticSyncState::from_test_snapshot(crate::bim::test_fixtures::snapshot());
+    let semantic = SemanticSyncState::from_test_snapshot(crate::bim::test_fixtures::snapshot());
     let snapshot = semantic.shared_snapshot().expect("fixture snapshot");
     let index = semantic.shared_bim_index().expect("fixture BIM index");
     let service = SceneQueryService::default();
     assert!(service.submit_bim_search(
         "stale-bim-generation".to_owned(),
+        crate::api::CommandOrigin::TrustedLocal,
         BimSearchQuery::PropertyNameRegex {
             pattern: ".*".to_owned(),
             page: BimPageRequest::new(0, 20),
@@ -227,6 +227,7 @@ fn stale_bim_search_result_is_dropped_after_project_activation() {
     pending.pending.insert(
         "stale-bim-generation".to_owned(),
         SceneSearchRequest {
+            origin: crate::api::CommandOrigin::TrustedLocal,
             query: "bim".to_owned(),
             offset: 0,
             submitted_at: std::time::Instant::now(),

@@ -14,39 +14,27 @@ use super::{
 #[derive(Component, Debug, Copy, Clone)]
 pub(crate) struct SectionBoxGizmoTarget;
 
-/// Copies a transform changed by Glacial's Last-schedule gizmo pass into the
-/// renderer-owned Section Box state. The target is the aggregate box, never a
-/// selected USD entity, so interaction remains non-authoring and renderer-local.
+/// Capture a result immediately after the admitted Glacial sample. The
+/// aggregate Section Box remains renderer-local and never authors USD.
 pub(crate) fn capture_section_box_gizmo_transform(
-    mut state: ResMut<SectionBoxState>,
-    targets: Query<(&Transform, &GizmoTarget), With<SectionBoxGizmoTarget>>,
-    gate: crate::viewport::navigation::input::ViewerInteractionGate,
+    state: &mut SectionBoxState,
+    transform: Transform,
+    target: &GizmoTarget,
 ) {
-    if gate.locked() {
-        state.face_drag = None;
-        return;
+    match target.latest_result() {
+        Some(GizmoResult::ResizeFace { face, delta }) => {
+            apply_section_box_face_drag(
+                state,
+                SectionBoxFace::from_bounds_face(face),
+                delta as f32,
+            );
+        }
+        Some(_) => {
+            state.face_drag = None;
+            apply_section_box_gizmo_transform(state, transform);
+        }
+        None => {}
     }
-    let Ok((transform, target)) = targets.single() else {
-        return;
-    };
-    if target.latest_result().is_none() && !target.is_active() {
-        state.face_drag = None;
-        return;
-    }
-
-    if target.is_active()
-        && let Some(GizmoResult::ResizeFace { face, delta }) = target.latest_result()
-    {
-        apply_section_box_face_drag(
-            &mut state,
-            SectionBoxFace::from_bounds_face(face),
-            delta as f32,
-        );
-        return;
-    }
-
-    state.face_drag = None;
-    apply_section_box_gizmo_transform(&mut state, *transform);
 }
 
 fn apply_section_box_gizmo_transform(state: &mut SectionBoxState, transform: Transform) {
@@ -88,8 +76,13 @@ pub(crate) fn sync_section_box_gizmo_target(
         With<SectionBoxGizmoTarget>,
     >,
     gate: crate::viewport::navigation::input::ViewerInteractionGate,
+    mut interaction: Option<ResMut<crate::viewport::navigation::interaction::InteractionState>>,
 ) {
-    if gate.locked() || !state.enabled || !state.visible {
+    let reset = interaction.as_deref_mut().is_some_and(|interaction| {
+        let reset = interaction.take_gizmo_reset();
+        reset || interaction.blocked()
+    });
+    if reset || gate.locked() || !state.enabled || !state.visible {
         for (entity, ..) in &mut targets {
             commands.entity(entity).despawn();
         }

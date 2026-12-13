@@ -6,16 +6,14 @@ mod tests {
     use usd_model::{HashDigest, SemanticSnapshot, SnapshotId, SnapshotSource};
     use viewport_protocol::*;
 
-    use crate::api::bridge::query::{
-        dispatch_scene_query_commands, publish_scene_query_results,
-    };
+    use crate::api::bridge::query::{dispatch_scene_query_commands, publish_scene_query_results};
     use crate::api::bridge::state::{SceneSearchRequest, SceneSearchRequests};
     use crate::api::query::SceneQueryService;
     use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
+    use crate::semantic::viewport::SemanticSyncState;
     use crate::viewport::rendering::scene::{
         ActiveHierarchyProvider, CurrentHierarchyProjection, SceneAnchorIndex,
     };
-    use crate::semantic::viewport::SemanticSyncState;
     use crate::viewport::stage::StageInfo;
 
     fn hierarchy_search_test_app(nodes: Vec<PrimNodeReadModel>) -> App {
@@ -256,6 +254,7 @@ mod tests {
         let service = SceneQueryService::default();
         assert!(service.submit_search(
             "stale-generation".to_owned(),
+            crate::api::CommandOrigin::TrustedLocal,
             "unused".to_owned(),
             0,
             10,
@@ -269,6 +268,7 @@ mod tests {
         pending.pending.insert(
             "stale-generation".to_owned(),
             SceneSearchRequest {
+                origin: crate::api::CommandOrigin::TrustedLocal,
                 query: "unused".to_owned(),
                 offset: 0,
                 submitted_at: std::time::Instant::now(),

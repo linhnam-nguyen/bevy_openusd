@@ -13,6 +13,13 @@ pub(super) fn queue_server_event_for_request(
     request_id: Option<String>,
     event: ServerEvent,
 ) {
+    // Do not assign a sequence or deliver controller-bound tokens to another
+    // session, including a legacy client that has never subscribed.
+    if let ServerEvent::Viewport(ViewportEvent::InteractionChanged { state: model }) = &event {
+        if model.session.as_ref() != Some(&state.session_id) {
+            return;
+        }
+    }
     match event {
         ServerEvent::Session(SessionEvent::Snapshot { state: snapshot }) => {
             queue_snapshot(state, request_id, snapshot, true);

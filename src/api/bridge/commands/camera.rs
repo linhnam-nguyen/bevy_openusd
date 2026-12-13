@@ -1,10 +1,10 @@
 use viewport_protocol::{CameraSource, StandardView, ViewportEvent, ViewportEventEnvelope};
 
-use crate::api::ViewportEventOutbox;
+use crate::api::{CommandOrigin, ViewportEventOutbox};
 use crate::viewport::navigation::camera::CameraMount;
 use crate::viewport::navigation::camera::{ArcballCamera, FlyTo};
 
-use super::super::helpers::reject;
+use super::super::helpers::reject_for_origin;
 
 pub(super) fn set_camera_source(
     request_id: String,
@@ -30,6 +30,7 @@ pub(super) fn set_camera_source(
 
 pub(super) fn set_standard_view(
     request_id: String,
+    origin: &CommandOrigin,
     view: StandardView,
     outbox: &mut ViewportEventOutbox,
     camera_mount: &mut CameraMount,
@@ -37,8 +38,9 @@ pub(super) fn set_standard_view(
     cameras: &bevy::prelude::Query<'_, '_, &ArcballCamera>,
 ) {
     let Ok(camera) = cameras.single() else {
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "standard view requires an active viewport camera".to_owned(),
         );

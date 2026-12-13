@@ -73,6 +73,8 @@ pub struct ServerCapabilities {
     /// The server produces generation-bound initial GPU projection readiness.
     #[serde(default)]
     pub supports_initial_gpu_projection: bool,
+    #[serde(default)]
+    pub supports_interaction_state: bool,
 }
 
 impl Default for ServerCapabilities {
@@ -90,6 +92,7 @@ impl Default for ServerCapabilities {
             stream_limits: StreamLimits::default(),
             supports_dynamic_resolution: true,
             supports_initial_gpu_projection: false,
+            supports_interaction_state: false,
         }
     }
 }
@@ -99,6 +102,7 @@ impl ServerCapabilities {
     pub fn for_codec(codec: CodecId) -> Self {
         Self {
             codecs: vec![codec],
+            supports_interaction_state: true,
             ..Self::default()
         }
     }

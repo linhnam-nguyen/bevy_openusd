@@ -200,7 +200,13 @@ fn attach_channel_callbacks(
     let close_label = label.clone();
     let application_for_close = application.clone();
     channel.connect_on_close(move |_| {
-        application_for_close.clear_remote_input();
+        if is_local {
+            match close_label.as_str() {
+                CONTROL_CHANNEL_LABEL => application_for_close.close_control_channel(),
+                INPUT_CHANNEL_LABEL => application_for_close.close_input_channel(),
+                _ => {}
+            }
+        }
         info!("[viewport-data-channel] {} closed", close_label);
     });
 

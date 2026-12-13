@@ -1,3 +1,5 @@
+use super::super::helpers::reject_for_origin;
+use crate::api::CommandOrigin;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,30 +11,41 @@ use viewport_protocol::{
 
 use crate::api::ViewportEventOutbox;
 use crate::bim::BimProvenanceService;
-use crate::viewport::rendering::scene::SelectedTargets;
 use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState};
+use crate::viewport::rendering::scene::SelectedTargets;
 
 pub(in crate::api::bridge) fn dispatch(
     request_id: String,
+    origin: &CommandOrigin,
     selection: Option<&SelectedTargets>,
     semantic: Option<&SemanticSyncState>,
     semantic_diff: Option<&SemanticDiffState>,
     outbox: &mut ViewportEventOutbox,
 ) {
-    dispatch_with_policy(request_id, selection, semantic, semantic_diff, true, outbox);
+    dispatch_with_policy(
+        request_id,
+        origin,
+        selection,
+        semantic,
+        semantic_diff,
+        true,
+        outbox,
+    );
 }
 
 pub(in crate::api::bridge) fn dispatch_read_only(
     request_id: String,
+    origin: &CommandOrigin,
     selection: Option<&SelectedTargets>,
     semantic: Option<&SemanticSyncState>,
     outbox: &mut ViewportEventOutbox,
 ) {
-    dispatch_with_policy(request_id, selection, semantic, None, false, outbox);
+    dispatch_with_policy(request_id, origin, selection, semantic, None, false, outbox);
 }
 
 fn dispatch_with_policy(
     request_id: String,
+    origin: &CommandOrigin,
     selection: Option<&SelectedTargets>,
     semantic: Option<&SemanticSyncState>,
     semantic_diff: Option<&SemanticDiffState>,
@@ -40,24 +53,27 @@ fn dispatch_with_policy(
     outbox: &mut ViewportEventOutbox,
 ) {
     let Some(selection) = selection else {
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "BIM selection state is unavailable".to_owned(),
         );
         return;
     };
     let Some(snapshot) = semantic.and_then(|state| state.snapshot()) else {
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "BIM semantic snapshot is unavailable".to_owned(),
         );
         return;
     };
     let Some(index) = semantic.and_then(SemanticSyncState::shared_bim_index) else {
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "BIM semantic index is unavailable".to_owned(),
         );
@@ -66,7 +82,13 @@ fn dispatch_with_policy(
 
     let selection_model = &selection.0;
     let diff = semantic_diff.and_then(|state| state.bim_property_diff(&selection_model.targets));
-    let properties = match read_properties(snapshot, index, selection_model, selection.revision(), allow_value_edit) {
+    let properties = match read_properties(
+        snapshot,
+        index,
+        selection_model,
+        selection.revision(),
+        allow_value_edit,
+    ) {
         Ok(properties) => properties,
         Err(_error)
             if diff.as_ref().is_some_and(|value| {
@@ -80,7 +102,7 @@ fn dispatch_with_policy(
             }
         }
         Err(error) => {
-            reject(outbox, request_id, error);
+            reject_for_origin(outbox, origin, request_id, error);
             return;
         }
     };
@@ -102,22 +124,14 @@ fn read_properties(
         .read_properties(
             selection,
             selection_revision,
-            crate::bim::BimReadPolicy {
-                allow_value_edit,
-            },
+            crate::bim::BimReadPolicy { allow_value_edit },
         )
         .map_err(|error| error.to_string())
 }
 
-fn reject(outbox: &mut ViewportEventOutbox, request_id: String, reason: String) {
-    outbox.push(ViewportEventEnvelope::new(
-        Some(request_id.clone()),
-        ViewportEvent::CommandRejected { request_id, reason },
-    ));
-}
-
 pub(in crate::api::bridge) fn submit_provenance(
     request_id: String,
+    origin: &CommandOrigin,
     target: SceneAnchor,
     property: String,
     history_head: String,
@@ -157,6 +171,7 @@ pub(in crate::api::bridge) fn submit_provenance(
 
     if service.submit(
         request_id.clone(),
+        origin.clone(),
         target.clone(),
         property.clone(),
         entity.key.clone(),
@@ -166,8 +181,9 @@ pub(in crate::api::bridge) fn submit_provenance(
     ) {
         return;
     }
-    reject(
+    reject_for_origin(
         outbox,
+        origin,
         request_id,
         "BIM property provenance worker is unavailable".to_owned(),
     );

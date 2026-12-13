@@ -64,8 +64,14 @@ pub(super) fn handle_handshake(
     }
 
     let requested_role = hello.requested_role;
-    if requested_role == SessionRole::Controller && !state.interface.target_controller_allowed(&hello.client_id) {
-        send_handshake_rejection(channel, state, HandshakeRejectionReason::InvalidClientIdentity);
+    if requested_role == SessionRole::Controller
+        && !state.interface.target_controller_allowed(&hello.client_id)
+    {
+        send_handshake_rejection(
+            channel,
+            state,
+            HandshakeRejectionReason::InvalidClientIdentity,
+        );
         return;
     }
     state.client_name = hello.client_id.clone();
@@ -107,6 +113,25 @@ pub(super) fn handle_handshake(
     } else {
         None
     };
+
+    // Publish the admitted controller before exposing Ready. The exclusive
+    // lifecycle fence may reject publication if the owner was sealed meanwhile.
+    // Never hold that fence across DataChannel delivery.
+    if requested_role == SessionRole::Controller
+        && let Err(error) = state
+            .interface
+            .note_handoff_controller(state.session_id.clone())
+    {
+        warn!("[viewport-data-channel] controller publication rejected: {error:?}");
+        state.admission.unregister(&state.session_id);
+        state.role = None;
+        send_handshake_rejection(
+            channel,
+            state,
+            HandshakeRejectionReason::UnsupportedCapabilities,
+        );
+        return;
+    }
 
     state.client_sequence = envelope.sequence;
     remember_request_id(state, request_id);
@@ -162,9 +187,4 @@ pub(super) fn handle_handshake(
             status: semantic_sync_status,
         }),
     );
-    // The local owner publishes a receipt for this exact controller. The
-    // frontend must still reduce Ready and the complete snapshot before commit.
-    if requested_role == SessionRole::Controller {
-        state.interface.note_handoff_controller(session_id);
-    }
 }

@@ -65,6 +65,50 @@ fn recent_request_ids_are_deduplicated() {
 }
 
 #[test]
+fn scoped_rejection_cannot_correlate_with_a_replacement_session() {
+    use viewport_protocol::{ViewportEvent, ViewportEventEnvelope};
+
+    let old_id = SessionId::new("old-controller");
+    let new_id = SessionId::new("replacement-controller");
+    let session = |id| {
+        let session = ApplicationSession::new(
+            id,
+            ViewportReadModel::unloaded("stage.usda"),
+            RenderServerInterface::default(),
+        );
+        session.state.lock().unwrap().handshaken = true;
+        session
+    };
+    let old = session(old_id.clone());
+    let replacement = session(new_id);
+    let rejection = ViewportEventEnvelope::new(
+        Some("product-1".to_owned()),
+        ViewportEvent::CommandRejected {
+            request_id: "product-1".to_owned(),
+            reason: "Controller retired".to_owned(),
+        },
+    )
+    .for_session_only(Some(&old_id));
+
+    replacement.queue_authoritative_event(rejection.clone());
+    old.queue_authoritative_event(rejection.clone());
+
+    let replacement_state = replacement.state.lock().unwrap();
+    assert!(replacement_state.pending_server_events.is_empty());
+    assert_eq!(replacement_state.server_sequence, 1);
+    let old_state = old.state.lock().unwrap();
+    let event = old_state.pending_server_events.front().unwrap();
+    assert_eq!(event.request_id.as_deref(), Some("product-1"));
+    assert_eq!(event.session_id, old_id);
+    assert!(
+        serde_json::to_value(rejection)
+            .unwrap()
+            .get("recipient")
+            .is_none()
+    );
+}
+
+#[test]
 fn disconnect_produces_internal_close_and_handles_queue_saturation() {
     let interface = RenderServerInterface::default();
     let session_id = SessionId::new("session-dc");

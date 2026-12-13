@@ -28,7 +28,7 @@ fn inject_test_navigation_input(
     if pending.viewport_size.x > 0.0 && pending.viewport_size.y > 0.0 {
         input.viewport_size = pending.viewport_size;
     }
-    input.buttons = pending.buttons;
+    input.record_button_state(pending.buttons);
     input.pointer_delta = pending.pointer_delta;
     input.wheel_delta = pending.wheel_delta;
     pending.wheel_delta = Vec2::ZERO;

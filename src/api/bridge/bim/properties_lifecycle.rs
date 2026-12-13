@@ -1,16 +1,17 @@
+use crate::api::CommandOrigin;
 use bevy::prelude::*;
 
 use super::properties;
 use crate::api::ViewportEventOutbox;
-use crate::viewport::rendering::scene::SelectedTargets;
 use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState};
+use crate::viewport::rendering::scene::SelectedTargets;
 
 /// One property request retained until the current generation is readable.
 /// The latest request replaces an older one because the frontend read model is
 /// request-scoped and only the newest readiness result is authoritative.
 #[derive(Resource, Debug, Default, Clone, PartialEq, Eq)]
 pub(in crate::api::bridge) struct PendingBimProperties {
-    request_id: Option<String>,
+    request: Option<(String, CommandOrigin)>,
     generation: u64,
 }
 
@@ -18,22 +19,26 @@ impl PendingBimProperties {
     pub(in crate::api::bridge) fn replace(
         &mut self,
         request_id: String,
+        origin: CommandOrigin,
         generation: u64,
     ) {
-        self.request_id = Some(request_id);
+        self.request = Some((request_id, origin));
         self.generation = generation;
     }
 
-    pub(in crate::api::bridge) fn take_for(&mut self, generation: u64) -> Option<String> {
+    pub(in crate::api::bridge) fn take_for(
+        &mut self,
+        generation: u64,
+    ) -> Option<(String, CommandOrigin)> {
         if self.generation != generation {
             return None;
         }
-        self.request_id.take()
+        self.request.take()
     }
 
     pub(in crate::api::bridge) fn discard_stale(&mut self, generation: u64) {
         if self.generation < generation {
-            self.request_id = None;
+            self.request = None;
         }
     }
 }
@@ -47,7 +52,9 @@ pub(in crate::api::bridge) fn replay_pending_bim_properties(
     candidate: Option<Res<crate::viewport::stage::CandidateReadModel>>,
     mut outbox: ResMut<ViewportEventOutbox>,
 ) {
-    if candidate.is_some() { return; }
+    if candidate.is_some() {
+        return;
+    }
     pending.discard_stale(stage_info.activation_generation);
     let Some(selection) = selection else {
         return;
@@ -61,11 +68,12 @@ pub(in crate::api::bridge) fn replay_pending_bim_properties(
     {
         return;
     }
-    let Some(request_id) = pending.take_for(stage_info.activation_generation) else {
+    let Some((request_id, origin)) = pending.take_for(stage_info.activation_generation) else {
         return;
     };
     properties::dispatch(
         request_id,
+        &origin,
         Some(&selection),
         Some(&semantic),
         semantic_diff.as_deref(),

@@ -21,7 +21,7 @@ use usd_model::{CanonicalValue, EntityKey, SemanticSnapshot, SnapshotSource};
 use usd_semantic::{SemanticConfig, SemanticExtractor};
 use viewport_protocol::{BimPropertyProvenanceReadModel, BimPropertyProvenanceStatus, SceneAnchor};
 
-use crate::api::LatestMailbox;
+use crate::api::{CommandOrigin, LatestMailbox};
 
 /// Resolve live USD field provenance (`ResolveInfo` — `L33`) for an attribute
 /// on the composed stage, reporting the winning opinion source, layer site, and
@@ -41,6 +41,7 @@ const MAX_PROVENANCE_HISTORY: usize = 64;
 #[derive(Debug)]
 struct BimProvenanceJob {
     request_id: String,
+    origin: CommandOrigin,
     target: SceneAnchor,
     property: String,
     entity_key: EntityKey,
@@ -53,6 +54,7 @@ struct BimProvenanceJob {
 #[derive(Debug)]
 pub(crate) struct BimProvenanceResult {
     pub(crate) request_id: String,
+    pub(crate) origin: CommandOrigin,
     pub(crate) activation_generation: u64,
     pub(crate) result: Result<BimPropertyProvenanceReadModel, String>,
 }
@@ -90,6 +92,7 @@ impl BimProvenanceService {
     pub(crate) fn submit(
         &self,
         request_id: String,
+        origin: CommandOrigin,
         target: SceneAnchor,
         property: String,
         entity_key: EntityKey,
@@ -101,6 +104,7 @@ impl BimProvenanceService {
         self.jobs
             .replace(BimProvenanceJob {
                 request_id,
+                origin,
                 target,
                 property,
                 entity_key,
@@ -147,6 +151,7 @@ fn provenance_worker(
         if results
             .replace(BimProvenanceResult {
                 request_id,
+                origin: job.origin,
                 activation_generation: job.activation_generation,
                 result,
             })

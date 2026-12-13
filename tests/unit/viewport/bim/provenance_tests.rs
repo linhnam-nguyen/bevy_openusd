@@ -100,6 +100,7 @@ fn worker_resolves_the_older_property_change_from_real_git_history() {
         .id
         .clone();
     let job = BimProvenanceJob {
+        origin: crate::api::CommandOrigin::TrustedLocal,
         request_id: "provenance-1".to_owned(),
         target: SceneAnchor::active_session("/World/Door"),
         property: "bim:Mark".to_owned(),
@@ -151,6 +152,7 @@ fn worker_cancels_a_started_job_when_its_generation_is_superseded() {
         .expect("read repository head")
         .expect("repository has a head");
     let job = BimProvenanceJob {
+        origin: crate::api::CommandOrigin::TrustedLocal,
         request_id: "provenance-stale".to_owned(),
         target: SceneAnchor::active_session("/World/Door"),
         property: "bim:Mark".to_owned(),

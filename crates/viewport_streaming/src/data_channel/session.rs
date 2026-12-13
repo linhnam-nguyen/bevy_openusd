@@ -75,9 +75,10 @@ impl ApplicationSession {
     }
 
     pub(crate) fn release_admission(&self) {
-        if let Ok(state) = self.state.lock() {
-            state.admission.unregister(&state.session_id);
+        if let Ok(mut state) = self.state.lock() {
             state.interface.clear_handoff_controller(&state.session_id);
+            state.role = None;
+            state.admission.unregister(&state.session_id);
             if state.handshaken {
                 let request = SemanticSyncRequest {
                     request_id: format!("disconnect-{}", state.session_id.0),
@@ -99,11 +100,18 @@ impl ApplicationSession {
         }
     }
 
-    pub(crate) fn clear_remote_input(&self) {
+    pub(crate) fn close_control_channel(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.interface.clear_handoff_controller(&state.session_id);
+            state.role = None;
+        }
+    }
+
+    pub(crate) fn close_input_channel(&self) {
         if let Ok(state) = self.state.lock()
             && state.role == Some(SessionRole::Controller)
         {
-            state.interface.clear_remote_input();
+            state.interface.clear_controller_input(&state.session_id);
         }
     }
 
@@ -112,7 +120,7 @@ impl ApplicationSession {
             error!("[viewport-data-channel] application session state is poisoned");
             return;
         };
-        if state.handshaken {
+        if state.handshaken && event.admits_delivery_to(&state.session_id) {
             queue_server_event_for_request(
                 &mut state,
                 event.request_id,

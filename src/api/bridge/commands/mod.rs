@@ -1,10 +1,13 @@
 use super::editor::apply_editor_command;
 use super::helpers::{
     emit_classification_field_catalogue, emit_presentation_changed, emit_snapshot,
-    emit_viewer_settings_changed, reject,
+    emit_viewer_settings_changed, reject_for_origin,
 };
-use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommand};
+use crate::api::{
+    ViewportCommandInbox, ViewportCommandWork, ViewportEventOutbox, ViewportTreeCommand,
+};
 use crate::viewport::navigation::input::ViewerInteractionGate;
+use crate::viewport::navigation::interaction::{ControllerAuthority, requires_current_controller};
 use crate::viewport::rendering::residency::EditPayloadPins;
 use crate::viewport::rendering::sampling::{
     ActiveUpscaler, SamplingCapabilities, SamplingSelectionError, choose_upscaler,
@@ -13,6 +16,7 @@ use bevy::prelude::*;
 use viewport_protocol::{PROTOCOL_VERSION, ViewportCommand};
 mod cadence;
 mod camera;
+mod interaction;
 mod presentation;
 mod selection;
 mod selection_dispatch;
@@ -34,7 +38,7 @@ pub(super) fn reject_locked_viewport_commands(
     if !gate.locked() {
         return;
     }
-    inbox.retain(|envelope| {
+    inbox.retain(|ViewportCommandWork { envelope, origin }| {
         let permitted = envelope.protocol_version != PROTOCOL_VERSION
             || (candidate
                 .as_ref()
@@ -46,6 +50,10 @@ pub(super) fn reject_locked_viewport_commands(
             || matches!(
                 envelope.command,
                 ViewportCommand::RequestSnapshot
+                    | ViewportCommand::Interaction {
+                        request:
+                            viewport_protocol::viewport::interaction::InteractionRequest::Subscribe
+                    }
                     | ViewportCommand::RequestBimClassificationFieldCatalogue { .. }
                     | ViewportCommand::RequestSceneChildren { .. }
                     | ViewportCommand::SearchScene { .. }
@@ -73,7 +81,12 @@ pub(super) fn reject_locked_viewport_commands(
             } else {
                 VIEWER_BINDING_PENDING
             };
-            reject(&mut outbox, envelope.request_id.clone(), reason.to_owned());
+            reject_for_origin(
+                &mut outbox,
+                origin,
+                envelope.request_id.clone(),
+                reason.to_owned(),
+            );
         }
         permitted
     });
@@ -83,12 +96,18 @@ pub(super) fn apply_viewport_commands(
     mut inbox: ResMut<ViewportCommandInbox>,
     mut outbox: ResMut<ViewportEventOutbox>,
     mut state: ApplyViewportCommandState<'_, '_>,
+    authority: ControllerAuthority,
 ) {
-    while let Some(envelope) = inbox.pop() {
+    while let Some(ViewportCommandWork {
+        mut envelope,
+        origin,
+    }) = inbox.pop_qualified()
+    {
         let request_id = envelope.request_id.clone();
         if envelope.protocol_version != PROTOCOL_VERSION {
-            reject(
+            reject_for_origin(
                 &mut outbox,
+                &origin,
                 request_id,
                 format!(
                     "unsupported protocol version {}; expected {}",
@@ -97,12 +116,84 @@ pub(super) fn apply_viewport_commands(
             );
             continue;
         }
+        // Before token consumption, direct lease admission, cancellation or invalidation.
+        let _permit = if requires_current_controller(&envelope.command) {
+            match authority.acquire(&origin) {
+                Ok(permit) => Some(permit),
+                Err(reason) => {
+                    reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let active_generation = state.configuration.p0().activation_generation;
+        let qualified_generation = state
+            .candidate
+            .as_ref()
+            .map_or(active_generation, |candidate| {
+                candidate.info.activation_generation
+            });
+        if requires_current_controller(&envelope.command)
+            && !matches!(&envelope.command, ViewportCommand::Interaction { .. })
+            && envelope
+                .stage_generation
+                .is_some_and(|generation| generation != qualified_generation)
+        {
+            reject_for_origin(
+                &mut outbox,
+                &origin,
+                request_id,
+                "Viewport action stage was superseded".to_owned(),
+            );
+            continue;
+        }
+        if let ViewportCommand::Interaction { request } = &envelope.command {
+            let Some(permit) = _permit.as_ref() else {
+                reject_for_origin(
+                    &mut outbox,
+                    &origin,
+                    request_id,
+                    "Interaction authority unavailable".to_owned(),
+                );
+                continue;
+            };
+            match interaction::resolve_request(request, &origin, &mut state, permit) {
+                Ok(Some(command)) => envelope.command = command,
+                Ok(None) => continue,
+                Err(reason) => {
+                    reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                    continue;
+                }
+            }
+        }
+        if let Err(reason) = interaction::admit_direct(&envelope.command, &mut state) {
+            reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+            continue;
+        }
+        if matches!(
+            &envelope.command,
+            ViewportCommand::SetCameraSource { .. }
+                | ViewportCommand::SetStandardView { .. }
+                | ViewportCommand::FocusTarget { .. }
+                | ViewportCommand::ReloadSession
+                | ViewportCommand::Seek { .. }
+                | ViewportCommand::SetPlayback { .. }
+                | ViewportCommand::SetSectionBox { .. }
+                | ViewportCommand::SetSubtreeVisibility { .. }
+                | ViewportCommand::SetHierarchyNodeVisibility { .. }
+                | ViewportCommand::SetHierarchySource { .. }
+                | ViewportCommand::SetBimClassificationRecipe { .. }
+        ) {
+            if let Some(interaction) = state.interaction.as_deref_mut() {
+                interaction.invalidate();
+            }
+        }
         if let Some(candidate) = state.candidate.as_deref_mut() {
             let cached_playback_current = candidate.cached_playback_ready()
                 && envelope.stage_generation == Some(candidate.info.activation_generation)
-                && state
-                    .timeline_interaction
-                    .owns_activation(envelope.source_session.as_ref());
+                && state.timeline_interaction.owns_activation(origin.session());
             match &envelope.command {
                 ViewportCommand::RequestSnapshot => {
                     emit_snapshot(
@@ -128,26 +219,28 @@ pub(super) fn apply_viewport_commands(
                 }
                 ViewportCommand::SetPlayback { playing } if cached_playback_current => {
                     if let Some(clock) = candidate.cached_clock_mut() {
-                        timeline::set_playback(request_id, *playing, &mut outbox, clock);
+                        timeline::set_playback(request_id, &origin, *playing, &mut outbox, clock);
                     }
                 }
                 ViewportCommand::Seek { seconds } if cached_playback_current => {
                     if let Some(clock) = candidate.cached_clock_mut() {
-                        timeline::seek(request_id, *seconds, &mut outbox, clock);
+                        timeline::seek(request_id, &origin, *seconds, &mut outbox, clock);
                     }
                 }
                 command if candidate_selection_allowed(command, candidate) => {
                     let _ = selection_dispatch::apply_selection_command(
                         envelope.command,
                         request_id,
+                        &origin,
                         &mut outbox,
                         &mut candidate.selected_prim,
                         &mut candidate.selection,
                         &candidate.index,
                     );
                 }
-                _ => reject(
+                _ => reject_for_origin(
                     &mut outbox,
+                    &origin,
                     request_id,
                     "Candidate presentation is read-only until canonical activation".to_owned(),
                 ),
@@ -157,6 +250,7 @@ pub(super) fn apply_viewport_commands(
         let Some((command, request_id)) = selection_dispatch::apply_selection_command(
             envelope.command,
             request_id,
+            &origin,
             &mut outbox,
             &mut state.selected_prim,
             &mut state.selected_targets,
@@ -164,9 +258,19 @@ pub(super) fn apply_viewport_commands(
         ) else {
             let selection_revision = state.selected_targets.revision();
             let scene_revision = state.scene_index.revision();
-            state
+            if let Some(prior) = state
                 .tree_commands
-                .cancel_focus_if_stale(selection_revision, scene_revision);
+                .cancel_focus_if_stale(selection_revision, scene_revision)
+                && prior.origin != origin
+            {
+                reject_for_origin(
+                    &mut outbox,
+                    &prior.origin,
+                    prior.command.request_id().clone(),
+                    "Focus request was superseded by selection from another command origin"
+                        .to_owned(),
+                );
+            }
             continue;
         };
         match command {
@@ -210,8 +314,9 @@ pub(super) fn apply_viewport_commands(
             | ViewportCommand::SearchHierarchy { .. }
             | ViewportCommand::SetBimClassificationRecipe { .. }
             | ViewportCommand::SetHierarchySource { .. } => {
-                reject(
+                reject_for_origin(
                     &mut outbox,
+                    &origin,
                     request_id,
                     "scene query command was not dispatched".to_owned(),
                 );
@@ -242,26 +347,43 @@ pub(super) fn apply_viewport_commands(
                 );
             }
             ViewportCommand::FocusTarget { target, mode } => {
-                state.queue_focus(request_id, target, mode);
-            }
-            ViewportCommand::SetSubtreeVisibility { target, visible } => {
-                state.queue_tree_command(ViewportTreeCommand::SetSubtreeVisibility {
+                state.queue_focus(
                     request_id,
                     target,
-                    visible,
-                });
+                    mode,
+                    origin,
+                    active_generation,
+                    &mut outbox,
+                );
+            }
+            ViewportCommand::SetSubtreeVisibility { target, visible } => {
+                state.queue_tree_command(
+                    ViewportTreeCommand::SetSubtreeVisibility {
+                        request_id,
+                        target,
+                        visible,
+                    },
+                    origin,
+                    active_generation,
+                    &mut outbox,
+                );
             }
             ViewportCommand::SetHierarchyNodeVisibility {
                 source,
                 node_id,
                 visible,
             } => {
-                state.queue_tree_command(ViewportTreeCommand::SetHierarchyNodeVisibility {
-                    request_id,
-                    source,
-                    node_id,
-                    visible,
-                });
+                state.queue_tree_command(
+                    ViewportTreeCommand::SetHierarchyNodeVisibility {
+                        request_id,
+                        source,
+                        node_id,
+                        visible,
+                    },
+                    origin,
+                    active_generation,
+                    &mut outbox,
+                );
             }
             ViewportCommand::SetVariantSelection {
                 prim_path,
@@ -270,6 +392,7 @@ pub(super) fn apply_viewport_commands(
             } => {
                 variants::set_variant_selection(
                     request_id,
+                    &origin,
                     prim_path,
                     set_name,
                     option,
@@ -315,6 +438,7 @@ pub(super) fn apply_viewport_commands(
             ViewportCommand::SetStandardView { view } => {
                 camera::set_standard_view(
                     request_id,
+                    &origin,
                     view,
                     &mut outbox,
                     &mut state.camera_mount,
@@ -328,17 +452,18 @@ pub(super) fn apply_viewport_commands(
                         state.configuration.p0().activation_generation != generation
                     }) =>
             {
-                reject(
+                reject_for_origin(
                     &mut outbox,
+                    &origin,
                     request_id,
                     "playback requires the current stage".to_owned(),
                 );
             }
             ViewportCommand::SetPlayback { playing } => {
-                timeline::set_playback(request_id, playing, &mut outbox, &mut state.clock);
+                timeline::set_playback(request_id, &origin, playing, &mut outbox, &mut state.clock);
             }
             ViewportCommand::Seek { seconds } => {
-                timeline::seek(request_id, seconds, &mut outbox, &mut state.clock);
+                timeline::seek(request_id, &origin, seconds, &mut outbox, &mut state.clock);
             }
             ViewportCommand::SetOverlay { overlay, enabled } => {
                 presentation::set_overlay_command(
@@ -361,7 +486,7 @@ pub(super) fn apply_viewport_commands(
             }
             ViewportCommand::SetRendererConfiguration { configuration } => {
                 if let Err(error) = configuration.validate() {
-                    reject(&mut outbox, request_id, error.to_string());
+                    reject_for_origin(&mut outbox, &origin, request_id, error.to_string());
                     continue;
                 }
                 if configuration.render_mode == viewport_protocol::RenderMode::RayTraced
@@ -370,8 +495,9 @@ pub(super) fn apply_viewport_commands(
                         .as_ref()
                         .is_some_and(|capability| capability.supported())
                 {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "ray traced rendering is unsupported by the active Solari capability"
                             .to_owned(),
@@ -411,8 +537,9 @@ pub(super) fn apply_viewport_commands(
                 let active = match choose_upscaler(preference.enabled, capabilities) {
                     Ok(active) => active,
                     Err(SamplingSelectionError::NoProviderAvailable) => {
-                        reject(
+                        reject_for_origin(
                             &mut outbox,
+                            &origin,
                             request_id,
                             "sampling is unsupported by the active renderer providers".to_owned(),
                         );
@@ -432,18 +559,28 @@ pub(super) fn apply_viewport_commands(
             }
             ViewportCommand::SetClassificationColorPlan { intent } => {
                 let Some(plan) = state.classification_color_plan.as_deref_mut() else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "classification color presentation is unavailable".to_owned(),
                     );
                     continue;
                 };
                 if let Err(error) = plan.accept_intent(intent) {
-                    reject(&mut outbox, request_id, error.to_owned());
+                    reject_for_origin(&mut outbox, &origin, request_id, error.to_owned());
                 }
             }
             ViewportCommand::SetSectionBox { enabled } => {
+                if !enabled {
+                    if let (Some(interaction), Some(section), Some(input)) = (
+                        state.interaction.as_deref_mut(),
+                        state.section_box.as_deref_mut(),
+                        state.interaction_view.input.as_deref(),
+                    ) {
+                        interaction.end_tool(true, section, input);
+                    }
+                }
                 state.viewer_settings.set_section_box_enabled(enabled);
                 emit_viewer_settings_changed(&mut outbox, request_id, &state.viewer_settings.0);
             }

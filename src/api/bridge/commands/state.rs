@@ -4,7 +4,10 @@ use usd_bevy::LiveStage;
 
 use super::super::state::{EditorHistories, RuntimeMutationCoordinator};
 use crate::animation::UsdStageTime;
-use crate::api::{ViewportTreeCommand, ViewportTreeCommandInbox};
+use crate::api::{
+    CommandOrigin, ViewportEventOutbox, ViewportTreeCommand, ViewportTreeCommandInbox,
+    ViewportTreeWork,
+};
 use crate::app::cadence::RendererCadence;
 use crate::bim::{BimClassificationFieldCatalogueState, ClassificationColorPlan};
 use crate::cache::{hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue};
@@ -32,6 +35,9 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub reload: ResMut<'w, ReloadRequest>,
     pub selected_prim: ResMut<'w, SelectedPrim>,
     pub selected_targets: ResMut<'w, SelectedTargets>,
+    pub interaction: Option<ResMut<'w, crate::viewport::navigation::interaction::InteractionState>>,
+    pub interaction_view: crate::viewport::navigation::interaction::InteractionView<'w, 's>,
+    pub section_box: Option<ResMut<'w, crate::viewport::navigation::section_box::SectionBoxState>>,
     pub candidate: Option<ResMut<'w, crate::viewport::stage::CandidateReadModel>>,
     pub timeline_interaction: crate::viewport::navigation::input::ViewerInteractionGate<'w>,
     pub classification_color_plan: Option<ResMut<'w, ClassificationColorPlan>>,
@@ -77,8 +83,25 @@ impl<'w, 's> ApplyViewportCommandState<'w, 's> {
         }) && !self.timeline_interaction.locked()
     }
 
-    pub(super) fn queue_tree_command(&mut self, command: ViewportTreeCommand) {
-        self.tree_commands.push(command);
+    pub(super) fn queue_tree_command(
+        &mut self,
+        command: ViewportTreeCommand,
+        origin: CommandOrigin,
+        stage_generation: u64,
+        outbox: &mut ViewportEventOutbox,
+    ) {
+        if let Some(prior) = self.tree_commands.push_qualified(ViewportTreeWork {
+            command,
+            origin,
+            stage_generation: Some(stage_generation),
+        }) {
+            super::super::helpers::reject_for_origin(
+                outbox,
+                &prior.origin,
+                prior.command.request_id().clone(),
+                "Focus request was superseded by another command origin".to_owned(),
+            );
+        }
     }
 
     pub(super) fn queue_focus(
@@ -86,14 +109,22 @@ impl<'w, 's> ApplyViewportCommandState<'w, 's> {
         request_id: String,
         target: viewport_protocol::SceneAnchor,
         mode: viewport_protocol::FocusMode,
+        origin: CommandOrigin,
+        stage_generation: u64,
+        outbox: &mut ViewportEventOutbox,
     ) {
-        self.tree_commands.push(ViewportTreeCommand::Focus {
-            request_id,
-            target,
-            mode,
-            selection_revision: self.selected_targets.revision(),
-            scene_revision: self.scene_index.revision(),
-            generation: 0,
-        });
+        self.queue_tree_command(
+            ViewportTreeCommand::Focus {
+                request_id,
+                target,
+                mode,
+                selection_revision: self.selected_targets.revision(),
+                scene_revision: self.scene_index.revision(),
+                generation: 0,
+            },
+            origin,
+            stage_generation,
+            outbox,
+        );
     }
 }

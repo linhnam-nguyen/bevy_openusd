@@ -2,6 +2,7 @@ use bevy::prelude::*;
 use viewport_protocol::{ViewportEvent, ViewportEventEnvelope};
 
 use super::super::bim::search as bim_search;
+use super::super::helpers::reject_for_origin;
 use super::super::state::SceneSearchRequests;
 use crate::api::ViewportEventOutbox;
 use crate::api::query::{SceneQueryService, SearchMatches, SearchResult};
@@ -21,7 +22,11 @@ pub(crate) fn publish_scene_query_results(
     mut published_plane: Local<Option<(u64, bool)>>,
 ) {
     let activation_generation = candidate.as_deref().map_or_else(
-        || stage_info.as_ref().map_or(0, |info| info.activation_generation),
+        || {
+            stage_info
+                .as_ref()
+                .map_or(0, |info| info.activation_generation)
+        },
         |candidate| candidate.info.activation_generation,
     );
     let plane = (activation_generation, candidate.is_some());
@@ -35,23 +40,33 @@ pub(crate) fn publish_scene_query_results(
                 continue;
             }
             let request_id = result.request_id;
-            let event = match result.result {
-                Ok(provenance) => ViewportEvent::BimPropertyProvenanceRead { provenance },
-                Err(reason) => ViewportEvent::CommandRejected {
-                    request_id: request_id.clone(),
-                    reason,
-                },
-            };
-            outbox.push(ViewportEventEnvelope::new(Some(request_id), event));
+            match result.result {
+                Ok(provenance) => outbox.push(ViewportEventEnvelope::new(
+                    Some(request_id),
+                    ViewportEvent::BimPropertyProvenanceRead { provenance },
+                )),
+                Err(reason) => reject_for_origin(&mut outbox, &result.origin, request_id, reason),
+            }
         }
     }
 
     for result in scene_query.drain_results() {
-        let request_id = match &result {
-            SearchResult::Hierarchy { request_id, .. } | SearchResult::Bim { request_id, .. } => {
-                request_id
+        let (request_id, origin) = match &result {
+            SearchResult::Hierarchy {
+                request_id, origin, ..
             }
+            | SearchResult::Bim {
+                request_id, origin, ..
+            } => (request_id, origin),
         };
+        if search_requests
+            .pending
+            .get(request_id)
+            .is_some_and(|request| request.origin != *origin)
+        {
+            // A previous controller's result cannot consume the replacement's metadata.
+            continue;
+        }
         let Some(request) = search_requests.pending.remove(request_id) else {
             // The read model will reject a response whose request is no
             // longer current; dropping it here also bounds pending metadata.
@@ -108,8 +123,13 @@ pub(crate) fn publish_scene_query_results(
                 outbox.push(ViewportEventEnvelope::new(Some(request_id), event));
             }
             SearchResult::Bim {
-                request_id, result, ..
-            } => bim_search::publish_result(request_id, result, &mut outbox, &mut counters),
+                request_id,
+                origin,
+                result,
+                ..
+            } => {
+                bim_search::publish_result(request_id, &origin, result, &mut outbox, &mut counters)
+            }
         }
     }
 }

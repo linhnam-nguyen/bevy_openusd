@@ -6,16 +6,20 @@ use viewport_protocol::{CameraSource, SelectionReadModel, ViewportEvent, Viewpor
 
 use super::commands::VIEWER_BINDING_PENDING;
 use super::focus_bounds::focus_bounds_for_payload;
-use super::helpers::{emit_selection_delta, reject};
-use crate::api::{ViewportEventOutbox, ViewportTreeCommand, ViewportTreeCommandInbox};
+use super::helpers::{emit_selection_delta, reject_for_origin};
+use crate::api::{
+    ViewportEventOutbox, ViewportTreeCommand, ViewportTreeCommandInbox, ViewportTreeWork,
+};
 use crate::viewport::navigation::camera::{
     ArcballCamera, CameraMount, CameraNavigationConfig, FlyTo, FramingIntent, FramingOutcome,
     frame_intent_for_camera,
 };
+use crate::viewport::navigation::interaction::{ControllerAuthority, InteractionState};
 use crate::viewport::rendering::scene::{
     CurrentHierarchyProjection, HierarchyVisibilityTarget, SceneAnchorIndex,
 };
 use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets};
+use crate::viewport::stage::StageInfo;
 
 /// Applies focus and visibility actions after scene anchors have been mapped
 /// to their private Bevy entities. Focus is latest-value work tagged with the
@@ -46,16 +50,68 @@ pub(super) fn apply_tree_commands(
     children: Query<&Children>,
     mut visibility: Query<(Entity, &mut Visibility)>,
     mut fly_to: ResMut<FlyTo>,
-    gate: crate::viewport::navigation::input::ViewerInteractionGate,
+    (gate, authority, stage_info, interaction): (
+        crate::viewport::navigation::input::ViewerInteractionGate,
+        ControllerAuthority,
+        Option<Res<StageInfo>>,
+        Option<Res<InteractionState>>,
+    ),
 ) {
     let locked = gate.locked();
     let config = nav_config.as_deref().copied().unwrap_or_default();
-    while let Some(command) = inbox.pop() {
+    while let Some(ViewportTreeWork {
+        command,
+        origin,
+        stage_generation,
+    }) = inbox.pop_qualified()
+    {
+        let _permit = match authority.acquire(&origin) {
+            Ok(permit) => permit,
+            Err(reason) => {
+                reject_for_origin(
+                    &mut outbox,
+                    &origin,
+                    command.request_id().clone(),
+                    reason.to_owned(),
+                );
+                continue;
+            }
+        };
+        if stage_generation.is_some_and(|generation| {
+            stage_info
+                .as_ref()
+                .is_none_or(|info| info.activation_generation != generation)
+        }) {
+            reject_for_origin(
+                &mut outbox,
+                &origin,
+                command.request_id().clone(),
+                "Viewport action stage was superseded".to_owned(),
+            );
+            continue;
+        }
+        if interaction
+            .as_ref()
+            .is_some_and(|state| state.owns_pointer())
+        {
+            reject_for_origin(
+                &mut outbox,
+                &origin,
+                command.request_id().clone(),
+                "Viewport action conflicts with the active tool".to_owned(),
+            );
+            continue;
+        }
         if locked && matches!(command, ViewportTreeCommand::Focus { .. }) {
             let ViewportTreeCommand::Focus { request_id, .. } = command else {
                 unreachable!("focus guard matched non-focus command");
             };
-            reject(&mut outbox, request_id, VIEWER_BINDING_PENDING.to_owned());
+            reject_for_origin(
+                &mut outbox,
+                &origin,
+                request_id,
+                VIEWER_BINDING_PENDING.to_owned(),
+            );
             continue;
         }
         match command {
@@ -70,8 +126,9 @@ pub(super) fn apply_tree_commands(
                 if selection_revision != selection.revision()
                     || scene_revision != scene_index.revision()
                 {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!(
                             "focus request generation {generation} was superseded by newer scene state"
@@ -80,8 +137,9 @@ pub(super) fn apply_tree_commands(
                     continue;
                 }
                 let Some(entity) = scene_index.resolve(&target) else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!(
                             "target {} is not present in the active scene",
@@ -91,8 +149,9 @@ pub(super) fn apply_tree_commands(
                     continue;
                 };
                 let Ok((camera, projection, bevy_camera)) = cameras.single() else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "cannot focus target before the active camera is ready".to_string(),
                     );
@@ -110,7 +169,7 @@ pub(super) fn apply_tree_commands(
                 let canonical = match canonical {
                     Ok(bounds) => bounds,
                     Err(reason) => {
-                        reject(&mut outbox, request_id, reason.to_owned());
+                        reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
                         continue;
                     }
                 };
@@ -128,8 +187,9 @@ pub(super) fn apply_tree_commands(
                     )
                 };
                 let Some(active_projection) = projection else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "cannot focus target before the active camera projection is ready"
                             .to_string(),
@@ -148,13 +208,17 @@ pub(super) fn apply_tree_commands(
                         // its Aabb. Preserve the command and retry next frame so
                         // the camera never commits to the prim origin as a fake
                         // fit target.
-                        inbox.defer_focus(ViewportTreeCommand::Focus {
-                            request_id,
-                            target,
-                            mode,
-                            selection_revision,
-                            scene_revision,
-                            generation,
+                        inbox.defer_focus(ViewportTreeWork {
+                            command: ViewportTreeCommand::Focus {
+                                request_id,
+                                target,
+                                mode,
+                                selection_revision,
+                                scene_revision,
+                                generation,
+                            },
+                            origin,
+                            stage_generation,
                         });
                         break;
                     }
@@ -168,19 +232,24 @@ pub(super) fn apply_tree_commands(
                 ) {
                     FramingOutcome::Fit(fit) => fit,
                     FramingOutcome::Deferred => {
-                        inbox.defer_focus(ViewportTreeCommand::Focus {
-                            request_id,
-                            target,
-                            mode,
-                            selection_revision,
-                            scene_revision,
-                            generation,
+                        inbox.defer_focus(ViewportTreeWork {
+                            command: ViewportTreeCommand::Focus {
+                                request_id,
+                                target,
+                                mode,
+                                selection_revision,
+                                scene_revision,
+                                generation,
+                            },
+                            origin,
+                            stage_generation,
                         });
                         break;
                     }
                     FramingOutcome::Unrepresentable => {
-                        reject(
+                        reject_for_origin(
                             &mut outbox,
+                            &origin,
                             request_id,
                             format!(
                                 "target {} bounds cannot be framed within the active view envelope",
@@ -243,8 +312,9 @@ pub(super) fn apply_tree_commands(
                 visible,
             } => {
                 if !scene_index.contains_logical_anchor(&target) {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!(
                             "target {} is not present in the active scene",
@@ -263,7 +333,11 @@ pub(super) fn apply_tree_commands(
                 }
                 for (entity, effective) in scene_index.resident_visibility_intents() {
                     if let Ok((_, mut state)) = visibility.get_mut(entity) {
-                        *state = if effective { Visibility::Visible } else { Visibility::Hidden };
+                        *state = if effective {
+                            Visibility::Visible
+                        } else {
+                            Visibility::Hidden
+                        };
                     }
                 }
                 if current_projection.source() == viewport_protocol::HierarchySource::Prim {
@@ -282,16 +356,18 @@ pub(super) fn apply_tree_commands(
                 visible,
             } => {
                 if source != current_projection.source() {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!("hierarchy provider {source:?} is not active"),
                     );
                     continue;
                 }
                 let Some(targets) = current_projection.visibility_targets(&node_id) else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!("hierarchy node {} is not present", node_id.as_str()),
                     );
@@ -309,8 +385,13 @@ pub(super) fn apply_tree_commands(
                             }
                         }))
                 {
-                    reject(&mut outbox, request_id,
-                        "Hierarchy target is not qualified in the active occurrence graph.".to_owned());
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Hierarchy target is not qualified in the active occurrence graph."
+                            .to_owned(),
+                    );
                     continue;
                 }
                 let mut roots = HashSet::new();
@@ -337,12 +418,17 @@ pub(super) fn apply_tree_commands(
                 set_subtree_visibility_for_roots(roots, &children, &mut visibility, visible);
                 for (entity, effective) in scene_index.resident_visibility_intents() {
                     if let Ok((_, mut state)) = visibility.get_mut(entity) {
-                        *state = if effective { Visibility::Visible } else { Visibility::Hidden };
+                        *state = if effective {
+                            Visibility::Visible
+                        } else {
+                            Visibility::Hidden
+                        };
                     }
                 }
                 let Some(event) = current_projection.apply_visibility(&node_id, visible) else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!("hierarchy node {} could not be updated", node_id.as_str()),
                     );

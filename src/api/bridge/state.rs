@@ -32,6 +32,7 @@ pub(super) struct SceneSearchRequests {
 }
 
 pub(super) struct SceneSearchRequest {
+    pub origin: crate::api::CommandOrigin,
     pub query: String,
     pub offset: u32,
     pub submitted_at: Instant,

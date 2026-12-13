@@ -5,16 +5,12 @@ mod tests {
 
     use crate::animation::UsdStageTime;
     use crate::api::bridge::ViewerSettingsState;
-    use crate::api::bridge::commands::{
-        apply_pending_renderer_cadence, apply_viewport_commands,
-    };
+    use crate::api::bridge::commands::{apply_pending_renderer_cadence, apply_viewport_commands};
     use crate::api::bridge::state::{EditorHistories, RuntimeMutationCoordinator};
-    use crate::api::{
-        ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox,
-    };
+    use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox};
     use crate::app::cadence::RendererCadence;
-    use crate::viewport::navigation::camera::{CameraMount, CameraOrientationState, FlyTo};
     use crate::physics::PhysicsActive;
+    use crate::viewport::navigation::camera::{CameraMount, CameraOrientationState, FlyTo};
     use crate::viewport::rendering::sampling::{
         DlssCameraActivation, DlssCapability, SamplingCoordinatorState,
     };
@@ -287,17 +283,15 @@ mod tests {
         app.insert_resource(interface.clone());
         app.add_systems(
             PreUpdate,
-            crate::transport::webrtc::drain_remote_commands
-                .before(apply_viewport_commands),
+            crate::transport::webrtc::drain_remote_commands.before(apply_viewport_commands),
         );
         app.add_systems(
             PostUpdate,
-            crate::transport::webrtc::publish_authoritative_events
-                .after(apply_viewport_commands),
+            crate::transport::webrtc::publish_authoritative_events.after(apply_viewport_commands),
         );
 
         interface
-            .submit_viewport_command(ViewportCommandEnvelope::new(
+            .submit_trusted_local_viewport_command(ViewportCommandEnvelope::new(
                 "test-renderer-1",
                 ViewportCommand::SetRendererConfiguration {
                     configuration: RendererConfiguration {

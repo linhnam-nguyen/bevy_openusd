@@ -1,0 +1,186 @@
+//! Observe the authoritative renderer view and publish interaction projections.
+
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use usd_bevy::route::gpu_instancing::GpuPointPicker;
+use viewport_protocol::viewport::interaction::InteractionStamp;
+use viewport_protocol::{ViewportEvent, ViewportEventEnvelope};
+
+use super::{ActionContext, InteractionState};
+use crate::viewport::navigation::camera::CameraMount;
+use crate::viewport::navigation::input::{ViewerInteractionGate, ViewportNavigationInput};
+use crate::viewport::navigation::section_box::{SectionBoxState, SectionClipProjectionState};
+use crate::viewport::navigation::selection::{
+    HoveredTarget, SelectedTargets, hover::pick_view_stamp,
+};
+use crate::viewport::presentation::{ViewerSettingsState, ViewportEventOutbox};
+use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
+use crate::viewport::stage::{Spawned, StageInfo};
+
+#[derive(SystemParam)]
+pub(crate) struct InteractionView<'w, 's> {
+    pub(crate) controller: super::ControllerAuthority<'w>,
+    pub(crate) input: Option<Res<'w, ViewportNavigationInput>>,
+    hovered: Option<Res<'w, HoveredTarget>>,
+    cameras: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Camera,
+            &'static GlobalTransform,
+            &'static Transform,
+            Option<&'static Projection>,
+        ),
+        With<Camera3d>,
+    >,
+    gpu_picker: Option<Res<'w, GpuPointPicker>>,
+    section_clip: Option<Res<'w, SectionClipProjectionState>>,
+}
+
+impl InteractionView<'_, '_> {
+    pub(crate) fn stamp(
+        &self,
+        stage_generation: u64,
+        scene_revision: u64,
+        hierarchy_revision: u64,
+        selection_revision: u64,
+        section: Option<&SectionBoxState>,
+    ) -> (InteractionStamp, bool) {
+        let current =
+            self.cameras
+                .single()
+                .ok()
+                .and_then(|(entity, camera, global, local, projection)| {
+                    pick_view_stamp(
+                        entity,
+                        camera,
+                        global,
+                        local,
+                        projection,
+                        self.gpu_picker
+                            .as_deref()
+                            .map(GpuPointPicker::view_revision),
+                        section
+                            .filter(|section| section.enabled)
+                            .map(|section| section.revision),
+                        self.section_clip
+                            .as_deref()
+                            .map(SectionClipProjectionState::pick_revision),
+                    )
+                });
+        let camera_revision = self
+            .hovered
+            .as_ref()
+            .and_then(|hovered| hovered.current_view_revision(current));
+        let stamp = InteractionStamp {
+            stage_generation,
+            scene_revision,
+            hierarchy_revision,
+            selection_revision,
+            stream_generation: self.input.as_ref().map_or(0, |input| input.generation),
+            gesture_revision: self
+                .input
+                .as_ref()
+                .map_or(0, |input| input.gesture_revision()),
+            camera_revision: camera_revision.unwrap_or(0),
+        };
+        let ready = camera_revision.is_some()
+            && self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.idle_for_actions());
+        (stamp, ready)
+    }
+}
+
+pub(crate) fn publish_interaction(
+    mut state: ResMut<InteractionState>,
+    view: InteractionView,
+    stage: Option<Res<StageInfo>>,
+    spawned: Option<Res<Spawned>>,
+    scene: Res<SceneAnchorIndex>,
+    projection: Option<Res<CurrentHierarchyProjection>>,
+    selection: Res<SelectedTargets>,
+    section: Res<SectionBoxState>,
+    settings: Option<Res<ViewerSettingsState>>,
+    mount: Option<Res<CameraMount>>,
+    gate: ViewerInteractionGate,
+    mut outbox: Option<ResMut<ViewportEventOutbox>>,
+) {
+    if !state.has_subscriber() || !view.controller.is_current(state.subscriber_session()) {
+        return;
+    }
+    let (stamp, view_ready) = view.stamp(
+        stage
+            .as_ref()
+            .map_or(0, |stage| stage.activation_generation),
+        scene.revision(),
+        projection
+            .as_ref()
+            .map_or(0, |projection| projection.revision()),
+        selection.revision(),
+        Some(&section),
+    );
+    let ready = !state.blocked()
+        && (view_ready || state.active())
+        && !gate.locked()
+        && spawned.as_ref().is_some_and(|spawned| spawned.0);
+    let raw_hit = if ready
+        && view.input.as_ref().is_some_and(|input| input.focused)
+        && view
+            .input
+            .as_ref()
+            .is_some_and(|input| input.pick_admitted())
+    {
+        view.hovered
+            .as_ref()
+            .and_then(|hovered| hovered.completed_hit())
+    } else {
+        None
+    };
+    let actions = action_context(
+        ready,
+        state.has_subscriber(),
+        mount.as_deref(),
+        &selection.0,
+        settings.as_deref(),
+        Some(&section),
+        state.active(),
+        state.dragging(),
+    );
+    if let Some(model) = state.refresh(stamp, raw_hit, actions) {
+        if let Some(outbox) = outbox.as_deref_mut() {
+            outbox.push(ViewportEventEnvelope::new(
+                None,
+                ViewportEvent::InteractionChanged { state: model },
+            ));
+        }
+    }
+}
+
+/// Both publication and admission use the same context construction. Only
+/// authenticated controller subscriptions reach this evaluator.
+pub(crate) fn action_context<'a>(
+    ready: bool,
+    controller: bool,
+    mount: Option<&CameraMount>,
+    selection: &'a viewport_protocol::SelectionReadModel,
+    settings: Option<&ViewerSettingsState>,
+    section: Option<&SectionBoxState>,
+    tool_active: bool,
+    tool_dragging: bool,
+) -> ActionContext<'a> {
+    ActionContext {
+        ready,
+        controller,
+        camera_free: mount.is_some_and(|mount| matches!(mount, CameraMount::Arcball)),
+        selection,
+        section_enabled: settings.is_some_and(|settings| settings.section_box_enabled()),
+        section_visible: section.is_some_and(|section| section.visible),
+        tool_active,
+        tool_dragging,
+        target: None,
+        contextual: false,
+    }
+}

@@ -11,6 +11,7 @@ mod constants;
 mod editor;
 mod events;
 pub mod hierarchy;
+pub mod interaction;
 mod read_models;
 
 pub use bim::*;

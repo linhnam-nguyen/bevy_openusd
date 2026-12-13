@@ -1,5 +1,14 @@
 use super::*;
 
+impl ViewportNavigationInput {
+    /// Inspect raw ordered edges in tests before the normal-owner dispatcher.
+    pub(crate) fn take_primary_edges(&mut self) -> (Vec<GestureEdge>, bool) {
+        let overflowed = std::mem::take(&mut self.primary_edges_overflowed);
+        let edges = self.primary_edges.drain(..).collect();
+        (edges, overflowed)
+    }
+}
+
 fn navigation_stage() -> usd_bevy::LiveStage {
     let stage = openusd::usd::Stage::builder()
         .in_memory("navigation.usda")
@@ -108,8 +117,13 @@ fn new_stream_generation_rejects_old_pointer_mapping() {
         .take_primary_edges();
     assert!(!overflow);
     assert_eq!(
-        edges.iter().map(|edge| edge.pressed).collect::<Vec<_>>(),
-        [true, false, true, false]
+        edges.iter().map(|edge| edge.phase).collect::<Vec<_>>(),
+        [
+            GesturePhase::Press,
+            GesturePhase::Release,
+            GesturePhase::Press,
+            GesturePhase::Release
+        ]
     );
     assert_eq!(
         edges.iter().map(|edge| edge.position).collect::<Vec<_>>(),
@@ -344,7 +358,8 @@ fn remote_motion_uses_authoritative_viewport_cursor_without_publishing_state() {
         .init_resource::<crate::api::RenderServerInterface>()
         .add_systems(
             Update,
-            crate::transport::webrtc::apply_remote_navigation_input.before(usd_bevy::LiveStageSet::Project),
+            crate::transport::webrtc::apply_remote_navigation_input
+                .before(usd_bevy::LiveStageSet::Project),
         );
     let send_motion = |app: &App, sequence| {
         app.world()
@@ -405,4 +420,42 @@ fn remote_motion_uses_authoritative_viewport_cursor_without_publishing_state() {
             .pointer_position,
         Some(Vec2::new(17.0, 63.0))
     );
+}
+#[test]
+fn idle_focus_transfer_preserves_released_context_until_destructive_reset() {
+    let mut input = ViewportNavigationInput::default();
+    input.pointer_position = Some(Vec2::new(10.0, 20.0));
+    input.record_button_state(PointerButtons {
+        secondary: true,
+        ..Default::default()
+    });
+    input.record_button_state(PointerButtons::default());
+    let epoch = input.primary_epoch();
+
+    input.transfer_focus();
+
+    assert!(!input.focused);
+    assert!(input.can_resolve_pick());
+    assert_eq!(input.primary_epoch(), epoch);
+    let (edges, overflowed) = input.take_primary_edges();
+    assert!(!overflowed);
+    assert!(matches!(
+        edges.as_slice(),
+        [
+            GestureEdge {
+                phase: GesturePhase::Press,
+                kind: PickGestureKind::Context,
+                ..
+            },
+            GestureEdge {
+                phase: GesturePhase::Release,
+                kind: PickGestureKind::Context,
+                ..
+            }
+        ]
+    ));
+
+    input.release_input();
+    assert!(!input.can_resolve_pick());
+    assert_ne!(input.primary_epoch(), epoch);
 }

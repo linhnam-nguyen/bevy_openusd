@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{PROTOCOL_VERSION, RequestId};
+use crate::{PROTOCOL_VERSION, RequestId, SessionId};
 
 use super::bim::{
     BimClassificationFieldCataloguePage, BimPropertiesDeliveryError, BimPropertiesPage,
@@ -27,6 +27,9 @@ pub enum ViewportEvent {
     },
     Snapshot {
         state: Box<ViewportReadModel>,
+    },
+    InteractionChanged {
+        state: super::interaction::InteractionReadModel,
     },
     SceneChildren {
         page: SceneChildrenPage,
@@ -167,6 +170,9 @@ pub struct ViewportEventEnvelope {
     pub protocol_version: u16,
     pub request_id: Option<RequestId>,
     pub event: ViewportEvent,
+    // Rust-side routing for responses whose request IDs are session-local.
+    #[serde(skip)]
+    recipient: Option<SessionId>,
 }
 
 impl ViewportEventEnvelope {
@@ -175,7 +181,21 @@ impl ViewportEventEnvelope {
             protocol_version: PROTOCOL_VERSION,
             request_id,
             event,
+            recipient: None,
         }
+    }
+
+    /// Restrict transport delivery to the request's original session, if any.
+    pub fn for_session_only(mut self, recipient: Option<&SessionId>) -> Self {
+        self.recipient = recipient.cloned();
+        self
+    }
+
+    /// Authorize delivery before the transport assigns its server sequence.
+    pub fn admits_delivery_to(&self, session: &SessionId) -> bool {
+        self.recipient
+            .as_ref()
+            .is_none_or(|recipient| recipient == session)
     }
 }
 

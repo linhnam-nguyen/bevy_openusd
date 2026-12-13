@@ -3,6 +3,6 @@ use super::*;
 
 impl PendingBimProperties {
     pub(crate) fn has_request(&self) -> bool {
-        self.request_id.is_some()
+        self.request.is_some()
     }
 }

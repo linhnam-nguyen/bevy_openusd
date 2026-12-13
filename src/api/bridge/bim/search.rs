@@ -1,7 +1,8 @@
+use crate::api::CommandOrigin;
 use bevy::prelude::*;
 use viewport_protocol::{BimSearchQuery, BimSearchResult, ViewportEvent, ViewportEventEnvelope};
 
-use super::super::helpers::reject;
+use super::super::helpers::reject_for_origin;
 use super::super::state::{SceneSearchRequest, SceneSearchRequests};
 use crate::api::ViewportEventOutbox;
 use crate::api::query::SceneQueryService;
@@ -10,6 +11,7 @@ use crate::semantic::viewport::SemanticSyncState;
 
 pub(in crate::api::bridge) fn publish_result(
     request_id: String,
+    origin: &CommandOrigin,
     result: Result<BimSearchResult, String>,
     outbox: &mut ViewportEventOutbox,
     counters: &mut Option<ResMut<RendererCounters>>,
@@ -23,13 +25,14 @@ pub(in crate::api::bridge) fn publish_result(
             if let Some(counters) = counters {
                 counters.query_failures += 1;
             }
-            reject(outbox, request_id, error);
+            reject_for_origin(outbox, origin, request_id, error);
         }
     }
 }
 
 pub(in crate::api::bridge) fn dispatch(
     request_id: String,
+    origin: &CommandOrigin,
     query: BimSearchQuery,
     semantic: Option<&SemanticSyncState>,
     activation_generation: u64,
@@ -39,8 +42,9 @@ pub(in crate::api::bridge) fn dispatch(
     counters: &mut Option<ResMut<RendererCounters>>,
 ) {
     if semantic.is_some_and(|state| state.activation_generation() != activation_generation) {
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "BIM search semantic snapshot belongs to an inactive Project generation".to_owned(),
         );
@@ -49,8 +53,9 @@ pub(in crate::api::bridge) fn dispatch(
     let Some((snapshot, index)) =
         semantic.and_then(|state| Some((state.shared_snapshot()?, state.shared_bim_index()?)))
     else {
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "BIM search semantic snapshot is unavailable".to_owned(),
         );
@@ -58,6 +63,7 @@ pub(in crate::api::bridge) fn dispatch(
     };
     if scene_query.submit_bim_search(
         request_id.clone(),
+        origin.clone(),
         query,
         snapshot,
         index,
@@ -67,6 +73,7 @@ pub(in crate::api::bridge) fn dispatch(
         search_requests.pending.insert(
             request_id,
             SceneSearchRequest {
+                origin: origin.clone(),
                 query: "bim".to_owned(),
                 offset: 0,
                 submitted_at: std::time::Instant::now(),
@@ -79,8 +86,9 @@ pub(in crate::api::bridge) fn dispatch(
         if let Some(counters) = counters {
             counters.query_failures += 1;
         }
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "BIM search worker is unavailable".to_owned(),
         );

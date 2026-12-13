@@ -2,12 +2,14 @@ use viewport_protocol::ViewportCommand;
 
 use super::selection;
 use crate::api::ViewportEventOutbox;
+use crate::viewport::presentation::queues::CommandOrigin;
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets};
 
 pub(super) fn apply_selection_command(
     command: ViewportCommand,
     request_id: String,
+    origin: &CommandOrigin,
     outbox: &mut ViewportEventOutbox,
     selected_prim: &mut SelectedPrim,
     selected_targets: &mut SelectedTargets,
@@ -17,6 +19,7 @@ pub(super) fn apply_selection_command(
         ViewportCommand::SelectTarget { target } => {
             selection::select_target(
                 request_id,
+                origin,
                 target,
                 outbox,
                 selected_prim,
@@ -28,6 +31,7 @@ pub(super) fn apply_selection_command(
         ViewportCommand::ReplaceSelection { targets, primary } => {
             selection::replace_selection(
                 request_id,
+                origin,
                 targets,
                 primary,
                 outbox,
@@ -43,6 +47,7 @@ pub(super) fn apply_selection_command(
         } => {
             selection::add_selection_target(
                 request_id,
+                origin,
                 target,
                 make_primary,
                 outbox,
@@ -55,6 +60,7 @@ pub(super) fn apply_selection_command(
         ViewportCommand::AddSelectionTargets { targets, primary } => {
             selection::add_selection_targets(
                 request_id,
+                origin,
                 targets,
                 primary,
                 outbox,
@@ -67,6 +73,7 @@ pub(super) fn apply_selection_command(
         ViewportCommand::RemoveSelectionTarget { target } => {
             selection::remove_selection_target(
                 request_id,
+                origin,
                 target,
                 outbox,
                 selected_prim,
@@ -78,6 +85,7 @@ pub(super) fn apply_selection_command(
         ViewportCommand::RemoveSelectionTargets { targets } => {
             selection::remove_selection_targets(
                 request_id,
+                origin,
                 targets,
                 outbox,
                 selected_prim,
@@ -87,7 +95,7 @@ pub(super) fn apply_selection_command(
             None
         }
         ViewportCommand::ClearSelection => {
-            selection::clear_selection(request_id, outbox, selected_prim, selected_targets);
+            selection::clear_selection(request_id, origin, outbox, selected_prim, selected_targets);
             None
         }
         command => Some((command, request_id)),

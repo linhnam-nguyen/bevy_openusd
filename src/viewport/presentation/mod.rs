@@ -12,9 +12,9 @@ use viewport_protocol::{
 use crate::viewport::ViewportFrameSet;
 use crate::viewport::navigation::camera::ArcballCamera;
 use crate::viewport::navigation::section_box::{
-    SectionBoxState, SectionClipDiagnostics, SectionClipProjectionState,
-    capture_section_box_gizmo_transform, draw_section_box, register_embedded_shaders,
-    sync_section_box_clipping, sync_section_box_gizmo_target, sync_section_box_state,
+    SectionBoxState, SectionClipDiagnostics, SectionClipProjectionState, draw_section_box,
+    register_embedded_shaders, sync_section_box_clipping, sync_section_box_gizmo_target,
+    sync_section_box_state,
 };
 use crate::viewport::navigation::selection::{
     CoarseSelectionProxyState, HoverPickStats, HoveredTarget, SelectedRenderableProjection,
@@ -88,6 +88,15 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<SelectionPresentationPolicy>()
             .init_resource::<CoarseSelectionProxyState>()
             .init_resource::<HoveredTarget>()
+            .init_resource::<crate::viewport::navigation::interaction::InteractionState>()
+            .init_resource::<bevy_glacial::gizmo::mouse_interact::ExternalGizmoInput>()
+            .add_systems(
+                Update,
+                crate::viewport::navigation::interaction::prepare_interaction
+                    .after(crate::viewport::ViewportFrameSet::ApplyCommands)
+                    .after(crate::viewport::navigation::camera::ArcballCameraSet::PrepareInput)
+                    .before(crate::viewport::navigation::camera::ArcballCameraSet::ApplyInput),
+            )
             .init_resource::<crate::viewport::navigation::selection::PointClick>()
             .init_resource::<HoverPickStats>()
             .init_resource::<SectionBoxState>()
@@ -113,7 +122,6 @@ impl Plugin for OverlaysPlugin {
                     sync_selected_renderable_projection,
                     sync_coarse_selection_proxy,
                     sync_gizmo_size,
-                    capture_section_box_gizmo_transform,
                     compute_extent,
                     sync_section_box_state,
                     sync_section_box_gizmo_target,
@@ -163,6 +171,7 @@ impl Plugin for OverlaysPlugin {
                     (
                         update_hover_target,
                         crate::viewport::navigation::selection::select_point_click,
+                        crate::viewport::navigation::interaction::publish_interaction,
                     )
                         .chain(),
                     sync_selection_boundary_fallback,

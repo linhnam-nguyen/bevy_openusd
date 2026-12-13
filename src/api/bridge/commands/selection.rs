@@ -1,7 +1,8 @@
 use viewport_protocol::{SceneAnchor, SelectionReadModel};
 
-use super::super::helpers::{emit_selection_delta, reject};
+use super::super::helpers::{emit_selection_delta, reject_for_origin};
 use crate::api::ViewportEventOutbox;
+use crate::viewport::presentation::queues::CommandOrigin;
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets};
 
@@ -15,6 +16,7 @@ fn stale_point_target(index: &SceneAnchorIndex, anchor: &SceneAnchor) -> bool {
 
 pub(crate) fn select_target(
     request_id: String,
+    origin: &CommandOrigin,
     target: Option<SceneAnchor>,
     outbox: &mut ViewportEventOutbox,
     selected_prim: &mut SelectedPrim,
@@ -30,12 +32,13 @@ pub(crate) fn select_target(
         }
         Some(anchor) => {
             if let Err(error) = anchor.validate() {
-                reject(outbox, request_id, error.to_string());
+                reject_for_origin(outbox, origin, request_id, error.to_string());
                 return;
             }
             if stale_point_target(scene_index, &anchor) {
-                reject(
+                reject_for_origin(
                     outbox,
+                    origin,
                     request_id,
                     "Point instance is no longer in the active scene".to_owned(),
                 );
@@ -52,6 +55,7 @@ pub(crate) fn select_target(
 
 pub(crate) fn replace_selection(
     request_id: String,
+    origin: &CommandOrigin,
     targets: Vec<SceneAnchor>,
     primary: Option<SceneAnchor>,
     outbox: &mut ViewportEventOutbox,
@@ -61,7 +65,7 @@ pub(crate) fn replace_selection(
 ) {
     let mut next_selection = SelectionReadModel { targets, primary };
     if let Err(error) = next_selection.canonicalize() {
-        reject(outbox, request_id, error.to_string());
+        reject_for_origin(outbox, origin, request_id, error.to_string());
         return;
     }
     if next_selection
@@ -69,8 +73,9 @@ pub(crate) fn replace_selection(
         .iter()
         .any(|target| stale_point_target(scene_index, target))
     {
-        reject(
+        reject_for_origin(
             outbox,
+            origin,
             request_id,
             "Point instance is no longer in the active scene".to_owned(),
         );
@@ -89,6 +94,7 @@ pub(crate) fn replace_selection(
 
 pub(crate) fn add_selection_target(
     request_id: String,
+    origin: &CommandOrigin,
     target: SceneAnchor,
     make_primary: bool,
     outbox: &mut ViewportEventOutbox,
@@ -98,6 +104,7 @@ pub(crate) fn add_selection_target(
 ) {
     add_selection_targets(
         request_id,
+        origin,
         vec![target.clone()],
         make_primary.then_some(target),
         outbox,
@@ -109,6 +116,7 @@ pub(crate) fn add_selection_target(
 
 pub(crate) fn add_selection_targets(
     request_id: String,
+    origin: &CommandOrigin,
     targets: Vec<SceneAnchor>,
     primary: Option<SceneAnchor>,
     outbox: &mut ViewportEventOutbox,
@@ -118,12 +126,13 @@ pub(crate) fn add_selection_targets(
 ) {
     for target in &targets {
         if let Err(error) = target.validate() {
-            reject(outbox, request_id, error.to_string());
+            reject_for_origin(outbox, origin, request_id, error.to_string());
             return;
         }
         if stale_point_target(scene_index, target) {
-            reject(
+            reject_for_origin(
                 outbox,
+                origin,
                 request_id,
                 "Point instance is no longer in the active scene".to_owned(),
             );
@@ -131,7 +140,7 @@ pub(crate) fn add_selection_targets(
         }
     }
     if let Err(error) = selection.add_many(targets, primary) {
-        reject(outbox, request_id, error.to_string());
+        reject_for_origin(outbox, origin, request_id, error.to_string());
         return;
     }
     selected_prim.0 = selection
@@ -144,6 +153,7 @@ pub(crate) fn add_selection_targets(
 
 pub(crate) fn remove_selection_target(
     request_id: String,
+    origin: &CommandOrigin,
     target: SceneAnchor,
     outbox: &mut ViewportEventOutbox,
     selected_prim: &mut SelectedPrim,
@@ -152,6 +162,7 @@ pub(crate) fn remove_selection_target(
 ) {
     remove_selection_targets(
         request_id,
+        origin,
         vec![target],
         outbox,
         selected_prim,
@@ -162,6 +173,7 @@ pub(crate) fn remove_selection_target(
 
 pub(crate) fn remove_selection_targets(
     request_id: String,
+    origin: &CommandOrigin,
     targets: Vec<SceneAnchor>,
     outbox: &mut ViewportEventOutbox,
     selected_prim: &mut SelectedPrim,
@@ -169,7 +181,7 @@ pub(crate) fn remove_selection_targets(
     _scene_index: &SceneAnchorIndex,
 ) {
     if let Err(error) = selection.remove_many(targets) {
-        reject(outbox, request_id, error.to_string());
+        reject_for_origin(outbox, origin, request_id, error.to_string());
         return;
     }
     selected_prim.0 = selection
@@ -182,12 +194,13 @@ pub(crate) fn remove_selection_targets(
 
 pub(crate) fn clear_selection(
     request_id: String,
+    origin: &CommandOrigin,
     outbox: &mut ViewportEventOutbox,
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
 ) {
     if let Err(error) = selection.clear() {
-        reject(outbox, request_id, error.to_string());
+        reject_for_origin(outbox, origin, request_id, error.to_string());
         return;
     }
     selected_prim.0 = None;

@@ -168,7 +168,11 @@ impl ApplicationSession {
         if !state.handshaken || state.role != Some(SessionRole::Controller) {
             return;
         }
-        if let Err(error) = state.interface.submit_input(command) {
+        if let Err(error) =
+            state
+                .interface
+                .submit_controller_input(&state.session_id, command, true)
+        {
             debug!("[viewport-data-channel] dropped motion payload: {error:?}");
         }
     }

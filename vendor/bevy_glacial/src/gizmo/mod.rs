@@ -48,6 +48,8 @@ pub mod core;
 pub mod mouse_interact;
 pub mod picking;
 
+mod external;
+pub use external::{ExternalGizmoDriver, ExternalGizmoPhase};
 mod render;
 mod target_transform;
 
@@ -406,7 +408,18 @@ fn update_gizmos(
     mut last_cursor_pos: Local<Vec2>,
     mut last_scaled_cursor_pos: Local<Vec2>,
     hover_map: Res<HoverMap>,
+    mut external: Option<ResMut<mouse_interact::ExternalGizmoInput>>,
 ) {
+    // The host may have executed one or more exact ordered samples before
+    // this schedule. Draw the same storage, never apply them a second time.
+    if external
+        .as_deref_mut()
+        .is_some_and(|input| std::mem::take(&mut input.sampled))
+    {
+        drag_started.read().for_each(drop);
+        dragging.read().for_each(drop);
+        return;
+    }
     let Ok(window) = q_window.single() else {
         return;
     };
@@ -450,49 +463,23 @@ fn update_gizmos(
         cursor_pos = scaled_cursor_pos;
     };
 
-    let viewport = Rect::from_min_max(
-        Pos2::new(viewport.min.x, viewport.min.y),
-        Pos2::new(viewport.max.x, viewport.max.y),
-    );
-
-    let projection_matrix = camera.clip_from_view();
-
-    let view_matrix = camera_transform.to_matrix().inverse();
-
-    let mut snap_angle = gizmo_options.snap_angle;
-    let mut snap_distance = gizmo_options.snap_distance;
-    let mut snap_scale = gizmo_options.snap_scale;
-
-    if gizmo_options.accurate_mode {
-        snap_angle /= 2.0;
-        snap_distance /= 2.0;
-        snap_scale /= 2.0;
-    }
-
-    let gizmo_config = GizmoConfig {
-        view_matrix: view_matrix.as_dmat4().into(),
-        projection_matrix: projection_matrix.as_dmat4().into(),
+    let mut gizmo_config = external::view_config(
+        camera,
+        camera_transform,
         viewport,
-        modes: gizmo_options.gizmo_modes,
-        mode_override: gizmo_options.mode_override,
-        orientation: gizmo_options.gizmo_orientation,
-        pivot_point: gizmo_options.pivot_point,
-        visuals: gizmo_options.visuals,
-        gizmo_size_scale: gizmo_options.gizmo_size_scale,
-        snapping: gizmo_options.snapping,
-        snap_angle,
-        snap_distance,
-        snap_scale,
-        pixels_per_point: scale_factor,
-        bounds_faces: false,
-        bounds_min_thickness: core::DEFAULT_BOUNDS_MIN_THICKNESS,
-    };
+        scale_factor,
+        &gizmo_options,
+    );
+    // A host-owned gizmo may hover here, but raw hotkeys cannot acquire it.
+    if external.is_some() {
+        gizmo_config.mode_override = None;
+    }
 
     let any_gizmo_hovered = q_targets
         .iter()
         .any(|(entity, ..)| hover_map.iter().any(|(_, map)| map.contains_key(&entity)));
 
-    let hovered = any_gizmo_hovered || gizmo_options.mode_override.is_some();
+    let hovered = any_gizmo_hovered || gizmo_config.mode_override.is_some();
 
     let gizmo_interaction = GizmoInteraction {
         cursor_pos: (cursor_pos.x, cursor_pos.y),

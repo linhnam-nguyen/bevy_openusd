@@ -18,36 +18,35 @@ use super::cadence::RendererCadence;
 use super::launch_options::LaunchOptions;
 use super::runner_projection;
 use super::scene::{DefaultSun, resolve_requested_asset, spawn_camera_and_ground};
-use crate::semantic::store::sync::TursoClientSyncRuntime;
 use crate::animation::{self, UsdStageTime};
 use crate::api::{
     RenderServerInterface, ViewerSettingsState, ViewportBridgePlugin, ViewportBridgeSet,
     ViewportCommandInbox, ViewportEventOutbox, ViewportReadModelState, ViewportTreeCommandInbox,
 };
+use crate::physics::{PhysicsActive, RapierPhysicsPlugin};
+use crate::semantic::store::sync::TursoClientSyncRuntime;
+use crate::semantic::viewport::{
+    SemanticSyncRuntimeResource, SemanticSyncState, process_semantic_sync_requests,
+    synchronize_live_stage,
+};
+use crate::transport::ViewportTransport;
 use crate::viewport::navigation::camera::{
     ArcballCameraPlugin, CameraBookmarks, CameraMount, FlyTo, apply_fly_to, fit_camera_once,
     follow_mounted_camera, sync_adaptive_camera_clipping, sync_chase_camera,
 };
-use crate::physics::{PhysicsActive, RapierPhysicsPlugin};
 use crate::viewport::presentation::{DisplayToggles, OverlaysPlugin};
 use crate::viewport::rendering::sampling::{DlssProviderPlugin, SamplingCoordinatorPlugin};
 use crate::viewport::rendering::scene::{
     HideMeshesFlag, SceneAnchorIndex, SectionClipMaterial, SelectedPrim, SelectedTargets,
     SelectionOutlinePlugin, SelectionOutlineState, ShowJointGizmosFlag, SkeletonGizmos,
-    SolariCapabilityPlugin,
-    hide_meshes_on_startup, setup_skeleton_gizmos_on_top, sync_selected_instance_identity,
-    sync_selected_renderable_projection, sync_selection_outlines,
-};
-use crate::semantic::viewport::{
-    SemanticSyncRuntimeResource, SemanticSyncState, process_semantic_sync_requests,
-    synchronize_live_stage,
+    SolariCapabilityPlugin, hide_meshes_on_startup, setup_skeleton_gizmos_on_top,
+    sync_selected_instance_identity, sync_selected_renderable_projection, sync_selection_outlines,
 };
 use crate::viewport::stage::{
     LoadRequest, LoaderTuning, ReloadRequest, RequestedAsset, Spawned, StageInfo,
     apply_load_request, handle_usd_hot_reload, load_stage, poll_scene_cache_revalidation,
     publish_standalone_cache_when_ready, spawn_when_ready,
 };
-use crate::transport::ViewportTransport;
 
 /// Host-independent configuration for the generic USD viewport plugin graph.
 #[derive(Debug, Clone)]
@@ -82,7 +81,10 @@ struct GenericViewportRenderConfigured;
 /// Installs the core generic USD viewport plugins, resources, and systems
 /// without requiring Project, Git, Turso, cache, or RenderPlugin-only overlays.
 pub(crate) fn configure_generic_viewport_core(app: &mut App, config: &GenericViewportConfig) {
-    if app.world().contains_resource::<GenericViewportCoreConfigured>() {
+    if app
+        .world()
+        .contains_resource::<GenericViewportCoreConfigured>()
+    {
         return;
     }
     app.init_resource::<GenericViewportCoreConfigured>();
@@ -201,7 +203,9 @@ pub(crate) fn configure_generic_viewport_core(app: &mut App, config: &GenericVie
             fit_camera_once.before(sync_adaptive_camera_clipping),
             handle_usd_hot_reload,
             apply_load_request,
-            apply_fly_to.before(sync_adaptive_camera_clipping),
+            apply_fly_to
+                .before(crate::viewport::navigation::camera::ArcballCameraSet::ApplyInput)
+                .before(sync_adaptive_camera_clipping),
             sync_selected_instance_identity.before(LiveStageSet::Reconcile),
             follow_mounted_camera,
             hide_meshes_on_startup,
@@ -225,7 +229,10 @@ pub(crate) fn configure_generic_viewport_core(app: &mut App, config: &GenericVie
 /// wireframe, extended skinning, clipping material, grid/axis/transform gizmos,
 /// overlays, and Solari when enabled).
 pub(crate) fn configure_generic_viewport_render(app: &mut App) {
-    if app.world().contains_resource::<GenericViewportRenderConfigured>() {
+    if app
+        .world()
+        .contains_resource::<GenericViewportRenderConfigured>()
+    {
         return;
     }
     app.init_resource::<GenericViewportRenderConfigured>();
@@ -366,7 +373,9 @@ pub(crate) fn configure_product_services(
                 process_semantic_sync_requests.after(synchronize_live_stage),
             );
         let application_interface = app.world().resource::<RenderServerInterface>().shared();
-        if let Err(error) = super::hosts::native::mode_handoff::prepare_remote_target(&application_interface) {
+        if let Err(error) =
+            super::hosts::native::mode_handoff::prepare_remote_target(&application_interface)
+        {
             bevy::log::error!("Managed Remote target admission could not be established: {error}");
             app.world_mut().write_message(AppExit::error());
             return;
@@ -434,61 +443,57 @@ pub(crate) fn configure_product_services(
         .and_then(crate::diagnostics::performance::BenchmarkScenarioId::from_code);
 
     if launch_options.benchmark {
-        app.add_plugins(
-            crate::diagnostics::performance::ScenarioDriverPlugin {
-                scenario_id: benchmark_scenario,
-            },
-        )
-        .add_plugins(
-            crate::diagnostics::performance::BenchmarkRunnerPlugin {
-                config: crate::diagnostics::performance::BenchmarkLaunchConfig {
-                    scenario: benchmark_scenario,
-                    renderer_matrix: launch_options.benchmark_renderer_matrix,
-                    mesh_profile: launch_options.benchmark_mesh_profile,
-                    warmup_frames: launch_options.benchmark_warmup_frames,
-                    target_frames: launch_options.benchmark_frames,
-                    output_path: launch_options
-                        .benchmark_output
-                        .clone()
-                        .map(std::path::PathBuf::from)
-                        .or_else(|| {
-                            launch_options
-                                .benchmark_renderer_matrix
-                                .then(|| "target/m3-c6-renderer-matrix.json".into())
-                        })
-                        .or_else(|| {
-                            launch_options
-                                .benchmark_mesh_profile
-                                .then(|| "target/m4-geometry-profile.json".into())
-                        }),
-                    label: launch_options.benchmark_label.clone(),
-                    width: launch_options.width,
-                    height: launch_options.height,
-                    requested_fps: launch_options.fps as f64,
-                    asset_path: if is_s8 {
-                        None
-                    } else {
-                        launch_options.asset_argument.clone()
-                    },
-                    client_ready_file: launch_options
-                        .benchmark_client_ready_file
-                        .clone()
-                        .map(std::path::PathBuf::from),
-                    measurement_start_file: launch_options
-                        .benchmark_measurement_start_file
-                        .clone()
-                        .map(std::path::PathBuf::from),
-                    measurement_idle_file: launch_options
-                        .benchmark_measurement_idle_file
-                        .clone()
-                        .map(std::path::PathBuf::from),
-                    measurement_complete_file: launch_options
-                        .benchmark_measurement_complete_file
-                        .clone()
-                        .map(std::path::PathBuf::from),
+        app.add_plugins(crate::diagnostics::performance::ScenarioDriverPlugin {
+            scenario_id: benchmark_scenario,
+        })
+        .add_plugins(crate::diagnostics::performance::BenchmarkRunnerPlugin {
+            config: crate::diagnostics::performance::BenchmarkLaunchConfig {
+                scenario: benchmark_scenario,
+                renderer_matrix: launch_options.benchmark_renderer_matrix,
+                mesh_profile: launch_options.benchmark_mesh_profile,
+                warmup_frames: launch_options.benchmark_warmup_frames,
+                target_frames: launch_options.benchmark_frames,
+                output_path: launch_options
+                    .benchmark_output
+                    .clone()
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        launch_options
+                            .benchmark_renderer_matrix
+                            .then(|| "target/m3-c6-renderer-matrix.json".into())
+                    })
+                    .or_else(|| {
+                        launch_options
+                            .benchmark_mesh_profile
+                            .then(|| "target/m4-geometry-profile.json".into())
+                    }),
+                label: launch_options.benchmark_label.clone(),
+                width: launch_options.width,
+                height: launch_options.height,
+                requested_fps: launch_options.fps as f64,
+                asset_path: if is_s8 {
+                    None
+                } else {
+                    launch_options.asset_argument.clone()
                 },
+                client_ready_file: launch_options
+                    .benchmark_client_ready_file
+                    .clone()
+                    .map(std::path::PathBuf::from),
+                measurement_start_file: launch_options
+                    .benchmark_measurement_start_file
+                    .clone()
+                    .map(std::path::PathBuf::from),
+                measurement_idle_file: launch_options
+                    .benchmark_measurement_idle_file
+                    .clone()
+                    .map(std::path::PathBuf::from),
+                measurement_complete_file: launch_options
+                    .benchmark_measurement_complete_file
+                    .clone()
+                    .map(std::path::PathBuf::from),
             },
-        );
+        });
     }
 
     let _ = DefaultSun;
@@ -532,6 +537,8 @@ fn sync_product_instancing_compatibility(
             intent.source != viewport_protocol::ClassificationColorSource::None
         })
     });
-    let diff_active = diff.as_ref().is_some_and(|diff| diff.stage_diff().is_some());
+    let diff_active = diff
+        .as_ref()
+        .is_some_and(|diff| diff.stage_diff().is_some());
     compat.block_gpu_instancing = classification_active || diff_active;
 }

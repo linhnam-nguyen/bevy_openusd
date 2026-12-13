@@ -5,6 +5,8 @@ use viewport_protocol::{FocusMode, HierarchyNodeId, HierarchySource, RequestId, 
 
 pub(crate) use crate::viewport::presentation::{ViewportCommandInbox, ViewportEventOutbox};
 
+pub(crate) use crate::viewport::presentation::queues::{CommandOrigin, ViewportCommandWork};
+
 /// Tree-specific commands are applied after the scene-anchor index refreshes.
 pub(crate) enum ViewportTreeCommand {
     Focus {
@@ -28,10 +30,27 @@ pub(crate) enum ViewportTreeCommand {
     },
 }
 
+impl ViewportTreeCommand {
+    pub(crate) fn request_id(&self) -> &RequestId {
+        match self {
+            Self::Focus { request_id, .. }
+            | Self::SetSubtreeVisibility { request_id, .. }
+            | Self::SetHierarchyNodeVisibility { request_id, .. } => request_id,
+        }
+    }
+}
+
+/// Carries the originating authority and stage through every deferred retry.
+pub(crate) struct ViewportTreeWork {
+    pub(crate) command: ViewportTreeCommand,
+    pub(crate) origin: CommandOrigin,
+    pub(crate) stage_generation: Option<u64>,
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ViewportTreeCommandInbox {
-    pending: VecDeque<ViewportTreeCommand>,
-    pending_focus: Option<ViewportTreeCommand>,
+    pending: VecDeque<ViewportTreeWork>,
+    pending_focus: Option<ViewportTreeWork>,
     next_focus_generation: u64,
 }
 
@@ -40,56 +59,63 @@ impl ViewportTreeCommandInbox {
         self.pending.is_empty() && self.pending_focus.is_none()
     }
 
-    pub(crate) fn push(&mut self, command: ViewportTreeCommand) {
-        match command {
-            ViewportTreeCommand::Focus {
-                request_id,
-                target,
-                mode,
-                selection_revision,
-                scene_revision,
-                ..
-            } => {
-                self.next_focus_generation = self.next_focus_generation.saturating_add(1);
-                self.pending_focus = Some(ViewportTreeCommand::Focus {
-                    request_id,
-                    target,
-                    mode,
-                    selection_revision,
-                    scene_revision,
-                    generation: self.next_focus_generation,
-                });
-            }
-            command => self.pending.push_back(command),
+    pub(crate) fn push_qualified(
+        &mut self,
+        mut work: ViewportTreeWork,
+    ) -> Option<ViewportTreeWork> {
+        if let ViewportTreeCommand::Focus { generation, .. } = &mut work.command {
+            self.next_focus_generation = self.next_focus_generation.saturating_add(1);
+            *generation = self.next_focus_generation;
+            let different_origin = self
+                .pending_focus
+                .as_ref()
+                .is_some_and(|prior| prior.origin != work.origin);
+            let prior = self.pending_focus.replace(work);
+            if different_origin { prior } else { None }
+        } else {
+            self.pending.push_back(work);
+            None
         }
     }
 
-    pub(crate) fn defer_focus(&mut self, command: ViewportTreeCommand) {
-        debug_assert!(matches!(command, ViewportTreeCommand::Focus { .. }));
-        self.pending_focus = Some(command);
+    pub(crate) fn defer_focus(&mut self, work: ViewportTreeWork) {
+        debug_assert!(matches!(work.command, ViewportTreeCommand::Focus { .. }));
+        debug_assert!(
+            self.pending_focus.is_none(),
+            "retry cannot displace newer focus"
+        );
+        if self.pending_focus.is_none() {
+            self.pending_focus = Some(work);
+        }
     }
 
-    pub(crate) fn pop(&mut self) -> Option<ViewportTreeCommand> {
+    pub(crate) fn pop_qualified(&mut self) -> Option<ViewportTreeWork> {
         self.pending
             .pop_front()
             .or_else(|| self.pending_focus.take())
     }
 
     /// Drops focus work captured against an older selection or scene.
-    pub(crate) fn cancel_focus_if_stale(&mut self, selection_revision: u64, scene_revision: u64) {
+    pub(crate) fn cancel_focus_if_stale(
+        &mut self,
+        selection_revision: u64,
+        scene_revision: u64,
+    ) -> Option<ViewportTreeWork> {
         let stale = self.pending_focus.as_ref().is_some_and(|command| {
             let ViewportTreeCommand::Focus {
                 selection_revision: expected_selection,
                 scene_revision: expected_scene,
                 ..
-            } = command
+            } = &command.command
             else {
                 return false;
             };
             *expected_selection != selection_revision || *expected_scene != scene_revision
         });
         if stale {
-            self.pending_focus = None;
+            self.pending_focus.take()
+        } else {
+            None
         }
     }
 }

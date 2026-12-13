@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use crate::api::CommandOrigin;
+
 use bevy::prelude::Resource;
 use usd_model::SemanticSnapshot;
 use viewport_protocol::{
@@ -26,6 +28,7 @@ pub(crate) use paging::LatestMailbox;
 #[derive(Debug)]
 struct HierarchySearchJob {
     request_id: String,
+    origin: CommandOrigin,
     activation_generation: u64,
     query: String,
     offset: u32,
@@ -38,6 +41,7 @@ struct HierarchySearchJob {
 #[derive(Debug)]
 struct BimSearchJob {
     request_id: String,
+    origin: CommandOrigin,
     activation_generation: u64,
     query: BimSearchQuery,
     snapshot: Arc<SemanticSnapshot>,
@@ -60,6 +64,7 @@ pub(crate) enum SearchMatches {
 pub(crate) enum SearchResult {
     Hierarchy {
         request_id: String,
+        origin: CommandOrigin,
         activation_generation: u64,
         query: String,
         offset: u32,
@@ -70,6 +75,7 @@ pub(crate) enum SearchResult {
     },
     Bim {
         request_id: String,
+        origin: CommandOrigin,
         activation_generation: u64,
         result: Result<ProtocolBimSearchResult, String>,
     },
@@ -101,6 +107,7 @@ impl SceneQueryService {
     pub(crate) fn submit_search(
         &self,
         request_id: String,
+        origin: CommandOrigin,
         query: String,
         offset: u32,
         limit: u32,
@@ -112,6 +119,7 @@ impl SceneQueryService {
         self.jobs
             .replace(SearchJob::Hierarchy(HierarchySearchJob {
                 request_id,
+                origin,
                 activation_generation,
                 query,
                 offset,
@@ -126,6 +134,7 @@ impl SceneQueryService {
     pub(crate) fn submit_bim_search(
         &self,
         request_id: String,
+        origin: CommandOrigin,
         query: BimSearchQuery,
         snapshot: Arc<SemanticSnapshot>,
         index: Arc<crate::bim::BimReadIndex>,
@@ -134,6 +143,7 @@ impl SceneQueryService {
         self.jobs
             .replace(SearchJob::Bim(BimSearchJob {
                 request_id,
+                origin,
                 activation_generation,
                 query,
                 snapshot,

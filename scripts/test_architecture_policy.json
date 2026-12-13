@@ -18,6 +18,12 @@
   ],
   "reviewed_path_only_attachments": [
     {
+      "owner_file": "crates/viewport_streaming/src/application/interface.rs",
+      "module_path": "",
+      "mod_name": "controller_fence_tests",
+      "target": "crates/viewport_streaming/tests/unit/application/controller_fence_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/rendering/offscreen/projection_readback.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -1284,6 +1290,18 @@
       "target": "tests/unit/viewport/diagnostics/performance/scenario/driver_tests.rs"
     },
     {
+      "owner_file": "src/app/hosts/mara/input.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/app/hosts/mara/input_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/input/gesture.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/input/gesture_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/navigation/input/headless_gizmo.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -1294,6 +1312,12 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/input/navigation_inline_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/interaction/state.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/input/interaction_state_tests.rs"
     },
     {
       "owner_file": "src/viewport/mod.rs",
@@ -1552,6 +1576,12 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/selection/hover_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/hover.rs",
+      "module_path": "",
+      "mod_name": "pick_outcome_tests",
+      "target": "tests/unit/viewport/selection/pick_outcome_tests.rs"
     },
     {
       "owner_file": "src/viewport/navigation/selection/outline/mod.rs",

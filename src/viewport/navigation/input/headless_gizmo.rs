@@ -4,11 +4,10 @@ use bevy::camera::{ImageRenderTarget, NormalizedRenderTarget};
 use bevy::ecs::message::MessageWriter;
 use bevy::picking::pointer::{Location, PointerAction, PointerButton, PointerId, PointerInput};
 use bevy::prelude::*;
-use bevy_glacial::gizmo::{GizmoDragStarted, GizmoDragging};
 use viewport_protocol::PointerButtons;
 
-use crate::viewport::rendering::offscreen::{HeadlessInputWindow, OffscreenTarget};
 use crate::viewport::navigation::input::ViewportNavigationInput;
+use crate::viewport::rendering::offscreen::{HeadlessInputWindow, OffscreenTarget};
 
 #[derive(Default)]
 pub(crate) struct HeadlessPointerState {
@@ -34,8 +33,6 @@ pub(crate) fn sync_headless_gizmo_input(
     input: Res<ViewportNavigationInput>,
     mut window: Query<&mut Window, With<HeadlessInputWindow>>,
     mut pointer_events: MessageWriter<PointerInput>,
-    mut drag_started: MessageWriter<GizmoDragStarted>,
-    mut dragging: MessageWriter<GizmoDragging>,
     mut pointer: Local<HeadlessPointerState>,
 ) {
     let Some(target) = target else {
@@ -106,13 +103,6 @@ pub(crate) fn sync_headless_gizmo_input(
         &location,
         &mut pointer_events,
     );
-
-    if !pointer.buttons.primary && current_buttons.primary {
-        drag_started.write_default();
-    }
-    if current_buttons.primary {
-        dragging.write_default();
-    }
 
     pointer.buttons = current_buttons;
     pointer.target = Some(target.image_handle.clone());

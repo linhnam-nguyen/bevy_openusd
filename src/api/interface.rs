@@ -11,21 +11,33 @@ use bevy::prelude::Resource;
 pub(crate) struct RenderServerInterface(viewport_streaming::RenderServerInterface);
 
 impl RenderServerInterface {
+    pub(crate) fn current_controller_execution(
+        &self,
+        session: &viewport_protocol::SessionId,
+    ) -> Result<
+        viewport_streaming::application::ControllerExecutionPermit<'_>,
+        viewport_streaming::RenderServerPortError,
+    > {
+        self.0.current_controller_execution(session)
+    }
+
     pub(crate) fn shared(&self) -> viewport_streaming::RenderServerInterface {
         self.0.clone()
     }
 
-    pub(crate) fn pop_viewport_command(
+    pub(crate) fn pop_viewport_command_ingress(
         &self,
-    ) -> Option<viewport_protocol::ViewportCommandEnvelope> {
-        self.0.pop_viewport_command()
+    ) -> Option<viewport_streaming::application::ViewportCommandIngress> {
+        self.0.pop_viewport_command_ingress()
     }
 
     pub(crate) fn pop_input(&self) -> Option<viewport_protocol::InputCommand> {
         self.0.pop_input()
     }
 
-    pub(crate) fn pop_coalesced_native_input(&self) -> Option<(viewport_protocol::InputCommand, usize)> {
+    pub(crate) fn pop_coalesced_native_input(
+        &self,
+    ) -> Option<(viewport_protocol::InputCommand, usize)> {
         self.0.pop_coalesced_native_input()
     }
 
@@ -60,6 +72,10 @@ impl RenderServerInterface {
         self.0.take_latest_pointer_motion()
     }
 
+    pub(crate) fn take_input_release(&self) -> bool {
+        self.0.take_input_release()
+    }
+
     pub(crate) fn take_input_reset(&self) -> bool {
         self.0.take_input_reset()
     }
@@ -68,11 +84,12 @@ impl RenderServerInterface {
         self.0.take_stream_configuration()
     }
 
-    pub(crate) fn submit_viewport_command(
+    /// The in-process performance driver is not a wire controller.
+    pub(crate) fn submit_trusted_local_viewport_command(
         &self,
         command: viewport_protocol::ViewportCommandEnvelope,
     ) -> Result<(), viewport_streaming::RenderServerPortError> {
-        self.0.submit_viewport_command(command)
+        self.0.submit_trusted_local_viewport_command(command)
     }
 
     pub(crate) fn submit_input(

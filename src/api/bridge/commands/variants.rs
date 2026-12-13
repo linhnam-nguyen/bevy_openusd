@@ -1,10 +1,12 @@
-use super::super::helpers::{emit_editor_completed, emit_snapshot, reject};
+use super::super::helpers::{emit_editor_completed, emit_snapshot, reject_for_origin};
 use super::state::ApplyViewportCommandState;
 use crate::api::ViewportEventOutbox;
+use crate::viewport::presentation::queues::CommandOrigin;
 use viewport_protocol::EditorOperation;
 
 pub(super) fn set_variant_selection(
     request_id: String,
+    origin: &CommandOrigin,
     prim_path: String,
     set_name: String,
     option: String,
@@ -17,8 +19,9 @@ pub(super) fn set_variant_selection(
         .insert((prim_path.clone(), set_name.clone()), option.clone());
     if let Some(stage) = state.stage.as_deref() {
         if stage.is_authoring_frozen() {
-            reject(
+            reject_for_origin(
                 outbox,
+                origin,
                 request_id,
                 "LiveStage authoring is leased by Project publication".to_owned(),
             );
@@ -31,7 +34,7 @@ pub(super) fn set_variant_selection(
                 .authoring
                 .set_variant(&stage.stage, &prim_path, &set_name, &option)
         {
-            reject(outbox, request_id, error.to_string());
+            reject_for_origin(outbox, origin, request_id, error.to_string());
             return;
         }
         suppression.commit();

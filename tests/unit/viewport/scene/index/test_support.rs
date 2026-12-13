@@ -91,3 +91,11 @@ impl SceneAnchorIndex {
         self.derived_dirty || !self.pending_additions.is_empty() || self.reconcile.is_pending()
     }
 }
+
+impl SceneAnchorIndex {
+    pub(crate) fn bind_authority_test_resident(&mut self, entity: Entity, path: &str) {
+        let (_, unmapped) =
+            self.bind_resident_entities_to_logical([(entity, path.to_owned(), false)]);
+        assert!(unmapped.is_empty());
+    }
+}

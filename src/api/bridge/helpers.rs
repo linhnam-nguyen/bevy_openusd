@@ -7,7 +7,7 @@ mod read_model;
 pub(super) use events::{
     emit_classification_field_catalogue, emit_editor_completed, emit_editor_export,
     emit_presentation_changed, emit_runtime_mutation_accepted, emit_selection_delta, emit_snapshot,
-    emit_viewer_settings_changed, reject,
+    emit_viewer_settings_changed, reject, reject_for_origin,
 };
 pub(super) use read_model::{build_read_model, presentation_read_model};
 

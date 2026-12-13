@@ -315,6 +315,7 @@ fn search_worker_preserves_activation_generation_with_immutable_input() {
     let hierarchy = hierarchy(&[]);
     assert!(service.submit_search(
         "generation-query".to_owned(),
+        crate::api::CommandOrigin::TrustedLocal,
         "unused".to_owned(),
         0,
         10,

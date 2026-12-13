@@ -15,6 +15,9 @@ use super::read_models::{
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum ViewportCommand {
     RequestSnapshot,
+    Interaction {
+        request: super::interaction::InteractionRequest,
+    },
     /// Requests the current model-wide BIM classification catalogue. This is
     /// idempotent and separate from selection-scoped properties so a
     /// reconnecting client can hydrate state produced before it joined.

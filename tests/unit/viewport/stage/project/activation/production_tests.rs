@@ -251,7 +251,14 @@ impl ProductionActivationWorld {
             "the real preview must admit its rigid sidecar"
         );
         target.scene_cache = Some(cache);
-        let session = viewport_protocol::SessionId::new("cached-preview-handoff");
+        let mut production = Self::new();
+        let bus = production
+            .app
+            .world()
+            .resource::<RenderServerInterface>()
+            .shared();
+        let (control, _bus, session) =
+            crate::app::hosts::native::NativeControl::open_for_authority_test_on(bus);
         let request = ProjectActivationRequest {
             session_id: session.clone(),
             command: ProjectActivationCommand::new(
@@ -261,7 +268,15 @@ impl ProductionActivationWorld {
                 target.target.clone(),
             ),
         };
-        let mut production = Self::new();
+        // Install the real Native controller handshake for the existing
+        // production command schedule; the activation-owner and stage checks
+        // below remain independent negative controls.
+        production
+            .app
+            .insert_resource(crate::app::hosts::native::NativePresentation);
+        production.app.insert_resource(
+            crate::viewport::navigation::interaction::NativeInteractionController(control),
+        );
         production.app.add_plugins(bevy::transform::TransformPlugin);
         // Keep the command and handoff fixture deterministic even on slow
         // machines; the explicit later tick is the only elapsed time.

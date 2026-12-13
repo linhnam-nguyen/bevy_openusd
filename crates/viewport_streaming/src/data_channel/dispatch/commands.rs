@@ -36,7 +36,10 @@ pub(super) fn handle_authenticated_command(
                 source_session: Some(state.session_id.clone()),
                 command,
             };
-            if let Err(error) = state.interface.submit_viewport_command(viewport_command) {
+            if let Err(error) = state
+                .interface
+                .submit_authenticated_viewport_command(viewport_command)
+            {
                 send_command_rejection(
                     channel,
                     state,
@@ -55,7 +58,11 @@ pub(super) fn handle_authenticated_command(
             let _ = command;
         }
         ClientCommand::Input(command) => {
-            if let Err(error) = state.interface.submit_reliable_input(command) {
+            if let Err(error) =
+                state
+                    .interface
+                    .submit_controller_input(&state.session_id, command, false)
+            {
                 send_command_rejection(
                     channel,
                     state,

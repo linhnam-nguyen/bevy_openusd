@@ -14,15 +14,20 @@ use bevy::prelude::*;
 use bevy::render::render_resource::Face;
 use usd_bevy::route::gpu_instancing::GpuPointPicker;
 use usd_bevy::route::instancer::UsdOccurrenceBounds;
-use viewport_protocol::{MAX_SELECTION_TARGETS, SceneAnchor, ViewportCommand};
+use viewport_protocol::viewport::interaction::SelectionOperation;
+use viewport_protocol::{MAX_SELECTION_TARGETS, SceneAnchor};
 
-use crate::viewport::presentation::ViewportCommandInbox;
-use crate::viewport::navigation::input::navigation::PrimaryButtonEdge;
-use crate::viewport::navigation::input::{HostUiInputCapture, ViewerInteractionGate, ViewportNavigationInput};
-use crate::viewport::rendering::scene::SceneAnchorIndex;
+use crate::viewport::navigation::input::navigation::{GestureEdge, GesturePhase, PickGestureKind};
+use crate::viewport::navigation::input::{
+    HostUiInputCapture, ViewerInteractionGate, ViewportNavigationInput,
+};
 use crate::viewport::navigation::section_box::{
     SectionBoxState, SectionClipMaterial, SectionClipProjectionState,
 };
+use crate::viewport::presentation::ViewportCommandInbox;
+use crate::viewport::presentation::queues::CommandOrigin;
+use crate::viewport::rendering::scene::SceneAnchorIndex;
+use viewport_protocol::viewport::interaction::{InteractionStamp, RectangleSelectionIntent};
 
 /// Current renderer-local hover target and the inputs used for its last pick.
 ///
@@ -32,6 +37,9 @@ use crate::viewport::navigation::section_box::{
 #[derive(Resource, Debug, Default, Clone)]
 pub(crate) struct HoveredTarget {
     pub(crate) anchor: Option<SceneAnchor>,
+    pub(crate) raw_hit: Option<viewport_protocol::viewport::interaction::GeometricHit>,
+    pick_valid: bool,
+    pick_ray: Option<Ray3d>,
     last_pointer_position: Option<Vec2>,
     last_viewport_size: Option<Vec2>,
     last_camera_local: Option<Transform>,
@@ -52,10 +60,51 @@ pub(crate) struct HoveredTarget {
     pick_view_changed: bool,
 }
 
+#[cfg(test)]
+#[path = "../../../../tests/unit/viewport/selection/pick_outcome_tests.rs"]
+mod pick_outcome_tests;
+
+enum PickOutcome<'a> {
+    Hit(&'a viewport_protocol::viewport::interaction::GeometricHit),
+    Miss,
+    Pending,
+    Unavailable,
+}
+
+impl HoveredTarget {
+    fn pick_outcome(&self) -> PickOutcome<'_> {
+        if self.pending_gpu_point_pick.is_some() {
+            return PickOutcome::Pending;
+        }
+        if !self.pick_valid {
+            return PickOutcome::Unavailable;
+        }
+        match self.raw_hit.as_ref() {
+            Some(hit) => PickOutcome::Hit(hit),
+            None => PickOutcome::Miss,
+        }
+    }
+
+    pub(crate) fn current_view_revision(&self, stamp: Option<PickViewStamp>) -> Option<u64> {
+        (stamp.is_some() && self.last_pick_view == stamp).then_some(self.pick_view_epoch)
+    }
+
+    pub(crate) fn completed_hit(
+        &self,
+    ) -> Option<&viewport_protocol::viewport::interaction::GeometricHit> {
+        if self.last_focused == Some(true) && self.last_click_sequence.is_none() {
+            if let PickOutcome::Hit(hit) = self.pick_outcome() {
+                return Some(hit);
+            }
+        }
+        None
+    }
+}
+
 /// The entire ray-defining context, not only the stream/scene generation.
 /// A click is never reinterpreted under a later camera or presentation.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct PickViewStamp {
+pub(crate) struct PickViewStamp {
     camera: Entity,
     world_from_view: Mat4,
     camera_local: Transform,
@@ -68,7 +117,7 @@ struct PickViewStamp {
     section_clip_revision: Option<u64>,
 }
 
-fn pick_view_stamp(
+pub(crate) fn pick_view_stamp(
     entity: Entity,
     camera: &Camera,
     camera_global: &GlobalTransform,
@@ -99,7 +148,7 @@ fn pick_view_stamp(
 /// Pure acceptance guard used by both the front-pointer hover query and the
 /// final command boundary. Fail closed if a view cannot be resolved.
 fn current_click_view(
-    click: &QueuedPointClick,
+    click: &QueuedPickIntent,
     current: Option<PickViewStamp>,
     epoch: u64,
     generation: u64,
@@ -111,8 +160,8 @@ fn current_click_view(
         && click.scene_revision == scene_revision
 }
 
-#[derive(Clone, Copy)]
-struct QueuedPointClick {
+#[derive(Clone)]
+struct QueuedPickIntent {
     sequence: u64,
     pointer: Vec2,
     viewport_size: Vec2,
@@ -121,17 +170,23 @@ struct QueuedPointClick {
     /// Captured when the renderer first observes this release intent.
     view_stamp: PickViewStamp,
     view_epoch: u64,
-    additive: bool,
+    operation: SelectionOperation,
+    rectangle: Option<RectangleSelectionIntent>,
+    kind: PickGestureKind,
+    stamp: InteractionStamp,
+    origin: CommandOrigin,
 }
 
 /// A press is a gesture started in one observed view. A later release cannot
 /// reinterpret its starting pointer in a different view, even for box picks.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StampedPress {
-    edge: PrimaryButtonEdge,
+    edge: GestureEdge,
     view_stamp: PickViewStamp,
     view_epoch: u64,
     scene_revision: u64,
+    stamp: InteractionStamp,
+    origin: CommandOrigin,
 }
 
 impl StampedPress {
@@ -154,12 +209,28 @@ impl StampedPress {
 #[derive(Resource, Default)]
 pub(crate) struct PointClick {
     press: Option<StampedPress>,
-    pending: VecDeque<QueuedPointClick>,
+    pending: VecDeque<QueuedPickIntent>,
     next_sequence: u64,
     input_epoch: u64,
 }
 
 impl PointClick {
+    pub(crate) fn has_ordered_work(&self, input_epoch: u64) -> bool {
+        self.input_epoch == input_epoch && (self.press.is_some() || !self.pending.is_empty())
+    }
+
+    fn take_front_rectangle(&mut self) -> Option<QueuedPickIntent> {
+        if self
+            .pending
+            .front()
+            .is_some_and(|intent| intent.rectangle.is_some())
+        {
+            self.pending.pop_front()
+        } else {
+            None
+        }
+    }
+
     /// This must run on *every* Update, not only when the input queue has
     /// edges. Otherwise V0 press -> silent V1 camera change -> V1 release
     /// can issue a point or Ctrl/Command box selection in the wrong view.
@@ -171,7 +242,7 @@ impl PointClick {
         scene_revision: u64,
         input_viewport: Vec2,
     ) {
-        if self.press.is_some_and(|press| {
+        if self.press.as_ref().is_some_and(|press| {
             !press.is_current(view, epoch, generation, scene_revision, input_viewport)
         }) {
             self.press = None;
@@ -216,16 +287,23 @@ pub(crate) fn select_point_click(
         &InheritedVisibility,
     )>,
     selection: Res<super::SelectedTargets>,
+    (mut interaction, controller): (
+        Option<ResMut<crate::viewport::navigation::interaction::InteractionState>>,
+        crate::viewport::navigation::interaction::ControllerAuthority,
+    ),
+    stage_info: Option<Res<crate::viewport::stage::StageInfo>>,
+    hierarchy: Option<Res<crate::viewport::rendering::scene::CurrentHierarchyProjection>>,
 ) {
     if click.input_epoch != input.primary_epoch() {
         click.input_epoch = input.primary_epoch();
         click.press = None;
         click.pending.clear();
     }
-    let (edges, overflowed) = input.take_primary_edges();
+    let (edges, overflowed) = input.take_selection_edges();
     if overflowed
         || gate.locked()
-        || !input.focused
+        || !input.pick_admitted()
+        || !input.can_resolve_pick()
         || capture.is_some_and(|capture| capture.wants_pointer)
     {
         click.press = None;
@@ -281,13 +359,38 @@ pub(crate) fn select_point_click(
     } else {
         edges
     };
+    let stamp_for = |gesture_revision| InteractionStamp {
+        stage_generation: stage_info
+            .as_ref()
+            .map_or(0, |stage| stage.activation_generation),
+        hierarchy_revision: hierarchy
+            .as_ref()
+            .map_or(0, |projection| projection.revision()),
+        scene_revision: index.revision(),
+        stream_generation: input.generation,
+        camera_revision: hovered.pick_view_epoch,
+        selection_revision: selection.revision(),
+        gesture_revision,
+    };
     for edge in edges {
-        if edge.pressed {
+        if matches!(edge.phase, GesturePhase::Cancel | GesturePhase::Escape) {
+            if click
+                .press
+                .as_ref()
+                .is_some_and(|press| press.edge.gesture_revision == edge.gesture_revision)
+            {
+                click.press = None;
+            }
+            continue;
+        }
+        if edge.phase == GesturePhase::Press {
             click.press = edge.position.map(|_| StampedPress {
                 edge,
                 view_stamp: view,
                 view_epoch: hovered.pick_view_epoch,
                 scene_revision: index.revision(),
+                stamp: stamp_for(edge.gesture_revision),
+                origin: input.command_origin().clone(),
             });
             continue;
         }
@@ -304,6 +407,12 @@ pub(crate) fn select_point_click(
             input.viewport_size,
         ) || edge.generation != press.edge.generation
             || edge.viewport_size != press.edge.viewport_size
+            || edge.gesture_revision != press.edge.gesture_revision
+            || edge.kind != press.edge.kind
+            || press.stamp.stage_generation != stamp_for(edge.gesture_revision).stage_generation
+            || press.stamp.hierarchy_revision != stamp_for(edge.gesture_revision).hierarchy_revision
+            || (edge.kind == PickGestureKind::Context
+                && press.stamp != stamp_for(edge.gesture_revision))
         {
             bevy::log::debug!(
                 target: "viewport::selection",
@@ -314,32 +423,30 @@ pub(crate) fn select_point_click(
         let (Some(start), Some(end)) = (press.edge.position, edge.position) else {
             continue;
         };
-        let box_pick = press.edge.modifiers.control || press.edge.modifiers.meta;
-        let moved = start.distance_squared(end) > 16.0;
-        if box_pick && moved {
-            if let Ok((_, camera, transform, _, _)) = cameras.single() {
-                let targets = point_box_targets(
-                    camera,
-                    transform,
-                    start,
-                    end,
-                    edge.viewport_size,
-                    &occurrences,
-                    &index,
-                    &selection,
-                );
-                if !targets.is_empty() {
-                    inbox.send(ViewportCommand::AddSelectionTargets {
-                        targets,
-                        primary: None,
-                    });
-                }
+        let operation = SelectionOperation::from_modifiers(press.edge.modifiers);
+        let moved = input.moved_beyond_threshold(start, end);
+        let dragged = edge.dragged;
+        if edge.kind == PickGestureKind::Context && (moved || dragged) {
+            continue;
+        }
+        if dragged && !moved {
+            continue;
+        }
+        let rectangle = if moved {
+            // The provisional rectangle query only qualifies additive selection.
+            // Resolve it at the FIFO head; other operations need qualified geometry.
+            if operation != SelectionOperation::Add {
+                continue;
             }
-            continue;
-        }
-        if moved {
-            continue;
-        }
+            Some(RectangleSelectionIntent {
+                start: start.to_array(),
+                end: end.to_array(),
+                viewport_size: edge.viewport_size.to_array(),
+                operation,
+            })
+        } else {
+            None
+        };
         if click.pending.len() >= 64 {
             // No invented selection from truncated input. This is not a
             // geometric no-hit; the entire gesture queue is invalidated.
@@ -350,7 +457,7 @@ pub(crate) fn select_point_click(
         }
         click.next_sequence = click.next_sequence.wrapping_add(1);
         let sequence = click.next_sequence;
-        click.pending.push_back(QueuedPointClick {
+        click.pending.push_back(QueuedPickIntent {
             sequence,
             pointer: end,
             viewport_size: edge.viewport_size,
@@ -358,21 +465,14 @@ pub(crate) fn select_point_click(
             scene_revision: index.revision(),
             view_stamp: view,
             view_epoch: hovered.pick_view_epoch,
-            additive: box_pick,
+            operation,
+            rectangle,
+            kind: edge.kind,
+            stamp: press.stamp,
+            origin: press.origin,
         });
     }
-    if click.press.is_some_and(|press| {
-        !press.edge.modifiers.control
-            && !press.edge.modifiers.meta
-            && press
-                .edge
-                .position
-                .zip(input.pointer_position)
-                .is_some_and(|(start, current)| start.distance_squared(current) > 16.0)
-    }) {
-        click.press = None;
-    }
-    let Some(next) = click.pending.front().copied() else {
+    let Some(next) = click.pending.front().cloned() else {
         return;
     };
     if next.viewport_size != input.viewport_size
@@ -391,6 +491,33 @@ pub(crate) fn select_point_click(
             "discarded click after camera/view or presentation revision changed");
         return;
     }
+    // A synchronous rectangle must wait behind every earlier GPU point pick.
+    // Resolve against the selection after earlier queued transactions applied.
+    if let Some(intent) = click.take_front_rectangle().and_then(|next| next.rectangle) {
+        let current_stamp = stamp_for(next.stamp.gesture_revision);
+        if next.stamp.stage_generation != current_stamp.stage_generation
+            || next.stamp.hierarchy_revision != current_stamp.hierarchy_revision
+        {
+            return;
+        }
+        if let Ok((_, camera, transform, _, _)) = cameras.single()
+            && let Some(targets) = point_box_targets(
+                camera,
+                transform,
+                Vec2::from_array(intent.start),
+                Vec2::from_array(intent.end),
+                Vec2::from_array(intent.viewport_size),
+                &occurrences,
+                &index,
+                &selection,
+                intent.operation,
+            )
+            && let Some(command) = intent.operation.rectangle(targets)
+        {
+            inbox.send_for_origin(next.origin, command);
+        }
+        return;
+    }
     // Hover updates before click in the Overlays Update chain. When a new tap
     // becomes front, its sequence forces a fresh ray/GPU request next frame.
     if hovered.last_click_sequence != Some(next.sequence)
@@ -401,24 +528,46 @@ pub(crate) fn select_point_click(
         return;
     }
     click.pending.pop_front();
-    let Some(anchor) = hovered
-        .anchor
-        .as_ref()
+    if !input.pick_admitted() {
+        return;
+    }
+    let raw_hit = match hovered.pick_outcome() {
+        PickOutcome::Hit(hit) => Some(hit),
+        PickOutcome::Miss => None,
+        PickOutcome::Pending | PickOutcome::Unavailable => return,
+    };
+    let current_stamp = stamp_for(next.stamp.gesture_revision);
+    if next.stamp.stage_generation != current_stamp.stage_generation
+        || next.stamp.hierarchy_revision != current_stamp.hierarchy_revision
+    {
+        return;
+    }
+    if next.kind == PickGestureKind::Context {
+        if next.stamp.gesture_revision == input.gesture_revision() && next.stamp == current_stamp {
+            if let Ok(_permit) = controller.acquire(&next.origin)
+                && let Some(state) = interaction.as_deref_mut()
+                && next
+                    .origin
+                    .session()
+                    .is_none_or(|session| state.subscriber_session() == Some(session))
+            {
+                state.accept_context(
+                    next.pointer,
+                    next.viewport_size,
+                    raw_hit.cloned(),
+                    next.stamp,
+                );
+            }
+        }
+        return;
+    }
+    let Some(anchor) = raw_hit
+        .map(|hit| &hit.anchor)
         .filter(|anchor| index.is_point_target(anchor))
     else {
         return;
     };
-    let target = anchor.clone();
-    inbox.send(if next.additive {
-        ViewportCommand::AddSelectionTarget {
-            target,
-            make_primary: true,
-        }
-    } else {
-        ViewportCommand::SelectTarget {
-            target: Some(target),
-        }
-    });
+    inbox.send_for_origin(next.origin, next.operation.point(anchor.clone()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,13 +585,18 @@ fn point_box_targets(
     )>,
     index: &SceneAnchorIndex,
     selection: &super::SelectedTargets,
-) -> Vec<SceneAnchor> {
-    let Some(viewport) = camera.logical_viewport_size() else {
-        return Vec::new();
-    };
+    operation: SelectionOperation,
+) -> Option<Vec<SceneAnchor>> {
+    let viewport = camera.logical_viewport_size()?;
+    if !viewport.is_finite() || viewport.cmple(Vec2::ZERO).any() {
+        return None;
+    }
+    if operation != SelectionOperation::Add {
+        return None;
+    }
     let available = MAX_SELECTION_TARGETS.saturating_sub(selection.0.targets.len());
     if available == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let start = map_pointer_to_camera_viewport(start, input_viewport, viewport);
     let end = map_pointer_to_camera_viewport(end, input_viewport, viewport);
@@ -488,16 +642,18 @@ fn point_box_targets(
         {
             continue;
         }
-        if let Some(anchor) = index.anchor_for(entity)
-            && !previous.contains(&anchor)
-        {
-            selected.insert(anchor);
-            if selected.len() > available {
-                selected.pop_last();
+        if let Some(anchor) = index.anchor_for(entity) {
+            let eligible = !previous.contains(&anchor);
+            if eligible {
+                selected.insert(anchor);
+                if selected.len() > available {
+                    // Do not submit a partial replace or remove transaction.
+                    return None;
+                }
             }
         }
     }
-    selected.into_iter().collect()
+    Some(selected.into_iter().collect())
 }
 
 /// Renderer diagnostics used by the B5 performance evidence packet.
@@ -558,6 +714,10 @@ pub(crate) fn update_hover_target(
     gate: ViewerInteractionGate,
 ) {
     if gate.locked() {
+        hovered.pick_valid = false;
+        hovered.raw_hit = None;
+        hovered.pick_ray = None;
+        hovered.last_pick_view = None;
         hovered.pending_gpu_point_pick = None;
         if hovered.last_focused != Some(false) || hovered.anchor.is_some() {
             hovered.last_focused = Some(false);
@@ -569,7 +729,11 @@ pub(crate) fn update_hover_target(
     let (generated_meshes, meshes) = generated_source;
     let Ok((camera_entity, camera, camera_global, camera_local, projection)) = cameras.single()
     else {
+        hovered.pick_valid = false;
+        hovered.raw_hit = None;
         hovered.last_pick_view = None;
+        hovered.anchor = None;
+        hovered.pending_gpu_point_pick = None;
         hovered.pick_view_epoch = hovered.pick_view_epoch.wrapping_add(1);
         return;
     };
@@ -578,6 +742,11 @@ pub(crate) fn update_hover_target(
     let camera_global_transform = camera_global.compute_transform();
     let clip_from_view = camera.clip_from_view();
     let Some(camera_viewport_size) = camera.logical_viewport_size() else {
+        hovered.pick_valid = false;
+        hovered.raw_hit = None;
+        hovered.anchor = None;
+        hovered.pending_gpu_point_pick = None;
+        hovered.last_pick_view = None;
         return;
     };
     // Observe every view change *before* choosing a click's ray. Projection,
@@ -609,7 +778,8 @@ pub(crate) fn update_hover_target(
         .then(|| clicks.pending.front())
         .flatten()
         .filter(|click| {
-            click.viewport_size == input.viewport_size
+            click.rectangle.is_none()
+                && click.viewport_size == input.viewport_size
                 && current_click_view(
                     click,
                     pick_view,
@@ -620,6 +790,7 @@ pub(crate) fn update_hover_target(
         });
     let pick_pointer = front.map(|click| click.pointer).or(input.pointer_position);
     let pick_viewport = front.map_or(input.viewport_size, |click| click.viewport_size);
+    let pick_focused = input.focused || (front.is_some() && input.can_resolve_pick());
     let click_sequence = front.map(|click| click.sequence);
     let click_changed = hovered.last_click_sequence != click_sequence;
     let pointer_changed = hovered.last_pointer_position != pick_pointer;
@@ -628,7 +799,7 @@ pub(crate) fn update_hover_target(
         || hovered.last_camera_global != Some(camera_global_transform)
         || hovered.last_clip_from_view != Some(clip_from_view)
         || hovered.last_camera_viewport_size != Some(camera_viewport_size);
-    let focus_changed = hovered.last_focused != Some(input.focused);
+    let focus_changed = hovered.last_focused != Some(pick_focused);
     let scene_changed = hovered.last_scene_revision != Some(scene_index.revision());
     let visual_context = live.as_deref().map(usd_bevy::LiveStage::visual_context_id);
     let context_changed = hovered.last_visual_context != visual_context;
@@ -659,18 +830,37 @@ pub(crate) fn update_hover_target(
             hovered.pending_gpu_point_pick = None;
             match result {
                 Ok(result) => {
-                    if let Some(hit) = result.hit
+                    if hovered.pick_valid {
+                        hovered.anchor = hovered.raw_hit.as_ref().map(|hit| hit.anchor.clone());
+                    }
+                    if hovered.pick_valid
+                        && let Some(hit) = result.hit
                         && hit.distance < entity_depth
-                        && let Some(anchor) =
-                            scene_index.point_anchor(&hit.instancer, hit.logical_id)
                     {
-                        hovered.anchor = Some(anchor);
+                        if let Some(anchor) =
+                            scene_index.point_anchor(&hit.instancer, hit.logical_id)
+                        {
+                            hovered.raw_hit = hovered.pick_ray.map(|ray| {
+                                viewport_protocol::viewport::interaction::GeometricHit {
+                                    anchor: anchor.clone(),
+                                    world_point: ray.get_point(hit.distance).to_array(),
+                                }
+                            });
+                            hovered.anchor = Some(anchor);
+                        } else {
+                            hovered.pick_valid = false;
+                            hovered.anchor = None;
+                            hovered.raw_hit = None;
+                        }
                     }
                 }
-                Err(error) => bevy::log::warn!(
-                    target: "viewport::selection", error = ?error,
-                    "packed point-pick unavailable; not treating it as a geometric miss"
-                ),
+                Err(error) => {
+                    hovered.pick_valid = false;
+                    hovered.anchor = None;
+                    hovered.raw_hit = None;
+                    bevy::log::warn!(target: "viewport::selection", error = ?error,
+                        "packed point-pick unavailable; not treating it as a geometric miss");
+                }
             }
         }
         stats.skipped_idle_frames = stats.skipped_idle_frames.saturating_add(1);
@@ -684,15 +874,18 @@ pub(crate) fn update_hover_target(
     hovered.last_camera_global = Some(camera_global_transform);
     hovered.last_clip_from_view = Some(clip_from_view);
     hovered.last_camera_viewport_size = Some(camera_viewport_size);
-    hovered.last_focused = Some(input.focused);
+    hovered.last_focused = Some(pick_focused);
     hovered.last_scene_revision = Some(scene_index.revision());
     hovered.last_visual_context = visual_context;
     hovered.last_gpu_representation = gpu_representation;
     hovered.last_section_clip_revision = section_clip_revision;
     hovered.pending_gpu_point_pick = None;
     stats.raycasts = stats.raycasts.saturating_add(1);
+    hovered.raw_hit = None;
+    hovered.pick_ray = None;
+    hovered.pick_valid = false;
 
-    let next = if !input.focused {
+    let next = if !pick_focused {
         None
     } else if let Some(pointer) = pick_pointer {
         let pointer = map_pointer_to_camera_viewport(pointer, pick_viewport, camera_viewport_size);
@@ -700,6 +893,8 @@ pub(crate) fn update_hover_target(
             .then(|| camera.viewport_to_world(camera_global, pointer).ok())
             .flatten()
             .and_then(|ray| {
+                hovered.pick_ray = Some(ray);
+                hovered.pick_valid = true;
                 // Bevy MeshRayCast reports only the first intersection for
                 // each entity. Exclude section-clipped entities from that
                 // query, then traverse *all* their triangles below; filtering
@@ -753,6 +948,7 @@ pub(crate) fn update_hover_target(
                             .and_then(|assets| assets.get(&material_handle.0)),
                         meshes.get(&mesh3d.0),
                     ) else {
+                        hovered.pick_valid = false;
                         bevy::log::warn!(target: "viewport::selection", entity = ?entity,
                             "section-clipped mesh or material unavailable for exact picking");
                         continue;
@@ -770,22 +966,33 @@ pub(crate) fn update_hover_target(
                             hit = Some((anchor, distance));
                         }
                         Ok(_) => {}
-                        Err(error) => bevy::log::warn!(
-                            target: "viewport::selection", entity = ?entity, error = ?error,
-                            "section-clipped mesh cannot be picked exactly"
-                        ),
+                        Err(error) => {
+                            hovered.pick_valid = false;
+                            bevy::log::warn!(target: "viewport::selection", entity = ?entity, error = ?error,
+                                "section-clipped mesh cannot be picked exactly");
+                        }
                     }
                 }
                 if let Some(picker) = gpu_picker.as_deref() {
                     let depth = hit.as_ref().map_or(f32::INFINITY, |(_, depth)| *depth);
                     hovered.pending_gpu_point_pick = Some((picker.request(ray), depth));
                 }
-                hit.map(|(anchor, _)| anchor)
+                hit.map(|(anchor, depth)| {
+                    hovered.raw_hit = Some(viewport_protocol::viewport::interaction::GeometricHit {
+                        anchor: anchor.clone(), world_point: ray.get_point(depth).to_array(),
+                    });
+                    anchor
+                })
             })
     } else {
         None
     };
 
+    let next = if hovered.pick_valid && hovered.pending_gpu_point_pick.is_none() {
+        next
+    } else {
+        None
+    };
     if hovered.anchor != next {
         hovered.anchor = next;
     }
@@ -930,7 +1137,7 @@ fn ray_overlaps_aabb(origin: Vec3, direction: Vec3, min: Vec3, max: Vec3) -> boo
 
 /// Maps CSS or native cursor coordinates to the displayed camera rectangle,
 /// leaving letterbox/pillarbox coordinates outside the render target.
-fn map_pointer_to_camera_viewport(
+pub(in crate::viewport::navigation) fn map_pointer_to_camera_viewport(
     pointer: Vec2,
     input_viewport_size: Vec2,
     camera_viewport_size: Vec2,

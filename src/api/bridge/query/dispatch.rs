@@ -1,3 +1,4 @@
+use crate::viewport::presentation::queues::CommandOrigin;
 use std::time::Instant;
 
 use bevy::prelude::*;
@@ -7,7 +8,7 @@ use viewport_protocol::{
 
 use super::super::bim::properties_lifecycle::PendingBimProperties;
 use super::super::bim::{properties as bim_properties, search as bim_search};
-use super::super::helpers::reject;
+use super::super::helpers::reject_for_origin;
 use super::super::state::{SceneSearchRequest, SceneSearchRequests};
 use crate::api::query::SceneQueryService;
 use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
@@ -40,6 +41,7 @@ fn dispatch_candidate_query(
     candidate: &crate::viewport::stage::CandidateReadModel,
     command: ViewportCommand,
     request_id: String,
+    origin: &CommandOrigin,
     service: &SceneQueryService,
     requests: &mut SceneSearchRequests,
     outbox: &mut ViewportEventOutbox,
@@ -48,42 +50,119 @@ fn dispatch_candidate_query(
     let generation = candidate.info.activation_generation;
     let projection = &candidate.projection;
     match command {
-        ViewportCommand::RequestSceneChildren { parent, page, page_size } => {
+        ViewportCommand::RequestSceneChildren {
+            parent,
+            page,
+            page_size,
+        } => {
             if !candidate.index.logical_hierarchy_available() {
-                reject(outbox, request_id, "Candidate hierarchy is not qualified".to_owned());
-            } else if let Some(page) = projection.prim_children_page(parent.as_ref(), page, page_size) {
-                outbox.push(ViewportEventEnvelope::new(Some(request_id), ViewportEvent::SceneChildren { page }));
-            } else { reject(outbox, request_id, "Candidate hierarchy page is unavailable".to_owned()); }
+                reject_for_origin(
+                    outbox,
+                    origin,
+                    request_id,
+                    "Candidate hierarchy is not qualified".to_owned(),
+                );
+            } else if let Some(page) =
+                projection.prim_children_page(parent.as_ref(), page, page_size)
+            {
+                outbox.push(ViewportEventEnvelope::new(
+                    Some(request_id),
+                    ViewportEvent::SceneChildren { page },
+                ));
+            } else {
+                reject_for_origin(
+                    outbox,
+                    origin,
+                    request_id,
+                    "Candidate hierarchy page is unavailable".to_owned(),
+                );
+            }
         }
-        ViewportCommand::RequestHierarchyChildren { source, parent_id, page, page_size } => {
+        ViewportCommand::RequestHierarchyChildren {
+            source,
+            parent_id,
+            page,
+            page_size,
+        } => {
             if !candidate.index.logical_hierarchy_available() || source != projection.source() {
-                reject(outbox, request_id, "Candidate hierarchy provider is unavailable".to_owned());
+                reject_for_origin(
+                    outbox,
+                    origin,
+                    request_id,
+                    "Candidate hierarchy provider is unavailable".to_owned(),
+                );
             } else {
                 match projection.children_page(parent_id.as_ref(), page, page_size) {
-                    Ok(page) => outbox.push(ViewportEventEnvelope::new(Some(request_id), ViewportEvent::HierarchyChildren { source, page })),
-                    Err(error) => reject(outbox, request_id, error),
+                    Ok(page) => outbox.push(ViewportEventEnvelope::new(
+                        Some(request_id),
+                        ViewportEvent::HierarchyChildren { source, page },
+                    )),
+                    Err(error) => reject_for_origin(outbox, origin, request_id, error),
                 }
             }
         }
-        ViewportCommand::SearchScene { query, offset, limit } => {
-            submit_candidate_search(candidate, request_id, query, offset, limit,
-                HierarchySource::Prim, false, service, requests, outbox, counters);
+        ViewportCommand::SearchScene {
+            query,
+            offset,
+            limit,
+        } => {
+            submit_candidate_search(
+                candidate,
+                request_id,
+                origin,
+                query,
+                offset,
+                limit,
+                HierarchySource::Prim,
+                false,
+                service,
+                requests,
+                outbox,
+                counters,
+            );
         }
-        ViewportCommand::SearchHierarchy { source, query, offset, limit } => {
-            submit_candidate_search(candidate, request_id, query, offset, limit,
-                source, true, service, requests, outbox, counters);
+        ViewportCommand::SearchHierarchy {
+            source,
+            query,
+            offset,
+            limit,
+        } => {
+            submit_candidate_search(
+                candidate, request_id, origin, query, offset, limit, source, true, service,
+                requests, outbox, counters,
+            );
         }
         ViewportCommand::SearchBim { query } => bim_search::dispatch(
-            request_id, query, Some(&candidate.semantic), generation,
-            service, requests, outbox, counters,
+            request_id,
+            origin,
+            query,
+            Some(&candidate.semantic),
+            generation,
+            service,
+            requests,
+            outbox,
+            counters,
         ),
         ViewportCommand::RequestBimProperties => bim_properties::dispatch_read_only(
-            request_id, Some(&candidate.selection), Some(&candidate.semantic), outbox,
+            request_id,
+            origin,
+            Some(&candidate.selection),
+            Some(&candidate.semantic),
+            outbox,
         ),
-        ViewportCommand::RequestBimPropertyProvenance { target, property, history_head } => {
+        ViewportCommand::RequestBimPropertyProvenance {
+            target,
+            property,
+            history_head,
+        } => {
             bim_properties::emit_unavailable(request_id, target, property, history_head, outbox);
         }
-        _ => reject(outbox, request_id, "Candidate is read-only until canonical activation".to_owned()),
+        _ => reject_for_origin(
+            outbox,
+            origin,
+            request_id,
+            "Candidate is read-only until canonical activation".to_owned(),
+        ),
     }
 }
 
@@ -91,6 +170,7 @@ fn dispatch_candidate_query(
 fn submit_candidate_search(
     candidate: &crate::viewport::stage::CandidateReadModel,
     request_id: String,
+    origin: &CommandOrigin,
     query: String,
     offset: u32,
     limit: u32,
@@ -102,18 +182,49 @@ fn submit_candidate_search(
     counters: &mut Option<ResMut<RendererCounters>>,
 ) {
     if !candidate.index.logical_hierarchy_available() || candidate.projection.source() != source {
-        reject(outbox, request_id, "Candidate hierarchy is not qualified".to_owned());
+        reject_for_origin(
+            outbox,
+            origin,
+            request_id,
+            "Candidate hierarchy is not qualified".to_owned(),
+        );
         return;
     }
     let query_text = query.clone();
-    if service.submit_search(request_id.clone(), query, offset, limit, candidate.projection.snapshot(),
-        source, generic, candidate.info.activation_generation) {
+    if service.submit_search(
+        request_id.clone(),
+        origin.clone(),
+        query,
+        offset,
+        limit,
+        candidate.projection.snapshot(),
+        source,
+        generic,
+        candidate.info.activation_generation,
+    ) {
         requests.pending.clear();
-        requests.pending.insert(request_id, SceneSearchRequest { query: query_text, offset, submitted_at: Instant::now() });
-        if let Some(counter) = counters { counter.query_requests += 1; }
+        requests.pending.insert(
+            request_id,
+            SceneSearchRequest {
+                origin: origin.clone(),
+                query: query_text,
+                offset,
+                submitted_at: Instant::now(),
+            },
+        );
+        if let Some(counter) = counters {
+            counter.query_requests += 1;
+        }
     } else {
-        if let Some(counter) = counters { counter.query_failures += 1; }
-        reject(outbox, request_id, "Candidate search worker is unavailable".to_owned());
+        if let Some(counter) = counters {
+            counter.query_failures += 1;
+        }
+        reject_for_origin(
+            outbox,
+            origin,
+            request_id,
+            "Candidate search worker is unavailable".to_owned(),
+        );
     }
 }
 
@@ -123,7 +234,9 @@ pub(crate) fn dispatch_scene_query_commands(
     scene_index: Res<SceneAnchorIndex>,
     mut current_projection: ResMut<CurrentHierarchyProjection>,
     mut provider: Option<ResMut<ActiveHierarchyProvider>>,
-    mut bim_classification: Option<ResMut<crate::viewport::rendering::scene::BimClassificationRecipeState>>,
+    mut bim_classification: Option<
+        ResMut<crate::viewport::rendering::scene::BimClassificationRecipeState>,
+    >,
     mut semantic_params: SceneQuerySemanticParams,
     selection: Option<Res<SelectedTargets>>,
     scene_query: Res<SceneQueryService>,
@@ -132,6 +245,8 @@ pub(crate) fn dispatch_scene_query_commands(
     mut outbox: ResMut<ViewportEventOutbox>,
     mut counters: Option<ResMut<RendererCounters>>,
     mut pending_bim_properties: Option<ResMut<PendingBimProperties>>,
+    interaction: Option<Res<crate::viewport::navigation::interaction::InteractionState>>,
+    authority: crate::viewport::navigation::interaction::ControllerAuthority,
 ) {
     let activation_generation = semantic_params
         .stage_info
@@ -141,24 +256,27 @@ pub(crate) fn dispatch_scene_query_commands(
     let semantic_diff = semantic_params.semantic_diff;
     let stage_handle = semantic_params.stage_handle;
     let mut pending_activation = semantic_params.pending_activation;
-    for envelope in inbox.drain_matching(|envelope| {
-        matches!(
-            envelope.command,
-            ViewportCommand::RequestSceneChildren { .. }
-                | ViewportCommand::SearchScene { .. }
-                | ViewportCommand::SearchBim { .. }
-                | ViewportCommand::RequestBimProperties
-                | ViewportCommand::RequestBimPropertyProvenance { .. }
-                | ViewportCommand::RequestHierarchyChildren { .. }
-                | ViewportCommand::SearchHierarchy { .. }
-                | ViewportCommand::SetBimClassificationRecipe { .. }
-                | ViewportCommand::SetHierarchySource { .. }
-        )
-    }) {
+    for crate::api::ViewportCommandWork { envelope, origin } in
+        inbox.drain_matching_qualified(|envelope| {
+            matches!(
+                envelope.command,
+                ViewportCommand::RequestSceneChildren { .. }
+                    | ViewportCommand::SearchScene { .. }
+                    | ViewportCommand::SearchBim { .. }
+                    | ViewportCommand::RequestBimProperties
+                    | ViewportCommand::RequestBimPropertyProvenance { .. }
+                    | ViewportCommand::RequestHierarchyChildren { .. }
+                    | ViewportCommand::SearchHierarchy { .. }
+                    | ViewportCommand::SetBimClassificationRecipe { .. }
+                    | ViewportCommand::SetHierarchySource { .. }
+            )
+        })
+    {
         let request_id = envelope.request_id;
         if envelope.protocol_version != PROTOCOL_VERSION {
-            reject(
+            reject_for_origin(
                 &mut outbox,
+                &origin,
                 request_id,
                 format!(
                     "unsupported protocol version {}; expected {}",
@@ -168,9 +286,59 @@ pub(crate) fn dispatch_scene_query_commands(
             continue;
         }
 
+        use crate::viewport::navigation::interaction::{
+            CommandAdmission, command_admission, requires_current_controller,
+        };
+        let _permit = if requires_current_controller(&envelope.command) {
+            match authority.acquire(&origin) {
+                Ok(permit) => Some(permit),
+                Err(reason) => {
+                    reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        if requires_current_controller(&envelope.command)
+            && envelope
+                .stage_generation
+                .is_some_and(|generation| generation != activation_generation)
+        {
+            reject_for_origin(
+                &mut outbox,
+                &origin,
+                request_id,
+                "Viewport action stage was superseded".to_owned(),
+            );
+            continue;
+        }
+        if command_admission(
+            &envelope.command,
+            interaction
+                .as_ref()
+                .is_some_and(|state| state.owns_pointer()),
+        ) != CommandAdmission::Allow
+        {
+            reject_for_origin(
+                &mut outbox,
+                &origin,
+                request_id,
+                "Query command conflicts with exclusive viewport tool".to_owned(),
+            );
+            continue;
+        }
         if let Some(candidate) = semantic_params.candidate.as_deref() {
-            dispatch_candidate_query(candidate, envelope.command, request_id, &scene_query,
-                &mut search_requests, &mut outbox, &mut counters);
+            dispatch_candidate_query(
+                candidate,
+                envelope.command,
+                request_id,
+                &origin,
+                &scene_query,
+                &mut search_requests,
+                &mut outbox,
+                &mut counters,
+            );
             continue;
         }
         match envelope.command {
@@ -204,8 +372,9 @@ pub(crate) fn dispatch_scene_query_commands(
                 page_size,
             } => {
                 if source != current_projection.source() {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!("hierarchy provider {source:?} is not active"),
                     );
@@ -216,7 +385,7 @@ pub(crate) fn dispatch_scene_query_commands(
                         Some(request_id),
                         ViewportEvent::HierarchyChildren { source, page },
                     )),
-                    Err(error) => reject(&mut outbox, request_id, error),
+                    Err(error) => reject_for_origin(&mut outbox, &origin, request_id, error),
                 }
             }
             ViewportCommand::SearchScene {
@@ -226,8 +395,9 @@ pub(crate) fn dispatch_scene_query_commands(
             } => {
                 let query_text = query.clone();
                 if current_projection.source() != HierarchySource::Prim {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "prim scene search provider is not active".to_owned(),
                     );
@@ -235,6 +405,7 @@ pub(crate) fn dispatch_scene_query_commands(
                 }
                 if scene_query.submit_search(
                     request_id.clone(),
+                    origin.clone(),
                     query,
                     offset,
                     limit,
@@ -251,6 +422,7 @@ pub(crate) fn dispatch_scene_query_commands(
                     search_requests.pending.insert(
                         request_id,
                         SceneSearchRequest {
+                            origin: origin.clone(),
                             query: query_text,
                             offset,
                             submitted_at: Instant::now(),
@@ -263,8 +435,9 @@ pub(crate) fn dispatch_scene_query_commands(
                     if let Some(ref mut counters) = counters {
                         counters.query_failures += 1;
                     }
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "hierarchy search worker is unavailable".to_owned(),
                     );
@@ -277,8 +450,9 @@ pub(crate) fn dispatch_scene_query_commands(
                 limit,
             } => {
                 if source != current_projection.source() {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         format!("hierarchy provider {source:?} is not active"),
                     );
@@ -287,6 +461,7 @@ pub(crate) fn dispatch_scene_query_commands(
                 let query_text = query.clone();
                 if scene_query.submit_search(
                     request_id.clone(),
+                    origin.clone(),
                     query,
                     offset,
                     limit,
@@ -299,6 +474,7 @@ pub(crate) fn dispatch_scene_query_commands(
                     search_requests.pending.insert(
                         request_id,
                         SceneSearchRequest {
+                            origin: origin.clone(),
                             query: query_text,
                             offset,
                             submitted_at: Instant::now(),
@@ -311,8 +487,9 @@ pub(crate) fn dispatch_scene_query_commands(
                     if let Some(ref mut counters) = counters {
                         counters.query_failures += 1;
                     }
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "hierarchy search worker is unavailable".to_owned(),
                     );
@@ -321,6 +498,7 @@ pub(crate) fn dispatch_scene_query_commands(
             ViewportCommand::SearchBim { query } => {
                 bim_search::dispatch(
                     request_id,
+                    &origin,
                     query,
                     semantic.as_ref().map(|state| &**state),
                     activation_generation,
@@ -339,10 +517,11 @@ pub(crate) fn dispatch_scene_query_commands(
                     })
                 {
                     if let Some(pending) = pending_bim_properties.as_deref_mut() {
-                        pending.replace(request_id, activation_generation);
+                        pending.replace(request_id, origin, activation_generation);
                     } else {
                         bim_properties::dispatch(
                             request_id,
+                            &origin,
                             selection.as_deref(),
                             semantic.as_deref(),
                             semantic_diff.as_deref(),
@@ -356,6 +535,7 @@ pub(crate) fn dispatch_scene_query_commands(
                 }
                 bim_properties::dispatch(
                     request_id,
+                    &origin,
                     selection.as_deref(),
                     semantic.as_deref(),
                     semantic_diff.as_deref(),
@@ -389,6 +569,7 @@ pub(crate) fn dispatch_scene_query_commands(
                 };
                 bim_properties::submit_provenance(
                     request_id,
+                    &origin,
                     target,
                     property,
                     history_head,
@@ -405,8 +586,9 @@ pub(crate) fn dispatch_scene_query_commands(
                 classification_recipe,
             } => {
                 let Some(provider) = provider.as_deref_mut() else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "hierarchy provider state is unavailable".to_owned(),
                     );
@@ -443,7 +625,7 @@ pub(crate) fn dispatch_scene_query_commands(
                             }
                         }
                     }
-                    Err(error) => reject(&mut outbox, request_id, error),
+                    Err(error) => reject_for_origin(&mut outbox, &origin, request_id, error),
                 }
             }
             ViewportCommand::SetBimClassificationRecipe { recipe } => {
@@ -453,8 +635,9 @@ pub(crate) fn dispatch_scene_query_commands(
                         pending.classification_recipe = bim_classification.recipe().cloned();
                     }
                 } else {
-                    reject(
+                    reject_for_origin(
                         &mut outbox,
+                        &origin,
                         request_id,
                         "BIM classification presentation is unavailable".to_owned(),
                     );

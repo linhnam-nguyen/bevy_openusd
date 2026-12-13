@@ -35,6 +35,7 @@ fn hierarchy_result(job: HierarchySearchJob) -> SearchResult {
     };
     SearchResult::Hierarchy {
         request_id: job.request_id,
+        origin: job.origin,
         activation_generation: job.activation_generation,
         query: job.query,
         offset: job.offset,
@@ -48,6 +49,7 @@ fn hierarchy_result(job: HierarchySearchJob) -> SearchResult {
 fn bim_result(job: BimSearchJob) -> SearchResult {
     SearchResult::Bim {
         request_id: job.request_id,
+        origin: job.origin,
         activation_generation: job.activation_generation,
         result: crate::bim::BimReadService::with_index(&job.snapshot, job.index)
             .search(&job.query)

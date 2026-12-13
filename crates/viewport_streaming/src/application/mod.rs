@@ -5,7 +5,10 @@ mod state;
 mod sync;
 mod types;
 
-pub use interface::RenderServerInterface;
+pub use interface::{
+    ControllerExecutionPermit, ControllerLifecyclePermit, RenderServerInterface,
+    ViewportCommandIngress,
+};
 pub use types::{ProjectActivationRequest, ProjectActivationResult};
 pub use types::{RenderServerPortError, SemanticSyncRequest, SemanticSyncRequestKind};
 

@@ -40,50 +40,91 @@ pub(super) fn sync_viewport_input(
         return;
     }
 
-    let (pointer_pos, primary, secondary, middle, scroll_y, modifiers, focused) =
-        egui_ctx.input(|i| {
-            let pos = i.pointer.interact_pos().or_else(|| i.pointer.hover_pos());
-            (
-                pos,
-                i.pointer.primary_down(),
-                i.pointer.secondary_down(),
-                i.pointer.middle_down(),
-                i.smooth_scroll_delta.y / 32.0,
-                InputModifiers {
-                    shift: i.modifiers.shift,
-                    control: i.modifiers.ctrl,
-                    alt: i.modifiers.alt,
-                    meta: i.modifiers.mac_cmd || i.modifiers.command,
-                },
-                i.focused,
-            )
-        });
+    let (pointer_pos, primary, secondary, middle, modifiers, focused) = egui_ctx.input(|i| {
+        let pos = i.pointer.interact_pos().or_else(|| i.pointer.hover_pos());
+        (
+            pos,
+            i.pointer.primary_down(),
+            i.pointer.secondary_down(),
+            i.pointer.middle_down(),
+            InputModifiers {
+                shift: i.modifiers.shift,
+                control: i.modifiers.ctrl,
+                alt: i.modifiers.alt,
+                meta: i.modifiers.mac_cmd || i.modifiers.command,
+            },
+            i.focused,
+        )
+    });
 
-    // Read egui's ordered raw button events, not only its final primary_down
-    // level. Two events in one host frame must remain two renderer edges.
-    let primary_events: Vec<_> = egui_ctx.input(|input| {
+    // Every ordered button edge participates in the shared chord arbitration.
+    enum OrderedViewportEvent {
+        Button {
+            pos: egui::Pos2,
+            button: egui::PointerButton,
+            pressed: bool,
+            modifiers: InputModifiers,
+        },
+        Move(egui::Pos2),
+        Scroll(Vec2),
+        Escape,
+        FocusAmbiguous,
+    }
+    // egui 0.37 may clear keyboard focus during begin_pass on Escape.
+    // The previous capture must also be clear; consumed events have already
+    // been removed from InputState::events by egui's consume_key path.
+    let previous_keyboard_capture = world
+        .get_resource::<HostUiInputCapture>()
+        .is_none_or(|capture| capture.wants_keyboard);
+    let mut viewport_accepts_escape = escape_focus_admitted(
+        previous_keyboard_capture,
+        egui_ctx.egui_wants_keyboard_input(),
+    );
+    let ordered_events = egui_ctx.input(|input| {
         input
             .events
             .iter()
             .filter_map(|event| match event {
                 egui::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed,
                     modifiers,
-                } => Some((
-                    *pos,
-                    *pressed,
-                    InputModifiers {
+                } => Some(OrderedViewportEvent::Button {
+                    pos: *pos,
+                    button: *button,
+                    pressed: *pressed,
+                    modifiers: InputModifiers {
                         shift: modifiers.shift,
                         control: modifiers.ctrl,
                         alt: modifiers.alt,
                         meta: modifiers.mac_cmd || modifiers.command,
                     },
-                )),
-                _ => None,
+                }),
+                egui::Event::PointerMoved(pos) => Some(OrderedViewportEvent::Move(*pos)),
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let scale = match unit {
+                        egui::MouseWheelUnit::Point => 1.0 / 32.0,
+                        egui::MouseWheelUnit::Line => 1.0,
+                        egui::MouseWheelUnit::Page => viewport_rect.height() / 32.0,
+                    };
+                    Some(OrderedViewportEvent::Scroll(
+                        Vec2::new(delta.x, delta.y) * scale,
+                    ))
+                }
+                event if is_viewport_escape(event, true) => Some(OrderedViewportEvent::Escape),
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    ..
+                } => None,
+                egui::Event::Key { pressed: true, .. } => {
+                    Some(OrderedViewportEvent::FocusAmbiguous)
+                }
+                // Other non-pointer events may include editor text or focus
+                // requests. Do not guess event-time focus from final focus.
+                _ => Some(OrderedViewportEvent::FocusAmbiguous),
             })
-            .collect()
+            .collect::<Vec<_>>()
     });
 
     let viewport_owns = |pos| {
@@ -111,60 +152,138 @@ pub(super) fn sync_viewport_input(
     let ppp = egui_ctx.pixels_per_point().max(f32::EPSILON);
 
     let mut nav = world.resource_mut::<ViewportNavigationInput>();
-    nav.focused = focused && can_drive_viewport;
+    if !focused || wants_pointer {
+        if !focused {
+            nav.release_input();
+        } else {
+            nav.transfer_focus();
+        }
+        ui_state.viewport_drag_active = false;
+        ui_state.last_viewport_drag_pos = None;
+        return;
+    }
+    nav.enable_ordered_camera();
+    nav.focused = can_drive_viewport;
     nav.pan_multiplier = 1.0;
+    nav.logical_pixels_per_input_unit = 1.0 / ppp;
     nav.viewport_size = Vec2::new(
         (viewport_rect.width() * ppp).max(1.0),
         (viewport_rect.height() * ppp).max(1.0),
     );
     nav.modifiers = modifiers;
-    for (pos, pressed, edge_modifiers) in primary_events {
-        // A release outside the viewport is not a click. If the host no
-        // longer owns the pointer, selection's capture/focus gate cancels it.
-        if viewport_owns(pos) {
-            nav.pointer_position = Some(Vec2::new(
-                ((pos.x - viewport_rect.left()) * ppp).clamp(0.0, nav.viewport_size.x),
-                ((pos.y - viewport_rect.top()) * ppp).clamp(0.0, nav.viewport_size.y),
-            ));
-            nav.modifiers = edge_modifiers;
-            nav.record_primary_edge(pressed);
+    // Raw scroll has no event position. Qualify against the last observed
+    // ordered cursor, not the end-of-frame pointer or keyboard focus.
+    let mut ordered_cursor_in_viewport = nav.pointer_position.is_some();
+    for event in ordered_events {
+        let (pos, button, pressed, edge_modifiers) = match event {
+            OrderedViewportEvent::Escape => {
+                if viewport_accepts_escape {
+                    nav.cancel_gesture();
+                }
+                continue;
+            }
+            OrderedViewportEvent::FocusAmbiguous => {
+                viewport_accepts_escape = false;
+                continue;
+            }
+            OrderedViewportEvent::Move(pos) => {
+                ordered_cursor_in_viewport = viewport_owns(pos);
+                if ordered_cursor_in_viewport {
+                    let position = Vec2::new(
+                        (pos.x - viewport_rect.left()) * ppp,
+                        (pos.y - viewport_rect.top()) * ppp,
+                    );
+                    nav.record_ordered_position(Some(position));
+                    nav.pointer_position = Some(position);
+                } else if nav.buttons != PointerButtons::default() {
+                    nav.release_input();
+                } else {
+                    nav.pointer_position = None;
+                    nav.record_ordered_position(None);
+                }
+                continue;
+            }
+            OrderedViewportEvent::Scroll(delta) => {
+                if ordered_cursor_in_viewport {
+                    nav.record_ordered_scroll(delta);
+                }
+                continue;
+            }
+            OrderedViewportEvent::Button {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            } => (pos, button, pressed, modifiers),
+        };
+        ordered_cursor_in_viewport = viewport_owns(pos);
+        if !ordered_cursor_in_viewport {
+            viewport_accepts_escape = false;
+            nav.release_input();
+            continue;
         }
+        nav.pointer_position = Some(Vec2::new(
+            ((pos.x - viewport_rect.left()) * ppp).clamp(0.0, nav.viewport_size.x),
+            ((pos.y - viewport_rect.top()) * ppp).clamp(0.0, nav.viewport_size.y),
+        ));
+        let position = nav.pointer_position;
+        nav.record_ordered_position(position);
+        nav.modifiers = edge_modifiers;
+        let mut buttons = nav.buttons;
+        match button {
+            egui::PointerButton::Primary => buttons.primary = pressed,
+            egui::PointerButton::Secondary => buttons.secondary = pressed,
+            egui::PointerButton::Middle => buttons.auxiliary = pressed,
+            _ => continue,
+        }
+        nav.record_button_state(buttons);
     }
     nav.modifiers = modifiers;
+    let sampled = PointerButtons {
+        primary,
+        secondary,
+        auxiliary: middle,
+    };
+    if nav.buttons != sampled {
+        // Do not synthesize a selection from unordered held levels.
+        nav.retire_unordered_buttons(sampled);
+    }
 
     if can_drive_viewport {
-        nav.buttons = PointerButtons {
-            primary,
-            secondary,
-            auxiliary: middle,
-        };
         if let Some(pos) = pointer_pos {
             nav.pointer_position = Some(Vec2::new(
                 ((pos.x - viewport_rect.left()) * ppp).clamp(0.0, nav.viewport_size.x),
                 ((pos.y - viewport_rect.top()) * ppp).clamp(0.0, nav.viewport_size.y),
             ));
-            let delta = ui_state
-                .last_viewport_drag_pos
-                .filter(|_| ui_state.viewport_drag_active)
-                .map_or(Vec2::ZERO, |prev| {
-                    Vec2::new((pos.x - prev.x) * ppp, (pos.y - prev.y) * ppp)
-                });
-            ui_state.last_viewport_drag_pos = if ui_state.viewport_drag_active {
-                Some(pos)
-            } else {
-                None
-            };
-            nav.pointer_delta = delta;
-        } else {
-            nav.pointer_delta = Vec2::ZERO;
+            ui_state.last_viewport_drag_pos = ui_state.viewport_drag_active.then_some(pos);
         }
-        nav.wheel_delta = Vec2::new(0.0, if pointer_in_viewport { scroll_y } else { 0.0 });
     } else {
-        nav.buttons = PointerButtons::default();
-        nav.pointer_delta = Vec2::ZERO;
-        nav.wheel_delta = Vec2::ZERO;
+        nav.transfer_focus();
     }
 }
+
+/// Conservative focus policy for egui's frame-wide focus API. Escape itself
+/// can clear focus, so require both the prior and the current frame to be free.
+fn escape_focus_admitted(previous_capture: bool, current_capture: bool) -> bool {
+    !previous_capture && !current_capture
+}
+
+fn is_viewport_escape(event: &egui::Event, viewport_accepts_escape: bool) -> bool {
+    viewport_accepts_escape
+        && matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                repeat: false,
+                ..
+            }
+        )
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/app/hosts/mara/input_tests.rs"]
+mod tests;
 
 /// Processes native viewer hotkeys (`T`, `I`, `O`, `?`, `G`, `X`, `P`, `B`, `Y`,
 /// `C`, `R`, `Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`), yielding when Mara UI text

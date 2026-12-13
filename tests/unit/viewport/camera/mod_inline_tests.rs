@@ -78,9 +78,10 @@ fn pan_orbit_camera_preserves_focus_on_scroll_and_respects_ui_capture() {
         .init_resource::<CameraNavigationConfig>()
         .init_resource::<ViewportNavigationInput>()
         .init_resource::<HostUiInputCapture>()
+        .init_resource::<PreparedCameraMotion>()
         .add_systems(
             PreUpdate,
-            PanOrbitCamera::update_camera_positions
+            integrate_pan_orbit_camera
                 .run_if(arcball_is_active)
                 .in_set(SyncCameraPosition),
         )
@@ -169,8 +170,11 @@ fn pan_orbit_camera_preserves_focus_on_scroll_and_respects_ui_capture() {
     {
         let mut input = app.world_mut().resource_mut::<ViewportNavigationInput>();
         input.wheel_delta = Vec2::ZERO;
-        input.buttons.primary = true;
-        input.buttons.secondary = true;
+        input.record_button_state(viewport_protocol::PointerButtons {
+            primary: true,
+            secondary: true,
+            ..Default::default()
+        });
         input.pointer_delta = Vec2::new(40.0, 20.0);
     }
     app.update();
@@ -180,4 +184,106 @@ fn pan_orbit_camera_preserves_focus_on_scroll_and_respects_ui_capture() {
         (after_orbit.yaw - 0.0).abs() > 1e-3
             || (after_orbit.elevation - 25f32.to_radians()).abs() > 1e-3
     );
+}
+
+#[test]
+fn retired_controller_cannot_apply_queued_pan_or_synchronous_wheel() {
+    use bevy::camera::RenderTargetInfo;
+    use bevy::ecs::schedule::Schedule;
+    use viewport_protocol::PointerButtons;
+
+    use crate::app::hosts::native::{NativeControl, NativePresentation, NativeRequest};
+    use crate::viewport::navigation::interaction::NativeInteractionController;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_message::<bevy::window::RequestRedraw>()
+        .init_resource::<crate::api::RenderServerInterface>()
+        .init_resource::<CameraMount>()
+        .init_resource::<CameraNavigationConfig>()
+        .init_resource::<ViewportNavigationInput>()
+        .init_resource::<PreparedCameraMotion>()
+        .insert_resource(NativePresentation)
+        .insert_resource(FlyTo {
+            remaining: 1.0,
+            ..default()
+        });
+    app.update();
+    let world = app.world_mut();
+    let bus = world
+        .resource::<crate::api::RenderServerInterface>()
+        .shared();
+    let (a, _, a_id) = NativeControl::open_for_authority_test_on(bus.clone());
+    world.insert_resource(NativeInteractionController(a.clone()));
+    let arcball = ArcballCamera::default();
+    let projection = Projection::Perspective(PerspectiveProjection::default());
+    let mut camera = Camera::default();
+    camera.computed.clip_from_view = projection.get_clip_from_view();
+    camera.computed.target_info = Some(RenderTargetInfo {
+        physical_size: UVec2::new(800, 600),
+        scale_factor: 1.0,
+    });
+    let mut original = Transform::IDENTITY;
+    apply_rig(&arcball, &mut original);
+    let entity = world
+        .spawn((
+            Camera3d::default(),
+            camera,
+            projection,
+            original,
+            default_pan_orbit_camera(arcball.distance),
+            arcball,
+        ))
+        .id();
+    let prepare_pan = |world: &mut World, origin| {
+        let mut input = world.resource_mut::<ViewportNavigationInput>();
+        input.bind_command_origin(origin);
+        input.focused = true;
+        input.viewport_size = Vec2::new(800.0, 600.0);
+        input.enable_ordered_camera();
+        input.pointer_position = Some(Vec2::new(400.0, 300.0));
+        input.record_button_state(PointerButtons {
+            auxiliary: true,
+            ..default()
+        });
+        input.record_ordered_position(Some(Vec2::new(450.0, 310.0)));
+        assert!(input.authorize_navigation_head(true));
+    };
+    let mut drive = Schedule::default();
+    drive.add_systems(drive_pan_orbit_camera);
+    let mut integrate = Schedule::default();
+    integrate.add_systems(integrate_pan_orbit_camera);
+    prepare_pan(world, CommandOrigin::Controller(a_id.clone()));
+    drive.run(world);
+    assert_eq!(*world.get::<Transform>(entity).unwrap(), original);
+    assert_eq!(world.resource::<FlyTo>().remaining, 1.0);
+    assert!(matches!(
+        world.get::<PanOrbitCamera>(entity).unwrap().current_motion,
+        CurrentMotion::UserControlled { .. }
+    ));
+
+    a.dispatch(NativeRequest::Retire { session: a_id }).unwrap();
+    // Keep the already-drained ECS input bound to A until after integration.
+    integrate.run(world);
+    {
+        let mut input = world.resource_mut::<ViewportNavigationInput>();
+        input.record_button_state(PointerButtons::default());
+        input.record_ordered_scroll(Vec2::new(0.0, 4.0));
+        assert!(input.authorize_navigation_head(true));
+    }
+    drive.run(world);
+    assert_eq!(*world.get::<Transform>(entity).unwrap(), original);
+    assert_eq!(world.resource::<FlyTo>().remaining, 1.0);
+    assert!(matches!(
+        world.get::<PanOrbitCamera>(entity).unwrap().current_motion,
+        CurrentMotion::Stationary
+    ));
+
+    let (b, _, b_id) = NativeControl::open_for_authority_test_on(bus);
+    world.insert_resource(NativeInteractionController(b));
+    prepare_pan(world, CommandOrigin::Controller(b_id));
+    drive.run(world);
+    integrate.run(world);
+    assert_ne!(*world.get::<Transform>(entity).unwrap(), original);
+    assert_eq!(world.resource::<FlyTo>().remaining, 0.0);
 }

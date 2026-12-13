@@ -133,6 +133,21 @@ pub(in crate::api::bridge) fn reject(
     ));
 }
 
+pub(in crate::api::bridge) fn reject_for_origin(
+    outbox: &mut ViewportEventOutbox,
+    origin: &crate::api::CommandOrigin,
+    request_id: String,
+    reason: String,
+) {
+    outbox.push(
+        ViewportEventEnvelope::new(
+            Some(request_id.clone()),
+            ViewportEvent::CommandRejected { request_id, reason },
+        )
+        .for_session_only(origin.session()),
+    );
+}
+
 pub(in crate::api::bridge) fn emit_editor_completed(
     outbox: &mut ViewportEventOutbox,
     request_id: String,
