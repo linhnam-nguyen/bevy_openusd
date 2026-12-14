@@ -112,6 +112,7 @@ fn every_client_command_family_round_trips_through_a_client_envelope() {
         }),
         ClientCommand::Stream(StreamCommand::ConfigureViewport { metrics: metrics() }),
         ClientCommand::Input(InputCommand::PointerMotion(PointerMotion {
+            geometry_revision: 0,
             sequence: 7,
             x_css_pixels: 640.0,
             y_css_pixels: 360.0,
@@ -245,6 +246,7 @@ fn validation_rejects_unbounded_input_motion() {
         "input-1",
         1,
         ClientCommand::Input(InputCommand::PointerMotion(PointerMotion {
+            geometry_revision: 0,
             sequence: 1,
             x_css_pixels: 640.0,
             y_css_pixels: 360.0,

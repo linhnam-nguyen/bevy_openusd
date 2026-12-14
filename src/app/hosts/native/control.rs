@@ -312,7 +312,7 @@ impl NativeControl {
             let reset_input = s.applied.take().is_some() || s.failure.as_ref() != Some(&reason);
             s.failure = Some(reason);
             s.configuration_phase = phase;
-            if reset_input && self.bus.try_clear_remote_input().is_err() {
+            if reset_input && self.bus.try_release_remote_input().is_err() {
                 s.retired = true;
                 s.failure = Some("Native input queue unavailable; restart owner".into());
             }
@@ -421,7 +421,8 @@ impl NativeControl {
                 "New work arrived during document resolution",
             ));
         }
-        self.bus.try_clear_remote_input().map_err(queue_error)?;
+        // The applied generation, not an ordinary release, owns fence reset.
+        self.bus.try_release_remote_input().map_err(queue_error)?;
         state.retired = true;
         state.applied = None;
         Ok(())
@@ -840,7 +841,7 @@ impl NativeControl {
         }
         // Acceptance is admission, not application. The owner performs GPU
         // preflight before queuing the renderer resize. Keep last_successful.
-        self.bus.try_clear_remote_input().map_err(queue_error)?;
+        self.bus.try_release_remote_input().map_err(queue_error)?;
         s.pending = config.clone();
         s.applied = None;
         s.failure = None;
@@ -870,6 +871,7 @@ impl NativeControl {
             InputCommand::Keyboard(value) => (None, Some(value.sequence)),
             InputCommand::FocusChanged(value) => (None, Some(value.sequence)),
             InputCommand::ReleaseAll(value) => (None, Some(value.sequence)),
+            InputCommand::PresentationExtent { sequence, .. } => (None, Some(*sequence)),
             InputCommand::SetModifiers(_) => (None, None),
         };
         if motion_sequence.is_some_and(|seq| seq <= s.last_motion_sequence)
@@ -889,7 +891,7 @@ impl NativeControl {
             // Transient QueueFull backpressure (e.g. while Bevy projects a large
             // stage) resets local input capture instead of killing the session.
             if let Err(error) = self.bus.submit_reliable_input(command) {
-                if let Err(reset_error) = self.bus.try_clear_remote_input() {
+                if let Err(reset_error) = self.bus.try_release_remote_input() {
                     s.retired = true;
                     s.applied = None;
                     let reason =
@@ -938,6 +940,9 @@ fn require_input(s: &State, input: &InputCommand) -> Result<(), NativeError> {
         InputCommand::PointerMotion(value) => Some(value.stream_generation),
         InputCommand::ButtonState(value) => Some(value.stream_generation),
         InputCommand::Keyboard(value) => Some(value.stream_generation),
+        InputCommand::PresentationExtent {
+            stream_generation, ..
+        } => Some(*stream_generation),
         _ => None,
     };
     let Some(applied) = s.applied.as_ref().filter(|a| a.surface.is_some()) else {

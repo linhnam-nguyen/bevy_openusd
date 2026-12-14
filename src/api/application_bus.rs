@@ -85,8 +85,11 @@ pub(crate) fn apply_remote_navigation_input(
     let locked = gate.locked();
     if locked || *was_locked {
         *was_locked = locked;
-        bus.clear_remote_input();
-        input.clear_remote_state();
+        // Stage activation is not a new authenticated input session.
+        if bus.try_release_remote_input().is_err() {
+            bevy::log::warn!("Viewport input release failed during stage transition");
+        }
+        input.release_input();
         return;
     }
     input.enable_ordered_camera();

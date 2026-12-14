@@ -249,6 +249,7 @@ impl ViewportCommand {
             | Self::SetSubtreeVisibility { .. }
             | Self::SetCameraSource { .. }
             | Self::SetStandardView { .. }
+            | Self::SetCameraProjection { .. }
             | Self::SetPlayback { .. }
             | Self::Seek { .. }
             | Self::SetOverlay { .. }

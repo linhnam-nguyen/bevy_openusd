@@ -178,6 +178,27 @@ pub(crate) fn pick_bounds_face(
     face: BoundsFace,
 ) -> PickResult {
     let center = bounds_face_center(config, face);
+    if config.screen_space_handles {
+        let Some((right, up, half)) = screen_face_handle(config, center) else {
+            return PickResult {
+                subgizmo_point: center,
+                picked: false,
+                t: 0.0,
+            };
+        };
+        let normal = right.cross(up);
+        let (t, _) = ray_to_plane_origin(normal, center, ray.origin, ray.direction);
+        let hit = ray.origin + ray.direction * t;
+        let delta = hit - center;
+        return PickResult {
+            subgizmo_point: hit,
+            t,
+            picked: t.is_finite()
+                && t >= 0.0
+                && delta.dot(right).abs() <= half
+                && delta.dot(up).abs() <= half,
+        };
+    }
     let normal = bounds_face_normal(config, face);
     let (t, _) = ray_to_plane_origin(normal, center, ray.origin, ray.direction);
     let hit = ray.origin + ray.direction * t;
@@ -201,12 +222,42 @@ pub(crate) fn draw_bounds_face(
     face: BoundsFace,
     focused: bool,
 ) -> GizmoDrawData {
-    let opacity = plane_visibility(config, face_direction(face));
+    let opacity = if config.screen_space_handles {
+        // Billboard visibility is independent of box-center depth. Its true
+        // world face normal remains the constraint for resizing.
+        1.0
+    } else {
+        plane_visibility(config, face_direction(face))
+    };
     if opacity <= 1e-4 {
         return GizmoDrawData::default();
     }
 
     let color = gizmo_color(config, focused, face_direction(face)).gamma_multiply(opacity as _);
+    if config.screen_space_handles {
+        let center = bounds_face_center(config, face);
+        let Some((right, up, half)) = screen_face_handle(config, center) else {
+            return GizmoDrawData::default();
+        };
+        let right = right * half;
+        let up = up * half;
+        return ShapeBuilder::new(
+            config.view_projection,
+            config.viewport,
+            config.pixels_per_point,
+        )
+        .polygon(
+            &[
+                center - right - up,
+                center + right - up,
+                center + right + up,
+                center - right + up,
+            ],
+            color,
+            (config.visuals.stroke_width, color),
+        )
+        .into();
+    }
     let transform = DMat4::from_rotation_translation(config.rotation, config.translation);
     let shape_builder = ShapeBuilder::new(
         config.view_projection * transform,
@@ -231,6 +282,23 @@ pub(crate) fn draw_bounds_face(
             )
             .into(),
     )
+}
+
+/// One camera-facing pick/draw proxy at the actual face center. The real
+/// face plane, box dimensions and drag normal remain independent of it.
+fn screen_face_handle(config: &PreparedGizmoConfig, center: DVec3) -> Option<(DVec3, DVec3, f64)> {
+    let half =
+        config.world_units_per_pixel_at(center)? * f64::from(config.visuals.gizmo_size) * 0.5;
+    let right = config.view_right().normalize_or_zero();
+    let up = config.view_up().normalize_or_zero();
+    (half.is_finite()
+        && half > 0.0
+        && right.is_finite()
+        && up.is_finite()
+        && right.length_squared() > 0.0
+        && up.length_squared() > 0.0
+        && right.dot(up).abs() < 1.0e-5)
+        .then_some((right, up, half))
 }
 
 pub(crate) fn bounds_face_center(config: &PreparedGizmoConfig, face: BoundsFace) -> DVec3 {

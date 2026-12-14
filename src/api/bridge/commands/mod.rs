@@ -150,6 +150,16 @@ pub(super) fn apply_viewport_commands(
             continue;
         }
         if let ViewportCommand::Interaction { request } = &envelope.command {
+            if matches!(
+                request,
+                viewport_protocol::viewport::interaction::InteractionRequest::Subscribe
+            ) {
+                camera::retire_session_camera(
+                    envelope.source_session.as_ref(),
+                    &mut state,
+                    &mut outbox,
+                );
+            }
             let Some(permit) = _permit.as_ref() else {
                 reject_for_origin(
                     &mut outbox,
@@ -176,6 +186,7 @@ pub(super) fn apply_viewport_commands(
             &envelope.command,
             ViewportCommand::SetCameraSource { .. }
                 | ViewportCommand::SetStandardView { .. }
+                | ViewportCommand::SetCameraProjection { .. }
                 | ViewportCommand::FocusTarget { .. }
                 | ViewportCommand::ReloadSession
                 | ViewportCommand::Seek { .. }
@@ -356,6 +367,32 @@ pub(super) fn apply_viewport_commands(
                     &mut outbox,
                 );
             }
+            ViewportCommand::SetCameraProjection {
+                expected,
+                projection,
+            } => {
+                if !state.spawned.0
+                    || envelope.stage_generation.is_some_and(|generation| {
+                        generation != state.configuration.p0().activation_generation
+                    })
+                {
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Projection switch requires the current active stage".to_owned(),
+                    );
+                    continue;
+                }
+                camera::set_camera_projection(
+                    request_id,
+                    expected,
+                    projection,
+                    &origin,
+                    &mut outbox,
+                    &mut state,
+                );
+            }
             ViewportCommand::SetSubtreeVisibility { target, visible } => {
                 state.queue_tree_command(
                     ViewportTreeCommand::SetSubtreeVisibility {
@@ -427,6 +464,15 @@ pub(super) fn apply_viewport_commands(
                 );
             }
             ViewportCommand::SetCameraSource { source } => {
+                if let Err(reason) = camera::prepare_camera_source_change(
+                    &source,
+                    envelope.source_session.as_ref(),
+                    &mut state,
+                    &mut outbox,
+                ) {
+                    reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                    continue;
+                }
                 camera::set_camera_source(
                     request_id,
                     source,
@@ -436,6 +482,15 @@ pub(super) fn apply_viewport_commands(
                 );
             }
             ViewportCommand::SetStandardView { view } => {
+                if let Err(reason) = camera::prepare_camera_source_change(
+                    &viewport_protocol::CameraSource::Arcball,
+                    envelope.source_session.as_ref(),
+                    &mut state,
+                    &mut outbox,
+                ) {
+                    reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                    continue;
+                }
                 camera::set_standard_view(
                     request_id,
                     &origin,
@@ -443,7 +498,7 @@ pub(super) fn apply_viewport_commands(
                     &mut outbox,
                     &mut state.camera_mount,
                     &mut state.fly_to,
-                    &state.cameras,
+                    &state.camera_access.p2(),
                 );
             }
             ViewportCommand::SetPlayback { .. } | ViewportCommand::Seek { .. }
@@ -573,10 +628,11 @@ pub(super) fn apply_viewport_commands(
             }
             ViewportCommand::SetSectionBox { enabled } => {
                 if !enabled {
+                    let view = state.camera_access.p0();
                     if let (Some(interaction), Some(section), Some(input)) = (
                         state.interaction.as_deref_mut(),
                         state.section_box.as_deref_mut(),
-                        state.interaction_view.input.as_deref(),
+                        view.input.as_deref(),
                     ) {
                         interaction.end_tool(true, section, input);
                     }

@@ -38,6 +38,15 @@ pub(super) struct PendingMessages {
 }
 
 impl PendingMessages {
+    /// Capture loss preserves ordering and cannot weaken a pending reset.
+    pub(super) fn release_input(&mut self) {
+        self.input_commands.clear();
+        self.latest_pointer_motion = None;
+        if !self.input_reset {
+            self.input_release = true;
+        }
+    }
+
     pub(super) fn reset_input(&mut self) {
         self.input_commands.clear();
         self.latest_pointer_motion = None;

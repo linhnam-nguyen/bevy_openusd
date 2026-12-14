@@ -81,6 +81,10 @@ impl Plugin for TransformGizmoPlugin {
 /// Various options for configuring the transform gizmos.
 #[derive(Resource, Copy, Clone, Debug)]
 pub struct GizmoOptions {
+    /// Optional host-owned logical presentation size; no world bounds are modified.
+    pub screen_size: Option<ScreenGizmoSize>,
+    /// Fade scene-occluded fragments instead of drawing an always-on-top gizmo.
+    pub depth_aware: bool,
     /// Modes to use in the gizmos.
     pub gizmo_modes: EnumSet<GizmoMode>,
     /// Orientation of the gizmo. This affects the behaviour of transformations.
@@ -119,9 +123,18 @@ pub struct GizmoOptions {
     pub viewport_rect: Option<bevy::math::Rect>,
 }
 
+/// Logical-pixel size of a gizmo in the actual displayed content rectangle.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct ScreenGizmoSize {
+    pub target_css_pixels: f32,
+    pub content_css_height: f32,
+}
+
 impl Default for GizmoOptions {
     fn default() -> Self {
         Self {
+            screen_size: None,
+            depth_aware: false,
             gizmo_modes: GizmoMode::all(),
             gizmo_orientation: GizmoOrientation::default(),
             pivot_point: TransformPivotPoint::default(),
@@ -612,6 +625,7 @@ fn merge_bounds_face_generations(current: Option<u64>, next: u64) -> Option<u64>
 
 fn draw_gizmos(
     gizmo_storage: Res<GizmoStorage>,
+    gizmo_options: Res<GizmoOptions>,
     mut draw_data_assets: ResMut<Assets<render::GizmoDrawData>>,
     mut draw_data_handles: ResMut<DrawDataHandles>,
 ) {
@@ -631,6 +645,7 @@ fn draw_gizmos(
 
         let viewport = &gizmo.config().viewport;
 
+        asset.0.depth_aware = gizmo_options.depth_aware;
         asset.0.vertices.clear();
         asset
             .0
@@ -639,6 +654,7 @@ fn draw_gizmos(
                 [
                     ((vert[0] - viewport.left()) / viewport.width()) * 2.0 - 1.0,
                     ((vert[1] - viewport.top()) / viewport.height()) * 2.0 - 1.0,
+                    vert[2],
                 ]
             }));
 

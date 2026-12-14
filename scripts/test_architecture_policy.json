@@ -1236,6 +1236,12 @@
       "target": "tests/unit/viewport/camera/navigation_inline_tests.rs"
     },
     {
+      "owner_file": "src/viewport/navigation/camera/projection.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/camera/projection_tests.rs"
+    },
+    {
       "owner_file": "src/diagnostics/performance/metrics/aggregate.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -1312,6 +1318,12 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/input/navigation_inline_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/input/navigation.rs",
+      "module_path": "",
+      "mod_name": "presentation_geometry_tests",
+      "target": "tests/unit/viewport/input/presentation_geometry_tests.rs"
     },
     {
       "owner_file": "src/viewport/navigation/interaction/state.rs",

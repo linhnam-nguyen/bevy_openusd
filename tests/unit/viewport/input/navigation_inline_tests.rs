@@ -23,6 +23,7 @@ fn new_stream_generation_rejects_old_pointer_mapping() {
     input.begin_stream_generation(4);
     input.apply_pointer_motion(PointerMotion {
         sequence: 1,
+        geometry_revision: 0,
         x_css_pixels: 40.0,
         y_css_pixels: 30.0,
         dx_css_pixels: 12.0,
@@ -37,6 +38,7 @@ fn new_stream_generation_rejects_old_pointer_mapping() {
 
     input.apply_pointer_motion(PointerMotion {
         sequence: 2,
+        geometry_revision: 0,
         x_css_pixels: 48.0,
         y_css_pixels: 36.0,
         dx_css_pixels: 12.0,
@@ -340,6 +342,7 @@ fn remote_motion_uses_authoritative_viewport_cursor_without_publishing_state() {
     let mut input = ViewportNavigationInput::with_viewport_size(100, 80);
     input.apply_pointer_motion(PointerMotion {
         sequence: 1,
+        geometry_revision: 0,
         x_css_pixels: 17.0,
         y_css_pixels: 63.0,
         dx_css_pixels: 10.0,
@@ -366,6 +369,7 @@ fn remote_motion_uses_authoritative_viewport_cursor_without_publishing_state() {
             .resource::<crate::api::RenderServerInterface>()
             .submit_pointer_motion(PointerMotion {
                 sequence,
+                geometry_revision: 0,
                 x_css_pixels: 17.0,
                 y_css_pixels: 63.0,
                 dx_css_pixels: 10.0,
@@ -382,6 +386,14 @@ fn remote_motion_uses_authoritative_viewport_cursor_without_publishing_state() {
     app.world_mut().insert_non_send(navigation_stage());
     app.update();
     app.update();
+    app.world()
+        .resource::<crate::api::RenderServerInterface>()
+        .shared()
+        .submit_reliable_input(InputCommand::FocusChanged(FocusState {
+            focused: true,
+            sequence: 1,
+        }))
+        .unwrap();
     send_motion(&app, 1);
     app.update();
     assert_eq!(
@@ -412,6 +424,14 @@ fn remote_motion_uses_authoritative_viewport_cursor_without_publishing_state() {
         None,
         "motion received while locked is discarded"
     );
+    app.world()
+        .resource::<crate::api::RenderServerInterface>()
+        .shared()
+        .submit_reliable_input(InputCommand::FocusChanged(FocusState {
+            focused: true,
+            sequence: 2,
+        }))
+        .unwrap();
     send_motion(&app, 3);
     app.update();
     assert_eq!(

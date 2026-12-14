@@ -10,6 +10,8 @@
 mod framing;
 mod glacial;
 mod navigation;
+mod projection;
+mod projection_lifecycle;
 mod state;
 #[cfg(test)]
 #[path = "../../../../tests/unit/viewport/camera/zoom_tests.rs"]
@@ -49,6 +51,10 @@ pub(crate) use glacial::sync_chase_camera;
 pub(crate) use navigation::{
     apply_fly_to, fit_camera_once, follow_mounted_camera, sync_adaptive_camera_clipping,
 };
+pub(crate) use projection::{
+    CameraProjectionMemory, CameraScope, CameraViewQuery, projection_mode,
+};
+pub(crate) use projection_lifecycle::{publish_free_source, reset_free_view, retire_stage_camera};
 pub(crate) use state::{
     CameraBookmark, CameraBookmarks, CameraMount, CameraNavigationConfig, CameraOrientationState,
     FlyTo, FramingIntent,
@@ -97,6 +103,18 @@ impl Plugin for ArcballCameraPlugin {
         app.init_resource::<CameraMount>()
             .init_resource::<crate::viewport::navigation::input::HostUiInputCapture>()
             .init_resource::<ViewportNavigationInput>()
+            .init_resource::<CameraProjectionMemory>()
+            .add_systems(
+                PreUpdate,
+                projection_lifecycle::reconcile_camera_scope.before(SyncCameraPosition),
+            )
+            .add_systems(
+                Update,
+                projection_lifecycle::reconcile_camera_scope
+                    .after(crate::viewport::ViewportFrameSet::ApplyCommands)
+                    .before(follow_mounted_camera)
+                    .before(ArcballCameraSet::ApplyInput),
+            )
             .init_resource::<CameraNavigationConfig>()
             .init_resource::<CameraOrientationState>()
             .init_resource::<PreparedCameraMotion>()
@@ -640,35 +658,40 @@ fn publish_camera_orientation(
     time: Res<Time>,
     mut state: ResMut<CameraOrientationState>,
     outbox: Option<ResMut<ViewportEventOutbox>>,
-    cameras: Query<&Transform, (With<Camera3d>, Without<UsdCamera>)>,
+    cameras: Query<(&Transform, Option<&Projection>), (With<Camera3d>, Without<UsdCamera>)>,
 ) {
     let Some(mut outbox) = outbox else {
         return;
     };
-    let Ok(transform) = cameras.single() else {
+    let Ok((transform, projection)) = cameras.single() else {
         return;
     };
+    let mode = projection.and_then(projection_mode);
+    let projection_changed = state.latest.projection != mode;
     let rotation = transform.rotation;
     let raw = rotation.to_array();
     if !raw.iter().all(|value| value.is_finite()) {
         return;
     }
-    if state.last_rotation.is_some_and(|last| {
-        last.to_array()
-            .iter()
-            .zip(raw.iter())
-            .all(|(left, right)| (left - right).abs() <= 1e-5)
-    }) {
+    if !projection_changed
+        && state.last_rotation.is_some_and(|last| {
+            last.to_array()
+                .iter()
+                .zip(raw.iter())
+                .all(|(left, right)| (left - right).abs() <= 1e-5)
+        })
+    {
         return;
     }
 
     let now = time.elapsed_secs_f64();
-    if state.has_published && now - state.last_published_at < 1.0 / 30.0 {
+    if !projection_changed && state.has_published && now - state.last_published_at < 1.0 / 30.0 {
         return;
     }
-    let Some(orientation) = CameraOrientationReadModel::from_rotation_xyzw(raw) else {
+    let Some(mut orientation) = CameraOrientationReadModel::from_rotation_xyzw(raw) else {
         return;
     };
+    orientation.projection = mode;
     state.last_rotation = Some(rotation);
     state.last_published_at = now;
     state.has_published = true;

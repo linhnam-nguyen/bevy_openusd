@@ -25,6 +25,8 @@ pub struct InputModifiers {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PointerMotion {
     pub sequence: u64,
+    /// Independent presentation geometry identity; zero for in-process fixtures.
+    pub geometry_revision: u64,
     pub x_css_pixels: f32,
     pub y_css_pixels: f32,
     pub dx_css_pixels: f32,
@@ -35,6 +37,10 @@ pub struct PointerMotion {
     pub viewport_css_height: f32,
     pub stream_generation: u64,
 }
+
+/// Maximum exact integer across the WebView JSON number boundary.
+pub const MAX_INPUT_SEQUENCE: u64 = (1_u64 << 53) - 1;
+pub const MAX_PRESENTATION_REVISION: u64 = MAX_INPUT_SEQUENCE;
 
 /// Reliable pointer button state transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

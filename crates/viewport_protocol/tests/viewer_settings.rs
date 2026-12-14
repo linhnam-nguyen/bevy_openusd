@@ -67,7 +67,7 @@ fn selection_presentation_settings_default_missing_gizmo_level_to_current_size()
 
 #[test]
 fn selection_presentation_settings_reject_gizmo_levels_outside_the_integer_range() {
-    for level in [1, 11] {
+    for level in [0, 11] {
         let settings = SelectionPresentationSettings {
             gizmo_size_level: level,
             ..SelectionPresentationSettings::default()
@@ -106,7 +106,7 @@ fn sampling_intent_and_provider_are_separate_wire_values() {
 
 #[test]
 fn protocol_v11_hierarchy_visibility_and_bim_catalogue_are_explicit() {
-    assert_eq!(viewport_protocol::PROTOCOL_VERSION, 11);
+    assert_eq!(viewport_protocol::PROTOCOL_VERSION, 12);
     let decoded: SamplingProvider = serde_json::from_str("\"fsr\"").unwrap();
     assert_eq!(decoded, SamplingProvider::Fsr);
 }

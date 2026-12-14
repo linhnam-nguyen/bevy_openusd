@@ -7,31 +7,20 @@ use usd_bevy::UsdPrimRef;
 use viewport_protocol::RenderMode;
 
 #[test]
-fn gizmo_size_level_uses_log_scale_for_both_gizmo_paths() {
+fn gizmo_size_presets_share_one_logical_target_for_both_paths() {
     let mut app = App::new();
     app.init_resource::<ViewerSettingsState>()
         .init_resource::<GizmoOptions>()
         .add_systems(Update, sync_gizmo_size);
-
-    app.world_mut()
-        .resource_mut::<ViewerSettingsState>()
-        .set_gizmo_size_level(2);
-    app.update();
-    assert_eq!(app.world().resource::<GizmoOptions>().gizmo_size_scale, 1.0);
-
-    app.world_mut()
-        .resource_mut::<ViewerSettingsState>()
-        .set_gizmo_size_level(10);
-    app.update();
-    assert!((app.world().resource::<GizmoOptions>().gizmo_size_scale - 10.0).abs() < 1e-5);
-
-    app.world_mut()
-        .resource_mut::<ViewerSettingsState>()
-        .set_gizmo_size_level(6);
-    app.update();
-    assert!(
-        (app.world().resource::<GizmoOptions>().gizmo_size_scale - 10.0_f32.sqrt()).abs() < 1e-5
-    );
+    for (level, expected) in [(1, 60.0), (2, 80.0), (10, 110.0), (6, 110.0)] {
+        app.world_mut()
+            .resource_mut::<ViewerSettingsState>()
+            .set_gizmo_size_level(level);
+        app.update();
+        let size = app.world().resource::<GizmoOptions>().screen_size.unwrap();
+        assert_eq!(size.target_css_pixels, expected);
+        assert_eq!(size.content_css_height, 0.0);
+    }
 }
 
 fn triangle_mesh() -> Mesh {

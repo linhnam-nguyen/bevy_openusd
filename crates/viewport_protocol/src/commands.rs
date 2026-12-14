@@ -79,6 +79,13 @@ pub enum InputCommand {
     FocusChanged(FocusState),
     ReleaseAll(ReleaseAllInput),
     SetModifiers(InputModifiers),
+    PresentationExtent {
+        sequence: u64,
+        stream_generation: u64,
+        geometry_revision: u64,
+        width_css_pixels: f32,
+        height_css_pixels: f32,
+    },
 }
 
 const MAX_INPUT_DELTA_CSS_PIXELS: f32 = 4096.0;
@@ -92,6 +99,13 @@ impl InputCommand {
         match self {
             Self::PointerMotion(motion) => {
                 validate_sequence(motion.sequence)?;
+                if motion.geometry_revision > crate::input::MAX_PRESENTATION_REVISION
+                    || (motion.geometry_revision != 0 && motion.stream_generation == 0)
+                {
+                    return Err(ProtocolValidationError::InvalidInput {
+                        field: "pointer.geometry_revision",
+                    });
+                }
                 validate_bounded_finite(
                     "pointer.x_css_pixels",
                     motion.x_css_pixels,
@@ -160,13 +174,40 @@ impl InputCommand {
             Self::FocusChanged(focus) => validate_sequence(focus.sequence)?,
             Self::ReleaseAll(release) => validate_sequence(release.sequence)?,
             Self::SetModifiers(_) => {}
+            Self::PresentationExtent {
+                sequence,
+                stream_generation,
+                geometry_revision,
+                width_css_pixels,
+                height_css_pixels,
+            } => {
+                validate_sequence(*sequence)?;
+                // A zero-by-zero extent explicitly retires a hidden/unavailable
+                // surface. A single zero dimension is not a valid rectangle.
+                let retired = *width_css_pixels == 0.0 && *height_css_pixels == 0.0;
+                let valid = width_css_pixels.is_finite()
+                    && height_css_pixels.is_finite()
+                    && *width_css_pixels > 0.0
+                    && *height_css_pixels > 0.0
+                    && *width_css_pixels <= MAX_INPUT_VIEWPORT_CSS_PIXELS
+                    && *height_css_pixels <= MAX_INPUT_VIEWPORT_CSS_PIXELS;
+                if *stream_generation == 0
+                    || *geometry_revision == 0
+                    || *geometry_revision > crate::input::MAX_PRESENTATION_REVISION
+                    || !(retired || valid)
+                {
+                    return Err(ProtocolValidationError::InvalidInput {
+                        field: "presentation.css_extent",
+                    });
+                }
+            }
         }
         Ok(())
     }
 }
 
 fn validate_sequence(sequence: u64) -> Result<(), ProtocolValidationError> {
-    if sequence == 0 {
+    if sequence == 0 || sequence > crate::input::MAX_INPUT_SEQUENCE {
         Err(ProtocolValidationError::InvalidSequence)
     } else {
         Ok(())

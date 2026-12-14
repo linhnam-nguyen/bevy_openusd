@@ -15,6 +15,7 @@ pub(crate) struct PendingActivationPresentation {
 /// Source projection starts again from the newly activated LiveStage, while
 /// the selected hierarchy provider remains a user presentation preference.
 pub(super) fn reset_derived_state(world: &mut World, activation_generation: u64) {
+    crate::viewport::navigation::camera::retire_stage_camera(world);
     let desired_provider = world
         .get_resource::<crate::viewport::rendering::scene::ActiveHierarchyProvider>()
         .map_or(HierarchySource::Prim, |provider| provider.source());
@@ -67,7 +68,8 @@ pub(super) fn reset_derived_state(world: &mut World, activation_generation: u64)
             0,
         );
     }
-    if let Some(mut selected) = world.get_resource_mut::<crate::viewport::rendering::scene::SelectedTargets>()
+    if let Some(mut selected) =
+        world.get_resource_mut::<crate::viewport::rendering::scene::SelectedTargets>()
     {
         let _ = selected.clear();
     }
@@ -83,6 +85,7 @@ pub(super) fn reset_derived_state(world: &mut World, activation_generation: u64)
 /// Cache-owned hierarchy, selection intent, lookup, residency, and resident
 /// mesh handles intentionally keep their lifetimes across this boundary.
 pub(super) fn reset_source_derived_state(world: &mut World, activation_generation: u64) {
+    crate::viewport::navigation::camera::retire_stage_camera(world);
     let desired_provider = world
         .get_resource::<crate::viewport::rendering::scene::ActiveHierarchyProvider>()
         .map_or(HierarchySource::Prim, |provider| provider.source());
@@ -232,9 +235,9 @@ pub(crate) fn rehydrate_activation_presentation(world: &mut World) {
             classification.set(Some(recipe.clone()));
         }
         if pending.desired_provider == viewport_protocol::HierarchySource::BimClassification {
-            if let Some(mut provider) =
-                world.get_resource_mut::<crate::viewport::rendering::scene::ActiveHierarchyProvider>()
-            {
+            if let Some(mut provider) = world
+                .get_resource_mut::<crate::viewport::rendering::scene::ActiveHierarchyProvider>(
+            ) {
                 provider.set(
                     viewport_protocol::HierarchySource::BimClassification,
                     Some(recipe.clone()),

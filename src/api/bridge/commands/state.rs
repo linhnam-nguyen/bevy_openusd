@@ -14,7 +14,8 @@ use crate::cache::{hydration::ActiveProjectCacheContext, warming::ProjectCacheWa
 use crate::physics::PhysicsActive;
 use crate::semantic::viewport::SemanticSyncState;
 use crate::viewport::navigation::camera::{
-    ArcballCamera, CameraMount, CameraOrientationState, FlyTo,
+    ArcballCamera, CameraMount, CameraOrientationState, CameraProjectionMemory, CameraViewQuery,
+    FlyTo,
 };
 use crate::viewport::rendering::residency::EditPayloadPins;
 use crate::viewport::rendering::sampling::{
@@ -36,7 +37,6 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub selected_prim: ResMut<'w, SelectedPrim>,
     pub selected_targets: ResMut<'w, SelectedTargets>,
     pub interaction: Option<ResMut<'w, crate::viewport::navigation::interaction::InteractionState>>,
-    pub interaction_view: crate::viewport::navigation::interaction::InteractionView<'w, 's>,
     pub section_box: Option<ResMut<'w, crate::viewport::navigation::section_box::SectionBoxState>>,
     pub candidate: Option<ResMut<'w, crate::viewport::stage::CandidateReadModel>>,
     pub timeline_interaction: crate::viewport::navigation::input::ViewerInteractionGate<'w>,
@@ -49,9 +49,20 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub current_projection: Option<Res<'w, CurrentHierarchyProjection>>,
     pub tree_commands: ResMut<'w, ViewportTreeCommandInbox>,
     pub camera_mount: ResMut<'w, CameraMount>,
-    pub camera_orientation: Res<'w, CameraOrientationState>,
+    pub camera_orientation: ResMut<'w, CameraOrientationState>,
     pub fly_to: ResMut<'w, FlyTo>,
-    pub cameras: Query<'w, 's, &'static ArcballCamera>,
+    pub camera_projection: Option<ResMut<'w, CameraProjectionMemory>>,
+    pub camera_navigation:
+        Option<Res<'w, crate::viewport::navigation::camera::CameraNavigationConfig>>,
+    pub camera_access: ParamSet<
+        'w,
+        's,
+        (
+            crate::viewport::navigation::interaction::InteractionView<'w, 's>,
+            CameraViewQuery<'w, 's>,
+            Query<'w, 's, &'static ArcballCamera>,
+        ),
+    >,
     pub clock: ResMut<'w, UsdStageTime>,
     pub toggles: ResMut<'w, DisplayToggles>,
     pub solari: Option<Res<'w, SolariCapability>>,

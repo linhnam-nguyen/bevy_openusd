@@ -6,9 +6,9 @@ use super::bim::{BimPropertyMutation, BimSearchQuery, ClassificationRecipe};
 use super::editor::{EditorValue, RuntimeMutationBatch};
 use super::hierarchy::{ClassificationColorIntent, HierarchyNodeId, HierarchySource};
 use super::read_models::{
-    CameraSource, CurveTuning, FocusMode, GroundGridOrigin, OverlayKind, RendererConfiguration,
-    SamplingPreference, SceneAnchor, SelectionPresentationSettings, StandardView,
-    ViewerEnvironmentSettings,
+    CameraProjectionMode, CameraSource, CurveTuning, FocusMode, GroundGridOrigin, OverlayKind,
+    RendererConfiguration, SamplingPreference, SceneAnchor, SelectionPresentationSettings,
+    StandardView, ViewerEnvironmentSettings,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +136,11 @@ pub enum ViewportCommand {
     },
     SetStandardView {
         view: StandardView,
+    },
+    /// Compare the displayed projection before changing free-camera framing.
+    SetCameraProjection {
+        expected: CameraProjectionMode,
+        projection: CameraProjectionMode,
     },
     SetPlayback {
         playing: bool,

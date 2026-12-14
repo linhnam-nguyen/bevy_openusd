@@ -263,3 +263,106 @@ fn repeat_disconnect_is_idempotent_and_safe() {
     );
     assert!(interface.pop_semantic_sync_request().is_none());
 }
+
+#[test]
+fn reliable_extent_waits_for_current_applied_configuration() {
+    use viewport_protocol::{ActiveStreamConfiguration, CodecId, InputCommand, SessionRole};
+
+    let bus = RenderServerInterface::default();
+    let id = SessionId::new("extent-controller");
+    let session = ApplicationSession::new(
+        id.clone(),
+        ViewportReadModel::unloaded("stage.usda"),
+        bus.clone(),
+    );
+    bus.note_handoff_controller(id).unwrap();
+    {
+        let mut state = session.state.lock().unwrap();
+        state.handshaken = true;
+        state.role = Some(SessionRole::Controller);
+        state.latest_stream_generation = 7;
+    }
+    let extent = |stream_generation, sequence| InputCommand::PresentationExtent {
+        sequence,
+        stream_generation,
+        geometry_revision: 1,
+        width_css_pixels: 800.0,
+        height_css_pixels: 600.0,
+    };
+    let applied = |generation| ActiveStreamConfiguration {
+        width: 800,
+        height: 600,
+        fps: 30,
+        codec: CodecId::H264,
+        generation,
+    };
+    let submit = |command| session.state.lock().unwrap().submit_reliable_input(command);
+    submit(extent(7, 99)).unwrap();
+    assert!(bus.pop_input().is_none());
+    session.queue_configuration_applied(applied(7));
+    submit(extent(6, 100)).unwrap();
+    submit(extent(8, 101)).unwrap();
+    assert!(bus.pop_input().is_none());
+    submit(extent(7, 1)).unwrap();
+    assert!(matches!(
+        bus.pop_input(),
+        Some(InputCommand::PresentationExtent {
+            stream_generation: 7,
+            sequence: 1,
+            ..
+        })
+    ));
+    session.state.lock().unwrap().latest_stream_generation = 8;
+    submit(extent(8, 200)).unwrap();
+    submit(extent(7, 201)).unwrap();
+    assert!(bus.pop_input().is_none());
+    session.queue_configuration_applied(applied(7));
+    submit(extent(8, 202)).unwrap();
+    assert!(bus.pop_input().is_none());
+    session.queue_configuration_applied(applied(8));
+    submit(extent(8, 1)).unwrap();
+    assert!(matches!(
+        bus.pop_input(),
+        Some(InputCommand::PresentationExtent {
+            stream_generation: 8,
+            sequence: 1,
+            ..
+        })
+    ));
+    session.state.lock().unwrap().role = Some(SessionRole::Observer);
+    assert!(submit(extent(8, 2)).is_err());
+    assert!(bus.pop_input().is_none());
+}
+
+#[test]
+fn late_input_close_and_disconnect_do_not_release_replacement_capture() {
+    use viewport_protocol::{InputCommand, ReleaseAllInput, SessionRole};
+
+    let bus = RenderServerInterface::default();
+    let a = SessionId::new("late-close-a");
+    let b = SessionId::new("late-close-b");
+    let old = ApplicationSession::new(
+        a.clone(),
+        ViewportReadModel::unloaded("stage.usda"),
+        bus.clone(),
+    );
+    old.state.lock().unwrap().role = Some(SessionRole::Controller);
+    bus.note_handoff_controller(a.clone()).unwrap();
+    old.close_input_channel();
+    assert!(bus.take_input_release());
+    assert!(!bus.take_input_reset());
+    bus.clear_handoff_controller(&a);
+    bus.note_handoff_controller(b.clone()).unwrap();
+    assert!(bus.take_input_reset());
+    bus.submit_controller_input(
+        &b,
+        InputCommand::ReleaseAll(ReleaseAllInput { sequence: 1 }),
+        false,
+    )
+    .unwrap();
+    old.close_input_channel();
+    old.release_admission();
+    assert!(!bus.take_input_release());
+    assert!(!bus.take_input_reset());
+    assert!(matches!(bus.pop_input(), Some(InputCommand::ReleaseAll(_))));
+}

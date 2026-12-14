@@ -30,10 +30,11 @@ pub(super) fn resolve_request(
     if state.candidate.is_some() || state.timeline_interaction.locked() || !state.spawned.0 {
         return Err("Interaction is unavailable during stage activation");
     }
-    let Some(input) = state.interaction_view.input.as_deref() else {
+    let view = state.camera_access.p0();
+    let Some(input) = view.input.as_deref() else {
         return Err("Viewport input unavailable");
     };
-    let (stamp, ready) = state.interaction_view.stamp(
+    let (stamp, ready) = view.stamp(
         state.configuration.p0().activation_generation,
         state.scene_index.revision(),
         state
@@ -113,10 +114,10 @@ pub(super) fn admit_direct(
         CommandAdmission::Allow => Ok(()),
         CommandAdmission::Reject => Err("Command conflicts with exclusive viewport tool"),
         CommandAdmission::CancelTool => {
-            if let (Some(section), Some(input)) = (
-                state.section_box.as_deref_mut(),
-                state.interaction_view.input.as_deref(),
-            ) {
+            let view = state.camera_access.p0();
+            if let (Some(section), Some(input)) =
+                (state.section_box.as_deref_mut(), view.input.as_deref())
+            {
                 interaction.end_tool(true, section, input);
             }
             Ok(())

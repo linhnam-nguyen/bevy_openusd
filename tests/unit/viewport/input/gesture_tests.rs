@@ -215,6 +215,7 @@ fn cancelled_remote_motion_cannot_rearm_without_reliable_admission() {
     input.begin_stream_generation(3);
     let motion = |sequence| PointerMotion {
         sequence,
+        geometry_revision: 0,
         stream_generation: 3,
         x_css_pixels: 12.0,
         y_css_pixels: 20.0,

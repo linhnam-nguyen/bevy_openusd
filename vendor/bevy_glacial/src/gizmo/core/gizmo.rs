@@ -9,7 +9,7 @@ use super::config::{
     GizmoConfig, GizmoDirection, GizmoMode, PreparedGizmoConfig, TransformPivotPoint,
 };
 use super::math::{Transform, screen_to_world};
-use epaint::Mesh;
+use super::shape_depth::DepthMesh;
 use glam::{DMat4, DQuat, DVec3};
 
 use super::subgizmo::rotation::RotationParams;
@@ -131,6 +131,24 @@ impl Gizmo {
             subgizmo.set_focused(false);
         }
 
+        // A captured handle whose qualified geometry disappears must not
+        // produce another transform. The host driver sees a miss and rolls
+        // back the admitted drag. Do not acquire another handle mid-gesture.
+        if let Some(id) = self.active_subgizmo_id {
+            let valid = self
+                .subgizmos
+                .iter()
+                .find(|subgizmo| subgizmo.id() == id)
+                .is_some_and(|subgizmo| qualified_draw(&self.config, subgizmo).is_some());
+            if !valid {
+                self.active_subgizmo_id = None;
+                for subgizmo in &mut self.subgizmos {
+                    subgizmo.set_active(false);
+                    subgizmo.set_focused(false);
+                }
+                return None;
+            }
+        }
         let force_active = self.config.mode_override.is_some();
 
         let pointer_ray = self.pointer_ray(Pos2::from(interaction.cursor_pos));
@@ -196,7 +214,9 @@ impl Gizmo {
         let mut draw_data = GizmoDrawData::default();
         for subgizmo in &self.subgizmos {
             if self.active_subgizmo_id.is_none() || subgizmo.is_active() {
-                draw_data += subgizmo.draw();
+                if let Some(geometry) = qualified_draw(&self.config, subgizmo) {
+                    draw_data += geometry;
+                }
             }
         }
 
@@ -205,8 +225,13 @@ impl Gizmo {
 
     /// Checks all sub-gizmos for intersections with the cursor. If there is one, return true.
     pub fn pick_preview(&self, cursor_pos: (f32, f32)) -> bool {
+        if !self.config.viewport.is_finite() {
+            return false;
+        }
         let pointer_ray = self.pointer_ray(Pos2::from(cursor_pos));
-        self.subgizmos.iter().any(|x| x.pick_preview(pointer_ray))
+        self.subgizmos.iter().any(|subgizmo| {
+            subgizmo.pick_preview(pointer_ray) && qualified_draw(&self.config, subgizmo).is_some()
+        })
     }
 
     fn active_subgizmo_mut(&mut self) -> Option<&mut SubGizmo> {
@@ -345,22 +370,26 @@ impl Gizmo {
     /// Picks the subgizmo that is closest to the given world space ray.
     #[allow(clippy::manual_inspect)]
     fn pick_subgizmo(&mut self, ray: Ray) -> Option<&mut SubGizmo> {
-        // If mode is overridden, assume we only have that mode, and choose it.
-        if self.config.mode_override.is_some() {
-            return self.subgizmos.first_mut().map(|subgizmo| {
+        let config = self.config;
+        if config.mode_override.is_some() {
+            return self.subgizmos.first_mut().and_then(|subgizmo| {
+                qualified_draw(&config, subgizmo)?;
                 subgizmo.pick(ray);
-
-                subgizmo
+                Some(subgizmo)
             });
         }
 
         self.subgizmos
             .iter_mut()
-            .filter_map(|subgizmo| subgizmo.pick(ray).map(|t| (t, subgizmo)))
-            .min_by(|(first, _), (second, _)| {
-                first
-                    .partial_cmp(second)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            .filter_map(|subgizmo| {
+                if !subgizmo.pick_preview(ray) || qualified_draw(&config, subgizmo).is_none() {
+                    return None;
+                }
+                let t = subgizmo.pick(ray)?;
+                (t.is_finite() && t >= 0.0).then_some((t, subgizmo))
+            })
+            .min_by(|(first, a), (second, b)| {
+                first.total_cmp(second).then_with(|| a.id().cmp(&b.id()))
             })
             .map(|(_, subgizmo)| subgizmo)
     }
@@ -723,22 +752,53 @@ pub enum GizmoResult {
 /// Data used to draw [`Gizmo`].
 #[derive(Default, Clone, Debug)]
 pub struct GizmoDrawData {
+    /// A constituent shape crossed an unrepresentable clip boundary.
+    pub(crate) invalid_projection: bool,
+    /// Renderer policy set by the host, independent of geometry sizing.
+    pub(crate) depth_aware: bool,
     /// Vertices in viewport space.
-    pub vertices: Vec<[f32; 2]>,
+    pub vertices: Vec<[f32; 3]>,
     /// Linear RGBA colors.
     pub colors: Vec<[f32; 4]>,
     /// Indices to the vertex data.
     pub indices: Vec<u32>,
 }
 
-impl From<Mesh> for GizmoDrawData {
-    fn from(mesh: Mesh) -> Self {
+/// One conservative qualification gate for preview, capture and actual draw.
+/// Face proxies validate their own centers and corners; other handles use the
+/// shared transform anchor. Empty or partially suppressed handles cannot hit.
+fn qualified_draw(config: &PreparedGizmoConfig, subgizmo: &SubGizmo) -> Option<GizmoDrawData> {
+    if !matches!(subgizmo, SubGizmo::BoundsFace(_)) && !config.valid_screen_geometry() {
+        return None;
+    }
+    let data = subgizmo.draw();
+    data.is_qualified().then_some(data)
+}
+
+impl GizmoDrawData {
+    fn is_qualified(&self) -> bool {
+        !self.invalid_projection && !self.indices.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/gizmo_qualification_tests.rs"]
+mod qualification_tests;
+
+impl From<DepthMesh> for GizmoDrawData {
+    fn from(projected: DepthMesh) -> Self {
+        let DepthMesh {
+            mesh,
+            depths,
+            invalid_projection,
+        } = projected;
         let (vertices, colors): (Vec<_>, Vec<_>) = mesh
             .vertices
             .iter()
-            .map(|vertex| {
+            .zip(depths)
+            .map(|(vertex, depth)| {
                 (
-                    [vertex.pos.x, vertex.pos.y],
+                    [vertex.pos.x, vertex.pos.y, depth],
                     Rgba::from(vertex.color).to_array(),
                 )
             })
@@ -748,12 +808,15 @@ impl From<Mesh> for GizmoDrawData {
             vertices,
             colors,
             indices: mesh.indices,
+            invalid_projection,
+            depth_aware: false,
         }
     }
 }
 
 impl AddAssign for GizmoDrawData {
     fn add_assign(&mut self, rhs: Self) {
+        self.invalid_projection |= rhs.invalid_projection;
         let index_offset = self.vertices.len() as u32;
         self.vertices.extend(rhs.vertices);
         self.colors.extend(rhs.colors);

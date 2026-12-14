@@ -135,6 +135,7 @@ pub(crate) struct GizmoBuffers {
     index_buffer: Buffer,
     color_buffer: Buffer,
     index_count: u32,
+    depth_aware: bool,
 }
 
 impl RenderAsset for GizmoBuffers {
@@ -177,6 +178,7 @@ impl RenderAsset for GizmoBuffers {
             position_buffer,
             color_buffer,
             index_count: source_asset.0.indices.len() as u32,
+            depth_aware: source_asset.0.depth_aware,
         })
     }
 }
@@ -236,7 +238,8 @@ fn init_transform_gizmo_pipeline(world: &mut World) {
 #[derive(PartialEq, Eq, Hash, Clone)]
 struct TransformGizmoPipelineKey {
     view_key: MeshPipelineKey,
-    perspective: bool,
+    occluded: bool,
+    depth_aware: bool,
 }
 
 impl SpecializedRenderPipeline for TransformGizmoPipeline {
@@ -249,8 +252,8 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
             // "SIXTEEN_BYTE_ALIGNMENT".into(),
         ];
 
-        if key.perspective {
-            shader_defs.push("PERSPECTIVE".into());
+        if key.occluded {
+            shader_defs.push("GIZMO_OCCLUDED".into());
         }
 
         let format = key.view_key.target_format();
@@ -271,10 +274,10 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
                 constants: Default::default(),
                 buffers: vec![
                     VertexBufferLayout {
-                        array_stride: VertexFormat::Float32x2.size(),
+                        array_stride: VertexFormat::Float32x3.size(),
                         step_mode: VertexStepMode::Vertex,
                         attributes: vec![VertexAttribute {
-                            format: VertexFormat::Float32x2,
+                            format: VertexFormat::Float32x3,
                             offset: 0,
                             shader_location: 0,
                         }],
@@ -309,8 +312,13 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(CompareFunction::Always),
+                // Bevy uses reverse-Z. The two disjoint tests never write depth.
+                depth_write_enabled: Some(false),
+                depth_compare: Some(match (key.depth_aware, key.occluded) {
+                    (false, _) => CompareFunction::Always,
+                    (true, true) => CompareFunction::Less,
+                    (true, false) => CompareFunction::GreaterEqual,
+                }),
                 stencil: StencilState::default(),
                 bias: DepthBiasState::default(),
             }),
@@ -350,29 +358,38 @@ fn queue_transform_gizmos(
         };
 
         for (entity, handle) in &transform_gizmos {
-            let Some(_) = transform_gizmo_assets.get(handle.0.id()) else {
+            let Some(buffers) = transform_gizmo_assets.get(handle.0.id()) else {
                 continue;
             };
 
-            let pipeline = pipelines.specialize(
-                &pipeline_cache,
-                &pipeline,
-                TransformGizmoPipelineKey {
-                    view_key,
-                    perspective: true,
-                },
-            );
-
-            transparent_phase.add_transient(Transparent3d {
-                sorting_info: TransparentSortingInfo3d::AlwaysOnTop,
-                entity: (entity, view_entity.into()),
-                draw_function,
-                pipeline,
-                distance: 0.,
-                batch_range: 0..1,
-                extra_index: PhaseItemExtraIndex::None,
-                indexed: false,
-            });
+            // The passes are disjoint against unchanged scene depth. No
+            // additional target or world geometry is required for obscured handles.
+            let passes: &[bool] = if buffers.depth_aware {
+                &[true, false]
+            } else {
+                &[false]
+            };
+            for &occluded in passes {
+                let pipeline = pipelines.specialize(
+                    &pipeline_cache,
+                    &pipeline,
+                    TransformGizmoPipelineKey {
+                        view_key,
+                        occluded,
+                        depth_aware: buffers.depth_aware,
+                    },
+                );
+                transparent_phase.add_transient(Transparent3d {
+                    sorting_info: TransparentSortingInfo3d::AlwaysOnTop,
+                    entity: (entity, view_entity.into()),
+                    draw_function,
+                    pipeline,
+                    distance: 0.,
+                    batch_range: 0..1,
+                    extra_index: PhaseItemExtraIndex::None,
+                    indexed: false,
+                });
+            }
         }
     }
 }

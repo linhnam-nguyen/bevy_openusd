@@ -27,6 +27,16 @@ pub(super) fn view_config(
     scale_factor: f32,
     options: &GizmoOptions,
 ) -> GizmoConfig {
+    let mut visuals = options.visuals;
+    let mut logical_pixel_ratio = 1.0;
+    if let Some(size) = options.screen_size {
+        logical_pixel_ratio = viewport.height() / size.content_css_height;
+        if !logical_pixel_ratio.is_finite() || logical_pixel_ratio <= 0.0 {
+            logical_pixel_ratio = 0.0;
+        }
+        visuals.gizmo_size = size.target_css_pixels * logical_pixel_ratio;
+        visuals.stroke_width *= logical_pixel_ratio;
+    }
     let viewport = Rect::from_min_max(
         Pos2::new(viewport.min.x, viewport.min.y),
         Pos2::new(viewport.max.x, viewport.max.y),
@@ -40,8 +50,10 @@ pub(super) fn view_config(
         mode_override: options.mode_override,
         orientation: options.gizmo_orientation,
         pivot_point: options.pivot_point,
-        visuals: options.visuals,
+        visuals,
         gizmo_size_scale: options.gizmo_size_scale,
+        screen_space_handles: options.screen_size.is_some(),
+        logical_pixel_ratio,
         snapping: options.snapping,
         snap_angle: options.snap_angle / divisor,
         snap_distance: options.snap_distance / divisor,

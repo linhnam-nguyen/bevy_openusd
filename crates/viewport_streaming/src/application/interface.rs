@@ -227,13 +227,20 @@ impl RenderServerInterface {
         }
     }
 
-    /// An input-channel close resets only the currently admitted controller.
-    pub(crate) fn clear_controller_input(&self, session: &viewport_protocol::SessionId) {
-        if let Ok(mut pending) = self.pending.lock()
-            && pending.handoff_controller.as_ref() == Some(session)
-        {
-            pending.reset_input();
+    /// Release capture only for the currently admitted controller. The owner
+    /// check and queue mutation share the same lock as controller retirement.
+    pub(crate) fn try_release_controller_input(
+        &self,
+        session: &viewport_protocol::SessionId,
+    ) -> Result<(), RenderServerPortError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| RenderServerPortError::QueueClosed)?;
+        if !pending.handoff_sealed && pending.handoff_controller.as_ref() == Some(session) {
+            pending.release_input();
         }
+        Ok(())
     }
 
     /// Read the current authenticated controller identity without consuming work.
@@ -409,6 +416,11 @@ impl RenderServerInterface {
             return Err(RenderServerPortError::SessionClosed);
         }
         if coalesce_motion && let InputCommand::PointerMotion(motion) = command {
+            if pending.latest_stream_generation != 0
+                && motion.stream_generation != pending.latest_stream_generation
+            {
+                return Ok(());
+            }
             if motion.sequence <= pending.last_pointer_sequence {
                 return Ok(());
             }
@@ -454,6 +466,7 @@ impl RenderServerInterface {
         while let Some(InputCommand::PointerMotion(next)) = pending.input_commands.front() {
             if !is_nonzero(next)
                 || next.stream_generation != agg.stream_generation
+                || next.geometry_revision != agg.geometry_revision
                 || next.sequence <= agg.sequence
                 || next.viewport_css_width != agg.viewport_css_width
                 || next.viewport_css_height != agg.viewport_css_height
@@ -782,11 +795,7 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
-        pending.input_commands.clear();
-        pending.latest_pointer_motion = None;
-        if !pending.input_reset {
-            pending.input_release = true;
-        }
+        pending.release_input();
         Ok(())
     }
 

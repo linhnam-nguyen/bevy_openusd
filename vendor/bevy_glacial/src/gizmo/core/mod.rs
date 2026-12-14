@@ -10,6 +10,7 @@
 //! up. The Bevy adapter sits in [`super`] (one level up).
 
 mod shape;
+mod shape_depth;
 mod subgizmo;
 
 pub mod bounds;

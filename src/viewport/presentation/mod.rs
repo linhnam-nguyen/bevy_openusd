@@ -5,9 +5,7 @@
 //! size gate and can be tested without a monolithic overlay implementation.
 
 use bevy::prelude::*;
-use viewport_protocol::{
-    GroundGridOrigin, MAX_GIZMO_SIZE_LEVEL, MIN_GIZMO_SIZE_LEVEL, RendererConfiguration,
-};
+use viewport_protocol::{GizmoSizePreset, GroundGridOrigin, RendererConfiguration};
 
 use crate::viewport::ViewportFrameSet;
 use crate::viewport::navigation::camera::ArcballCamera;
@@ -92,6 +90,13 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<bevy_glacial::gizmo::mouse_interact::ExternalGizmoInput>()
             .add_systems(
                 Update,
+                sync_gizmo_size
+                    .after(crate::viewport::ViewportFrameSet::ApplyCommands)
+                    .after(crate::viewport::navigation::camera::ArcballCameraSet::PrepareInput)
+                    .before(crate::viewport::navigation::interaction::prepare_interaction),
+            )
+            .add_systems(
+                Update,
                 crate::viewport::navigation::interaction::prepare_interaction
                     .after(crate::viewport::ViewportFrameSet::ApplyCommands)
                     .after(crate::viewport::navigation::camera::ArcballCameraSet::PrepareInput)
@@ -121,7 +126,6 @@ impl Plugin for OverlaysPlugin {
                     sync_point_instancing_policy,
                     sync_selected_renderable_projection,
                     sync_coarse_selection_proxy,
-                    sync_gizmo_size,
                     compute_extent,
                     sync_section_box_state,
                     sync_section_box_gizmo_target,
@@ -230,23 +234,28 @@ pub(crate) fn sync_point_instancing_policy(
     usd_bevy::live::sync_point_instancing_presentation(world, compatible, points);
 }
 
-/// Applies the user's Selection-panel gizmo size level to both ordinary gizmo
-/// primitives and the Section Box face draggers. The level is log-spaced from
-/// 2 (the current size) through 10 (ten times the current size).
+/// Configure the same logical size before admission and drawing. The
+/// renderer buffer size is not a substitute for the displayed CSS extent.
 fn sync_gizmo_size(
     settings: Res<ViewerSettingsState>,
+    input: Option<Res<crate::viewport::navigation::input::ViewportNavigationInput>>,
+    headless: Query<(), With<crate::viewport::rendering::offscreen::HeadlessInputWindow>>,
     mut gizmo_options: ResMut<bevy_glacial::prelude::GizmoOptions>,
 ) {
-    let level = settings
-        .selection()
-        .gizmo_size_level
-        .clamp(MIN_GIZMO_SIZE_LEVEL, MAX_GIZMO_SIZE_LEVEL);
-    let exponent = (level - MIN_GIZMO_SIZE_LEVEL) as f32
-        / (MAX_GIZMO_SIZE_LEVEL - MIN_GIZMO_SIZE_LEVEL) as f32;
-    let scale = 10.0_f32.powf(exponent);
-
-    if (gizmo_options.gizmo_size_scale - scale).abs() > f32::EPSILON {
-        gizmo_options.gizmo_size_scale = scale;
+    let preset = GizmoSizePreset::from_level(settings.selection().gizmo_size_level);
+    let height = input
+        .as_deref()
+        .and_then(|input| input.presented_css_height(!headless.is_empty()))
+        .unwrap_or(0.0);
+    let next = bevy_glacial::gizmo::ScreenGizmoSize {
+        target_css_pixels: preset.css_pixels(),
+        content_css_height: height,
+    };
+    if gizmo_options.screen_size != Some(next) {
+        gizmo_options.screen_size = Some(next);
+    }
+    if !gizmo_options.depth_aware {
+        gizmo_options.depth_aware = true;
     }
 }
 

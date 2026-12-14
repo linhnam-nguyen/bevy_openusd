@@ -222,6 +222,7 @@ pub(crate) struct ViewportNavigationInput {
     pub(crate) buttons: PointerButtons,
     pub(crate) modifiers: InputModifiers,
     pub(crate) viewport_size: Vec2,
+    presentation_revision: Option<(u64, u64)>,
     pub(crate) pointer_position: Option<Vec2>,
     pub(crate) focused: bool,
     pub(crate) generation: u64,
@@ -261,6 +262,7 @@ pub(crate) struct ViewportNavigationInput {
 impl Default for ViewportNavigationInput {
     fn default() -> Self {
         Self {
+            presentation_revision: None,
             pointer_delta: Vec2::ZERO,
             wheel_delta: Vec2::ZERO,
             buttons: PointerButtons::default(),
@@ -623,6 +625,73 @@ impl ViewportNavigationInput {
         bevy::log::debug!(target: "viewport::interaction", gesture = id, "rejected unqualified gesture");
     }
 
+    /// Only the reliable extent may change dimensions once the paired DOM
+    /// producer has established its revision. An unordered future revision is
+    /// also rejected until its reliable geometry arrives.
+    fn accept_motion_geometry(&mut self, motion: &PointerMotion) -> bool {
+        if motion.sequence == 0 {
+            return false;
+        }
+        match self.presentation_revision {
+            Some((generation, revision)) => {
+                generation == motion.stream_generation
+                    && revision == motion.geometry_revision
+                    && self.viewport_size.min_element() > 0.0
+                    && self.viewport_size
+                        == Vec2::new(motion.viewport_css_width, motion.viewport_css_height)
+            }
+            None => {
+                motion.geometry_revision == 0 && self.accept_generation(motion.stream_generation)
+            }
+        }
+    }
+
+    fn apply_presentation_extent(
+        &mut self,
+        sequence: u64,
+        generation: u64,
+        revision: u64,
+        size: Vec2,
+    ) {
+        let valid_size = size == Vec2::ZERO
+            || (size.is_finite() && size.min_element() > 0.0 && size.max_element() <= 100_000.0);
+        if generation == 0
+            || revision == 0
+            || revision > viewport_protocol::input::MAX_PRESENTATION_REVISION
+            || !valid_size
+            || (self.generation != 0 && self.generation != generation)
+        {
+            return;
+        }
+        if let Some((current_generation, current_revision)) = self.presentation_revision {
+            if generation != current_generation || revision < current_revision {
+                return;
+            }
+            if revision == current_revision {
+                // Identical heartbeat: never mutate dimensions or gestures.
+                // Reject conflicting dimensions before consuming sequence.
+                if size == self.viewport_size {
+                    self.accept_sequence(sequence);
+                }
+                return;
+            }
+        }
+        if !self.accept_sequence(sequence) {
+            return;
+        }
+        // A qualified extent may establish an unbound input generation only
+        // after every validation and ordering check has succeeded.
+        self.generation = generation;
+        // Moving the content origin also changes coordinates. Retire the
+        // gesture and invalidate queued edges and the reliable pointer snapshot
+        // so neither an old pick nor an old drag can survive the input epoch.
+        self.cancel_gesture();
+        self.cancel_primary_input();
+        self.pointer_position = None;
+        self.presentation_revision = Some((generation, revision));
+        self.viewport_size = size;
+    }
+
     /// Drain exactly one classified normal gesture's ordered continuation.
     /// A later press, even in the same frame, remains inaccessible here.
     pub(crate) fn take_selection_edges(&mut self) -> (Vec<GestureEdge>, bool) {
@@ -838,6 +907,19 @@ impl ViewportNavigationInput {
     /// button state from the previous target must not affect the first frame
     /// of the new generation, so it is cleared before the client receives
     /// `ConfigurationApplied` and starts sending the matching generation.
+    pub(crate) fn presented_css_height(&self, external_surface: bool) -> Option<f32> {
+        let height = if external_surface {
+            let (generation, _) = self.presentation_revision?;
+            if generation != self.generation || generation == 0 {
+                return None;
+            }
+            self.viewport_size.y
+        } else {
+            self.viewport_size.y * self.logical_pixels_per_input_unit
+        };
+        (height.is_finite() && height > 0.0).then_some(height)
+    }
+
     pub(crate) fn begin_stream_generation(&mut self, generation: u64) {
         if generation == 0 || self.generation == generation {
             return;
@@ -845,6 +927,7 @@ impl ViewportNavigationInput {
         self.release_input();
         self.focus_admission = FocusAdmission::Armed;
         self.generation = generation;
+        self.presentation_revision = None;
         self.pan_multiplier = 1.0;
         self.last_input_sequence = 0;
         self.last_reliable_motion_sequence = 0;
@@ -855,9 +938,8 @@ impl ViewportNavigationInput {
     pub(crate) fn apply_remote_command(&mut self, command: InputCommand) {
         match command {
             InputCommand::PointerMotion(motion) => {
-                if motion.sequence != 0
-                    && motion.sequence > self.last_reliable_motion_sequence
-                    && self.accept_generation(motion.stream_generation)
+                if motion.sequence > self.last_reliable_motion_sequence
+                    && self.accept_motion_geometry(&motion)
                 {
                     self.last_reliable_motion_sequence = motion.sequence;
                     let extent = Vec2::new(motion.viewport_css_width, motion.viewport_css_height)
@@ -882,6 +964,10 @@ impl ViewportNavigationInput {
                         self.note_remote_activity();
                     }
                     self.apply_pointer_motion(motion);
+                } else {
+                    // Never let an obsolete reliable position qualify the next
+                    // button edge; the edge itself must still retire held input.
+                    self.reliable_pointer = None;
                 }
             }
             InputCommand::ButtonState(ButtonState {
@@ -907,11 +993,25 @@ impl ViewportNavigationInput {
                 self.focused = true;
                 // Edge coordinates are independent of a newer unordered packet.
                 let pointer = self.pointer_position;
-                let viewport = self.viewport_size;
-                if let Some(snapshot) = self.reliable_pointer.take() {
-                    self.viewport_size =
-                        Vec2::new(snapshot.viewport_css_width, snapshot.viewport_css_height)
-                            .max(Vec2::ONE);
+                let snapshot = self.reliable_pointer.take();
+                if self.presentation_revision.is_some() && snapshot.is_none() {
+                    // A missing/stale position cannot start or complete a hit.
+                    // Preserve the physical button level so final all-up can
+                    // rearm the retired gesture without fabricating a tap.
+                    self.buttons = buttons;
+                    self.cancel_gesture();
+                    self.pointer_position = None;
+                    self.note_remote_activity();
+                    return;
+                }
+                if let Some(snapshot) = snapshot {
+                    if self.presentation_revision.is_none() {
+                        // Separate legacy/in-process input contract. A paired
+                        // DOM client never uses unstamped motion.
+                        self.viewport_size =
+                            Vec2::new(snapshot.viewport_css_width, snapshot.viewport_css_height)
+                                .max(Vec2::ONE);
+                    }
                     self.pointer_position = Some(
                         Vec2::new(snapshot.x_css_pixels, snapshot.y_css_pixels)
                             .clamp(Vec2::ZERO, self.viewport_size),
@@ -920,17 +1020,11 @@ impl ViewportNavigationInput {
                     self.pointer_position = None;
                 }
                 let edge_position = self.pointer_position;
-                let edge_viewport = self.viewport_size;
                 self.record_button_state(buttons);
                 self.pointer_position = if rearming {
                     edge_position
                 } else {
                     pointer.or(edge_position)
-                };
-                self.viewport_size = if rearming && edge_position.is_some() {
-                    edge_viewport
-                } else {
-                    viewport
                 };
                 self.pan_multiplier = REMOTE_PAN_MULTIPLIER;
                 self.note_remote_activity();
@@ -978,11 +1072,26 @@ impl ViewportNavigationInput {
                 self.modifiers = modifiers;
                 self.note_remote_activity();
             }
+            InputCommand::PresentationExtent {
+                sequence,
+                stream_generation,
+                geometry_revision,
+                width_css_pixels,
+                height_css_pixels,
+            } => {
+                let size = Vec2::new(width_css_pixels, height_css_pixels);
+                self.apply_presentation_extent(
+                    sequence,
+                    stream_generation,
+                    geometry_revision,
+                    size,
+                );
+            }
         }
     }
 
     pub(crate) fn apply_pointer_motion(&mut self, motion: PointerMotion) {
-        if motion.sequence == 0 || !self.accept_generation(motion.stream_generation) {
+        if !self.accept_motion_geometry(&motion) {
             return;
         }
         if motion.sequence <= self.last_motion_sequence {
@@ -1008,10 +1117,12 @@ impl ViewportNavigationInput {
             Vec2::new(motion.wheel_x, motion.wheel_y)
         };
         self.pan_multiplier = REMOTE_PAN_MULTIPLIER;
-        self.viewport_size = Vec2::new(
-            motion.viewport_css_width.max(1.0),
-            motion.viewport_css_height.max(1.0),
-        );
+        if self.presentation_revision.is_none() {
+            self.viewport_size = Vec2::new(
+                motion.viewport_css_width.max(1.0),
+                motion.viewport_css_height.max(1.0),
+            );
+        }
         self.pointer_position = Some(
             Vec2::new(motion.x_css_pixels, motion.y_css_pixels)
                 .clamp(Vec2::ZERO, self.viewport_size),
@@ -1061,6 +1172,7 @@ impl ViewportNavigationInput {
         self.focus_admission = FocusAdmission::Armed;
         self.gesture_revision = self.gesture_revision.wrapping_add(1);
         self.generation = 0;
+        self.presentation_revision = None;
         self.last_input_sequence = 0;
         self.last_motion_sequence = 0;
         self.last_reliable_motion_sequence = 0;
@@ -1265,3 +1377,7 @@ pub(crate) fn apply_local_navigation_input(
 #[cfg(test)]
 #[path = "../../../../tests/unit/viewport/input/navigation_inline_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/viewport/input/presentation_geometry_tests.rs"]
+mod presentation_geometry_tests;

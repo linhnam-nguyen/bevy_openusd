@@ -569,6 +569,23 @@ fn mounted_authored_usd_camera_preserves_explicit_clipping_and_transform() {
         UsdProjection::from(authored_projection.clone()),
     ));
 
+    {
+        let projection = app.world().get::<Projection>(cam_entity).unwrap().clone();
+        let transform = *app.world().get::<Transform>(cam_entity).unwrap();
+        let rig = app
+            .world()
+            .get::<ArcballCamera>(cam_entity)
+            .unwrap()
+            .clone();
+        let scope = CameraScope {
+            entity: cam_entity,
+            stage_generation: 0,
+        };
+        app.world_mut()
+            .resource_mut::<CameraProjectionMemory>()
+            .suspend(scope, &projection, &transform, &rig)
+            .unwrap();
+    }
     *app.world_mut().resource_mut::<CameraMount>() = CameraMount::Mounted {
         prim_path: "/World/ShotCam".to_owned(),
     };
@@ -1193,6 +1210,23 @@ fn active_fly_to_is_cancelled_on_authored_mount_and_never_resumes_on_unmount() {
     };
 
     // Mount authored USD camera while tween is active.
+    {
+        let projection = app.world().get::<Projection>(cam_entity).unwrap().clone();
+        let transform = *app.world().get::<Transform>(cam_entity).unwrap();
+        let rig = app
+            .world()
+            .get::<ArcballCamera>(cam_entity)
+            .unwrap()
+            .clone();
+        let scope = CameraScope {
+            entity: cam_entity,
+            stage_generation: 0,
+        };
+        app.world_mut()
+            .resource_mut::<CameraProjectionMemory>()
+            .suspend(scope, &projection, &transform, &rig)
+            .unwrap();
+    }
     *app.world_mut().resource_mut::<CameraMount>() = CameraMount::Mounted {
         prim_path: "/World/AuthoredCam".to_owned(),
     };

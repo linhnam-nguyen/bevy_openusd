@@ -1,5 +1,5 @@
 struct VertexInput {
-    @location(0) position: vec2<f32>,
+    @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
 };
 
@@ -11,7 +11,7 @@ struct VertexOutput {
 
 @vertex
 fn vertex(vertex: VertexInput) -> VertexOutput {
-    var position = vec4(vertex.position.x, -vertex.position.y, 0.5, 1.0);
+    var position = vec4(vertex.position.x, -vertex.position.y, vertex.position.z, 1.0);
     var color = vertex.color;
 
     return VertexOutput(position, color);
@@ -27,5 +27,10 @@ struct FragmentOutput {
 
 @fragment
 fn fragment(in: FragmentInput) -> FragmentOutput {
+#ifdef GIZMO_OCCLUDED
+    // Premultiplied RGBA: scale RGB and alpha together.
+    return FragmentOutput(in.color * 0.35);
+#else
     return FragmentOutput(in.color);
+#endif
 }

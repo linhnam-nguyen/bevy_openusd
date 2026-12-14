@@ -600,6 +600,7 @@ fn same_update_remote_taps_retain_reliable_positions() {
     let mut nav = crate::viewport::navigation::input::ViewportNavigationInput::default();
     let position = |sequence, x, y| PointerMotion {
         sequence,
+        geometry_revision: 0,
         x_css_pixels: x,
         y_css_pixels: y,
         dx_css_pixels: 0.0,

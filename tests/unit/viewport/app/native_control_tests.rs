@@ -100,7 +100,8 @@ fn native_configuration_requires_new_generation_and_clears_input() {
     assert!(bus.take_stream_configuration().is_none());
     assert!(control.queue_configuration(&config).unwrap());
     assert_eq!(bus.take_stream_configuration().unwrap().generation, 2);
-    assert!(bus.take_input_reset());
+    assert!(bus.take_input_release());
+    assert!(!bus.take_input_reset());
 }
 
 #[test]
@@ -228,6 +229,7 @@ fn native_motion_requires_applied_generation_and_rejects_non_motion() {
     let motion_for = |generation| {
         InputCommand::PointerMotion(PointerMotion {
             sequence: 1,
+            geometry_revision: 0,
             x_css_pixels: 100.0,
             y_css_pixels: 80.0,
             dx_css_pixels: 4.0,
@@ -305,7 +307,8 @@ fn native_motion_requires_applied_generation_and_rejects_non_motion() {
     };
     assert_eq!(suspended.metrics.generation, 3);
     assert!(suspended.surface.is_none());
-    assert!(bus.take_input_reset());
+    assert!(bus.take_input_release());
+    assert!(!bus.take_input_reset());
 
     // Telemetry reflects actual rendered/presented counts and does not fabricate extra presents.
     let NativeReply::Polled {
@@ -346,6 +349,7 @@ fn native_retirement_is_terminal_and_idempotent() {
     ));
     assert!(control.is_retired());
     assert!(bus.take_input_reset());
+    assert!(!bus.take_input_release());
     assert!(
         control
             .dispatch(NativeRequest::Poll {
@@ -445,6 +449,7 @@ fn native_motion_and_button_edges_share_one_ordered_fifo() {
     };
     let motion = InputCommand::PointerMotion(PointerMotion {
         sequence: 1,
+        geometry_revision: 0,
         x_css_pixels: 100.0,
         y_css_pixels: 80.0,
         dx_css_pixels: 4.0,
@@ -534,6 +539,7 @@ fn native_application_consumer_preserves_motion_before_release_across_frames() {
     };
     let motion = InputCommand::PointerMotion(PointerMotion {
         sequence: 1,
+        geometry_revision: 0,
         x_css_pixels: 100.0,
         y_css_pixels: 80.0,
         dx_css_pixels: 4.0,
@@ -989,6 +995,7 @@ fn native_application_consumer_coalesces_adjacent_motion_without_crossing_releas
     let motion = |sequence, x, dx, dy| {
         InputCommand::PointerMotion(PointerMotion {
             sequence,
+            geometry_revision: 0,
             x_css_pixels: x,
             y_css_pixels: 80.0,
             dx_css_pixels: dx,
@@ -1042,6 +1049,7 @@ fn native_coalesced_input_stops_at_zero_delta_edge_snapshot() {
     let motion = |sequence, x, dx| {
         InputCommand::PointerMotion(PointerMotion {
             sequence,
+            geometry_revision: 0,
             x_css_pixels: x,
             y_css_pixels: 80.0,
             dx_css_pixels: dx,

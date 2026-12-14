@@ -49,6 +49,8 @@ pub struct GizmoConfig {
     pub visuals: GizmoVisuals,
     /// Multiplier for the generic gizmo and bounds-face handle sizes.
     pub(crate) gizmo_size_scale: f32,
+    pub(crate) screen_space_handles: bool,
+    pub(crate) logical_pixel_ratio: f32,
     /// Ratio of window's physical size to logical size.
     pub pixels_per_point: f32,
     /// Enables six local-space face handles for generic oriented bounds.
@@ -73,6 +75,8 @@ impl Default for GizmoConfig {
             snap_scale: DEFAULT_SNAP_SCALE,
             visuals: GizmoVisuals::default(),
             gizmo_size_scale: 1.0,
+            screen_space_handles: false,
+            logical_pixel_ratio: 1.0,
             pixels_per_point: 1.0,
             bounds_faces: false,
             bounds_min_thickness: DEFAULT_BOUNDS_MIN_THICKNESS,
@@ -237,10 +241,15 @@ impl PreparedGizmoConfig {
             DMat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation);
         self.mvp = self.view_projection * self.model_matrix;
 
-        self.scale_factor = self.mvp.as_ref()[15] as f32
-            / self.projection_matrix.x.x as f32
-            / self.config.viewport.width()
-            * 2.0;
+        self.scale_factor = if self.screen_space_handles {
+            self.world_units_per_pixel_at(self.translation)
+                .unwrap_or(0.0) as f32
+        } else {
+            self.mvp.as_ref()[15] as f32
+                / self.projection_matrix.x.x as f32
+                / self.config.viewport.width()
+                * 2.0
+        };
 
         let gizmo_screen_pos =
             world_to_screen(self.config.viewport, self.mvp, self.translation).unwrap_or_default();
@@ -252,9 +261,38 @@ impl PreparedGizmoConfig {
             -1.0,
         );
 
-        self.focus_distance = self.scale_factor * (self.config.visuals.stroke_width / 2.0 + 5.0);
+        self.focus_distance = self.scale_factor
+            * (self.config.visuals.stroke_width / 2.0 + 5.0 * self.logical_pixel_ratio);
 
         self.eye_to_model_dir = (gizmo_view_near - self.translation).normalize_or_zero();
+    }
+
+    /// Vertical projection derivative at a world point, using camera depth
+    /// rather than Euclidean distance. Reject clipped or unqualified geometry.
+    pub(crate) fn world_units_per_pixel_at(&self, point: DVec3) -> Option<f64> {
+        let clip = self.view_projection * DVec4::from((point, 1.0));
+        let height = f64::from(self.config.viewport.height());
+        let py = DMat4::from(self.projection_matrix).y_axis.y.abs();
+        if !clip.is_finite()
+            || clip.w <= 0.0
+            || !(0.0..=1.0).contains(&(clip.z / clip.w))
+            || !height.is_finite()
+            || height <= 0.0
+            || !py.is_finite()
+            || py <= 0.0
+        {
+            return None;
+        }
+        let scale = 2.0 * clip.w / (py * height);
+        (scale.is_finite() && scale > 0.0).then_some(scale)
+    }
+
+    pub(crate) fn valid_screen_geometry(&self) -> bool {
+        !self.screen_space_handles
+            || (self.scale_factor.is_finite()
+                && self.scale_factor > 0.0
+                && self.visuals.gizmo_size.is_finite()
+                && self.visuals.gizmo_size > 0.0)
     }
 
     pub(crate) fn as_transform(&self) -> Transform {

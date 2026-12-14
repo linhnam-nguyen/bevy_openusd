@@ -27,10 +27,13 @@ fn orientation_publisher_emits_initial_orientation_once_and_then_stays_idle() {
         .resource_mut::<ViewportEventOutbox>()
         .pop()
         .expect("the initial live camera orientation is published");
+    let expected = CameraOrientationReadModel {
+        projection: Some(viewport_protocol::CameraProjectionMode::Perspective),
+        ..CameraOrientationReadModel::default()
+    };
     assert!(matches!(
         first.event,
-        ViewportEvent::CameraOrientationChanged { orientation }
-            if orientation == CameraOrientationReadModel::default()
+        ViewportEvent::CameraOrientationChanged { orientation } if orientation == expected
     ));
 
     app.update();

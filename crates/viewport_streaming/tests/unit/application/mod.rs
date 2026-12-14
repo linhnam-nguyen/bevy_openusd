@@ -22,8 +22,9 @@ fn obsolete_channel_close_cannot_reset_replacement_controller() {
     });
     bus.submit_reliable_input(focus.clone())
         .expect("queue the replacement controller's input");
-    bus.clear_controller_input(&old);
+    let _ = bus.try_release_controller_input(&old);
     bus.clear_handoff_controller(&old);
+    assert!(!bus.take_input_release());
     assert!(!bus.take_input_reset());
     assert_eq!(bus.handoff_controller().unwrap(), Some(replacement.clone()));
     assert_eq!(bus.pop_input(), Some(focus));

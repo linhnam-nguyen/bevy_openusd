@@ -24,10 +24,55 @@ impl Default for ViewerEnvironmentSettings {
     }
 }
 
-/// Integer log-scale bounds for interactive gizmos and Section Box face handles.
-pub const MIN_GIZMO_SIZE_LEVEL: u8 = 2;
+/// Compatibility range for saved Selection presentation preferences. The
+/// legacy normal value (2) is retained; larger legacy values select Large.
+pub const MIN_GIZMO_SIZE_LEVEL: u8 = 1;
 pub const MAX_GIZMO_SIZE_LEVEL: u8 = 10;
-pub const DEFAULT_GIZMO_SIZE_LEVEL: u8 = MIN_GIZMO_SIZE_LEVEL;
+pub const DEFAULT_GIZMO_SIZE_LEVEL: u8 = 2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GizmoSizePreset {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
+impl GizmoSizePreset {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Normal, Self::Large];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Normal => "Normal",
+            Self::Large => "Large",
+        }
+    }
+
+    pub const fn from_level(level: u8) -> Self {
+        match level {
+            1 => Self::Small,
+            3..=10 => Self::Large,
+            _ => Self::Normal,
+        }
+    }
+
+    pub const fn level(self) -> u8 {
+        match self {
+            Self::Small => 1,
+            Self::Normal => 2,
+            Self::Large => 10,
+        }
+    }
+
+    pub const fn css_pixels(self) -> f32 {
+        match self {
+            Self::Small => 60.0,
+            Self::Normal => 80.0,
+            Self::Large => 110.0,
+        }
+    }
+}
 
 /// Renderer-neutral selection presentation preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,8 +83,8 @@ pub struct SelectionPresentationSettings {
     pub selection_color: ColorRgb8,
     pub hover_color_change_enabled: bool,
     pub hover_color: ColorRgb8,
-    /// Integer log-scale level for the interactive gizmo and face handles.
-    /// Level 2 preserves the current size.
+    /// Compatibility level interpreted through the shared screen-size preset.
+    /// Level 2 remains the normal setting.
     #[serde(default = "default_gizmo_size_level")]
     pub gizmo_size_level: u8,
 }

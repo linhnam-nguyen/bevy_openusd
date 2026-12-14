@@ -107,9 +107,57 @@ fn an_event_can_be_put_back_after_a_failed_transport_send() {
 }
 
 #[test]
+fn release_preserves_ordering_but_controller_replacement_retires_it() {
+    let interface = RenderServerInterface::default();
+    let first = interface
+        .submit_stream_configuration(ViewportMetrics::default())
+        .unwrap();
+    let sample = |sequence, generation| {
+        InputCommand::PointerMotion(PointerMotion {
+            sequence,
+            stream_generation: generation,
+            geometry_revision: 1,
+            x_css_pixels: 400.0,
+            y_css_pixels: 300.0,
+            dx_css_pixels: 1.0,
+            dy_css_pixels: 0.0,
+            wheel_x: 0.0,
+            wheel_y: 0.0,
+            viewport_css_width: 800.0,
+            viewport_css_height: 600.0,
+        })
+    };
+    interface
+        .submit_input(sample(25, first.generation))
+        .unwrap();
+    interface.try_release_remote_input().unwrap();
+    assert!(interface.take_input_release());
+    assert!(!interface.take_input_reset());
+    interface
+        .submit_input(sample(24, first.generation))
+        .unwrap();
+    assert!(interface.take_latest_pointer_motion().is_none());
+    interface
+        .submit_input(sample(26, first.generation))
+        .unwrap();
+    assert_eq!(interface.take_latest_pointer_motion().unwrap().sequence, 26);
+    interface.try_clear_remote_input().unwrap();
+    assert!(interface.take_input_reset());
+    let next = interface
+        .submit_stream_configuration(ViewportMetrics::default())
+        .unwrap();
+    interface
+        .submit_input(sample(99, first.generation))
+        .unwrap();
+    interface.submit_input(sample(1, next.generation)).unwrap();
+    assert_eq!(interface.take_latest_pointer_motion().unwrap().sequence, 1);
+}
+
+#[test]
 fn pointer_motion_keeps_only_the_newest_valid_packet() {
     let interface = RenderServerInterface::default();
     let motion = |sequence| PointerMotion {
+        geometry_revision: 0,
         sequence,
         x_css_pixels: 400.0,
         y_css_pixels: 300.0,

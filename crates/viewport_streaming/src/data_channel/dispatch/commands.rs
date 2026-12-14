@@ -58,11 +58,7 @@ pub(super) fn handle_authenticated_command(
             let _ = command;
         }
         ClientCommand::Input(command) => {
-            if let Err(error) =
-                state
-                    .interface
-                    .submit_controller_input(&state.session_id, command, false)
-            {
+            if let Err(error) = state.submit_reliable_input(command) {
                 send_command_rejection(
                     channel,
                     state,

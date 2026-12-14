@@ -824,3 +824,74 @@ fn retired_visibility_cannot_change_logical_resident_or_hierarchy_state() {
         assert!(drain(&mut app).is_empty());
     }
 }
+
+#[test]
+fn projection_failure_is_private_before_native_mailbox_sequence_assignment() {
+    use crate::app::hosts::native::NativeReply;
+    use viewport_protocol::{CameraProjectionMode, ServerEvent};
+
+    let mut app = command_test_app();
+    app.world_mut()
+        .resource_mut::<crate::viewport::stage::Spawned>()
+        .0 = true;
+    let (a, a_bus, a_id) = owner(&mut app);
+    // No navigation input resource: exercise the ordinary idle gate, not
+    // the already-qualified inactive-stage or retired-owner rejection.
+    enqueue(
+        &mut app,
+        &a,
+        &a_bus,
+        &a_id,
+        "same-projection-request",
+        2,
+        ViewportCommand::SetCameraProjection {
+            expected: CameraProjectionMode::Perspective,
+            projection: CameraProjectionMode::Orthographic,
+        },
+    );
+    app.update();
+    let failures: Vec<_> = drain(&mut app)
+        .into_iter()
+        .filter(|event| event.request_id.as_deref() == Some("same-projection-request"))
+        .collect();
+    assert_eq!(failures.len(), 1);
+    let failure = failures.into_iter().next().unwrap();
+    assert!(matches!(&failure.event,
+        ViewportEvent::CommandRejected { reason, .. }
+        if reason.contains("Finish the current viewport gesture")));
+    assert!(failure.admits_delivery_to(&a_id));
+    app.world_mut()
+        .resource_mut::<ViewportEventOutbox>()
+        .push(failure.clone());
+    retire(&a, &a_id);
+    let (b, b_bus, b_id) = owner(&mut app);
+    assert!(!failure.admits_delivery_to(&b_id));
+    enqueue(
+        &mut app,
+        &b,
+        &b_bus,
+        &b_id,
+        "same-projection-request",
+        2,
+        ViewportCommand::ClearSelection,
+    );
+    app.update();
+    let mut delivery = Schedule::default();
+    delivery.add_systems(crate::api::publish_authoritative_events);
+    delivery.run(app.world_mut());
+    let NativeReply::Polled { events, .. } =
+        b.dispatch(NativeRequest::Poll { session: b_id }).unwrap()
+    else {
+        panic!("expected replacement's polled viewport events");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].sequence, 4);
+    assert_eq!(
+        events[0].request_id.as_deref(),
+        Some("same-projection-request")
+    );
+    assert!(matches!(
+        events[0].event,
+        ServerEvent::Viewport(ViewportEvent::SelectionDeltaApplied { .. })
+    ));
+}

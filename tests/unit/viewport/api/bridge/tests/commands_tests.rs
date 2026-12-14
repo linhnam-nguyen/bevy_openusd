@@ -10,7 +10,7 @@ mod tests {
     use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox};
     use crate::physics::PhysicsActive;
     use crate::viewport::navigation::camera::{
-        ArcballCamera, CameraMount, CameraOrientationState, FlyTo,
+        ArcballCamera, CameraMount, CameraOrientationState, CameraProjectionMemory, FlyTo,
     };
     use crate::viewport::rendering::sampling::{
         DlssCameraActivation, DlssCapability, SamplingCoordinatorState,
@@ -35,6 +35,7 @@ mod tests {
             .init_resource::<DlssCameraActivation>()
             .init_resource::<CameraMount>()
             .init_resource::<CameraOrientationState>()
+            .init_resource::<CameraProjectionMemory>()
             .init_resource::<FlyTo>()
             .init_resource::<UsdStageTime>()
             .init_resource::<DisplayToggles>()
@@ -196,16 +197,40 @@ mod tests {
     #[test]
     fn standard_view_switches_mounted_camera_to_arcball_without_losing_rig_state() {
         let mut app = command_test_app();
-        app.world_mut().spawn((
-            Camera3d::default(),
-            Transform::default(),
-            ArcballCamera {
-                focus: Vec3::new(1.0, 2.0, 3.0),
-                distance: 7.5,
-                zoom_target: 7.5,
-                ..Default::default()
-            },
-        ));
+        let rig = ArcballCamera {
+            focus: Vec3::new(1.0, 2.0, 3.0),
+            distance: 7.5,
+            zoom_target: 7.5,
+            ..Default::default()
+        };
+        let mut transform = Transform::default();
+        crate::viewport::navigation::camera::apply_rig(&rig, &mut transform);
+        let entity = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Camera {
+                    viewport: Some(bevy::camera::Viewport {
+                        physical_size: UVec2::new(1280, 720),
+                        ..default()
+                    }),
+                    ..default()
+                },
+                transform,
+                rig.clone(),
+                bevy::camera_controller::pan_orbit_camera::controller::component::PanOrbitCamera::default(),
+            ))
+            .id();
+        let projection = app.world().get::<Projection>(entity).unwrap().clone();
+        let transform = *app.world().get::<Transform>(entity).unwrap();
+        let scope = crate::viewport::navigation::camera::CameraScope {
+            entity,
+            stage_generation: 0,
+        };
+        app.world_mut()
+            .resource_mut::<CameraProjectionMemory>()
+            .suspend(scope, &projection, &transform, &rig)
+            .unwrap();
         *app.world_mut().resource_mut::<CameraMount>() = CameraMount::Mounted {
             prim_path: "/World/Camera".to_owned(),
         };
@@ -228,17 +253,21 @@ mod tests {
         let events: Vec<_> =
             std::iter::from_fn(|| app.world_mut().resource_mut::<ViewportEventOutbox>().pop())
                 .collect();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].request_id.as_deref(), Some(request_id.as_str()));
+        assert_eq!(events.len(), 3);
         assert!(matches!(
             events[0].event,
-            ViewportEvent::CameraSourceChanged {
-                source: CameraSource::Arcball
-            }
+            ViewportEvent::CameraOrientationChanged { .. }
         ));
         assert_eq!(events[1].request_id.as_deref(), Some(request_id.as_str()));
         assert!(matches!(
             events[1].event,
+            ViewportEvent::CameraSourceChanged {
+                source: CameraSource::Arcball
+            }
+        ));
+        assert_eq!(events[2].request_id.as_deref(), Some(request_id.as_str()));
+        assert!(matches!(
+            events[2].event,
             ViewportEvent::CameraStandardViewStarted {
                 view: StandardView::Top
             }
@@ -449,6 +478,15 @@ mod tests {
     #[test]
     fn mounting_authored_camera_cancels_active_fly_to_including_ortho_scale() {
         let mut app = command_test_app();
+        let rig = ArcballCamera::default();
+        let mut transform = Transform::default();
+        crate::viewport::navigation::camera::apply_rig(&rig, &mut transform);
+        app.world_mut().spawn((
+            Camera3d::default(),
+            transform,
+            rig,
+            bevy::camera_controller::pan_orbit_camera::controller::component::PanOrbitCamera::default(),
+        ));
         *app.world_mut().resource_mut::<FlyTo>() = FlyTo {
             start_focus: Vec3::ZERO,
             start_distance: 10.0,

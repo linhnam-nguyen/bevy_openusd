@@ -29,11 +29,36 @@ pub(super) struct ApplicationSessionState {
     pub(super) interface: RenderServerInterface,
     pub(super) pending_stream_configuration: Option<viewport_protocol::ViewportMetrics>,
     pub(super) latest_stream_generation: u64,
+    pub(super) applied_stream_generation: u64,
     pub(super) client_sequence: u64,
     pub(super) server_sequence: u64,
     pub(super) handshaken: bool,
     pub(super) recent_request_ids: VecDeque<String>,
     pub(super) pending_server_events: VecDeque<ServerEventEnvelope>,
+}
+
+impl ApplicationSessionState {
+    /// A reliable extent is meaningful only after the accepted stream has
+    /// actually been applied. Do not enqueue geometry during reconfiguration.
+    pub(super) fn submit_reliable_input(
+        &self,
+        command: viewport_protocol::InputCommand,
+    ) -> Result<(), crate::application::RenderServerPortError> {
+        if self.role != Some(SessionRole::Controller) {
+            return Err(crate::application::RenderServerPortError::SessionClosed);
+        }
+        if let viewport_protocol::InputCommand::PresentationExtent {
+            stream_generation, ..
+        } = &command
+            && (self.applied_stream_generation == 0
+                || *stream_generation != self.applied_stream_generation
+                || *stream_generation != self.latest_stream_generation)
+        {
+            return Ok(());
+        }
+        self.interface
+            .submit_controller_input(&self.session_id, command, false)
+    }
 }
 
 /// Application state shared by the two callbacks attached to one control
@@ -65,6 +90,7 @@ impl ApplicationSession {
                 interface,
                 pending_stream_configuration: None,
                 latest_stream_generation: 0,
+                applied_stream_generation: 0,
                 client_sequence: 0,
                 server_sequence: 1,
                 handshaken: false,
@@ -76,8 +102,11 @@ impl ApplicationSession {
 
     pub(crate) fn release_admission(&self) {
         if let Ok(mut state) = self.state.lock() {
+            // The qualified handoff operation retires the matching producer
+            // and its input atomically. Never reset a successor here.
             state.interface.clear_handoff_controller(&state.session_id);
             state.role = None;
+            state.applied_stream_generation = 0;
             state.admission.unregister(&state.session_id);
             if state.handshaken {
                 let request = SemanticSyncRequest {
@@ -104,6 +133,7 @@ impl ApplicationSession {
         if let Ok(mut state) = self.state.lock() {
             state.interface.clear_handoff_controller(&state.session_id);
             state.role = None;
+            state.applied_stream_generation = 0;
         }
     }
 
@@ -111,7 +141,14 @@ impl ApplicationSession {
         if let Ok(state) = self.state.lock()
             && state.role == Some(SessionRole::Controller)
         {
-            state.interface.clear_controller_input(&state.session_id);
+            // Capture loss is qualified by the original owner. Only terminal
+            // retirement may reset the ordering fences.
+            if let Err(error) = state
+                .interface
+                .try_release_controller_input(&state.session_id)
+            {
+                error!("Viewport channel input release failed: {error:?}");
+            }
         }
     }
 
@@ -139,6 +176,14 @@ impl ApplicationSession {
             return;
         };
         if state.handshaken {
+            // Only the acknowledgement of this controller's accepted mapping
+            // opens ingress; late or unrelated notifications cannot rearm it.
+            if state.role == Some(SessionRole::Controller)
+                && configuration.generation != 0
+                && configuration.generation == state.latest_stream_generation
+            {
+                state.applied_stream_generation = configuration.generation;
+            }
             queue_server_event_for_request(
                 &mut state,
                 None,

@@ -7,20 +7,20 @@ mod selection;
 mod settings;
 mod viewport;
 
-pub use camera::{CameraOrientationReadModel, StandardView};
+pub use camera::{CameraOrientationReadModel, CameraProjectionMode, StandardView};
 pub use identity::{
     CameraSource, ColorRgb8, GroundGridOrigin, OverlayKind, RenderMode, SceneAnchor,
 };
 pub use scene::{
-    CurveTuning, FocusMode, InitialGpuProjection, PrimNodeReadModel, SceneChildrenPage, ScenePageReference,
-    SceneReadModel, SceneSearchMatch, StageLoadState, StageReadModel,
+    CurveTuning, FocusMode, InitialGpuProjection, PrimNodeReadModel, SceneChildrenPage,
+    ScenePageReference, SceneReadModel, SceneSearchMatch, StageLoadState, StageReadModel,
 };
 pub use selection::SelectionReadModel;
 pub use settings::{
-    DEFAULT_GIZMO_SIZE_LEVEL, MAX_GIZMO_SIZE_LEVEL, MIN_GIZMO_SIZE_LEVEL, RendererConfiguration,
-    SamplingPreference, SamplingProvider, SamplingReadModel, SectionBoxReadModel,
-    SelectionPresentationSettings, ViewerEnvironmentSettings, ViewerSettingsCapabilities,
-    ViewerSettingsReadModel,
+    DEFAULT_GIZMO_SIZE_LEVEL, GizmoSizePreset, MAX_GIZMO_SIZE_LEVEL, MIN_GIZMO_SIZE_LEVEL,
+    RendererConfiguration, SamplingPreference, SamplingProvider, SamplingReadModel,
+    SectionBoxReadModel, SelectionPresentationSettings, ViewerEnvironmentSettings,
+    ViewerSettingsCapabilities, ViewerSettingsReadModel,
 };
 pub use viewport::{
     PresentationReadModel, TimelinePlaybackReadiness, TimelineReadModel, ViewportReadModel,

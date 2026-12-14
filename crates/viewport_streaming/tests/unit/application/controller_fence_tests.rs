@@ -85,3 +85,38 @@ fn real_remote_release_serializes_with_effect_and_obsolete_close_on_cloned_bus()
     assert!(bus.current_controller_execution(&b).is_ok());
     assert!(bus.current_controller_execution(&a).is_err());
 }
+
+#[test]
+fn soft_release_is_owner_qualified_and_preserves_ordering() {
+    let bus = RenderServerInterface::default();
+    let a = SessionId::new("capture-a");
+    let b = SessionId::new("capture-b");
+    bus.note_handoff_controller(a.clone()).unwrap();
+    let _ = bus.take_input_reset();
+    {
+        let mut pending = bus.pending.lock().unwrap();
+        pending.last_pointer_sequence = 25;
+    }
+    bus.try_release_controller_input(&a).unwrap();
+    assert!(bus.take_input_release());
+    assert!(!bus.take_input_reset());
+    assert_eq!(bus.pending.lock().unwrap().last_pointer_sequence, 25);
+    bus.clear_handoff_controller(&a);
+    bus.note_handoff_controller(b.clone()).unwrap();
+    assert!(bus.take_input_reset());
+    {
+        let mut pending = bus.pending.lock().unwrap();
+        pending.last_pointer_sequence = 10;
+        pending.input_commands.push_back(InputCommand::ReleaseAll(
+            viewport_protocol::ReleaseAllInput { sequence: 10 },
+        ));
+    }
+    bus.try_release_controller_input(&a).unwrap();
+    bus.clear_handoff_controller(&a);
+    assert!(!bus.take_input_reset());
+    assert!(!bus.take_input_release());
+    let pending = bus.pending.lock().unwrap();
+    assert_eq!(pending.handoff_controller.as_ref(), Some(&b));
+    assert_eq!(pending.last_pointer_sequence, 10);
+    assert_eq!(pending.input_commands.len(), 1);
+}
