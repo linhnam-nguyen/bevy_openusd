@@ -20,6 +20,7 @@ struct CullView {
     planes: array<vec4<f32>, 6>,
     camera: vec4<f32>,
     min_pixels: f32,
+    conservative: u32,
 }
 
 @group(0) @binding(0) var<storage, read> instances: array<Instance>;
@@ -51,13 +52,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let radius = chunk.sphere.w * max(abs(scale.x), max(abs(scale.y), abs(scale.z))) * chunk.world_scale;
     for (var plane = 0u; plane < 6u; plane++) {
         let half_space = cull.planes[plane];
-        if dot(half_space.xyz, center) + half_space.w < -radius {
+        let signed_distance = dot(half_space.xyz, center) + half_space.w;
+        var tolerance = 0.0;
+        if cull.conservative != 0u {
+            tolerance = 8.0 * 1.1920929e-7 * (dot(abs(half_space.xyz), abs(center))
+                + radius + abs(half_space.w) + 1.0);
+        }
+        if signed_distance < -radius - tolerance {
             return;
         }
     }
-    let distance = max(length(center - cull.camera.xyz), 1e-4);
-    if radius * cull.camera.w < cull.min_pixels * distance {
-        return;
+    if cull.min_pixels > 0.0 {
+        let distance = max(length(center - cull.camera.xyz), 1e-4);
+        if radius * cull.camera.w < cull.min_pixels * distance {
+            return;
+        }
     }
     visible[atomicAdd(&count, 1u)] = index;
 }

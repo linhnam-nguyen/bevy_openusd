@@ -3,6 +3,63 @@ use super::*;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use usd_bevy::UsdPrimRef;
 
+#[test]
+fn uniform_projection_restores_latest_source_with_face_and_alpha_policy() {
+    let (mut app, entity, _, _) = test_app();
+    let source = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            double_sided: true,
+            cull_mode: None,
+            alpha_mode: AlphaMode::Mask(0.4),
+            ..default()
+        });
+    app.world_mut().entity_mut(entity).insert((
+        ProjectedSourceMaterial(source.clone()),
+        MeshMaterial3d(source),
+    ));
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::UniformColor;
+    app.update();
+    let handle = &app
+        .world()
+        .get::<MeshMaterial3d<StandardMaterial>>(entity)
+        .unwrap()
+        .0;
+    let variant = app
+        .world()
+        .resource::<Assets<StandardMaterial>>()
+        .get(handle)
+        .unwrap();
+    assert!(variant.double_sided);
+    assert_eq!(variant.cull_mode, None);
+    assert_eq!(variant.alpha_mode, AlphaMode::Mask(0.4));
+    let replacement = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    app.world_mut().entity_mut(entity).insert((
+        ProjectedSourceMaterial(replacement.clone()),
+        MeshMaterial3d(replacement.clone()),
+    ));
+    app.update();
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::Shaded;
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        replacement
+    );
+}
+
 fn test_app() -> (
     App,
     Entity,

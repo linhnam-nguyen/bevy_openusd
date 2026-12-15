@@ -15,9 +15,113 @@ mod texture_cache;
 
 pub use archive::archive_paths_for_stage;
 pub use builder::MaterialRoute;
+pub(in crate::route) use builder::apply_face_policy;
 pub(crate) use consumers::MaterialConsumerIndex;
 pub(crate) use material_cache::InitialMaterialMemo;
-pub(in crate::route) use material_cache::intern_material;
+pub(in crate::route) use material_cache::intern_material_for_geometry;
+
+/// The latest source projection, independent of temporary renderer bindings.
+#[derive(bevy::prelude::Component, Debug, Clone)]
+pub struct ProjectedSourceMaterial(pub bevy::prelude::Handle<bevy::pbr::StandardMaterial>);
+
+/// Explicit claim on the standard material binding by another material route.
+/// The claim is valid only while its concrete owning component is present.
+/// This keeps source projection independent of application-specific materials.
+#[derive(bevy::prelude::Component, Clone, Copy)]
+pub struct MaterialBindingOverride {
+    owner: std::any::TypeId,
+    present: fn(&bevy::ecs::world::EntityRef<'_>) -> bool,
+}
+
+impl MaterialBindingOverride {
+    pub fn for_component<T: bevy::prelude::Component>() -> Self {
+        Self {
+            owner: std::any::TypeId::of::<T>(),
+            present: |entity| entity.get::<T>().is_some(),
+        }
+    }
+
+    pub fn belongs_to<T: bevy::prelude::Component>(&self) -> bool {
+        self.owner == std::any::TypeId::of::<T>()
+    }
+
+    /// Check the concrete owning component, not only the claim marker.
+    pub fn is_active_on(&self, entity: &bevy::ecs::world::EntityRef<'_>) -> bool {
+        (self.present)(entity)
+    }
+
+    fn is_active(world: &bevy::prelude::World, entity: bevy::prelude::Entity) -> bool {
+        world.get_entity(entity).is_ok_and(|entity| {
+            entity
+                .get::<Self>()
+                .is_some_and(|claim| claim.is_active_on(&entity))
+        })
+    }
+}
+
+/// Geometry may supply a placeholder only before source projection, and only
+/// when neither a standard material nor an explicit extension owns binding.
+pub(crate) fn needs_placeholder_material(
+    world: &bevy::prelude::World,
+    entity: bevy::prelude::Entity,
+) -> bool {
+    world.get::<ProjectedSourceMaterial>(entity).is_none()
+        && !MaterialBindingOverride::is_active(world, entity)
+        && world
+            .get::<bevy::pbr::MeshMaterial3d<bevy::pbr::StandardMaterial>>(entity)
+            .is_none()
+}
+
+pub(in crate::route) fn project_authored_material(
+    world: &mut bevy::prelude::World,
+    entity: bevy::prelude::Entity,
+    handle: bevy::prelude::Handle<bevy::pbr::StandardMaterial>,
+) -> bool {
+    use bevy::pbr::{MeshMaterial3d, StandardMaterial};
+    let source_changed = world
+        .get::<ProjectedSourceMaterial>(entity)
+        .is_none_or(|source| source.0 != handle);
+    if source_changed {
+        let Ok(mut target) = world.get_entity_mut(entity) else {
+            return false;
+        };
+        target.insert(ProjectedSourceMaterial(handle));
+    }
+    // Inserting source authority can synchronously notify route owners.
+    // Re-read the live claim and source after those notifications.
+    let stale_claim = world.get::<MaterialBindingOverride>(entity).is_some()
+        && !MaterialBindingOverride::is_active(world, entity);
+    if stale_claim && let Ok(mut target) = world.get_entity_mut(entity) {
+        target.remove::<MaterialBindingOverride>();
+    }
+    let extension_owned = MaterialBindingOverride::is_active(world, entity);
+    let standard_present = world
+        .get::<MeshMaterial3d<StandardMaterial>>(entity)
+        .is_some();
+    if extension_owned {
+        if standard_present && let Ok(mut target) = world.get_entity_mut(entity) {
+            target.remove::<MeshMaterial3d<StandardMaterial>>();
+        }
+        return source_changed || standard_present || stale_claim;
+    }
+    // Preserve temporary ordinary presentation when authority is unchanged,
+    // but repair a missing binding using the latest actual source.
+    if (source_changed || !standard_present)
+        && let Some(latest) = world
+            .get::<ProjectedSourceMaterial>(entity)
+            .map(|source| source.0.clone())
+        && let Ok(mut target) = world.get_entity_mut(entity)
+    {
+        target.insert(MeshMaterial3d(latest));
+        if MaterialBindingOverride::is_active(world, entity)
+            && let Ok(mut target) = world.get_entity_mut(entity)
+        {
+            target.remove::<MeshMaterial3d<StandardMaterial>>();
+        }
+        return true;
+    }
+    source_changed || stale_claim
+}
 pub use material_cache::{MaterialCacheStats, UsdMaterialCache};
 pub use provenance::{MaterialProjectionProvenance, MaterialProjectionStatus};
 pub use texture_cache::{TextureCacheKey, TextureCacheStats, UsdTextureCache};

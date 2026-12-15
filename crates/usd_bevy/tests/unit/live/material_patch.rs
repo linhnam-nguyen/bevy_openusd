@@ -43,6 +43,15 @@ fn build_app_for(fixture: &str) -> App {
 
 #[test]
 fn persistent_material_seed_is_consumed_before_usd_decode() {
+    let baseline = build_app();
+    let baseline_handle = material_handle(&baseline, RED_BOX);
+    let authored_material = baseline
+        .world()
+        .resource::<Assets<StandardMaterial>>()
+        .get(&baseline_handle)
+        .expect("baseline material exists")
+        .clone();
+
     let stage = usd_support::open_fixture_stage("materials.usda");
     let mut app = App::new();
     app.add_plugins(UsdPlugin)
@@ -53,10 +62,7 @@ fn persistent_material_seed_is_consumed_before_usd_decode() {
     let seeded = app
         .world_mut()
         .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color: Color::srgb(0.12, 0.34, 0.56),
-            ..Default::default()
-        });
+        .add(authored_material);
     app.world_mut()
         .resource_mut::<ProjectionSeed>()
         .insert_authoritative_material(RED_BOX, seeded.clone());

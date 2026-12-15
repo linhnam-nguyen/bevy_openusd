@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bevy::camera::primitives::{Aabb, MeshAabb};
-use bevy::camera::visibility::{self, VisibilityClass};
-use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, Transparent3d, TransparentSortingInfo3d};
+use bevy::camera::visibility::{self, RenderLayers, VisibilityClass};
+use bevy::core_pipeline::core_3d::{Transparent3d, TransparentSortingInfo3d};
 use bevy::core_pipeline::{Core3d, Core3dSystems};
 use bevy::ecs::{
     query::ROQueryItem,
@@ -57,8 +57,10 @@ use bevy::shape::ViewFrustum;
 use bytemuck::{Pod, Zeroable};
 
 mod picking;
+mod shadows;
 pub(in crate::route) use picking::MAX_TRIANGLE_WORK;
 pub use picking::{GpuPointHit, GpuPointPickResult, GpuPointPicker};
+use shadows::{DrawShadowIndirect, ShadowBuffers, cull_shadow_instances, prepare_shadow_draws};
 
 /// Instances per chunk: one buffer, one culling dispatch, one bounding box.
 pub(crate) const CHUNK: usize = 1 << 20;
@@ -157,6 +159,7 @@ impl Plugin for UsdGpuInstancingPlugin {
             .init_resource::<GpuChunks>()
             .init_resource::<CullViews>()
             .init_resource::<QueuedShadows>()
+            .init_resource::<ShadowBuffers>()
             .add_render_command::<Transparent3d, DrawInstanced>()
             .add_render_command::<Shadow, DrawInstancedShadow>()
             .add_systems(
@@ -173,14 +176,16 @@ impl Plugin for UsdGpuInstancingPlugin {
                 Render,
                 (
                     (prepare_chunks, prepare_views).in_set(RenderSystems::PrepareResources),
-                    prepare_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    (prepare_bind_groups, prepare_shadow_draws)
+                        .chain()
+                        .in_set(RenderSystems::PrepareBindGroups),
                     (queue_draws, queue_shadows).in_set(RenderSystems::QueueMeshes),
                 ),
             )
-            // Shadows draw the instances the camera kept, so culling runs first.
+            // Each shadow view owns its candidate list; camera visibility is independent.
             .add_systems(
                 Core3d,
-                cull_instances
+                (cull_instances, cull_shadow_instances)
                     .before(bevy::pbr::per_view_shadow_pass::<{ bevy::pbr::EARLY_SHADOW_PASS }>)
                     .before(Core3dSystems::MainPass),
             );
@@ -294,6 +299,7 @@ pub(crate) struct InstancedMaterial {
     emissive: LinearRgba,
     roughness: f32,
     metallic: f32,
+    double_sided: bool,
     /// Disney sheen's weight and tint.
     sheen: [f32; 2],
 }
@@ -305,6 +311,7 @@ impl From<&StandardMaterial> for InstancedMaterial {
             emissive: material.emissive,
             roughness: material.perceptual_roughness,
             metallic: material.metallic,
+            double_sided: material.double_sided,
             sheen: [0.0; 2],
         }
     }
@@ -348,6 +355,9 @@ struct ExtractedDraw {
     part: Mat4,
     material: InstancedMaterial,
     selection_color: Option<LinearRgba>,
+    shadow_caster: bool,
+    chunk_bounds: Option<Aabb>,
+    render_layers: RenderLayers,
     chunk: Arc<InstanceChunk>,
     instancer: Arc<str>,
     pick_mesh: Arc<picking::PickMesh>,
@@ -361,16 +371,24 @@ fn extract_draws(
             &UsdInstancedDraw,
             &GlobalTransform,
             Option<&UsdInstancedSelectionColor>,
+            &InheritedVisibility,
+            Option<&Aabb>,
+            Has<bevy::light::NotShadowCaster>,
+            Option<&RenderLayers>,
         )>,
     >,
 ) {
-    for (entity, draw, transform, selection_color) in &draws {
+    for (entity, draw, transform, selection_color, visibility, bounds, no_shadow, layers) in &draws
+    {
         commands.entity(entity).insert(ExtractedDraw {
             mesh: draw.mesh.id(),
             world: transform.to_matrix(),
             part: draw.part,
             material: draw.material,
             selection_color: selection_color.map(|color| color.0),
+            shadow_caster: visibility.get() && !no_shadow,
+            chunk_bounds: bounds.copied(),
+            render_layers: layers.cloned().unwrap_or_default(),
             chunk: draw.chunk.clone(),
             instancer: draw.instancer.clone(),
             pick_mesh: draw.pick_mesh.clone(),
@@ -397,7 +415,8 @@ struct CullView {
     /// Camera position, and pixels per unit of radius at unit distance.
     camera: [f32; 4],
     min_pixels: f32,
-    pad: [f32; 3],
+    conservative: u32,
+    pad: [u32; 2],
 }
 
 /// Per-draw shading inputs. Matches `Draw` in the drawing WGSL.
@@ -414,7 +433,13 @@ struct DrawUniform {
     sheen_tint: f32,
 }
 
+fn next_buffer_allocation_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct GpuChunk {
+    allocation_id: u64,
     instances: Buffer,
     enabled: Buffer,
     uploaded: Arc<InstanceChunk>,
@@ -447,6 +472,8 @@ struct CullViewOffset(u32);
 
 #[derive(Component)]
 struct GpuDraw {
+    allocation_id: u64,
+    source_allocation: u64,
     args: Buffer,
     uniform: Buffer,
     bind_group: BindGroup,
@@ -509,18 +536,23 @@ fn init_pipeline(
 }
 
 impl SpecializedMeshPipeline for InstancingPipeline {
-    type Key = MeshPipelineKey;
+    type Key = (MeshPipelineKey, bool);
 
     fn specialize(
         &self,
         key: Self::Key,
         layout: &MeshVertexBufferLayoutRef,
     ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError> {
+        let (key, double_sided) = key;
         let mut descriptor = self.mesh_pipeline.specialize(key, layout)?;
         descriptor.label = Some("usd_instanced".into());
         descriptor.layout.truncate(2);
         descriptor.layout.push(self.draw_layout.clone());
-        descriptor.primitive.cull_mode = Some(bevy::render::render_resource::Face::Back);
+        descriptor.primitive.cull_mode = if double_sided {
+            None
+        } else {
+            Some(bevy::render::render_resource::Face::Back)
+        };
         descriptor.vertex.shader = self.shader.clone();
         let material_group = ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3);
         descriptor.vertex.shader_defs.push(material_group.clone());
@@ -561,13 +593,14 @@ fn init_shadow_pipeline(
 }
 
 impl SpecializedMeshPipeline for InstancedShadowPipeline {
-    type Key = MeshPipelineKey;
+    type Key = (MeshPipelineKey, bool);
 
     fn specialize(
         &self,
         key: Self::Key,
         layout: &MeshVertexBufferLayoutRef,
     ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError> {
+        let (key, double_sided) = key;
         let shader_defs = if self.unclipped_depth {
             Vec::new()
         } else {
@@ -594,10 +627,15 @@ impl SpecializedMeshPipeline for InstancedShadowPipeline {
                 topology: key.primitive_topology(),
                 strip_index_format: key.strip_index_format(),
                 unclipped_depth: self.unclipped_depth,
+                cull_mode: if double_sided {
+                    None
+                } else {
+                    Some(bevy::render::render_resource::Face::Back)
+                },
                 ..default()
             },
             depth_stencil: Some(DepthStencilState {
-                format: CORE_3D_DEPTH_FORMAT,
+                format: bevy::pbr::CORE_3D_SHADOW_MAP_FORMAT,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: default(),
@@ -639,6 +677,7 @@ fn prepare_chunks(
                 })
             };
             GpuChunk {
+                allocation_id: next_buffer_allocation_id(),
                 instances: device.create_buffer_with_data(&BufferInitDescriptor {
                     label: Some("usd_instances"),
                     contents: bytemuck::cast_slice(&source.instances),
@@ -754,7 +793,8 @@ fn prepare_views(
             planes,
             camera: camera.extend(pixels).to_array(),
             min_pixels: if orthographic { 0.0 } else { min_pixels },
-            pad: [0.0; 3],
+            conservative: 0,
+            pad: [0; 2],
         };
         bytes.resize(index * VIEW_STRIDE as usize, 0);
         bytes.extend_from_slice(bytemuck::bytes_of(&cull));
@@ -845,7 +885,11 @@ fn prepare_bind_groups(
             continue;
         };
         let gpu = match existing {
-            Some(gpu) if gpu.chunk == draw.chunk.id => None,
+            Some(gpu)
+                if gpu.chunk == draw.chunk.id && gpu.source_allocation == chunk.allocation_id =>
+            {
+                None
+            }
             _ => {
                 let args = device.create_buffer(&BufferDescriptor {
                     label: Some("usd_instanced_args"),
@@ -869,6 +913,8 @@ fn prepare_bind_groups(
                     )),
                 );
                 Some(GpuDraw {
+                    allocation_id: next_buffer_allocation_id(),
+                    source_allocation: chunk.allocation_id,
                     args,
                     uniform,
                     bind_group,
@@ -947,9 +993,12 @@ fn queue_draws(
                     mesh.primitive_topology(),
                     mesh.index_format(),
                 );
-            let Ok(pipeline_id) =
-                pipelines.specialize(&pipeline_cache, &pipeline, key, &mesh.layout)
-            else {
+            let Ok(pipeline_id) = pipelines.specialize(
+                &pipeline_cache,
+                &pipeline,
+                (key, draw.material.double_sided),
+                &mesh.layout,
+            ) else {
                 continue;
             };
             phase.add_transient(Transparent3d {
@@ -972,7 +1021,7 @@ fn queue_draws(
 /// The instanced draws queued last frame into each shadow phase, which keeps
 /// its items until they are removed.
 #[derive(Resource, Default)]
-struct QueuedShadows(HashMap<RetainedViewEntity, Vec<MainEntity>>);
+struct QueuedShadows(HashMap<RetainedViewEntity, Vec<(Entity, MainEntity)>>);
 
 #[derive(SystemParam)]
 struct InstancingShadowResources<'w> {
@@ -984,13 +1033,17 @@ struct InstancingShadowResources<'w> {
     allocator: Res<'w, MeshAllocator>,
 }
 
-/// Queues the draws each camera sees into its directional shadow cascades.
+/// Queue eligible draws from the complete extracted population, never the camera list.
 fn queue_shadows(
     resources: InstancingShadowResources,
-    draws: Query<&ExtractedDraw>,
+    draws: Query<(Entity, &MainEntity, &ExtractedDraw)>,
     mut phases: ResMut<ViewBinnedRenderPhases<Shadow>>,
-    cameras: Query<(&RenderVisibleEntities, &ViewLightEntities)>,
-    light_views: Query<&ExtractedView>,
+    light_views: Query<(
+        &ExtractedView,
+        &bevy::pbr::LightEntity,
+        &RenderLayers,
+        &bevy::camera::primitives::Frustum,
+    )>,
     mut queued: ResMut<QueuedShadows>,
     settings: Option<Res<UsdGpuInstancing>>,
 ) {
@@ -1004,8 +1057,8 @@ fn queue_shadows(
     } = resources;
     for (view, entities) in queued.0.drain() {
         if let Some(phase) = phases.get_mut(&view) {
-            for entity in entities {
-                phase.remove(entity);
+            for (_, main_entity) in entities {
+                phase.remove(main_entity);
             }
         }
     }
@@ -1014,52 +1067,56 @@ fn queue_shadows(
         return;
     };
     let draw_function = draw_functions.read().id::<DrawInstancedShadow>();
-    for (visible, lights) in &cameras {
-        let Some(visible) = visible.get::<UsdInstancedDraw>() else {
+    for (light_view, light, layers, frustum) in &light_views {
+        // The packed depth-only shader is qualified for directional cascades only.
+        // The application admits the ordinary entity route for point/spot shadows.
+        if !matches!(light, bevy::pbr::LightEntity::Directional { .. }) {
+            continue;
+        }
+        let Some(phase) = phases.get_mut(&light_view.retained_view_entity) else {
             continue;
         };
-        for light in &lights.lights {
-            let Ok(light_view) = light_views.get(*light) else {
+        let added = queued.0.entry(light_view.retained_view_entity).or_default();
+        let cull_view = shadows::directional_cull_view(frustum);
+        for (entity, &main_entity, draw) in &draws {
+            if !draw.shadow_caster
+                || !layers.intersects(&draw.render_layers)
+                || !shadows::chunk_may_cast(draw, &cull_view)
+            {
                 continue;
-            };
-            let Some(phase) = phases.get_mut(&light_view.retained_view_entity) else {
-                continue;
-            };
-            let added = queued.0.entry(light_view.retained_view_entity).or_default();
-            for (&entity, &main_entity) in visible.iter_visible() {
-                let Ok(draw) = draws.get(entity) else {
-                    continue;
-                };
-                let (Some(mesh), Some(slabs)) =
-                    (meshes.get(draw.mesh), allocator.mesh_slabs(&draw.mesh))
-                else {
-                    continue;
-                };
-                let key = MeshPipelineKey::from_primitive_topology_and_strip_index(
-                    mesh.primitive_topology(),
-                    mesh.index_format(),
-                );
-                let Ok(pipeline_id) =
-                    pipelines.specialize(&pipeline_cache, &pipeline, key, &mesh.layout)
-                else {
-                    continue;
-                };
-                phase.add(
-                    ShadowBatchSetKey {
-                        pipeline: pipeline_id,
-                        draw_function,
-                        material_bind_group_index: None,
-                        slabs,
-                    },
-                    ShadowBinKey {
-                        asset_id: draw.mesh.untyped(),
-                    },
-                    (entity, main_entity),
-                    InputUniformIndex::default(),
-                    BinnedRenderPhaseType::NonMesh,
-                );
-                added.push(main_entity);
             }
+            let (Some(mesh), Some(slabs)) =
+                (meshes.get(draw.mesh), allocator.mesh_slabs(&draw.mesh))
+            else {
+                continue;
+            };
+            let key = MeshPipelineKey::from_primitive_topology_and_strip_index(
+                mesh.primitive_topology(),
+                mesh.index_format(),
+            );
+            let Ok(pipeline_id) = pipelines.specialize(
+                &pipeline_cache,
+                &pipeline,
+                (key, draw.material.double_sided),
+                &mesh.layout,
+            ) else {
+                continue;
+            };
+            phase.add(
+                ShadowBatchSetKey {
+                    pipeline: pipeline_id,
+                    draw_function,
+                    material_bind_group_index: None,
+                    slabs,
+                },
+                ShadowBinKey {
+                    asset_id: draw.mesh.untyped(),
+                },
+                (entity, main_entity),
+                InputUniformIndex::default(),
+                BinnedRenderPhaseType::NonMesh,
+            );
+            added.push((entity, main_entity));
         }
     }
 }
@@ -1132,7 +1189,7 @@ type DrawInstancedShadow = (
     SetItemPipeline,
     SetPrepassViewBindGroup<0>,
     SetPrepassViewEmptyBindGroup<1>,
-    DrawInstancedIndirect,
+    DrawShadowIndirect,
 );
 
 struct DrawInstancedIndirect;
@@ -1152,25 +1209,42 @@ impl<P: PhaseItem> RenderCommand<P> for DrawInstancedIndirect {
         let Some((draw, gpu)) = item else {
             return RenderCommandResult::Skip;
         };
-        let allocator = allocator.into_inner();
-        let Some(mesh) = meshes.into_inner().get(draw.mesh) else {
-            return RenderCommandResult::Skip;
-        };
-        let (Some(vertices), Some(indices)) = (
-            allocator.mesh_vertex_slice(&draw.mesh),
-            allocator.mesh_index_slice(&draw.mesh),
-        ) else {
-            return RenderCommandResult::Skip;
-        };
-        let RenderMeshBufferInfo::Indexed { index_format, .. } = mesh.buffer_info else {
-            return RenderCommandResult::Skip;
-        };
-        pass.set_bind_group(2, &gpu.bind_group, &[]);
-        pass.set_vertex_buffer(0, vertices.buffer.slice(..));
-        pass.set_index_buffer(indices.buffer.slice(..), index_format);
-        pass.draw_indexed_indirect(&gpu.args, 0);
-        RenderCommandResult::Success
+        render_instanced_indirect(
+            draw,
+            &gpu.bind_group,
+            &gpu.args,
+            meshes.into_inner(),
+            allocator.into_inner(),
+            pass,
+        )
     }
+}
+
+fn render_instanced_indirect<'w>(
+    draw: &ExtractedDraw,
+    bind_group: &'w BindGroup,
+    args: &'w Buffer,
+    meshes: &'w RenderAssets<RenderMesh>,
+    allocator: &'w MeshAllocator,
+    pass: &mut TrackedRenderPass<'w>,
+) -> RenderCommandResult {
+    let Some(mesh) = meshes.get(draw.mesh) else {
+        return RenderCommandResult::Skip;
+    };
+    let (Some(vertices), Some(indices)) = (
+        allocator.mesh_vertex_slice(&draw.mesh),
+        allocator.mesh_index_slice(&draw.mesh),
+    ) else {
+        return RenderCommandResult::Skip;
+    };
+    let RenderMeshBufferInfo::Indexed { index_format, .. } = mesh.buffer_info else {
+        return RenderCommandResult::Skip;
+    };
+    pass.set_bind_group(2, bind_group, &[]);
+    pass.set_vertex_buffer(0, vertices.buffer.slice(..));
+    pass.set_index_buffer(indices.buffer.slice(..), index_format);
+    pass.draw_indexed_indirect(args, 0);
+    RenderCommandResult::Success
 }
 
 /// Whether a point instancer with `count` instances draws on the GPU.
@@ -1178,7 +1252,8 @@ pub(crate) fn chunk_capacity(world: &World, count: usize) -> Option<usize> {
     let settings = world.get_resource::<UsdGpuInstancing>()?;
     let packed_bytes = u64::try_from(count)
         .ok()?
-        .checked_mul((size_of::<GpuInstance>() + 2 * size_of::<u32>()) as u64)?;
+        // Source records, camera mask/list, and the conservative shared shadow fallback.
+        .checked_mul((size_of::<GpuInstance>() + 3 * size_of::<u32>()) as u64)?;
     if !settings.enabled
         || !settings.presentation_compatible
         || count <= settings.threshold

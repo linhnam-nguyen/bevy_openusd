@@ -152,7 +152,7 @@ pub(super) fn advance_pending_removals(
     changed
 }
 
-pub(super) enum CursorStep {
+pub(in crate::viewport::navigation::selection) enum CursorStep {
     Entity {
         entity: Entity,
         mesh_present: bool,
@@ -167,7 +167,7 @@ pub(super) enum CursorStep {
 ///
 /// The caller owns the work budget. In particular, this function never loops
 /// over a deep unwind: each push/pop/enter consumes one caller-visible step.
-pub(super) fn advance_cursor(
+pub(in crate::viewport::navigation::selection) fn advance_cursor(
     stack: &mut Vec<HierarchyCursor>,
     visited: &mut HashSet<Entity>,
     hierarchy: &Query<(Option<&Children>, Option<&Mesh3d>)>,
@@ -185,7 +185,20 @@ pub(super) fn advance_cursor(
             stack.pop();
             return CursorStep::Progress;
         }
-        let mesh_present = hierarchy.get(entity).is_ok_and(|(_, mesh)| mesh.is_some());
+        let (mesh_present, leaf) =
+            hierarchy
+                .get(entity)
+                .map_or((false, true), |(children, mesh)| {
+                    (
+                        mesh.is_some(),
+                        children.is_none_or(|children| children.is_empty()),
+                    )
+                });
+        if leaf {
+            // Entry and exhausted-leaf unwind share the same hierarchy lookup.
+            // A wide leaf population no longer spends an additional step per leaf.
+            stack.pop();
+        }
         return CursorStep::Entity {
             entity,
             mesh_present,
@@ -290,6 +303,9 @@ pub(super) fn add_target_renderable(
     let was_unselected = *count == 0;
     *count += 1;
     projection.renderables.insert(entity);
+    if was_unselected {
+        projection.renderable_order.insert(entity);
+    }
     if was_unselected && !projection.removed_renderables.remove(&entity) {
         projection.added_renderables.insert(entity);
     }
@@ -345,6 +361,7 @@ fn remove_renderable_membership(
     if *count == 0 {
         projection.renderable_refcounts.remove(&entity);
         projection.renderables.remove(&entity);
+        projection.renderable_order.remove(&entity);
         if !projection.added_renderables.remove(&entity) {
             projection.removed_renderables.insert(entity);
         }

@@ -294,14 +294,18 @@ impl MeshRoute {
             .and_then(|mut seeds| seeds.take_mesh(ctx.prim_str()))
             && world.resource::<Assets<Mesh>>().contains(&seed.handle)
         {
-            let material = super::fallback_material(world);
+            let material = super::material::needs_placeholder_material(world, entity)
+                .then(|| super::fallback_material(world));
             let attached = if let Ok(mut e) = world.get_entity_mut(entity) {
                 if let Some((min, max)) = seed.local_extent {
                     e.insert(UsdLocalExtent { min, max });
                 } else {
                     e.remove::<UsdLocalExtent>();
                 }
-                e.insert((Mesh3d(seed.handle.clone()), MeshMaterial3d(material)));
+                e.insert(Mesh3d(seed.handle.clone()));
+                if let Some(material) = material {
+                    e.insert(MeshMaterial3d(material));
+                }
                 true
             } else {
                 false
@@ -384,7 +388,8 @@ impl MeshRoute {
                 source_cache_hit,
             );
         }
-        let material = super::fallback_material(world);
+        let material = super::material::needs_placeholder_material(world, entity)
+            .then(|| super::fallback_material(world));
         let mesh_handle = mesh_handle;
         let attached = if let Ok(mut e) = world.get_entity_mut(entity) {
             if let Some([min, max]) = read.extent {
@@ -392,7 +397,10 @@ impl MeshRoute {
             } else {
                 e.remove::<UsdLocalExtent>();
             }
-            e.insert((Mesh3d(mesh_handle.clone()), MeshMaterial3d(material)));
+            e.insert(Mesh3d(mesh_handle.clone()));
+            if let Some(material) = material {
+                e.insert(MeshMaterial3d(material));
+            }
             true
         } else {
             false

@@ -1290,3 +1290,270 @@ fn native_retirement_serializes_with_effect_and_replacement_on_shared_bus() {
     assert!(a.dispatch(NativeRequest::Retire { session: a_id }).is_ok());
     assert!(b.controller_execution(&b_id).is_ok());
 }
+
+// Runs the native owner, real controller dispatch, live interaction publication,
+// and material reconciliation. Only the external surface presenter is a fixture;
+// it owns no platform resources and cannot attest to a displayed frame.
+#[test]
+#[ignore = "requires the configured native Bevy GPU and asset environment"]
+fn native_inspection_entry_point_changes_live_selected_material() {
+    use super::super::{
+        NativeGpuContext, NativeGpuFrame, NativeGpuPresenter, NativeHostOptions,
+        NativePresentOutcome, NativeRenderer,
+    };
+    use crate::viewport::navigation::section_box::SectionClipMaterial;
+    use crate::viewport::navigation::selection::SelectedRenderableProjection;
+    use crate::viewport::rendering::scene::SceneAnchorIndex;
+    use crate::viewport::stage::{
+        StagePresentationContext, activate_stage_with_cache_context_for_generation,
+    };
+    use bevy::pbr::{MaterialExtension, MeshMaterial3d, StandardMaterial};
+    use bevy::prelude::{AlphaMode, Assets};
+    use viewport_protocol::SceneAnchor;
+    use viewport_protocol::viewport::interaction::{InteractionReadModel, InteractionRequest};
+
+    struct NoSurface;
+    impl NativeGpuPresenter for NoSurface {
+        fn preflight(
+            &self,
+            _: &NativeGpuContext,
+            config: &NativeViewportConfiguration,
+        ) -> Result<(), NativeError> {
+            assert!(config.surface.is_none());
+            Ok(())
+        }
+        fn present(
+            &mut self,
+            _: &NativeGpuContext,
+            _: &NativeGpuFrame,
+            _: &NativeViewportConfiguration,
+        ) -> Result<NativePresentOutcome, NativeError> {
+            panic!("a surface-free fixture must not present")
+        }
+        fn hide(&mut self) -> Result<(), NativeError> {
+            Ok(())
+        }
+        fn try_shutdown(&mut self) -> Result<bool, NativeError> {
+            Ok(true)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let stage_path = temp.path().join("inspection.usda");
+    std::fs::write(
+        &stage_path,
+        r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Mesh "Target" {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(-1, 0, 0), (1, 0, 0), (0, 1, 0)]
+        uniform token subdivisionScheme = "none"
+        uniform bool doubleSided = false
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut renderer = NativeRenderer::start(
+        NativeHostOptions {
+            registry_path: temp.path().join("registry.json"),
+            asset_root: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"),
+            initial_configuration: configuration(),
+        },
+        |_| Ok(Box::new(NoSurface)),
+    )
+    .unwrap();
+    let control = renderer.control();
+    let hello = ClientCommandEnvelope::new(
+        "inspection-fixture",
+        1,
+        ClientCommand::Handshake(ClientHello::new("local", ClientCapabilities::default())),
+    );
+    let NativeReply::Opened { session, .. } =
+        control.dispatch(NativeRequest::Handshake(hello)).unwrap()
+    else {
+        panic!("native controller handshake failed");
+    };
+    activate_stage_with_cache_context_for_generation(
+        renderer.state_mut().app.world_mut(),
+        stage_path,
+        None,
+        1,
+        StagePresentationContext::default(),
+    )
+    .unwrap();
+    let target = SceneAnchor::active_session("/World/Target");
+    let poll = |control: &NativeControl| -> Option<InteractionReadModel> {
+        let NativeReply::Polled { events, .. } = control
+            .dispatch(NativeRequest::Poll {
+                session: session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected native poll");
+        };
+        events
+            .into_iter()
+            .filter_map(|event| match event.event {
+                ServerEvent::Viewport(ViewportEvent::InteractionChanged { state }) => Some(state),
+                _ => None,
+            })
+            .last()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let entity = loop {
+        renderer.step().unwrap();
+        let _ = poll(&control);
+        let world = renderer.state().app.world();
+        if let Some(entity) = world.resource::<SceneAnchorIndex>().resolve(&target)
+            && world
+                .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                .is_some()
+        {
+            break entity;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stage did not become resident"
+        );
+    };
+    let dispatch = |sequence, command| {
+        control
+            .dispatch(NativeRequest::Command(ClientCommandEnvelope::for_session(
+                format!("inspection-{sequence}"),
+                session.clone(),
+                sequence,
+                ClientCommand::Viewport(command),
+            )))
+            .unwrap();
+    };
+    dispatch(
+        2,
+        ViewportCommand::SelectTarget {
+            target: Some(target),
+        },
+    );
+    dispatch(
+        3,
+        ViewportCommand::Interaction {
+            request: InteractionRequest::Subscribe,
+        },
+    );
+    let next_model = |renderer: &mut NativeRenderer| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut latest = None;
+        loop {
+            renderer.step().unwrap();
+            if let Some(model) = poll(&control) {
+                latest = Some(model);
+            }
+            let world = renderer.state().app.world();
+            let selected = world.resource::<SelectedRenderableProjection>();
+            let scene = world.resource::<SceneAnchorIndex>();
+            if latest.as_ref().is_some_and(|model| {
+                !model.available_actions.is_empty()
+                    && selected.renderables().contains(&entity)
+                    && selected.outline_memberships_ready(
+                        model.stamp.selection_revision,
+                        (scene.revision(), scene.resident_binding_revision()),
+                    )
+            }) {
+                break latest.unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no admitted selection interaction"
+            );
+        }
+    };
+    let model = next_model(&mut renderer);
+    let mut stale = model.stamp;
+    stale.stage_generation += 1;
+    assert!(
+        renderer
+            .set_inspection_transparency(&session, model.token, stale, Some(0.35))
+            .is_err()
+    );
+    let (_, _, foreign) = open();
+    assert!(
+        renderer
+            .set_inspection_transparency(&foreign, model.token, model.stamp, Some(0.35))
+            .is_err()
+    );
+    assert!(
+        renderer
+            .set_inspection_transparency(
+                &session,
+                model.token.wrapping_add(1),
+                model.stamp,
+                Some(0.35)
+            )
+            .is_err()
+    );
+    renderer
+        .set_inspection_transparency(&session, model.token, model.stamp, Some(0.35))
+        .unwrap();
+    assert!(
+        renderer
+            .set_inspection_transparency(&session, model.token, model.stamp, None)
+            .is_err()
+    );
+    let current = next_model(&mut renderer);
+    {
+        let world = renderer.state().app.world();
+        let wrapper = world
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .unwrap();
+        let assets = world.resource::<Assets<SectionClipMaterial>>();
+        let material = assets.get(&wrapper.0).unwrap();
+        assert_eq!(
+            material.extension.alpha_mode_override(),
+            Some(AlphaMode::Blend)
+        );
+        assert!(material.base.double_sided);
+    }
+    renderer
+        .set_inspection_transparency(&session, current.token, current.stamp, None)
+        .unwrap();
+    for _ in 0..4 {
+        renderer.step().unwrap();
+        let _ = poll(&control);
+    }
+    assert!(
+        renderer
+            .state()
+            .app
+            .world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .is_none()
+    );
+    assert!(
+        renderer
+            .state()
+            .app
+            .world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .is_some()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !renderer.try_begin_shutdown().unwrap() {
+        renderer.step().unwrap();
+        let _ = poll(&control);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native retirement blocked"
+        );
+    }
+    while !renderer.advance_shutdown().unwrap() {
+        renderer.reconcile_shutdown_replies(|_| Ok(true)).unwrap();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native shutdown blocked"
+        );
+    }
+}

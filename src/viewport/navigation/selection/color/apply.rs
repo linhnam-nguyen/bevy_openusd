@@ -1,5 +1,6 @@
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
+use usd_bevy::route::material::ProjectedSourceMaterial;
 
 use super::{
     MAX_PRESENTATION_ENTITIES_PER_UPDATE, PresentationOwner, SelectionBaseMaterial,
@@ -14,129 +15,32 @@ pub(super) fn apply_pending_color_work(
         &mut MeshMaterial3d<StandardMaterial>,
         Option<&SelectionBaseMaterial>,
         Option<&SelectionColorOverride>,
+        Option<&ProjectedSourceMaterial>,
     )>,
+    material_assets: &mut Assets<StandardMaterial>,
     selection_handle: &Handle<StandardMaterial>,
     hover_handle: &Handle<StandardMaterial>,
     selection: &SelectionColorPolicy,
 ) {
-    let Some(mut work) = state.pending.take() else {
-        return;
-    };
-
-    if work.reconcile_all {
-        let mut budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
-        let mut processed = 0;
-        while budget > 0 && work.offset < work.affected.len() {
-            let entity = work.affected[work.offset];
-            work.offset += 1;
-            budget -= 1;
-            apply_color_entity(
-                state,
-                entity,
-                commands,
-                meshes,
-                selection_handle,
-                hover_handle,
-                selection,
-            );
-            processed += 1;
-        }
-        if work.offset < work.affected.len() {
-            state.last_affected_entities = processed;
-            state.pending = Some(work);
-            return;
-        }
-
-        while budget > 0 {
-            let entity = match work.reconcile_phase {
-                0 => state.applied_order.get(work.reconcile_offset),
-                1 => state.selected_order.get(work.reconcile_offset),
-                _ => state.hovered_order.get(work.reconcile_offset),
-            };
-            let Some(entity) = entity else {
-                if work.reconcile_phase >= 2 {
-                    break;
-                }
-                work.reconcile_phase += 1;
-                work.reconcile_offset = 0;
-                continue;
-            };
-
-            budget -= 1;
-            let phase = work.reconcile_phase;
-            apply_color_entity(
-                state,
-                entity,
-                commands,
-                meshes,
-                selection_handle,
-                hover_handle,
-                selection,
-            );
-            processed += 1;
-            if phase == 0 && !state.applied_owners.contains_key(&entity) {
-                // O(1) swap_remove moved the next live entry into this offset.
-            } else {
-                work.reconcile_offset += 1;
-            }
-        }
-
-        if work.reconcile_phase < 2
-            || work.reconcile_offset
-                < match work.reconcile_phase {
-                    0 => state.applied_order.len(),
-                    1 => state.selected_order.len(),
-                    _ => state.hovered_order.len(),
-                }
-        {
-            state.last_affected_entities = processed;
-            state.pending = Some(work);
-            return;
-        }
-
-        state.last_affected_entities = processed;
-        state.last_selection_revision = Some(work.key.selection_revision);
-        state.last_scene_revision = work.key.scene_revision;
-        state.last_projection_generation = work.key.projection_generation;
-        state.last_fallback_revision = work.key.fallback_revision;
-        state.last_presentation = Some(work.key.presentation);
-        return;
-    }
-
-    let start = work.offset;
-    let end = (start + MAX_PRESENTATION_ENTITIES_PER_UPDATE).min(work.affected.len());
-    for entity in &work.affected[start..end] {
-        let entity = *entity;
-        let Ok((_, material, base, marker)) = meshes.get_mut(entity) else {
-            if state.applied_owners.remove(&entity).is_some() {
-                let removed = state.applied_order.remove(entity);
-                debug_assert!(removed);
-            }
-            continue;
+    for attempt in 0..MAX_PRESENTATION_ENTITIES_PER_UPDATE {
+        // Alternate targeted work and the ordered sweep when both are ready.
+        // A continuously edited low-ID entity cannot starve the sweep.
+        let Some(entity) = state.take_color_work(selection.projection, attempt % 2 == 0) else {
+            break;
         };
-        apply_color_entity_with_parts(
+        state.last_affected_entities += 1;
+        state.retire_stale_hover(entity);
+        apply_color_entity(
             state,
             entity,
             commands,
-            material,
-            base,
-            marker,
+            meshes,
+            material_assets,
             selection_handle,
             hover_handle,
             selection,
         );
     }
-    work.offset = end;
-    state.last_affected_entities = end - start;
-    if work.offset < work.affected.len() {
-        state.pending = Some(work);
-        return;
-    }
-    state.last_selection_revision = Some(work.key.selection_revision);
-    state.last_scene_revision = work.key.scene_revision;
-    state.last_projection_generation = work.key.projection_generation;
-    state.last_fallback_revision = work.key.fallback_revision;
-    state.last_presentation = Some(work.key.presentation);
 }
 
 fn apply_color_entity(
@@ -148,18 +52,22 @@ fn apply_color_entity(
         &mut MeshMaterial3d<StandardMaterial>,
         Option<&SelectionBaseMaterial>,
         Option<&SelectionColorOverride>,
+        Option<&ProjectedSourceMaterial>,
     )>,
+    material_assets: &mut Assets<StandardMaterial>,
     selection_handle: &Handle<StandardMaterial>,
     hover_handle: &Handle<StandardMaterial>,
     selection: &SelectionColorPolicy,
 ) {
-    let Ok((_, material, base, marker)) = meshes.get_mut(entity) else {
+    let Ok((_, material, base, marker, source)) = meshes.get_mut(entity) else {
         if state.applied_owners.remove(&entity).is_some() {
-            let removed = state.applied_order.remove(entity);
+            let removed = state.applied_order.remove(&entity);
             debug_assert!(removed);
         }
+        state.record_source(entity, None);
         return;
     };
+    let source_id = source.map(|source| source.0.id());
     apply_color_entity_with_parts(
         state,
         entity,
@@ -167,10 +75,18 @@ fn apply_color_entity(
         material,
         base,
         marker,
+        source,
+        material_assets,
         selection_handle,
         hover_handle,
         selection,
     );
+    let source_id = state
+        .applied_owners
+        .contains_key(&entity)
+        .then_some(source_id)
+        .flatten();
+    state.record_source(entity, source_id);
 }
 
 fn apply_color_entity_with_parts(
@@ -180,6 +96,8 @@ fn apply_color_entity_with_parts(
     mut material: Mut<MeshMaterial3d<StandardMaterial>>,
     base: Option<&SelectionBaseMaterial>,
     marker: Option<&SelectionColorOverride>,
+    source: Option<&ProjectedSourceMaterial>,
+    material_assets: &mut Assets<StandardMaterial>,
     selection_handle: &Handle<StandardMaterial>,
     hover_handle: &Handle<StandardMaterial>,
     selection: &SelectionColorPolicy,
@@ -188,9 +106,52 @@ fn apply_color_entity_with_parts(
         .fallback
         .is_some_and(|fallback| fallback.contains_mesh(selection.projection, entity));
     let desired_owner = presentation_owner(
-        force_color || (selection.enabled && state.selected_meshes.contains(&entity)),
-        state.hovered_meshes.contains(&entity),
+        force_color || (selection.enabled && selection.projection.renderables().contains(&entity)),
+        state.is_hovered(entity),
     );
+    if let Some(source) = source {
+        if desired_owner.is_none() && marker.is_none() {
+            if state.applied_owners.remove(&entity).is_some() {
+                state.applied_order.remove(&entity);
+            }
+            return;
+        }
+        let base_handle = selection.uniform.map_or_else(
+            || source.0.clone(),
+            |template| state.variants.resolve(material_assets, &source.0, template),
+        );
+        if let Some(owner) = desired_owner {
+            let template = match owner {
+                PresentationOwner::Selection => selection_handle,
+                PresentationOwner::Hover => hover_handle,
+            };
+            let desired = state.variants.resolve(material_assets, &source.0, template);
+            if material.0 != desired {
+                material.0 = desired;
+            }
+            if marker.is_none() || base.is_none_or(|base| base.0 != base_handle) {
+                commands
+                    .entity(entity)
+                    .insert((SelectionColorOverride, SelectionBaseMaterial(base_handle)));
+            }
+            if state.applied_owners.insert(entity, owner).is_none() {
+                state.applied_order.insert(entity);
+            }
+        } else {
+            if marker.is_some() {
+                if material.0 != base_handle {
+                    material.0 = base_handle;
+                }
+                commands
+                    .entity(entity)
+                    .remove::<(SelectionColorOverride, SelectionBaseMaterial)>();
+            }
+            if state.applied_owners.remove(&entity).is_some() {
+                state.applied_order.remove(&entity);
+            }
+        }
+        return;
+    }
     if let Some(desired_owner) = desired_owner {
         let desired_handle = match desired_owner {
             PresentationOwner::Selection => selection_handle,
@@ -199,14 +160,16 @@ fn apply_color_entity_with_parts(
         if let (Some(base), Some(_marker)) = (base, marker)
             && material.0 != *selection_handle
             && material.0 != *hover_handle
+            && !state.variants.owns(&material.0)
             && material.0 != base.0
         {
             commands
                 .entity(entity)
                 .insert(SelectionBaseMaterial(material.0.clone()));
         }
-        let material_is_presentation =
-            material.0 == *selection_handle || material.0 == *hover_handle;
+        let material_is_presentation = material.0 == *selection_handle
+            || material.0 == *hover_handle
+            || state.variants.owns(&material.0);
         if !material_is_presentation && (marker.is_none() || base.is_none()) {
             commands.entity(entity).insert((
                 SelectionColorOverride,
@@ -226,11 +189,11 @@ fn apply_color_entity_with_parts(
             .entity(entity)
             .remove::<(SelectionColorOverride, SelectionBaseMaterial)>();
         if state.applied_owners.remove(&entity).is_some() {
-            let removed = state.applied_order.remove(entity);
+            let removed = state.applied_order.remove(&entity);
             debug_assert!(removed);
         }
     } else if state.applied_owners.remove(&entity).is_some() {
-        let removed = state.applied_order.remove(entity);
+        let removed = state.applied_order.remove(&entity);
         debug_assert!(removed);
     }
 }

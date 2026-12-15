@@ -47,6 +47,8 @@ pub(super) fn apply_render_mode_counted(
     uniform: Option<Res<UniformRenderMaterial>>,
     projection: ResMut<RenderModeProjectionState>,
     commands: Commands,
+    materials: ResMut<Assets<StandardMaterial>>,
+    sources: Query<&ProjectedSourceMaterial>,
     prims: ParamSet<(
         Query<
             (
@@ -91,6 +93,8 @@ pub(super) fn apply_render_mode_counted(
         projection,
         commands,
         prims,
+        materials,
+        sources,
         &mut CountingRenderModeWork(stats),
     );
 }

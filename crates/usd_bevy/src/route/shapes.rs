@@ -9,11 +9,11 @@
 use bevy::prelude::*;
 use std::f32::consts::FRAC_PI_2;
 
+use openusd::vt::Value;
 use openusd_schemas::geom::{
     Capsule, CapsuleSchema, Cone, ConeSchema, Cube, CubeSchema, Cylinder, CylinderSchema, Plane,
     PlaneSchema, Sphere, SphereSchema,
 };
-use openusd::vt::Value;
 
 use crate::read::shade::read_material_binding;
 
@@ -119,16 +119,16 @@ impl PrimRoute for ShapesRoute {
             return;
         };
         let mesh_handle = super::cache::intern_mesh(world, mesh);
-        let material = world
-            .get::<MeshMaterial3d<StandardMaterial>>(entity)
-            .map(|material| material.0.clone())
-            .or_else(|| {
-                let has_binding = read_material_binding(ctx.stage, ctx.path)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                (!has_binding).then(|| super::fallback_material(world))
-            });
+        let material = if super::material::needs_placeholder_material(world, entity)
+            && read_material_binding(ctx.stage, ctx.path)
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            Some(super::fallback_material(world))
+        } else {
+            None
+        };
         let projected = if let Ok(mut e) = world.get_entity_mut(entity) {
             e.insert(Mesh3d(mesh_handle));
             if let Some(material) = material {

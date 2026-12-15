@@ -14,6 +14,7 @@ use bevy::pbr::StandardMaterial;
 use bevy::prelude::World;
 use serde::{Deserialize, Serialize};
 use usd_bevy::UsdPrimRef;
+use usd_bevy::route::material::{MaterialProjectionStatus, ProjectedSourceMaterial};
 use usd_model::BlobId;
 
 mod codec;
@@ -22,7 +23,8 @@ use codec::{collect_material_textures, runtime_alpha_mode};
 pub(crate) use texture_codec::{MAX_TEXTURE_BLOB_BYTES, RuntimeTexturePayload};
 
 pub(crate) const RUNTIME_TEXTURE_VERSION: u16 = 2;
-pub(crate) const RUNTIME_MATERIAL_VERSION: u16 = 1;
+// V2: authored geometry sidedness and opacityThreshold interpretation.
+pub(crate) const RUNTIME_MATERIAL_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -222,38 +224,51 @@ fn prepare_runtime_payloads_with_path_set<F: Fn(&str) -> bool>(
     let provenance = world
         .get_resource::<usd_bevy::route::material::MaterialProjectionProvenance>()
         .cloned();
-    let bindings = {
-        let mut query =
-            world.query::<(&UsdPrimRef, &bevy::pbr::MeshMaterial3d<StandardMaterial>)>();
-        query
-            .iter(world)
-            .filter(|(prim, _)| {
-                snapshot_paths.contains(prim.path.as_str())
-                    && include(prim.path.as_str())
-                    && provenance.as_ref().is_none_or(|provenance| {
-                        provenance.status(prim.path.as_str())
-                            == Some(usd_bevy::route::material::MaterialProjectionStatus::AuthoredConversion)
-                    })
-            })
-            .map(|(prim, material)| (prim.path.clone(), material.0.clone()))
-            .collect::<Vec<_>>()
+    // Every entry point serializes the authored projection, not the current
+    // camera material. In particular a clipped entity need not have a
+    // MeshMaterial3d<StandardMaterial> at all.
+    let (bindings, missing_source) = {
+        let mut query = world.query::<(&UsdPrimRef, Option<&ProjectedSourceMaterial>)>();
+        let mut bindings = Vec::new();
+        let mut missing_source = false;
+        for (prim, source) in query.iter(world) {
+            if !snapshot_paths.contains(prim.path.as_str()) || !include(prim.path.as_str()) {
+                continue;
+            }
+            if let Some(provenance) = &provenance {
+                if provenance.status(prim.path.as_str())
+                    != Some(MaterialProjectionStatus::AuthoredConversion)
+                {
+                    continue;
+                }
+                if source.is_none() {
+                    // A known authored conversion without its source handle
+                    // cannot produce a complete authoritative payload.
+                    missing_source = true;
+                }
+            }
+            if let Some(source) = source {
+                bindings.push((prim.path.clone(), source.0.clone()));
+            }
+        }
+        (bindings, missing_source)
     };
     let Some(materials) = world.get_resource::<Assets<StandardMaterial>>() else {
         return PreparedRuntimePayloads {
-            complete: bindings.is_empty(),
+            complete: bindings.is_empty() && !missing_source,
             ..Default::default()
         };
     };
     let Some(images) = world.get_resource::<Assets<Image>>() else {
         return PreparedRuntimePayloads {
-            complete: bindings.is_empty(),
+            complete: bindings.is_empty() && !missing_source,
             ..Default::default()
         };
     };
 
     let usd_textures = world.get_resource::<usd_bevy::route::material::UsdTextureCache>();
     let mut prepared = PreparedRuntimePayloads {
-        complete: true,
+        complete: !missing_source,
         ..Default::default()
     };
     for (entity_path, handle) in bindings {
@@ -363,3 +378,7 @@ fn prepare_runtime_payloads_with_path_set<F: Fn(&str) -> bool>(
         .retain(|_, blob_id| material_ids.contains(blob_id));
     prepared
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/project/runtime/material_payload_tests.rs"]
+mod material_payload_tests;

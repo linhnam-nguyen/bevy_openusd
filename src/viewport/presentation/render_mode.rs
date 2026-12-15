@@ -1,42 +1,42 @@
 //! Renderer-owned mode projection for normal viewport presentation.
 //!
-//! Uniform Color temporarily rebinds projected USD meshes to one shared
-//! material. Shaded restores each mesh's authored material handle, while
+//! Uniform Color reuses face/alpha-qualified presentation variants.
+//! Shaded restores each mesh's current authored material handle, while
 //! Wireframe continues to use Bevy's native wireframe configuration.
 
+use super::material::SurfaceVariants;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
 use usd_bevy::UsdPrimRef;
 use usd_bevy::route::instancer::UsdPrototypePart;
+use usd_bevy::route::material::ProjectedSourceMaterial;
 use viewport_protocol::RenderMode;
 
 use super::DisplayToggles;
+use crate::viewport::navigation::selection::SelectionBaseMaterial;
 use crate::viewport::rendering::scene::projection_work::{
     DirectProjectionWork, ProjectionBatch, ProjectionWork,
 };
-use crate::viewport::navigation::selection::SelectionBaseMaterial;
 
-const UNIFORM_COLOR: Color = Color::srgb(0.72, 0.72, 0.72);
+pub(crate) const UNIFORM_COLOR: Color = Color::srgb(0.72, 0.72, 0.72);
 
 #[derive(Resource, Debug, Clone)]
-pub(crate) struct UniformRenderMaterial(
-    pub(crate) Handle<StandardMaterial>,
-);
+pub(crate) struct UniformRenderMaterial(pub(crate) Handle<StandardMaterial>);
 
 #[derive(Component, Debug, Clone)]
-pub(crate) struct OriginalRenderMaterial(
-    pub(crate) Handle<StandardMaterial>,
-);
+pub(crate) struct OriginalRenderMaterial(pub(crate) Handle<StandardMaterial>);
 
-#[derive(Resource, Debug, Clone, Copy)]
+#[derive(Resource, Debug, Clone)]
 pub(super) struct RenderModeProjectionState {
     last_mode: RenderMode,
+    variants: SurfaceVariants,
 }
 
 impl Default for RenderModeProjectionState {
     fn default() -> Self {
         Self {
             last_mode: RenderMode::Shaded,
+            variants: SurfaceVariants::default(),
         }
     }
 }
@@ -67,6 +67,8 @@ pub(super) fn apply_render_mode(
     uniform: Option<Res<UniformRenderMaterial>>,
     projection: ResMut<RenderModeProjectionState>,
     commands: Commands,
+    materials: ResMut<Assets<StandardMaterial>>,
+    sources: Query<&ProjectedSourceMaterial>,
     prims: ParamSet<(
         Query<
             (
@@ -110,8 +112,52 @@ pub(super) fn apply_render_mode(
         projection,
         commands,
         prims,
+        materials,
+        sources,
         &mut DirectProjectionWork,
     );
+}
+
+// Keep the borrowed ECS components and asset/command owners explicit: grouping
+// them would obscure the independent material restoration responsibilities.
+#[allow(clippy::too_many_arguments)]
+fn apply_uniform_surface(
+    entity: Entity,
+    mut material: Mut<MeshMaterial3d<StandardMaterial>>,
+    original: Option<Mut<OriginalRenderMaterial>>,
+    selection_base: Option<Mut<SelectionBaseMaterial>>,
+    source: Option<&ProjectedSourceMaterial>,
+    uniform: &UniformRenderMaterial,
+    variants: &mut SurfaceVariants,
+    materials: &mut Assets<StandardMaterial>,
+    commands: &mut Commands,
+) {
+    let source_handle = source
+        .map(|source| source.0.clone())
+        .or_else(|| {
+            (selection_base.is_none() && material.0 != uniform.0 && !variants.owns(&material.0))
+                .then(|| material.0.clone())
+        })
+        .or_else(|| original.as_ref().map(|original| original.0.clone()))
+        .or_else(|| selection_base.as_ref().map(|base| base.0.clone()))
+        .unwrap_or_else(|| material.0.clone());
+    let desired = variants.resolve(materials, &source_handle, &uniform.0);
+    if let Some(mut original) = original {
+        if original.0 != source_handle {
+            original.0 = source_handle;
+        }
+    } else if material.0 != desired || selection_base.is_some() {
+        commands
+            .entity(entity)
+            .insert(OriginalRenderMaterial(source_handle));
+    }
+    if let Some(mut base) = selection_base {
+        if base.0 != desired {
+            base.0 = desired;
+        }
+    } else if material.0 != desired {
+        material.0 = desired;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,6 +202,8 @@ fn apply_render_mode_core(
             With<OriginalRenderMaterial>,
         >,
     )>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    sources: Query<&ProjectedSourceMaterial>,
     work: &mut impl ProjectionWork,
 ) {
     let desired = toggles.renderer.render_mode;
@@ -171,29 +219,18 @@ fn apply_render_mode_core(
             work.execute(
                 ProjectionBatch::MaterialTransition,
                 &mut prims,
-                |(entity, mut material, original, selection_base)| {
-                    if material.0 == uniform.0 {
-                        return;
-                    }
-
-                    if let Some(mut selection_base) = selection_base {
-                        if original.is_none() {
-                            commands
-                                .entity(entity)
-                                .insert(OriginalRenderMaterial(selection_base.0.clone()));
-                        }
-                        selection_base.0 = uniform.0.clone();
-                        return;
-                    }
-
-                    if let Some(mut original) = original {
-                        original.0 = material.0.clone();
-                    } else {
-                        commands
-                            .entity(entity)
-                            .insert(OriginalRenderMaterial(material.0.clone()));
-                    }
-                    material.0 = uniform.0.clone();
+                |(entity, material, original, selection_base)| {
+                    apply_uniform_surface(
+                        entity,
+                        material,
+                        original,
+                        selection_base,
+                        sources.get(entity).ok(),
+                        uniform,
+                        &mut projection.variants,
+                        &mut materials,
+                        &mut commands,
+                    );
                 },
             );
         } else {
@@ -206,15 +243,22 @@ fn apply_render_mode_core(
                 ProjectionBatch::MaterialRestore,
                 &mut prims,
                 |(entity, mut material, original, selection_base)| {
+                    let source = sources
+                        .get(entity)
+                        .map(|source| &source.0)
+                        .unwrap_or(&original.0);
                     if let Some(mut selection_base) = selection_base {
-                        selection_base.0 = original.0.clone();
-                    } else {
-                        material.0 = original.0.clone();
+                        if selection_base.0 != *source {
+                            selection_base.0 = source.clone();
+                        }
+                    } else if material.0 != *source {
+                        material.0 = source.clone();
                     }
                     commands.entity(entity).remove::<OriginalRenderMaterial>();
                 },
             );
         }
+        projection.variants.prune();
         return;
     }
 
@@ -226,36 +270,21 @@ fn apply_render_mode_core(
         work.execute(
             ProjectionBatch::MaterialIncremental,
             &mut prims,
-            |(entity, mut material, original, selection_base)| {
-                if material.0 == uniform.0 {
-                    if let Some(mut selection_base) = selection_base {
-                        selection_base.0 = uniform.0.clone();
-                    }
-                    return;
-                }
-
-                if let Some(mut selection_base) = selection_base {
-                    if original.is_none() {
-                        commands
-                            .entity(entity)
-                            .insert(OriginalRenderMaterial(selection_base.0.clone()));
-                    }
-                    selection_base.0 = uniform.0.clone();
-                    return;
-                }
-
-                if let Some(mut original) = original {
-                    // Preserve a material route update that arrived while the
-                    // uniform mode was active.
-                    original.0 = material.0.clone();
-                } else {
-                    commands
-                        .entity(entity)
-                        .insert(OriginalRenderMaterial(material.0.clone()));
-                }
-                material.0 = uniform.0.clone();
+            |(entity, material, original, selection_base)| {
+                apply_uniform_surface(
+                    entity,
+                    material,
+                    original,
+                    selection_base,
+                    sources.get(entity).ok(),
+                    uniform,
+                    &mut projection.variants,
+                    &mut materials,
+                    &mut commands,
+                );
             },
         );
+        projection.variants.prune();
     }
 }
 

@@ -2,7 +2,7 @@ use bevy_asset::Asset;
 use bevy_ecs::system::SystemParamItem;
 use bevy_material::{AlphaMode, OpaqueRendererMethod};
 use bevy_mesh::MeshVertexBufferLayoutRef;
-use bevy_reflect::{impl_type_path, Reflect};
+use bevy_reflect::{Reflect, impl_type_path};
 use bevy_render::{
     combined_bind_group as cbg,
     render_resource::{
@@ -44,6 +44,12 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
     // Returns this material’s AlphaMode. If None is returned, the base material alpha mode will be used.
     fn alpha_mode() -> Option<AlphaMode> {
         None
+    }
+
+    /// Instance-specific routing without replacing the base material's shader data.
+    /// Existing extensions retain their static alpha policy by default.
+    fn alpha_mode_override(&self) -> Option<AlphaMode> {
+        Self::alpha_mode()
     }
 
     /// Controls if the prepass is enabled for the Material.
@@ -240,7 +246,7 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
     }
 
     fn alpha_mode(&self) -> AlphaMode {
-        match E::alpha_mode() {
+        match self.extension.alpha_mode_override() {
             Some(specified) => specified,
             None => B::alpha_mode(&self.base),
         }

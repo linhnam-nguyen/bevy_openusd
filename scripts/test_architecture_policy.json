@@ -1786,6 +1786,42 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/rendering/gpu_limits_tests.rs"
+    },
+    {
+      "owner_file": "crates/usd_bevy/src/route/gpu_instancing/shadows.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_bevy/tests/unit/route/shadow_visibility_tests.rs"
+    },
+    {
+      "owner_file": "crates/usd_bevy/src/route/volume.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_bevy/tests/unit/route/volume_tests.rs"
+    },
+    {
+      "owner_file": "src/document/runtime/payload/mod.rs",
+      "module_path": "",
+      "mod_name": "material_payload_tests",
+      "target": "tests/unit/project/runtime/material_payload_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/section_box/clipping/inspection.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/section_box/inspection_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/section_box/clipping/mod.rs",
+      "module_path": "",
+      "mod_name": "surface_variant_tests",
+      "target": "tests/unit/viewport/section_box/surface_variant_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/presentation/material.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/rendering/presentation/material_variant_tests.rs"
     }
   ],
   "generated_sources": [

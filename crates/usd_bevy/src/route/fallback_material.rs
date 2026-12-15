@@ -14,7 +14,7 @@ use bevy::prelude::{Color, Handle};
 /// One shared material for renderable prims whose USD preview material is
 /// absent or cannot be decoded.
 #[derive(Resource, Clone)]
-pub(crate) struct FallbackMaterial(Handle<StandardMaterial>);
+pub(crate) struct FallbackMaterial([Option<Handle<StandardMaterial>>; 2]);
 
 /// Presentation color used only when a USD prim has no usable authored
 /// material. It is intentionally separate from authored material assets.
@@ -38,15 +38,17 @@ pub fn set_fallback_material_color(world: &mut World, color: Color) {
     }
     world.insert_resource(FallbackMaterialColor(color));
 
-    let handle = world
+    let handles = world
         .get_resource::<FallbackMaterial>()
-        .map(|fallback| fallback.0.clone());
-    if let Some(handle) = handle
-        && let Some(mut material) = world
+        .map(|fallback| fallback.0.clone())
+        .unwrap_or_default();
+    for handle in handles.iter().flatten() {
+        if let Some(mut material) = world
             .resource_mut::<Assets<StandardMaterial>>()
-            .get_mut(&handle)
-    {
-        material.base_color = color;
+            .get_mut(handle)
+        {
+            material.base_color = color;
+        }
     }
 }
 
@@ -66,17 +68,27 @@ pub(crate) fn sync_fallback_material_color(
     let Some(mut materials) = materials else {
         return;
     };
-    if let Some(mut material) = materials.get_mut(&fallback.0)
-        && material.base_color != color.0
-    {
-        material.base_color = color.0;
+    for handle in fallback.0.iter().flatten() {
+        if let Some(mut material) = materials.get_mut(handle)
+            && material.base_color != color.0
+        {
+            material.base_color = color.0;
+        }
     }
 }
 
 pub(crate) fn fallback_material(world: &mut World) -> Handle<StandardMaterial> {
+    fallback_material_for_geometry(world, false)
+}
+
+pub(crate) fn fallback_material_for_geometry(
+    world: &mut World,
+    double_sided: bool,
+) -> Handle<StandardMaterial> {
+    let slot = if double_sided { 1 } else { 0 };
     let existing = world
         .get_resource::<FallbackMaterial>()
-        .map(|material| material.0.clone());
+        .and_then(|material| material.0[slot].clone());
     if let Some(handle) = existing
         && world
             .resource::<Assets<StandardMaterial>>()
@@ -88,13 +100,21 @@ pub(crate) fn fallback_material(world: &mut World) -> Handle<StandardMaterial> {
         .get_resource::<FallbackMaterialColor>()
         .map(|color| color.0)
         .unwrap_or(Color::WHITE);
+    let mut material = StandardMaterial {
+        base_color,
+        ..Default::default()
+    };
+    super::material::apply_face_policy(&mut material, double_sided);
     let handle = world
         .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color,
-            ..Default::default()
-        });
-    world.insert_resource(FallbackMaterial(handle.clone()));
+        .add(material);
+    if let Some(mut fallback) = world.get_resource_mut::<FallbackMaterial>() {
+        fallback.0[slot] = Some(handle.clone());
+    } else {
+        let mut handles = [None, None];
+        handles[slot] = Some(handle.clone());
+        world.insert_resource(FallbackMaterial(handles));
+    }
     handle
 }
 

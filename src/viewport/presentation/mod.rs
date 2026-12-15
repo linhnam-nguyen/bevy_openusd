@@ -26,6 +26,7 @@ use crate::viewport::rendering::scene::SelectionPresentationPolicy;
 
 mod edge;
 mod environment;
+pub(crate) mod material;
 pub(crate) mod queues;
 mod render_mode;
 mod settings;
@@ -39,7 +40,7 @@ pub(super) use environment::{
     sync_background_color, sync_fallback_surface_color, sync_ground_grid_to_scene,
     sync_ground_grid_visibility,
 };
-pub(crate) use render_mode::{OriginalRenderMaterial, UniformRenderMaterial};
+pub(crate) use render_mode::{OriginalRenderMaterial, UNIFORM_COLOR, UniformRenderMaterial};
 use render_mode::{apply_render_mode, apply_wireframe_toggle, init_uniform_render_material};
 use shadows::{ShadowProjectionState, apply_shadow_toggle, capture_original_shadow_settings};
 
@@ -77,6 +78,7 @@ impl Plugin for OverlaysPlugin {
     fn build(&self, app: &mut App) {
         register_embedded_shaders(app);
         register_selection_projection_observers(app);
+        crate::viewport::navigation::section_box::clipping::register_surface_observers(app);
         app.init_resource::<DisplayToggles>()
             .init_resource::<PresentationVisualCompatibility>()
             .init_resource::<SceneExtent>()
@@ -87,6 +89,7 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<CoarseSelectionProxyState>()
             .init_resource::<HoveredTarget>()
             .init_resource::<crate::viewport::navigation::interaction::InteractionState>()
+            .init_resource::<crate::viewport::navigation::section_box::clipping::InspectionTransparency>()
             .init_resource::<bevy_glacial::gizmo::mouse_interact::ExternalGizmoInput>()
             .add_systems(
                 Update,
@@ -199,10 +202,27 @@ impl Plugin for OverlaysPlugin {
 pub(crate) fn sync_point_instancing_policy(
     world: &mut World,
     mut last: Local<Option<(u64, u64, bool)>>,
+    mut light_queries: Local<
+        Option<(
+            QueryState<(&'static PointLight, Option<&'static InheritedVisibility>)>,
+            QueryState<(&'static SpotLight, Option<&'static InheritedVisibility>)>,
+        )>,
+    >,
 ) {
     if !world.contains_resource::<usd_bevy::route::gpu_instancing::UsdGpuInstancing>() {
         return;
     }
+    let (point_lights, spot_lights) = light_queries.get_or_insert_with(|| {
+        (
+            world.query::<(&PointLight, Option<&InheritedVisibility>)>(),
+            world.query::<(&SpotLight, Option<&InheritedVisibility>)>(),
+        )
+    });
+    let unsupported_shadow_light = point_lights.iter(world).any(|(light, visible)| {
+        light.shadow_maps_enabled && visible.is_none_or(|visible| visible.get())
+    }) || spot_lights.iter(world).any(|(light, visible)| {
+        light.shadow_maps_enabled && visible.is_none_or(|visible| visible.get())
+    });
     let renderer = &world.resource::<DisplayToggles>().renderer;
     let compatible = renderer.render_mode == viewport_protocol::RenderMode::Shaded
         && !renderer.edges
@@ -211,7 +231,11 @@ pub(crate) fn sync_point_instancing_policy(
             .is_none_or(|compat| !compat.block_gpu_instancing)
         && !world
             .resource::<ViewerSettingsState>()
-            .section_box_enabled();
+            .section_box_enabled()
+        && world.get_resource::<crate::viewport::navigation::section_box::clipping::InspectionTransparency>()
+            .zip(world.get_resource::<crate::viewport::stage::StageInfo>())
+            .is_none_or(|(inspection, stage)| inspection.opacity(stage.activation_generation, renderer.render_mode).is_none())
+        && !unsupported_shadow_light;
     let selection = world.resource::<crate::viewport::navigation::selection::SelectedTargets>();
     let index = world.resource::<crate::viewport::rendering::scene::SceneAnchorIndex>();
     let revision = (selection.revision(), index.revision(), compatible);

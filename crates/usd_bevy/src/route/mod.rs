@@ -40,6 +40,7 @@ mod projection_seed;
 pub mod reflect;
 pub mod shapes;
 pub mod skel;
+pub mod volume;
 pub mod xform;
 
 pub use projection_dirty::{MeshProjectionConsumers, RenderProjectionDirtySet};
@@ -55,7 +56,9 @@ use openusd::sdf::Path;
 use openusd::usd::Stage;
 
 pub use fallback_material::{FallbackMaterialColor, set_fallback_material_color};
-pub(crate) use fallback_material::{fallback_material, sync_fallback_material_color};
+pub(crate) use fallback_material::{
+    fallback_material, fallback_material_for_geometry, sync_fallback_material_color,
+};
 
 /// The current time to resolve animated attributes at. A plain `Resource`;
 /// `current` is a USD time code. Set it (scrub / play) and the reprojection

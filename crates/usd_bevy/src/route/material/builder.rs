@@ -1,4 +1,7 @@
 use bevy::prelude::*;
+use bevy::render::render_resource::Face;
+
+use crate::read::geom::read_double_sided;
 
 use crate::read::shade::{
     ReadPreviewMaterial, material_network_dependencies, read_material_binding,
@@ -7,7 +10,9 @@ use crate::read::shade::{
 
 use super::super::{PrimRoute, ProjectionSeed, RouteCtx, mark_render_projection_dirty};
 use super::consumers::MaterialConsumerIndex;
-use super::material_cache::{InitialMaterialMemo, InitialMaterialRead, intern_material};
+use super::material_cache::{
+    InitialMaterialMemo, InitialMaterialRead, intern_material_for_geometry,
+};
 use super::provenance::MaterialProjectionProvenance;
 use super::texture_cache::resolve_sampled_texture;
 
@@ -19,7 +24,11 @@ fn is_material_network_prim(ctx: &RouteCtx) -> bool {
 }
 
 fn material_patch_relevant(ctx: &RouteCtx, changed: &[&str]) -> bool {
-    if changed.is_empty() || changed.iter().any(|p| p.starts_with("material:binding")) {
+    if changed.is_empty()
+        || changed
+            .iter()
+            .any(|p| *p == "doubleSided" || p.starts_with("material:binding"))
+    {
         return true;
     }
     if !is_material_network_prim(ctx) {
@@ -33,6 +42,7 @@ fn material_patch_relevant(ctx: &RouteCtx, changed: &[&str]) -> bool {
 }
 
 fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
+    let double_sided = read_double_sided(ctx.stage, ctx.path).unwrap_or(false);
     let binding_path = read_material_binding(ctx.stage, ctx.path).ok().flatten();
     let binding = binding_path.as_ref().map(|path| path.as_str().to_owned());
     if world
@@ -47,6 +57,18 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
     let memo_key = binding
         .as_ref()
         .map(|path| (path.clone(), ctx.time.map(f64::to_bits)));
+    // A prepared seed can outlive cache qualification while progressive
+    // projection is in flight. Validate it against the current composed
+    // descriptor and dependencies, not an earlier projection memo.
+    let seed = world
+        .get_resource_mut::<ProjectionSeed>()
+        .and_then(|mut seeds| seeds.take_authoritative_material(ctx.prim_str()));
+    if seed.is_some()
+        && let Some(key) = memo_key.as_ref()
+        && let Some(mut memo) = world.get_resource_mut::<InitialMaterialMemo>()
+    {
+        memo.entries.remove(key);
+    }
     let memoized = memo_key.as_ref().and_then(|key| {
         world
             .get_resource::<InitialMaterialMemo>()?
@@ -72,18 +94,6 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
     );
 
     let material = binding_path.as_ref().and_then(|binding_path| {
-        if let Some(handle) = world
-            .get_resource_mut::<ProjectionSeed>()
-            .and_then(|mut seeds| seeds.take_authoritative_material(ctx.prim_str()))
-            && world
-                .resource::<Assets<StandardMaterial>>()
-                .contains(&handle)
-        {
-            world
-                .resource_mut::<MaterialProjectionProvenance>()
-                .mark_authored(ctx.prim_str());
-            return Some(handle);
-        }
         let descriptor = if let Some(read) = memoized {
             read.descriptor
         } else {
@@ -107,7 +117,23 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
             }
             descriptor
         };
-        let handle = intern_material(world, binding_path.as_str(), &descriptor);
+        let handle = seed
+            .filter(|handle| {
+                world
+                    .resource::<Assets<StandardMaterial>>()
+                    .get(handle)
+                    .is_some_and(|material| {
+                        material_seed_matches(material, &descriptor, double_sided)
+                    })
+            })
+            .or_else(|| {
+                intern_material_for_geometry(
+                    world,
+                    binding_path.as_str(),
+                    &descriptor,
+                    double_sided,
+                )
+            });
         if handle.is_some() {
             world
                 .resource_mut::<MaterialProjectionProvenance>()
@@ -124,7 +150,7 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
         world
             .get::<Mesh3d>(entity)
             .is_some()
-            .then(|| crate::route::fallback_material(world))
+            .then(|| crate::route::fallback_material_for_geometry(world, double_sided))
     }) else {
         return;
     };
@@ -138,27 +164,37 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
             .cloned()
         {
             if crate::extended_skin::set_extended_material(world, entity, base) {
+                if world
+                    .get::<super::ProjectedSourceMaterial>(entity)
+                    .is_none_or(|source| source.0 != handle)
+                {
+                    world
+                        .entity_mut(entity)
+                        .insert(super::ProjectedSourceMaterial(handle.clone()));
+                }
                 mark_render_projection_dirty(world, entity);
                 return;
             }
         }
     }
-    let changed = if let Some(mut mat) = world.get_mut::<MeshMaterial3d<StandardMaterial>>(entity) {
-        if mat.0 == handle {
-            false
-        } else {
-            mat.0 = handle;
-            true
-        }
-    } else if let Ok(mut e) = world.get_entity_mut(entity) {
-        e.insert(MeshMaterial3d(handle));
-        true
-    } else {
-        false
-    };
+    let changed = super::project_authored_material(world, entity, handle);
     if changed {
         mark_render_projection_dirty(world, entity);
     }
+}
+
+fn has_texture_inputs(descriptor: &ReadPreviewMaterial) -> bool {
+    [
+        &descriptor.diffuse_texture,
+        &descriptor.normal_texture,
+        &descriptor.roughness_texture,
+        &descriptor.metallic_texture,
+        &descriptor.opacity_texture,
+        &descriptor.emissive_texture,
+        &descriptor.occlusion_texture,
+    ]
+    .into_iter()
+    .any(Option::is_some)
 }
 
 fn static_untextured_material(
@@ -167,17 +203,7 @@ fn static_untextured_material(
     dependencies: &[String],
 ) -> bool {
     descriptor.uv_transform.is_none()
-        && [
-            &descriptor.diffuse_texture,
-            &descriptor.normal_texture,
-            &descriptor.roughness_texture,
-            &descriptor.metallic_texture,
-            &descriptor.opacity_texture,
-            &descriptor.emissive_texture,
-            &descriptor.occlusion_texture,
-        ]
-        .into_iter()
-        .all(Option::is_none)
+        && !has_texture_inputs(descriptor)
         && dependencies.len() <= 64
         && dependencies.iter().all(|path| {
             openusd::sdf::path(path)
@@ -214,10 +240,58 @@ fn reproject_consumers(ctx: &RouteCtx, world: &mut World) {
     }
 }
 
-pub(super) fn build_standard_material(
+pub(in crate::route) fn apply_face_policy(material: &mut StandardMaterial, double_sided: bool) {
+    material.double_sided = double_sided;
+    material.cull_mode = if double_sided { None } else { Some(Face::Back) };
+}
+
+fn source_alpha_mode(read: &ReadPreviewMaterial) -> AlphaMode {
+    if let Some(cutoff) = read
+        .opacity_threshold
+        .filter(|value| value.is_finite() && *value > 0.0)
+    {
+        AlphaMode::Mask(cutoff.clamp(0.0, 1.0))
+    } else if read.opacity.is_some_and(|a| a < 1.0) {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    }
+}
+
+pub(super) fn material_seed_matches(
+    material: &StandardMaterial,
     read: &ReadPreviewMaterial,
-    world: &mut World,
-) -> StandardMaterial {
+    double_sided: bool,
+) -> bool {
+    // A hydrated image handle does not prove which composed texture bytes,
+    // sampler or resolver context produced it. The seed contract has no such
+    // proof at consumption time; textured inputs use the normal source route.
+    if has_texture_inputs(read)
+        || material.base_color_texture.is_some()
+        || material.normal_map_texture.is_some()
+        || material.metallic_roughness_texture.is_some()
+        || material.emissive_texture.is_some()
+        || material.occlusion_texture.is_some()
+    {
+        return false;
+    }
+    let mut expected = build_material_parameters(read);
+    apply_face_policy(&mut expected, double_sided);
+    material.double_sided == expected.double_sided
+        && material.cull_mode == expected.cull_mode
+        && material.alpha_mode == expected.alpha_mode
+        && material.base_color.to_srgba() == expected.base_color.to_srgba()
+        && material.perceptual_roughness == expected.perceptual_roughness
+        && material.metallic == expected.metallic
+        && material.emissive == expected.emissive
+        && material.ior == expected.ior
+        && material.uv_transform == expected.uv_transform
+        && material.unlit == expected.unlit
+}
+
+/// The scalar and UV conversion is shared by seed qualification and normal
+/// material construction so defaults and authored-property rules cannot drift.
+fn build_material_parameters(read: &ReadPreviewMaterial) -> StandardMaterial {
     let mut m = StandardMaterial::default();
     if let Some(c) = read.diffuse_color {
         let a = read.opacity.unwrap_or(1.0);
@@ -225,9 +299,7 @@ pub(super) fn build_standard_material(
     } else if let Some(a) = read.opacity {
         m.base_color.set_alpha(a);
     }
-    if read.opacity.is_some_and(|a| a < 1.0) {
-        m.alpha_mode = AlphaMode::Blend;
-    }
+    m.alpha_mode = source_alpha_mode(read);
     if let Some(r) = read.roughness {
         m.perceptual_roughness = r;
     }
@@ -248,6 +320,14 @@ pub(super) fn build_standard_material(
         );
     }
 
+    m
+}
+
+pub(super) fn build_standard_material(
+    read: &ReadPreviewMaterial,
+    world: &mut World,
+) -> StandardMaterial {
+    let mut m = build_material_parameters(read);
     // Resolve textures from cache/disk/usdz; sampler is part of the source recipe.
     let wrap = |name: &str| read.texture_wraps.get(name).copied().unwrap_or([0, 0]);
     if let Some(p) = &read.diffuse_texture {

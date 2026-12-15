@@ -14,11 +14,213 @@ use viewport_protocol::RuntimeProfile;
 use super::*;
 use crate::cache::blobs::{BlobStore, PreparedMeshBlob, prepare_mesh_payload};
 use crate::cache::{ProjectCacheDescriptor, ProjectCacheTarget};
-use crate::project::catalog::manifest_store::ManifestStore;
 use crate::document::runtime::delivery::{RuntimeHierarchyEntity, RuntimeHierarchyGeometry};
 use crate::document::runtime::payload::{
     RUNTIME_MATERIAL_VERSION, RuntimeMaterialTextures, RuntimeTextureBlob, RuntimeTextureColorSpace,
 };
+use crate::project::catalog::manifest_store::ManifestStore;
+
+#[test]
+fn hydrated_material_preserves_authored_sidedness_and_cutoff() -> Result<()> {
+    use bevy::render::render_resource::Face;
+
+    let mut descriptor = RuntimeMaterialBlob {
+        version: RUNTIME_MATERIAL_VERSION,
+        base_color: [0.2, 0.3, 0.4, 0.8],
+        emissive: [0.1, 0.2, 0.3, 1.0],
+        perceptual_roughness: 0.4,
+        metallic: 0.1,
+        ior: 1.5,
+        alpha_mode: RuntimeAlphaMode::Mask { cutoff: 0.45 },
+        double_sided: true,
+        unlit: false,
+        uv_transform: [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]],
+        textures: RuntimeMaterialTextures::default(),
+    };
+    let hydrated = standard_material(&descriptor, &HashMap::new())?;
+    assert!(hydrated.double_sided);
+    assert_eq!(hydrated.cull_mode, None);
+    assert_eq!(hydrated.alpha_mode, AlphaMode::Mask(0.45));
+    descriptor.double_sided = false;
+    let hydrated = standard_material(&descriptor, &HashMap::new())?;
+    assert!(!hydrated.double_sided);
+    assert_eq!(hydrated.cull_mode, Some(Face::Back));
+    assert_eq!(hydrated.alpha_mode, AlphaMode::Mask(0.45));
+    Ok(())
+}
+
+#[test]
+fn runtime_material_round_trip_rejects_old_versions_and_tracks_texture_content() -> Result<()> {
+    use crate::document::runtime::payload::prepare_runtime_payloads_for_paths;
+    use bevy::render::render_resource::Face;
+    use usd_bevy::{UsdPrimRef, route::material::ProjectedSourceMaterial};
+
+    let directory = tempdir()?;
+    let store = FilesystemBlobStore::new(directory.path().join(OBJECTS_DIRECTORY))?;
+    let mut world = World::new();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<Assets<StandardMaterial>>();
+    let encoded = serde_json::to_vec(&RuntimeTextureBlob {
+        version: 1,
+        color_space: RuntimeTextureColorSpace::Srgb,
+        width: 1,
+        height: 1,
+        rgba8: vec![255, 0, 0, 255],
+    })?;
+    let image = world
+        .resource_mut::<Assets<Image>>()
+        .add(RuntimeTexturePayload::decode(&encoded)?.into_image(None)?);
+    let authored = StandardMaterial {
+        base_color: Color::srgba(0.2, 0.3, 0.4, 0.8),
+        emissive: LinearRgba::rgb(0.1, 0.2, 0.3),
+        metallic: 0.25,
+        perceptual_roughness: 0.45,
+        ior: 1.4,
+        alpha_mode: AlphaMode::Mask(0.35),
+        double_sided: true,
+        cull_mode: None,
+        uv_transform: Affine2::from_scale_angle_translation(
+            Vec2::new(2.0, 3.0),
+            0.2,
+            Vec2::new(0.4, 0.5),
+        ),
+        base_color_texture: Some(image.clone()),
+        ..Default::default()
+    };
+    let source = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(authored.clone());
+    world.spawn((
+        UsdPrimRef::new("/Mesh"),
+        ProjectedSourceMaterial(source.clone()),
+    ));
+    let paths = ["/Mesh".to_owned()];
+    let first = prepare_runtime_payloads_for_paths(&mut world, &paths);
+    assert!(first.complete);
+    assert_eq!(first.materials.len(), 1);
+    assert_eq!(first.textures.len(), 1);
+    let material = &first.materials[0];
+    let texture = &first.textures[0];
+    assert_eq!(store.put(&material.bytes)?, material.blob_id);
+    assert_eq!(store.put(&texture.bytes)?, texture.blob_id);
+    let mut reference = RuntimeBlobReference {
+        blob_id: material.blob_id.0.clone(),
+        payload_kind: RuntimePayloadKind::Material,
+        payload_version: RUNTIME_MATERIAL_VERSION,
+        byte_size: material.bytes.len() as u64,
+    };
+    let bytes = read_blob(
+        &store,
+        &reference,
+        RuntimePayloadKind::Material,
+        RUNTIME_MATERIAL_VERSION,
+    )?;
+    let descriptor: RuntimeMaterialBlob = serde_json::from_slice(&bytes)?;
+    descriptor.validate()?;
+    let texture_reference = RuntimeBlobReference {
+        blob_id: texture.blob_id.0.clone(),
+        payload_kind: RuntimePayloadKind::Texture,
+        payload_version: crate::document::runtime::payload::RUNTIME_TEXTURE_VERSION,
+        byte_size: texture.bytes.len() as u64,
+    };
+    let texture_bytes = read_blob(
+        &store,
+        &texture_reference,
+        RuntimePayloadKind::Texture,
+        crate::document::runtime::payload::RUNTIME_TEXTURE_VERSION,
+    )?;
+    let hydrated_image = world
+        .resource_mut::<Assets<Image>>()
+        .add(RuntimeTexturePayload::decode(&texture_bytes)?.into_image(None)?);
+    let hydrated = standard_material(
+        &descriptor,
+        &HashMap::from([(texture.blob_id.0.clone(), hydrated_image.clone())]),
+    )?;
+    assert_eq!(
+        hydrated.base_color.to_srgba(),
+        authored.base_color.to_srgba()
+    );
+    assert_eq!(hydrated.emissive, authored.emissive);
+    assert_eq!(hydrated.alpha_mode, authored.alpha_mode);
+    assert_eq!(hydrated.metallic, authored.metallic);
+    assert_eq!(hydrated.perceptual_roughness, authored.perceptual_roughness);
+    assert_eq!(hydrated.ior, authored.ior);
+    assert_eq!(hydrated.uv_transform, authored.uv_transform);
+    assert!(hydrated.double_sided);
+    assert_eq!(hydrated.cull_mode, None::<Face>);
+    assert_eq!(hydrated.base_color_texture, Some(hydrated_image));
+    reference.payload_version = RUNTIME_MATERIAL_VERSION - 1;
+    assert!(
+        read_blob(
+            &store,
+            &reference,
+            RuntimePayloadKind::Material,
+            RUNTIME_MATERIAL_VERSION
+        )
+        .is_err()
+    );
+    let mut obsolete = descriptor;
+    obsolete.version = RUNTIME_MATERIAL_VERSION - 1;
+    assert!(obsolete.validate().is_err());
+    reference.payload_version = RUNTIME_MATERIAL_VERSION + 1;
+    assert!(
+        read_blob(
+            &store,
+            &reference,
+            RuntimePayloadKind::Material,
+            RUNTIME_MATERIAL_VERSION
+        )
+        .is_err()
+    );
+    obsolete.version = RUNTIME_MATERIAL_VERSION + 1;
+    assert!(obsolete.validate().is_err());
+
+    // Same material handle and alpha mode, independently changed authored
+    // scalar inputs must each alter the runtime payload identity.
+    let changes: [fn(&mut StandardMaterial); 4] = [
+        |material| material.base_color = Color::srgba(0.9, 0.3, 0.4, 0.8),
+        |material| material.metallic = 0.8,
+        |material| material.perceptual_roughness = 0.9,
+        |material| material.emissive = LinearRgba::rgb(0.7, 0.2, 0.3),
+    ];
+    for change in changes {
+        {
+            let mut assets = world.resource_mut::<Assets<StandardMaterial>>();
+            let mut material = assets.get_mut(&source).unwrap();
+            *material = authored.clone();
+            change(&mut material);
+            assert_eq!(material.alpha_mode, authored.alpha_mode);
+        }
+        let updated = prepare_runtime_payloads_for_paths(&mut world, &paths);
+        assert!(updated.complete);
+        assert_ne!(updated.material_by_entity, first.material_by_entity);
+    }
+    *world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .get_mut(&source)
+        .unwrap() = authored.clone();
+
+    // No material or image handle replacement: the content-derived texture
+    // and material blob identities must still change on the next capture.
+    world
+        .resource_mut::<Assets<Image>>()
+        .get_mut(&image)
+        .unwrap()
+        .data = Some(vec![0, 255, 0, 255]);
+    let second = prepare_runtime_payloads_for_paths(&mut world, &paths);
+    assert!(second.complete);
+    assert_ne!(second.textures[0].blob_id, first.textures[0].blob_id);
+    assert_ne!(second.material_by_entity, first.material_by_entity);
+    assert_eq!(
+        world
+            .resource::<Assets<StandardMaterial>>()
+            .get(&source)
+            .unwrap()
+            .base_color_texture,
+        Some(image)
+    );
+    Ok(())
+}
 
 fn digest(value: u8) -> HashDigest {
     HashDigest::new([value; HashDigest::BYTE_LEN])
@@ -175,9 +377,15 @@ fn fixture_with_black_border(
     let store = ProjectCacheStore::new(project.path());
     let generation = store.advance_generation(&identity.target, identity.config_hash)?;
     let revision = identity.revision_digest(project.path())?;
-    assert!(store.publish_generation(&ProjectCacheDescriptor::new(
-        identity.clone(), ProjectCacheState::Ready, Some(manifest.clone()),
-    )?, generation, revision)?);
+    assert!(store.publish_generation(
+        &ProjectCacheDescriptor::new(
+            identity.clone(),
+            ProjectCacheState::Ready,
+            Some(manifest.clone()),
+        )?,
+        generation,
+        revision
+    )?);
     let project_root = project.path().to_path_buf();
     Ok((
         project,
@@ -300,9 +508,15 @@ fn pre_provenance_cache_misses_and_current_cache_rehydrates() -> Result<()> {
     old_identity.config_hash = usd_semantic::SemanticConfig::default().hash();
     let generation = store.advance_generation(&old_identity.target, old_identity.config_hash)?;
     let revision = old_identity.revision_digest(project.path())?;
-    assert!(store.publish_generation(&ProjectCacheDescriptor::new(
-        old_identity.clone(), ProjectCacheState::Ready, Some(manifest.clone()),
-    )?, generation, revision)?);
+    assert!(store.publish_generation(
+        &ProjectCacheDescriptor::new(
+            old_identity.clone(),
+            ProjectCacheState::Ready,
+            Some(manifest.clone()),
+        )?,
+        generation,
+        revision
+    )?);
     assert!(store.load(&old_identity)?.is_some());
     assert!(store.load(&context.identity)?.is_none());
 
@@ -314,11 +528,18 @@ fn pre_provenance_cache_misses_and_current_cache_rehydrates() -> Result<()> {
     assert!(!hydrate_project_cache(&mut world, &context)?);
     assert_eq!(world.resource::<ProjectionSeed>().pending_materials(), 0);
 
-    let generation = store.advance_generation(&context.identity.target, context.identity.config_hash)?;
+    let generation =
+        store.advance_generation(&context.identity.target, context.identity.config_hash)?;
     let revision = context.identity.revision_digest(project.path())?;
-    assert!(store.publish_generation(&ProjectCacheDescriptor::new(
-        context.identity.clone(), ProjectCacheState::Ready, Some(manifest),
-    )?, generation, revision)?);
+    assert!(store.publish_generation(
+        &ProjectCacheDescriptor::new(
+            context.identity.clone(),
+            ProjectCacheState::Ready,
+            Some(manifest),
+        )?,
+        generation,
+        revision
+    )?);
     assert!(hydrate_project_cache(&mut world, &context)?);
     let material = world
         .resource::<Assets<StandardMaterial>>()

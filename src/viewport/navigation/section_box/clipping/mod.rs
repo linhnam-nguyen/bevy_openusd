@@ -1,12 +1,20 @@
 //! Renderer-only six-plane clipping through a compositional Extended StandardMaterial.
 
-use std::collections::{HashMap, HashSet};
+use crate::viewport::presentation::material::SurfaceVariants;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use usd_bevy::route::material::ProjectedSourceMaterial;
 
 use bevy::asset::{AssetEvent, Handle, load_internal_asset, uuid_handle};
 use bevy::ecs::system::SystemParam;
-use bevy::pbr::{ExtendedMaterial, MaterialExtension, MeshMaterial3d, StandardMaterial};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{
+    ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
+    MeshMaterial3d, MeshPipelineKey, StandardMaterial,
+};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::render_resource::{
+    AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+};
 use bevy::shader::{Shader, ShaderRef};
 use viewport_protocol::{ColorRgb8, RenderMode, SceneAnchor};
 
@@ -18,7 +26,21 @@ use crate::viewport::rendering::scene::visualization::{
     OriginalRenderMaterial, UniformRenderMaterial,
 };
 
+mod inspection;
+mod ownership;
 mod support;
+mod transition;
+mod work;
+
+pub(crate) use inspection::InspectionTransparency;
+pub(crate) use ownership::register_surface_observers;
+use ownership::{RetainedAuthored, SurfaceDependencies};
+pub(crate) use support::inspection_material_supported;
+use work::{PendingSurfaceWork, SurfaceRefresh};
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/viewport/section_box/surface_variant_tests.rs"]
+mod surface_variant_tests;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/viewport/section_box/clipping_tests.rs"]
@@ -51,17 +73,54 @@ pub(crate) fn register_embedded_shaders(app: &mut App) {
     );
 }
 
-#[derive(Clone, Copy, Debug, Default, Reflect, ShaderType)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, ShaderType)]
 struct SectionClipUniform {
     world_to_box: Mat4,
     enabled: u32,
     _padding: Vec3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Reflect, ShaderType)]
+struct SurfacePresentationUniform {
+    tint: Vec4,
+    opacity: f32,
+    inspection: u32,
+    tint_enabled: u32,
+    _padding: u32,
+}
+
+impl Default for SurfacePresentationUniform {
+    fn default() -> Self {
+        Self {
+            tint: Vec4::ONE,
+            opacity: 1.0,
+            inspection: 0,
+            tint_enabled: 0,
+            _padding: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SectionClipMaterialKey {
+    inspection: bool,
+}
+
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[bind_group_data(SectionClipMaterialKey)]
 pub(crate) struct SectionClipExtension {
     #[uniform(100)]
     clip: SectionClipUniform,
+    #[uniform(101)]
+    surface: SurfacePresentationUniform,
+}
+
+impl From<&SectionClipExtension> for SectionClipMaterialKey {
+    fn from(extension: &SectionClipExtension) -> Self {
+        Self {
+            inspection: extension.surface.inspection != 0,
+        }
+    }
 }
 
 impl SectionClipExtension {
@@ -88,30 +147,117 @@ impl MaterialExtension for SectionClipExtension {
     fn deferred_fragment_shader() -> ShaderRef {
         SECTION_CLIP_SHADER_HANDLE.into()
     }
+
+    fn alpha_mode_override(&self) -> Option<AlphaMode> {
+        (self.surface.inspection != 0).then_some(AlphaMode::Blend)
+    }
+
+    fn specialize(
+        _pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        let blend = key.mesh_key & MeshPipelineKey::BLEND_RESERVED_BITS;
+        if key.bind_group_data.inspection && blend == MeshPipelineKey::BLEND_ALPHA {
+            // Camera-only double-sided inspection. The base cull policy
+            // remains intact for the depth-only shadow specialization.
+            descriptor.primitive.cull_mode = None;
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                if !fragment.shader_defs.contains(&"MAY_DISCARD".into()) {
+                    fragment.shader_defs.push("MAY_DISCARD".into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-/// The StandardMaterial route that remains visible below the clipping wrapper.
-/// It is the composition boundary for the frozen B2/B5 presentation systems.
+/// The ordinary material route retained below the composed presentation wrapper.
+/// It owns restoration when temporary clipping or inspection ends.
 #[derive(Component, Debug, Clone)]
 pub(crate) struct SectionClipUnderlyingMaterial(pub(crate) Handle<StandardMaterial>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SurfaceVariantKey {
+    authored: AssetId<StandardMaterial>,
+    route: AssetId<StandardMaterial>,
+    inspection: bool,
+    clipped: bool,
+    // A missing authoritative asset may use a retained representation. Its
+    // identity is deliberately not interchangeable with the live-source key.
+    recovery: Option<u64>,
+}
+
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SectionClipProjectionState {
-    active_entities: HashSet<Entity>,
+    active_entities: BTreeSet<Entity>,
+    // Only actual clipped membership and plane changes invalidate geometric picking.
+    clipped_entities: HashSet<Entity>,
+    last_clip_transform: Option<Mat4>,
+    last_clip_requested: bool,
+    last_effect_enabled: bool,
+    last_stage_generation: Option<u64>,
+    last_source_stage: Option<(u64, u64)>,
+    active_materials: HashMap<Entity, SurfaceVariantKey>,
+    // Suppress notifications for this owner's own binding writes. Source and
+    // topology observers remain authoritative; commit revalidates the live route.
+    committing_surface: Option<Entity>,
+    last_queue_totals: (usize, usize),
+    active_variant_users: HashMap<SurfaceVariantKey, usize>,
+    retired_variants: HashSet<SurfaceVariantKey>,
+    retirement_queue: VecDeque<SurfaceVariantKey>,
+    dependencies: SurfaceDependencies,
+    retained_sources: HashMap<SurfaceVariantKey, RetainedAuthored>,
+    next_snapshot: u64,
+    route_audit_cursor: Option<Entity>,
+    pending: PendingSurfaceWork,
+    refresh: SurfaceRefresh,
+    membership_refresh: SurfaceRefresh,
+    ordinary_variants: SurfaceVariants,
     pick_revision: u64,
-    selected_meshes: HashSet<Entity>,
+    selected_meshes: BTreeSet<Entity>,
     hovered_meshes: HashSet<Entity>,
-    material_cache: HashMap<AssetId<StandardMaterial>, Handle<SectionClipMaterial>>,
+    hovered_root: Option<Entity>,
+    hovered_large: bool,
+    hover_revision: u64,
+    hover_ancestry: HashMap<Entity, (u64, Entity)>,
+    material_cache: HashMap<SurfaceVariantKey, Handle<SectionClipMaterial>>,
     last_targets: Option<Vec<SceneAnchor>>,
     last_hovered_anchor: Option<SceneAnchor>,
     last_hover_enabled: Option<bool>,
     last_state_revision: Option<u64>,
     last_scene_revision: Option<u64>,
+    last_resident_binding_revision: Option<u64>,
     last_projection_generation: Option<u64>,
     last_presentation: Option<SectionClipPresentationKey>,
 }
 
 impl SectionClipProjectionState {
+    fn record_geometric_change(&mut self, membership_changed: bool, transform: Option<Mat4>) {
+        if membership_changed || self.last_clip_transform != transform {
+            self.pick_revision = self.pick_revision.wrapping_add(1);
+        }
+        self.last_clip_transform = transform;
+    }
+
+    fn take_pending_work(
+        &mut self,
+        geometry: BTreeSet<Entity>,
+        budget: usize,
+    ) -> Vec<(Entity, bool)> {
+        self.pending.take(geometry, budget)
+    }
+
+    fn advance_refresh(&mut self, enabled: bool, budget: usize) -> usize {
+        self.refresh.advance(
+            &self.active_entities,
+            enabled.then_some(&self.selected_meshes),
+            &mut self.pending,
+            budget,
+        )
+    }
+
     pub(crate) fn pick_revision(&self) -> u64 {
         self.pick_revision
     }
@@ -126,12 +272,55 @@ struct SectionClipPresentationKey {
     hover_color_enabled: bool,
     hover_color: ColorRgb8,
     hovered_anchor: Option<SceneAnchor>,
+    inspection_opacity_bits: Option<u32>,
 }
 
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SectionClipDiagnostics {
     pub(crate) unsupported_entities: HashSet<Entity>,
     pub(crate) missing_material_entities: HashSet<Entity>,
+    pub(crate) unsupported_inspection_materials: HashSet<AssetId<StandardMaterial>>,
+    // Foreign claims can become inactive without removing the marker itself.
+    // Track that policy separately from unsupported authored materials.
+    foreign_owned_entities: HashSet<Entity>,
+    pub(crate) work: SectionClipWorkDiagnostics,
+}
+
+/// Per-update work and commit counts distinguish CPU reconciliation pressure
+/// from shared asset writes and frame/GPU cost.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SectionClipWorkDiagnostics {
+    pub(crate) ordinary_attempts: usize,
+    pub(crate) geometric_attempts: usize,
+    pub(crate) committed: usize,
+    pub(crate) rejected: usize,
+    pub(crate) skipped: usize,
+    pub(crate) audit_examined: usize,
+    pub(crate) selection_membership_examined: usize,
+    pub(crate) hover_nodes_examined: usize,
+    pub(crate) hover_ancestry_steps: usize,
+    pub(crate) deferred_hover_attempts: usize,
+    pub(crate) refresh_examined: usize,
+    pub(crate) dependency_events: usize,
+    pub(crate) dependency_events_examined: usize,
+    pub(crate) coalesced_dependency_batches: usize,
+    pub(crate) dependency_users_examined: usize,
+    pub(crate) variant_preparations: usize,
+    pub(crate) shared_variant_writes: usize,
+    /// Isolated ordinary assets reserved and then published this update.
+    pub(crate) ordinary_variant_allocations: usize,
+    pub(crate) ordinary_variant_publications: usize,
+    pub(crate) retirement_checks: usize,
+    pub(crate) queue_insertions: usize,
+    pub(crate) queue_removals: usize,
+    pub(crate) pending: usize,
+    pub(crate) retirement_pending: usize,
+    pub(crate) cached_variants: usize,
+    pub(crate) active_users: usize,
+    pub(crate) preparation_time: std::time::Duration,
+    pub(crate) reconciliation_time: std::time::Duration,
+    pub(crate) commit_time: std::time::Duration,
+    pub(crate) retirement_time: std::time::Duration,
 }
 
 #[derive(SystemParam)]
@@ -143,8 +332,11 @@ pub(crate) struct SectionClipSystemParam<'w, 's> {
     projection: ResMut<'w, SectionClipProjectionState>,
     selected_projection: Option<Res<'w, SelectedRenderableProjection>>,
     boundary_fallback: Option<Res<'w, SelectionBoundaryFallback>>,
+    inspection: Option<ResMut<'w, InspectionTransparency>>,
+    stage_info: Option<Res<'w, crate::viewport::stage::StageInfo>>,
     diagnostics: ResMut<'w, SectionClipDiagnostics>,
-    standard_materials: Res<'w, Assets<StandardMaterial>>,
+    standard_materials: ResMut<'w, Assets<StandardMaterial>>,
+    sources: Query<'w, 's, &'static ProjectedSourceMaterial>,
     clip_materials: ResMut<'w, Assets<SectionClipMaterial>>,
     mesh_hierarchy: Query<'w, 's, (Option<&'static Mesh3d>, Option<&'static Children>)>,
     renderables: Query<
@@ -161,18 +353,8 @@ pub(crate) struct SectionClipSystemParam<'w, 's> {
         ),
         With<Mesh3d>,
     >,
-    changed_clipped: Query<
-        'w,
-        's,
-        Entity,
-        (
-            With<SectionClipUnderlyingMaterial>,
-            Or<(
-                Added<SectionClipUnderlyingMaterial>,
-                Changed<SectionClipUnderlyingMaterial>,
-                Changed<MeshMaterial3d<SectionClipMaterial>>,
-            )>,
-        ),
-    >,
+    parents: Query<'w, 's, &'static ChildOf>,
+    removed_meshes: RemovedComponents<'w, 's, Mesh3d>,
+    removed_wrappers: RemovedComponents<'w, 's, MeshMaterial3d<SectionClipMaterial>>,
     standard_material_events: Option<MessageReader<'w, 's, AssetEvent<StandardMaterial>>>,
 }

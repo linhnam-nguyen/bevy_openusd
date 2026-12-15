@@ -978,6 +978,61 @@ impl NativeRenderer {
     pub fn control(&self) -> NativeControl {
         self.state().control()
     }
+    /// Apply a transient inspection action from trusted, in-process host code.
+    /// The caller must supply the live subscribed controller's invocation token
+    /// and observed stamp. None disables inspection. No serialized command is added.
+    pub fn set_inspection_transparency(
+        &mut self,
+        session: &NativeSessionId,
+        token: u64,
+        stamp: viewport_protocol::viewport::interaction::InteractionStamp,
+        opacity: Option<f32>,
+    ) -> Result<(), NativeError> {
+        use crate::viewport::navigation::interaction::{
+            InspectionInvocation, apply_native_inspection,
+        };
+        let state = self.state_mut();
+        if state.gpu_retired || state.terminal_gpu_failure.is_some() {
+            return Err(NativeError::new(
+                NativeErrorKind::AdmissionFailed,
+                "Native renderer is unavailable",
+            ));
+        }
+        let control = state.control.clone();
+        let _permit = control.controller_execution(session).map_err(|error| {
+            NativeError::new(NativeErrorKind::SessionRejected, format!("{error:?}"))
+        })?;
+        // Synchronous host effects must not overtake queued controller actions.
+        if !control.idle_for_document_decision()
+            || state
+                .app
+                .world()
+                .get_resource::<crate::api::ViewportCommandInbox>()
+                .is_some_and(|queue| !queue.is_empty())
+            || state
+                .app
+                .world()
+                .get_resource::<crate::api::ViewportTreeCommandInbox>()
+                .is_some_and(|queue| !queue.is_empty())
+        {
+            return Err(NativeError::new(
+                NativeErrorKind::AdmissionFailed,
+                "Native controller has pending work",
+            ));
+        }
+        apply_native_inspection(
+            state.app.world_mut(),
+            InspectionInvocation {
+                session,
+                token,
+                stamp,
+                opacity,
+            },
+            &_permit,
+        )
+        .map_err(|message| NativeError::new(NativeErrorKind::AdmissionFailed, message))
+    }
+
     pub fn admission_retired(&self) -> bool {
         self.state().admission_retired()
     }

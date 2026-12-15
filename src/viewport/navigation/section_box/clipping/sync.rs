@@ -1,56 +1,394 @@
-use std::collections::HashSet;
+//! Clipping/inspection orchestration. Ordinary hover and selection retain their bounded owner.
 
-use bevy::pbr::{MeshMaterial3d, StandardMaterial};
-use bevy::prelude::{Commands, Res, Vec3};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
-use super::super::super::selection::HoveredTarget;
+use bevy::asset::AssetEvent;
+use bevy::ecs::system::SystemState;
+use bevy::prelude::{Assets, Entity, Mat4, Mut, Res, Vec3, World};
+use viewport_protocol::RenderMode;
+
+use super::super::super::selection::{HoveredTarget, color::MAX_PRESENTATION_ENTITIES_PER_UPDATE};
 use super::super::SectionBoxState;
 use super::support::{
-    apply_composed_route, clear_recovered_clip_diagnostics, compose_clipped_route,
-    ensure_clip_material, prune_material_cache, selected_meshes,
+    SurfaceMaterialPlan, clear_recovered_clip_diagnostics, compose_clipped_route,
+    plan_surface_variant, selected_meshes, surface_variant_key,
 };
+use super::transition::{SurfaceBindingSnapshot, SurfaceBindingTransition, SurfaceFrameSnapshot};
 use super::{
-    SectionClipMaterial, SectionClipPresentationKey, SectionClipSystemParam,
-    SectionClipUnderlyingMaterial, SectionClipUniform,
+    SectionClipDiagnostics, SectionClipMaterial, SectionClipPresentationKey,
+    SectionClipProjectionState, SectionClipSystemParam, SectionClipUniform, SurfaceVariantKey,
 };
 use crate::viewport::presentation::ViewerSettingsState;
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
 
-#[allow(clippy::type_complexity)]
+#[derive(Clone, Copy)]
+struct FrameIntent {
+    mode: RenderMode,
+    opacity: Option<f32>,
+    clipping: bool,
+    enabled: bool,
+    stage_changed: bool,
+    clipping_changed: bool,
+    enabled_changed: bool,
+    transform: Mat4,
+}
+
+pub(crate) type ClipSyncParams = (
+    Res<'static, SectionBoxState>,
+    Res<'static, ViewerSettingsState>,
+    Res<'static, DisplayToggles>,
+    Res<'static, HoveredTarget>,
+    Res<'static, SceneAnchorIndex>,
+    SectionClipSystemParam<'static, 'static>,
+);
+
+/// The existing chained overlay slot is exclusive so preparation, material
+/// writes, binding commits and geometric revision publication cannot be split
+/// across a renderer extraction or another presentation system.
 pub(crate) fn sync_section_box_clipping(
-    state: Res<SectionBoxState>,
-    settings: Res<ViewerSettingsState>,
-    toggles: Res<DisplayToggles>,
-    hovered_target: Res<HoveredTarget>,
-    scene_index: Res<SceneAnchorIndex>,
-    mut commands: Commands,
-    params: SectionClipSystemParam,
+    world: &mut World,
+    system: &mut SystemState<ClipSyncParams>,
 ) {
+    let source_stage = world
+        .get_non_send::<usd_bevy::LiveStage>()
+        .map(|stage| stage.stage_identity());
+    let preparation_started = std::time::Instant::now();
+    let (intent, active_work) = {
+        let Ok((state, settings, toggles, hovered_target, scene_index, mut params)) =
+            system.get_mut(world)
+        else {
+            return;
+        };
+        let intent = begin_frame(&state, &toggles, &mut params, source_stage);
+        let mut geometry = ingest_invalidations(&mut params, intent.enabled);
+        let active_work = if !finish_idle_frame(&mut params, intent.enabled, geometry.is_empty()) {
+            geometry.extend(prepare_presentation_work(
+                &state,
+                &settings,
+                &hovered_target,
+                &scene_index,
+                &mut params,
+                intent,
+            ));
+            let refresh_examined = params
+                .projection
+                .advance_refresh(intent.enabled, MAX_PRESENTATION_ENTITIES_PER_UPDATE);
+            params.diagnostics.work.refresh_examined = refresh_examined;
+            let audit_entities = collect_audit_entities(&mut params.projection, intent.enabled);
+            Some((geometry, audit_entities))
+        } else {
+            params.diagnostics.work.preparation_time = preparation_started.elapsed();
+            None
+        };
+        (intent, active_work)
+    };
+    let mut transitions = Vec::new();
+    if let Some((geometry, audit_entities)) = active_work {
+        let audit_routes = capture_binding_snapshots(world, audit_entities.iter().copied());
+        let work = {
+            let Ok((_, _, _, _, _, mut params)) = system.get_mut(world) else {
+                return;
+            };
+            audit_material_routes(&mut params, intent.enabled, &audit_entities, &audit_routes);
+            let work = params
+                .projection
+                .take_pending_work(geometry, MAX_PRESENTATION_ENTITIES_PER_UPDATE);
+            params.diagnostics.work.preparation_time = preparation_started.elapsed();
+            work
+        };
+        let work_routes = capture_binding_snapshots(world, work.iter().map(|&(entity, _)| entity));
+        let Ok((_, settings, _, _, _, mut params)) = system.get_mut(world) else {
+            return;
+        };
+        let reconcile_started = std::time::Instant::now();
+        reconcile_surfaces(
+            &settings,
+            &mut params,
+            intent,
+            work,
+            &work_routes,
+            &mut transitions,
+        );
+        params.diagnostics.work.reconciliation_time = reconcile_started.elapsed();
+    }
+    let frame = SurfaceFrameSnapshot::capture(world);
+    system.apply(world);
+
+    let commit_started = std::time::Instant::now();
+    let mut geometry_changed = false;
+    for transition in transitions {
+        geometry_changed |= transition.commit(world, &frame);
+    }
+    // A material transaction rejected by an observer can retain a valid old
+    // wrapper. A real plane move still updates that wrapper's geometry; do not
+    // publish a picking revision for a transform only the prepared plan saw.
+    let same_stage = frame.stage_is_current(world);
+    let plane_writes =
+        world.resource_scope(|world, mut projection: Mut<SectionClipProjectionState>| {
+            let transform = if projection.clipped_entities.is_empty() {
+                None
+            } else if intent.clipping && same_stage {
+                Some(intent.transform)
+            } else {
+                projection.last_clip_transform
+            };
+            let mut writes = 0;
+            if let Some(transform) = transform
+                && same_stage
+                && projection.last_clip_transform != Some(transform)
+            {
+                let mut assets = world.resource_mut::<Assets<SectionClipMaterial>>();
+                for key in projection
+                    .active_variant_users
+                    .keys()
+                    .filter(|key| key.clipped)
+                {
+                    if let Some(handle) = projection.material_cache.get(key)
+                        && let Some(material) = assets.get(handle)
+                        && material.extension.clip.world_to_box != transform.inverse()
+                        && let Some(mut material) = assets.get_mut(handle)
+                    {
+                        material.extension.clip.world_to_box = transform.inverse();
+                        writes += 1;
+                    }
+                }
+            }
+            projection.record_geometric_change(geometry_changed, transform);
+            writes
+        });
+    let mut projection = world.resource_mut::<SectionClipProjectionState>();
+    projection.ordinary_variants.prune();
+    let totals = projection.pending.totals();
+    let previous = projection.last_queue_totals;
+    projection.last_queue_totals = totals;
+    let pending = projection.pending.len();
+    let retirement_pending = projection.retirement_queue.len();
+    let cached_variants = projection.material_cache.len();
+    let active_users = projection.active_materials.len();
+    drop(projection);
+    let mut diagnostics = world.resource_mut::<SectionClipDiagnostics>();
+    diagnostics.work.shared_variant_writes += plane_writes;
+    diagnostics.work.queue_insertions = totals.0.wrapping_sub(previous.0);
+    diagnostics.work.queue_removals = totals.1.wrapping_sub(previous.1);
+    diagnostics.work.pending = pending;
+    diagnostics.work.retirement_pending = retirement_pending;
+    diagnostics.work.cached_variants = cached_variants;
+    diagnostics.work.active_users = active_users;
+    diagnostics.work.commit_time = commit_started.elapsed();
+    bevy::log::trace!(target: "usdview::section_box", work = ?diagnostics.work, "surface reconciliation");
+}
+
+/// Generation-local lifecycle and material retirement run even when no work is pending.
+fn begin_frame(
+    state: &SectionBoxState,
+    toggles: &DisplayToggles,
+    params: &mut SectionClipSystemParam,
+    source_stage: Option<(u64, u64)>,
+) -> FrameIntent {
     let SectionClipSystemParam {
-        selection_material,
-        hover_material,
-        uniform_material,
-        mut projection,
+        projection,
+        inspection,
+        stage_info,
+        diagnostics,
+        clip_materials,
+        ..
+    } = params;
+    let generation = stage_info.as_ref().map(|stage| stage.activation_generation);
+    let source_changed = projection.last_source_stage != source_stage;
+    let stage_changed = projection.last_stage_generation != generation || source_changed;
+    let retired_source = source_changed && projection.last_source_stage.is_some();
+    projection.last_stage_generation = generation;
+    projection.last_source_stage = source_stage;
+    if let Some(inspection) = inspection.as_mut() {
+        if retired_source {
+            // Document reload may retain the activation generation while
+            // replacing the authoritative LiveStage.
+            **inspection = Default::default();
+        } else {
+            inspection.retire_unless(generation);
+        }
+    }
+    let mode = toggles.renderer.render_mode;
+    let opacity = inspection
+        .as_deref()
+        .zip(generation)
+        .and_then(|(inspection, generation)| inspection.opacity(generation, mode));
+    let clipping = state.enabled && state.visible;
+    let enabled = clipping || opacity.is_some();
+    let clipping_changed = projection.last_clip_requested != clipping;
+    let enabled_changed = projection.last_effect_enabled != enabled;
+    projection.last_clip_requested = clipping;
+    projection.last_effect_enabled = enabled;
+    let budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
+    let retirement_started = std::time::Instant::now();
+    let retirement_checks = projection.prune_retired_variants(clip_materials, budget);
+    let retirement_time = retirement_started.elapsed();
+    if stage_changed {
+        // Pending intents and retry dependencies are generation-local. Existing
+        // wrappers still need restoration in the geometric transaction below.
+        projection.pending.clear();
+        projection.refresh.clear();
+        projection.membership_refresh.clear();
+        projection.dependencies.clear_waiters();
+        projection.retained_sources.clear();
+        projection.route_audit_cursor = None;
+        projection.hover_ancestry.clear();
+        **diagnostics = super::SectionClipDiagnostics::default();
+    }
+
+    diagnostics.work = super::SectionClipWorkDiagnostics {
+        retirement_checks,
+        retirement_time,
+        ..Default::default()
+    };
+    FrameIntent {
+        mode,
+        opacity,
+        clipping,
+        enabled,
+        stage_changed,
+        clipping_changed,
+        enabled_changed,
+        transform: state.transform.to_matrix(),
+    }
+}
+
+/// Consume exact route removals and material asset events before preparing work.
+fn ingest_invalidations(params: &mut SectionClipSystemParam, enabled: bool) -> BTreeSet<Entity> {
+    let SectionClipSystemParam {
+        projection,
+        diagnostics,
+        renderables,
+        removed_meshes,
+        removed_wrappers,
+        standard_material_events,
+        ..
+    } = params;
+    let budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
+    let mut geometry = BTreeSet::new();
+    // Actual mesh/wrapper removals retire in the geometric lane. A stale
+    // removal message must not tear down a replacement wrapper.
+    for entity in removed_meshes.read().chain(removed_wrappers.read()) {
+        if let Ok((_, _, clip, _, _, _, _)) = renderables.get(entity) {
+            if clip.is_some() {
+                continue;
+            }
+            if projection.active_entities.contains(&entity) {
+                geometry.insert(entity);
+            } else if enabled && projection.selected_meshes.contains(&entity) {
+                projection.pending.extend([entity]);
+            }
+        } else {
+            if projection.active_entities.contains(&entity) {
+                geometry.insert(entity);
+            }
+            projection.selected_meshes.remove(&entity);
+            projection.hovered_meshes.remove(&entity);
+            projection.hover_ancestry.remove(&entity);
+            projection.dependencies.clear_waiter(entity);
+            clear_recovered_clip_diagnostics(diagnostics, entity);
+        }
+    }
+    if let Some(events) = standard_material_events.as_mut() {
+        let count = events.len();
+        diagnostics.work.dependency_events = count;
+        if count > budget {
+            // Messages expire. Do not retain a partially consumed reader and
+            // silently lose changes; a single epoch invalidates every cached
+            // dependency and the existing fair cursor refreshes live users.
+            events.clear();
+            projection.invalidate_all_assets();
+            diagnostics.work.coalesced_dependency_batches = 1;
+        } else {
+            let dirty_assets: HashSet<_> = events
+                .read()
+                .filter_map(|event| match event {
+                    AssetEvent::Added { id }
+                    | AssetEvent::Modified { id }
+                    | AssetEvent::Removed { id } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            diagnostics.work.dependency_events_examined = count;
+            diagnostics.work.dependency_users_examined =
+                projection.invalidate_assets(dirty_assets, budget);
+        }
+    }
+    geometry
+}
+
+fn finish_idle_frame(
+    params: &mut SectionClipSystemParam,
+    enabled: bool,
+    geometry_empty: bool,
+) -> bool {
+    let SectionClipSystemParam {
+        projection,
+        diagnostics,
+        ..
+    } = params;
+    if !enabled
+        && projection.active_entities.is_empty()
+        && geometry_empty
+        && projection.pending.is_empty()
+    {
+        projection.last_presentation = None;
+        projection.last_targets = None;
+        projection.last_projection_generation = None;
+        projection.selected_meshes.clear();
+        projection.hovered_meshes.clear();
+        projection.hovered_root = None;
+        projection.hovered_large = false;
+        projection.pending.clear();
+        projection.refresh.clear();
+        projection.membership_refresh.clear();
+        projection.dependencies.clear_waiters();
+        projection.route_audit_cursor = None;
+        projection.hover_ancestry.clear();
+        let work = diagnostics.work;
+        **diagnostics = super::SectionClipDiagnostics {
+            work,
+            ..Default::default()
+        };
+        return true;
+    }
+    false
+}
+
+/// Prepare current membership and geometric transactions without modifying render assets.
+fn prepare_presentation_work(
+    state: &SectionBoxState,
+    settings: &ViewerSettingsState,
+    hovered_target: &HoveredTarget,
+    scene_index: &SceneAnchorIndex,
+    params: &mut SectionClipSystemParam,
+    intent: FrameIntent,
+) -> BTreeSet<Entity> {
+    let SectionClipSystemParam {
+        projection,
         selected_projection,
         boundary_fallback,
-        mut diagnostics,
-        standard_materials,
-        mut clip_materials,
         mesh_hierarchy,
-        renderables,
-        changed_clipped,
-        mut standard_material_events,
+        diagnostics,
+        ..
     } = params;
+    let projection = &mut **projection;
+    let FrameIntent {
+        mode,
+        opacity,
+        clipping,
+        enabled,
+        stage_changed,
+        clipping_changed,
+        enabled_changed,
+        transform,
+    } = intent;
+    let budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
     let selection = settings.selection();
-    let force_color = |entity| {
-        boundary_fallback
-            .as_deref()
-            .zip(selected_projection.as_deref())
-            .is_some_and(|(fallback, projection)| fallback.contains_mesh(projection, entity))
-    };
     let presentation = SectionClipPresentationKey {
-        render_mode: toggles.renderer.render_mode,
+        render_mode: mode,
         selection_color_enabled: selection.color_change_enabled,
         boundary_fallback_revision: boundary_fallback
             .as_deref()
@@ -59,223 +397,626 @@ pub(crate) fn sync_section_box_clipping(
         hover_color_enabled: selection.hover_color_change_enabled,
         hover_color: selection.hover_color,
         hovered_anchor: hovered_target.anchor.clone(),
+        inspection_opacity_bits: opacity.map(f32::to_bits),
     };
-    let state_revision_changed = projection.last_state_revision != Some(state.revision);
-    let scene_revision_changed = projection.last_scene_revision != Some(scene_index.revision());
-    let selected_projection_generation = selected_projection
+    let global_change = projection.last_presentation.as_ref().is_none_or(|old| {
+        old.render_mode != presentation.render_mode
+            || old.selection_color_enabled != presentation.selection_color_enabled
+            || old.boundary_fallback_revision != presentation.boundary_fallback_revision
+            || old.selection_color != presentation.selection_color
+            || old.hover_color_enabled != presentation.hover_color_enabled
+            || old.hover_color != presentation.hover_color
+            || old.inspection_opacity_bits != presentation.inspection_opacity_bits
+    });
+    let scene_changed = projection.last_scene_revision != Some(scene_index.revision());
+    let resident_changed = projection
+        .last_resident_binding_revision
+        .unwrap_or_default()
+        != scene_index.resident_binding_revision();
+    let selected_generation = selected_projection
         .as_ref()
         .map(|projection| projection.generation());
-    let selected_projection_changed =
-        projection.last_projection_generation != selected_projection_generation;
-    let selection_set_changed = projection.last_targets.as_ref() != Some(&state.targets)
-        || scene_revision_changed
-        || selected_projection_changed;
-    let hover_set_changed = projection.last_hovered_anchor.as_ref()
-        != hovered_target.anchor.as_ref()
+    let has_clip_geometry = clipping || !projection.clipped_entities.is_empty();
+    let selection_changed = projection.last_projection_generation != selected_generation
+        || (selected_projection.is_none()
+            && (projection.last_targets.as_ref() != Some(&state.targets)
+                || scene_changed
+                || resident_changed))
+        || stage_changed
+        || (has_clip_geometry && projection.membership_refresh.is_pending());
+    let hover_changed = projection.last_hovered_anchor.as_ref() != hovered_target.anchor.as_ref()
         || projection.last_hover_enabled != Some(selection.hover_color_change_enabled)
-        || scene_revision_changed;
-    let presentation_changed = projection.last_presentation.as_ref() != Some(&presentation);
-    let clipped_route_changed = !changed_clipped.is_empty();
-    let material_asset_changed = standard_material_events
-        .as_mut()
-        .is_some_and(|events| events.read().next().is_some());
-
-    if !state_revision_changed
-        && !scene_revision_changed
-        && !presentation_changed
-        && !clipped_route_changed
-        && !material_asset_changed
-    {
-        return;
+        || scene_changed
+        || resident_changed
+        || stage_changed
+        || projection.last_presentation.is_none();
+    let state_changed = projection.last_state_revision != Some(state.revision);
+    let transform_changed =
+        clipping && state_changed && projection.last_clip_transform != Some(transform);
+    let mut geometry = BTreeSet::new();
+    if selection_changed {
+        let contiguous = !stage_changed
+            && projection
+                .last_projection_generation
+                .and_then(|g| g.checked_add(1))
+                == selected_generation;
+        if let Some(selected) = selected_projection.as_ref() {
+            let membership_count =
+                selected.removed_renderables().len() + selected.added_renderables().len();
+            let group_count = selected.changed_renderables().len();
+            if !has_clip_geometry
+                && (!contiguous
+                    || projection.membership_refresh.is_pending()
+                    || membership_count > budget)
+            {
+                projection.membership_refresh.request();
+                // Group/selection-color policy can change even where union
+                // membership did not. The bounded refresh revisits those rows.
+                projection.refresh.request();
+            } else if contiguous && !projection.membership_refresh.is_pending() {
+                for entity in selected.removed_renderables() {
+                    projection.selected_meshes.remove(entity);
+                    if has_clip_geometry {
+                        geometry.insert(*entity);
+                    } else {
+                        projection.pending.extend([*entity]);
+                    }
+                }
+                for entity in selected.added_renderables() {
+                    projection.selected_meshes.insert(*entity);
+                    if has_clip_geometry {
+                        geometry.insert(*entity);
+                    } else {
+                        projection.pending.extend([*entity]);
+                    }
+                }
+                diagnostics.work.selection_membership_examined += membership_count;
+                if group_count > budget {
+                    projection.refresh.request();
+                } else {
+                    diagnostics.work.selection_membership_examined += group_count;
+                    projection
+                        .pending
+                        .extend(selected.changed_renderables().iter().copied());
+                }
+            } else {
+                // Only a genuine geometric catch-up requires the complete
+                // membership in this update. Do not use this lane for opacity.
+                let next = selected.renderable_order().clone();
+                diagnostics.work.selection_membership_examined +=
+                    next.len() + projection.selected_meshes.len();
+                geometry.extend(
+                    next.symmetric_difference(&projection.selected_meshes)
+                        .copied(),
+                );
+                projection.selected_meshes = next;
+                projection.membership_refresh.clear();
+            }
+        } else {
+            // Legacy isolated callers without the production selection
+            // projection require an explicit hierarchy rebuild. The normal
+            // overlay plugin always supplies the incremental projection.
+            let next: BTreeSet<_> = selected_meshes(&state.targets, scene_index, mesh_hierarchy)
+                .into_iter()
+                .collect();
+            diagnostics.work.selection_membership_examined +=
+                next.len() + projection.selected_meshes.len();
+            if has_clip_geometry {
+                geometry.extend(
+                    next.symmetric_difference(&projection.selected_meshes)
+                        .copied(),
+                );
+            } else {
+                projection.pending.extend(
+                    next.symmetric_difference(&projection.selected_meshes)
+                        .copied(),
+                );
+            }
+            projection.selected_meshes = next;
+            projection.last_targets = Some(state.targets.clone());
+        }
     }
-
-    if selection_set_changed {
-        projection.selected_meshes = selected_projection.as_ref().map_or_else(
-            || selected_meshes(&state.targets, &scene_index, &mesh_hierarchy),
-            |selected_projection| selected_projection.renderables().clone(),
-        );
+    if !has_clip_geometry && let Some(selected) = selected_projection.as_ref() {
+        diagnostics.work.selection_membership_examined +=
+            projection.membership_refresh.advance_membership(
+                &mut projection.selected_meshes,
+                selected.renderable_order(),
+                &mut projection.pending,
+                budget,
+            );
     }
-    if hover_set_changed {
-        projection.hovered_meshes = if selection.hover_color_change_enabled {
+    if hover_changed {
+        projection.hover_revision = projection.hover_revision.wrapping_add(1);
+        let root = if selection.hover_color_change_enabled {
             hovered_target
                 .anchor
                 .as_ref()
-                .map(|target| {
-                    selected_meshes(std::slice::from_ref(target), &scene_index, &mesh_hierarchy)
-                })
-                .unwrap_or_default()
+                .and_then(|target| scene_index.resolve(target))
         } else {
-            HashSet::new()
+            None
         };
+        let (next, examined) = super::work::bounded_hover_meshes(root, mesh_hierarchy, budget);
+        diagnostics.work.hover_nodes_examined = examined;
+        if projection.hovered_large || next.is_none() {
+            // Large subtrees use the bounded membership cursor. Each entity
+            // checks its current ancestry instead of materializing the subtree.
+            projection.refresh.request();
+        } else if let Some(ref next) = next {
+            let delta: Vec<_> = next
+                .symmetric_difference(&projection.hovered_meshes)
+                .filter(|entity| {
+                    projection.active_entities.contains(entity)
+                        || (enabled && projection.selected_meshes.contains(entity))
+                })
+                .copied()
+                .collect();
+            projection.pending.extend(delta);
+        }
+        projection.hovered_large = next.is_none();
+        projection.hovered_meshes = next.unwrap_or_default();
+        projection.hovered_root = root;
     }
+    // Shaded/UniformColor and coarse scene revisions are not geometric
+    // transactions. Actual selected renderable additions/removals already
+    // enter the geometric lane above. Mesh replacements preserve the clip
+    // volume; scene/resident picking authority is versioned independently.
+    let geometric_transaction = clipping_changed || transform_changed || stage_changed;
+    if geometric_transaction {
+        geometry.extend(projection.active_entities.iter().copied());
+        if enabled {
+            geometry.extend(projection.selected_meshes.iter().copied());
+        }
+        // The complete current membership will be visited atomically.
+        projection.refresh.clear();
+    } else if enabled_changed || scene_changed || resident_changed || global_change {
+        projection.refresh.request();
+    }
+    projection.last_hovered_anchor = hovered_target.anchor.clone();
+    projection.last_hover_enabled = Some(selection.hover_color_change_enabled);
+    projection.last_state_revision = Some(state.revision);
+    projection.last_scene_revision = Some(scene_index.revision());
+    projection.last_resident_binding_revision = Some(scene_index.resident_binding_revision());
+    projection.last_projection_generation = selected_generation;
+    projection.last_presentation = Some(presentation);
 
-    let desired = if state.enabled && state.visible {
-        projection.selected_meshes.clone()
-    } else {
-        HashSet::new()
+    geometry
+}
+
+fn capture_binding_snapshots(
+    world: &World,
+    entities: impl IntoIterator<Item = Entity>,
+) -> HashMap<Entity, SurfaceBindingSnapshot> {
+    let mut routes = HashMap::new();
+    for entity in entities {
+        if let Ok(entity_ref) = world.get_entity(entity)
+            && entity_ref.contains::<bevy::mesh::Mesh3d>()
+        {
+            routes.insert(entity, SurfaceBindingSnapshot::capture(&entity_ref));
+        }
+    }
+    routes
+}
+
+fn collect_audit_entities(
+    projection: &mut SectionClipProjectionState,
+    enabled: bool,
+) -> Vec<Entity> {
+    let budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
+    let mut entities = Vec::with_capacity(budget);
+    for _ in 0..budget {
+        let next = super::work::next_member(
+            &projection.active_entities,
+            enabled.then_some(&projection.selected_meshes),
+            projection.route_audit_cursor,
+        );
+        projection.route_audit_cursor = next;
+        let Some(entity) = next else {
+            break;
+        };
+        entities.push(entity);
+    }
+    entities
+}
+
+/// A fair cursor observes in-place route changes without archetype-wide Changed scans.
+fn audit_material_routes(
+    params: &mut SectionClipSystemParam,
+    enabled: bool,
+    audit_entities: &[Entity],
+    binding_routes: &HashMap<Entity, SurfaceBindingSnapshot>,
+) {
+    let SectionClipSystemParam {
+        projection,
+        diagnostics,
+        renderables,
+        sources,
+        standard_materials,
+        ..
+    } = params;
+    // Component replacement is observed immediately. A bounded audit of only
+    // the relevant union also detects handle mutations performed in place.
+    // Compare IDs rather than relying on Changed ticks that may expire before
+    // the cursor visits a member. An unchanged member is not reconciled.
+    for &entity in audit_entities {
+        diagnostics.work.audit_examined += 1;
+        let Ok((_, standard, clip, underlying, original, base, _)) = renderables.get(entity) else {
+            projection.pending.extend([entity]);
+            continue;
+        };
+        let current = sources
+            .get(entity)
+            .ok()
+            .map(|source| source.0.id())
+            .or_else(|| original.map(|material| material.0.id()))
+            .or_else(|| base.map(|material| material.0.id()))
+            .or_else(|| standard.map(|material| material.0.id()))
+            .or_else(|| underlying.map(|material| material.0.id()));
+        let previous = projection
+            .active_materials
+            .get(&entity)
+            .copied()
+            .or_else(|| projection.dependencies.waiting_key(entity));
+        let Some(route) = binding_routes.get(&entity) else {
+            projection.pending.extend([entity]);
+            continue;
+        };
+        let eligible = standard.is_some() || clip.is_some() || sources.get(entity).is_ok();
+        let foreign_changed = route.foreign != diagnostics.foreign_owned_entities.contains(&entity);
+        let recovered = diagnostics.missing_material_entities.contains(&entity)
+            && projection
+                .dependencies
+                .waiting_key(entity)
+                .is_some_and(|key| {
+                    standard_materials.get(key.authored).is_some()
+                        && standard_materials.get(key.route).is_some()
+                });
+        let changed = foreign_changed
+            || (projection.active_entities.contains(&entity)
+                && !route.matches_binding(projection, entity))
+            || (!route.foreign
+                && (recovered
+                    || previous.is_some_and(|key| current != Some(key.authored))
+                    || (previous.is_none()
+                        && eligible
+                        && enabled
+                        && !diagnostics.unsupported_entities.contains(&entity))));
+        if changed {
+            projection.pending.extend([entity]);
+        }
+    }
+}
+
+/// Reconcile the prepared atomic geometry transaction and bounded ordinary work.
+/// Shared material variants are resolved at most once per key in this pass.
+fn reconcile_surfaces(
+    settings: &ViewerSettingsState,
+    params: &mut SectionClipSystemParam,
+    intent: FrameIntent,
+    work: Vec<(Entity, bool)>,
+    binding_routes: &HashMap<Entity, SurfaceBindingSnapshot>,
+    transitions: &mut Vec<SurfaceBindingTransition>,
+) {
+    let SectionClipSystemParam {
+        selection_material,
+        hover_material,
+        uniform_material,
+        projection,
+        selected_projection,
+        boundary_fallback,
+        diagnostics,
+        standard_materials,
+        clip_materials,
+        renderables,
+        sources,
+        parents,
+        ..
+    } = params;
+    let FrameIntent {
+        mode,
+        opacity,
+        clipping,
+        enabled,
+        stage_changed,
+        transform,
+        ..
+    } = intent;
+    let selection = settings.selection();
+    let force_color = |entity| {
+        boundary_fallback
+            .as_deref()
+            .zip(selected_projection.as_deref())
+            .is_some_and(|(fallback, projection)| fallback.contains_mesh(projection, entity))
     };
-    diagnostics
-        .unsupported_entities
-        .retain(|entity| desired.contains(entity));
-    diagnostics
-        .missing_material_entities
-        .retain(|entity| desired.contains(entity));
-
     let uniform = SectionClipUniform {
-        world_to_box: state.transform.to_matrix().inverse(),
-        enabled: 1,
+        world_to_box: if clipping {
+            transform.inverse()
+        } else {
+            bevy::math::Mat4::IDENTITY
+        },
+        enabled: u32::from(clipping),
         _padding: Vec3::ZERO,
     };
     let selection_handle = selection_material.as_ref().map(|material| &material.0);
     let hover_handle = hover_material.as_ref().map(|material| &material.0);
     let uniform_handle = uniform_material.as_ref().map(|material| &material.0);
-    let mut deferred_clip_ids = HashSet::new();
-    let previous_active_count = projection.active_entities.len();
-    let stale_entities = projection
-        .active_entities
-        .difference(&desired)
-        .copied()
-        .collect::<Vec<_>>();
-    for entity in stale_entities {
-        if let Ok((
-            _,
-            _,
-            Some(clip),
-            Some(underlying),
-            original,
-            selection_base,
-            selection_override,
-        )) = renderables.get(entity)
-        {
-            deferred_clip_ids.insert(clip.0.id());
-            let composed = compose_clipped_route(
-                underlying.0.clone(),
-                original,
-                selection_base,
-                selection_override.is_some(),
-                selection.color_change_enabled || force_color(entity),
-                selection_handle,
-                projection.selected_meshes.contains(&entity),
-                selection.hover_color_change_enabled,
-                hover_handle,
-                projection.hovered_meshes.contains(&entity),
-                toggles.renderer.render_mode,
-                uniform_handle,
-            );
-            commands
-                .entity(entity)
-                .remove::<MeshMaterial3d<SectionClipMaterial>>()
-                .insert(MeshMaterial3d(composed.route.clone()))
-                .remove::<SectionClipUnderlyingMaterial>();
-            apply_composed_route(
-                &mut commands,
-                entity,
-                &composed,
-                original,
-                selection_base,
-                selection_override.is_some(),
-            );
+    let mut resolved: HashMap<SurfaceVariantKey, Option<Arc<SurfaceMaterialPlan>>> = HashMap::new();
+    let mut ancestry_budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
+    let attempts = work.len();
+    let transition_start = transitions.len();
+    for (entity, geometric) in work {
+        if geometric {
+            diagnostics.work.geometric_attempts += 1;
+        } else {
+            diagnostics.work.ordinary_attempts += 1;
         }
-        projection.active_entities.remove(&entity);
-    }
-
-    let mut next_active = HashSet::new();
-    let mut used_base_ids = HashSet::new();
-
-    for entity in &desired {
+        // The incremental local membership is a work-discovery index, not
+        // selection authority. A delayed catch-up must never re-inspect a
+        // renderable already removed from the current projector.
+        let selected = selected_projection.as_ref().map_or_else(
+            || projection.selected_meshes.contains(&entity),
+            |selected| selected.renderables().contains(&entity),
+        );
+        let desired = enabled && selected;
+        let entity_opacity = if selected { opacity } else { None };
+        let entity_uniform = if selected && clipping {
+            uniform
+        } else {
+            SectionClipUniform {
+                enabled: 0,
+                ..uniform
+            }
+        };
+        projection.dependencies.clear_waiter(entity);
         let Ok((_, standard, clip, underlying, original, selection_base, selection_override)) =
-            renderables.get(*entity)
+            renderables.get(entity)
         else {
+            projection.hover_ancestry.remove(&entity);
+            transitions.push(SurfaceBindingTransition::removed(entity));
+            clear_recovered_clip_diagnostics(diagnostics, entity);
             continue;
         };
-        let Some(current_route) = underlying
-            .map(|material| material.0.clone())
+        let Some(&before) = binding_routes.get(&entity) else {
+            transitions.push(SurfaceBindingTransition::removed(entity));
+            continue;
+        };
+        if !desired
+            && !projection.active_entities.contains(&entity)
+            && clip.is_none()
+            && underlying.is_none()
+            && (standard.is_some() || sources.get(entity).is_err())
+        {
+            projection.hover_ancestry.remove(&entity);
+            clear_recovered_clip_diagnostics(diagnostics, entity);
+            continue;
+        }
+        if before.foreign {
+            projection.hover_ancestry.remove(&entity);
+            transitions.push(SurfaceBindingTransition::release(
+                entity,
+                before,
+                None,
+                standard_materials,
+            ));
+            continue;
+        }
+        if diagnostics.foreign_owned_entities.remove(&entity) {
+            diagnostics.unsupported_entities.remove(&entity);
+        }
+        let source = sources.get(entity).ok();
+        // A live authored source can recover the standard route even after
+        // a competing owner has released its explicit claim.
+        if standard.is_none() && clip.is_none() && underlying.is_none() && source.is_none() {
+            if desired {
+                diagnostics.unsupported_entities.insert(entity);
+            }
+            transitions.push(SurfaceBindingTransition::release(
+                entity,
+                before,
+                None,
+                standard_materials,
+            ));
+            continue;
+        }
+        let Some(current) = source
+            .map(|source| source.0.clone())
             .or_else(|| standard.map(|material| material.0.clone()))
+            .or_else(|| underlying.map(|material| material.0.clone()))
         else {
-            if diagnostics.unsupported_entities.insert(*entity) {
+            if desired && diagnostics.unsupported_entities.insert(entity) {
                 bevy::log::warn!(
-                    "[section-box] selected renderable {entity:?} has no StandardMaterial route; clipping skipped"
+                    "[section-box] renderable {entity:?} has no supported StandardMaterial route"
                 );
             }
+            transitions.push(SurfaceBindingTransition::release(
+                entity,
+                before,
+                None,
+                standard_materials,
+            ));
             continue;
         };
-
+        let hovered = if projection.hovered_large && selection.hover_color_change_enabled {
+            let projection = &mut **projection;
+            let examined_before = ancestry_budget;
+            let result = super::work::advance_hover_ancestry(
+                entity,
+                projection.hovered_root,
+                projection.hover_revision,
+                parents,
+                &mut projection.hover_ancestry,
+                &mut ancestry_budget,
+            );
+            diagnostics.work.hover_ancestry_steps += examined_before - ancestry_budget;
+            match result {
+                Some(hovered) => hovered,
+                None => {
+                    if desired {
+                        projection.pending.extend([entity]);
+                        diagnostics.work.deferred_hover_attempts += 1;
+                        if !geometric {
+                            continue;
+                        }
+                    }
+                    // A geometry transaction cannot wait on camera tint. Its
+                    // plane/membership commits now; the latest tint catches up
+                    // through the ordinary budgeted lane.
+                    false
+                }
+            }
+        } else {
+            projection.hover_ancestry.remove(&entity);
+            projection.hovered_meshes.contains(&entity)
+        };
         let composed = compose_clipped_route(
-            current_route.clone(),
-            original,
-            selection_base,
-            selection_override.is_some(),
-            selection.color_change_enabled || force_color(*entity),
+            current,
+            if source.is_some() { None } else { original },
+            if source.is_some() {
+                None
+            } else {
+                selection_base
+            },
+            source.is_none() && selection_override.is_some(),
+            selection.color_change_enabled || force_color(entity),
             selection_handle,
-            projection.selected_meshes.contains(entity),
+            selected,
             selection.hover_color_change_enabled,
             hover_handle,
-            projection.hovered_meshes.contains(entity),
-            toggles.renderer.render_mode,
+            hovered,
+            mode,
             uniform_handle,
         );
-        let Some(clip_handle) = ensure_clip_material(
-            &composed.route,
-            &standard_materials,
-            &mut clip_materials,
-            &mut projection.material_cache,
-            uniform,
-        ) else {
-            if clip.is_some() {
-                next_active.insert(*entity);
-            } else if diagnostics.missing_material_entities.insert(*entity) {
+        let requested_key = surface_variant_key(&composed, entity_uniform, entity_opacity);
+        let live_source = standard_materials.get(requested_key.authored);
+        let missing =
+            live_source.is_none() || standard_materials.get(requested_key.route).is_none();
+        let retained = if live_source.is_none() && !stage_changed {
+            projection.retained_source(entity)
+        } else {
+            None
+        };
+        // A recovery wrapper is retained even on deselection/disable while
+        // its dependencies are absent, but its latest intent is non-inspected
+        // and non-clipped. It is not retained across a stage boundary.
+        let recovering = missing
+            && (desired || (!stage_changed && projection.active_entities.contains(&entity)));
+        if recovering {
+            projection.dependencies.wait_for(entity, requested_key);
+            diagnostics.unsupported_entities.remove(&entity);
+            if diagnostics.missing_material_entities.insert(entity) {
+                bevy::log::warn!("[section-box] material dependency unavailable for {entity:?}");
+            }
+        }
+        let tint = if requested_key.route == requested_key.authored {
+            None
+        } else if let Some(material) = standard_materials.get(requested_key.route) {
+            Some(material.base_color)
+        } else if selection_handle.is_some_and(|handle| handle.id() == requested_key.route) {
+            Some(super::super::super::selection::color::color_from_rgb8(
+                selection.selection_color,
+            ))
+        } else if hover_handle.is_some_and(|handle| handle.id() == requested_key.route) {
+            Some(super::super::super::selection::color::color_from_rgb8(
+                selection.hover_color,
+            ))
+        } else if uniform_handle.is_some_and(|handle| handle.id() == requested_key.route) {
+            Some(crate::viewport::presentation::UNIFORM_COLOR)
+        } else {
+            // No current presentation template is qualified. Preserve authored
+            // shading, and let the dependency event re-evaluate the route.
+            None
+        };
+        let source =
+            live_source.or_else(|| retained.as_ref().map(|snapshot| snapshot.material.as_ref()));
+        let mut resolve = |projection: &mut SectionClipProjectionState, opacity| {
+            let mut key = surface_variant_key(&composed, entity_uniform, opacity);
+            key.recovery = retained.as_ref().map(|snapshot| snapshot.serial);
+            if let Some(prepared) = resolved.get(&key) {
+                return prepared.clone();
+            }
+            let source = source?;
+            diagnostics.work.variant_preparations += 1;
+            let route_color = standard_materials
+                .get(key.route)
+                .map(|material| material.base_color);
+            let prepared = plan_surface_variant(
+                key,
+                source,
+                retained.as_ref(),
+                route_color,
+                tint,
+                clip_materials,
+                &mut projection.material_cache,
+                entity_uniform,
+                opacity,
+            );
+            resolved.insert(key, prepared.clone());
+            prepared
+        };
+        let mut unsupported_inspection = false;
+        let prepared = if (desired && !missing) || (recovering && source.is_some()) {
+            let result = resolve(projection, entity_opacity);
+            if result.is_none() && entity_opacity.is_some() {
+                unsupported_inspection = true;
+                if entity_uniform.enabled != 0 || recovering {
+                    resolve(projection, None)
+                } else {
+                    None
+                }
+            } else {
+                result
+            }
+        } else {
+            None
+        };
+        // Unsupported authored policies are not busy-retried; a real source
+        // asset change or newer presentation intent may make them eligible.
+        if unsupported_inspection {
+            projection.dependencies.wait_for(entity, requested_key);
+            if diagnostics
+                .unsupported_inspection_materials
+                .insert(requested_key.authored)
+            {
                 bevy::log::warn!(
-                    "[section-box] selected renderable {entity:?} references a missing StandardMaterial; clipping skipped"
+                    "inspection transparency unavailable for material {:?}",
+                    requested_key.authored
                 );
             }
-            continue;
-        };
-
-        clear_recovered_clip_diagnostics(&mut diagnostics, *entity);
-        used_base_ids.insert(composed.route.id());
-        commands
-            .entity(*entity)
-            .insert((
-                MeshMaterial3d(clip_handle),
-                SectionClipUnderlyingMaterial(composed.route.clone()),
-            ))
-            .remove::<MeshMaterial3d<StandardMaterial>>();
-        apply_composed_route(
-            &mut commands,
-            *entity,
-            &composed,
-            original,
-            selection_base,
-            selection_override.is_some(),
-        );
-        next_active.insert(*entity);
-    }
-
-    if previous_active_count != projection.active_entities.len()
-        || projection.active_entities != next_active
-        || (state_revision_changed && !next_active.is_empty())
-    {
-        projection.pick_revision = projection.pick_revision.wrapping_add(1);
-    }
-    projection.active_entities = next_active;
-    projection.last_targets = Some(state.targets.clone());
-    projection.last_hovered_anchor = hovered_target.anchor.clone();
-    projection.last_hover_enabled = Some(selection.hover_color_change_enabled);
-    projection.last_state_revision = Some(state.revision);
-    projection.last_scene_revision = Some(scene_index.revision());
-    projection.last_projection_generation = selected_projection_generation;
-    projection.last_presentation = Some(presentation);
-
-    let mut in_use_clip_ids = deferred_clip_ids;
-    for entity in &projection.active_entities {
-        if let Ok((_, _, Some(clip), ..)) = renderables.get(*entity) {
-            in_use_clip_ids.insert(clip.0.id());
+        }
+        if let Some(plan) = prepared {
+            let key = plan.key;
+            if !missing {
+                clear_recovered_clip_diagnostics(diagnostics, entity);
+            }
+            if !missing && !unsupported_inspection && entity_opacity.is_some() {
+                diagnostics
+                    .unsupported_inspection_materials
+                    .remove(&key.authored);
+            }
+            transitions.push(SurfaceBindingTransition::bind(
+                entity, before, plan, composed,
+            ));
+        } else {
+            if clip.is_some() || underlying.is_some() || (standard.is_none() && source.is_some()) {
+                // Capture ordinary route dependencies now. Reserve a new
+                // variant only at commit, never mutate an existing shared asset.
+                transitions.push(SurfaceBindingTransition::release(
+                    entity,
+                    before,
+                    Some(composed),
+                    standard_materials,
+                ));
+            } else if projection.active_entities.contains(&entity) {
+                transitions.push(SurfaceBindingTransition::release(
+                    entity,
+                    before,
+                    None,
+                    standard_materials,
+                ));
+            }
+            if !recovering {
+                clear_recovered_clip_diagnostics(diagnostics, entity);
+            }
         }
     }
-    prune_material_cache(
-        &mut projection.material_cache,
-        &mut clip_materials,
-        &used_base_ids,
-        &in_use_clip_ids,
-    );
+    diagnostics.work.skipped += attempts - (transitions.len() - transition_start);
 }

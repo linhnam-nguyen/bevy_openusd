@@ -459,6 +459,270 @@ fn material_binding_cache_reuses_and_invalidates_descriptors() {
 }
 
 #[test]
+fn shared_usd_material_interns_geometry_face_variants_without_mutating_siblings() {
+    use bevy::render::render_resource::Face;
+    let mut world = World::new();
+    world.init_resource::<Assets<StandardMaterial>>();
+    world.insert_resource(UsdMaterialCache::default());
+    let descriptor = ReadPreviewMaterial {
+        opacity: Some(0.4),
+        opacity_threshold: Some(0.2),
+        ..Default::default()
+    };
+    let single = super::material_cache::intern_material_for_geometry(
+        &mut world,
+        "/World/Shared",
+        &descriptor,
+        false,
+    )
+    .unwrap();
+    let double = super::material_cache::intern_material_for_geometry(
+        &mut world,
+        "/World/Shared",
+        &descriptor,
+        true,
+    )
+    .unwrap();
+    let repeated = super::material_cache::intern_material_for_geometry(
+        &mut world,
+        "/World/Shared",
+        &descriptor,
+        true,
+    )
+    .unwrap();
+    assert_ne!(single, double);
+    assert_eq!(double, repeated);
+    let assets = world.resource::<Assets<StandardMaterial>>();
+    assert_eq!(assets.get(&single).unwrap().cull_mode, Some(Face::Back));
+    assert!(!assets.get(&single).unwrap().double_sided);
+    assert_eq!(assets.get(&double).unwrap().cull_mode, None);
+    assert!(assets.get(&double).unwrap().double_sided);
+    assert_eq!(
+        assets.get(&double).unwrap().alpha_mode,
+        AlphaMode::Mask(0.2)
+    );
+}
+
+#[test]
+fn old_seed_with_correct_face_but_obsolete_alpha_is_rejected() {
+    let read = ReadPreviewMaterial {
+        opacity: Some(0.5),
+        opacity_threshold: Some(0.3),
+        ..Default::default()
+    };
+    let mut material = StandardMaterial {
+        alpha_mode: AlphaMode::Blend,
+        ..Default::default()
+    };
+    material.base_color.set_alpha(0.5);
+    assert!(!super::builder::material_seed_matches(
+        &material, &read, false
+    ));
+    material.alpha_mode = AlphaMode::Mask(0.3);
+    assert!(super::builder::material_seed_matches(
+        &material, &read, false
+    ));
+}
+
+#[test]
+fn material_seed_qualification_uses_live_scalar_and_uv_parameters() {
+    use crate::read::shade::UvTransform;
+
+    let mut world = World::new();
+    let read = ReadPreviewMaterial {
+        diffuse_color: Some([0.2, 0.4, 0.6]),
+        opacity: Some(0.7),
+        opacity_threshold: Some(0.3),
+        metallic: Some(0.2),
+        roughness: Some(0.4),
+        emissive_color: Some([0.1, 0.2, 0.3]),
+        ior: Some(1.7),
+        uv_transform: Some(UvTransform {
+            translation: [0.2, 0.3],
+            rotation_deg: 15.0,
+            scale: [2.0, 3.0],
+        }),
+        ..Default::default()
+    };
+    let material = super::builder::build_standard_material(&read, &mut world);
+    assert!(super::builder::material_seed_matches(
+        &material, &read, false
+    ));
+    let changed = [
+        ReadPreviewMaterial {
+            diffuse_color: Some([0.8, 0.4, 0.6]),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            opacity: Some(0.6),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            opacity_threshold: Some(0.5),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            metallic: Some(0.7),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            roughness: Some(0.9),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            emissive_color: Some([0.8, 0.2, 0.3]),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            ior: Some(1.2),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            uv_transform: Some(UvTransform::default()),
+            ..read.clone()
+        },
+        ReadPreviewMaterial {
+            diffuse_texture: Some("changed.png".into()),
+            ..read.clone()
+        },
+    ];
+    for descriptor in changed {
+        assert!(!super::builder::material_seed_matches(
+            &material,
+            &descriptor,
+            false
+        ));
+    }
+    assert!(!super::builder::material_seed_matches(
+        &material, &read, true
+    ));
+    let mut textured = material;
+    textured.base_color_texture = Some(Handle::default());
+    assert!(!super::builder::material_seed_matches(
+        &textured, &read, false
+    ));
+}
+
+#[test]
+fn explicit_material_binding_claim_controls_source_projection_and_restoration() {
+    #[derive(Component)]
+    struct ExtensionBinding;
+    #[derive(Component)]
+    struct ReplacementBinding;
+
+    let mut world = World::new();
+    world.init_resource::<Assets<StandardMaterial>>();
+    let initial = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let latest = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let entity = world.spawn_empty().id();
+    assert!(super::project_authored_material(
+        &mut world,
+        entity,
+        initial.clone()
+    ));
+    world
+        .entity_mut(entity)
+        .remove::<MeshMaterial3d<StandardMaterial>>();
+    assert!(super::project_authored_material(
+        &mut world,
+        entity,
+        initial.clone()
+    ));
+    assert_eq!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        initial
+    );
+
+    world
+        .entity_mut(entity)
+        .insert((
+            ExtensionBinding,
+            MaterialBindingOverride::for_component::<ExtensionBinding>(),
+        ))
+        .remove::<MeshMaterial3d<StandardMaterial>>();
+    assert!(super::project_authored_material(
+        &mut world,
+        entity,
+        latest.clone()
+    ));
+    assert_eq!(
+        world.get::<ProjectedSourceMaterial>(entity).unwrap().0,
+        latest
+    );
+    assert!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .is_none()
+    );
+    assert!(!super::project_authored_material(
+        &mut world,
+        entity,
+        latest.clone()
+    ));
+    world
+        .entity_mut(entity)
+        .remove::<ExtensionBinding>()
+        .insert((
+            ReplacementBinding,
+            MaterialBindingOverride::for_component::<ReplacementBinding>(),
+        ));
+    assert!(super::project_authored_material(
+        &mut world,
+        entity,
+        initial.clone()
+    ));
+    assert!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .is_none()
+    );
+    // Leaving the claim behind cannot suppress ordinary binding recovery.
+    world.entity_mut(entity).remove::<ReplacementBinding>();
+    assert!(super::project_authored_material(
+        &mut world,
+        entity,
+        initial.clone()
+    ));
+    assert_eq!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        initial
+    );
+    assert!(world.get::<MaterialBindingOverride>(entity).is_none());
+}
+
+#[test]
+fn same_path_texture_bytes_are_reloaded_after_authoritative_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("material.png");
+    image::save_buffer(&path, &[255, 0, 0, 255], 1, 1, image::ColorType::Rgba8).unwrap();
+    let mut world = World::new();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<UsdTextureCache>();
+    let name = path.to_string_lossy();
+    let first = resolve_texture(&mut world, &name, true).unwrap();
+    image::save_buffer(&path, &[0, 255, 0, 255], 1, 1, image::ColorType::Rgba8).unwrap();
+    world
+        .resource_mut::<UsdTextureCache>()
+        .invalidate_textures();
+    let second = resolve_texture(&mut world, &name, true).unwrap();
+    assert_ne!(first, second);
+    assert_ne!(
+        world.resource::<Assets<Image>>().get(&first).unwrap().data,
+        world.resource::<Assets<Image>>().get(&second).unwrap().data
+    );
+}
+
+#[test]
 fn archive_lookup_does_not_discover_unregistered_repository_archives() {
     let mut world = World::new();
     world.init_resource::<Assets<Image>>();

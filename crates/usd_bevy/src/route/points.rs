@@ -6,8 +6,8 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 
-use openusd_schemas::geom::{PointBasedSchema, Points};
 use openusd::vt::Value;
+use openusd_schemas::geom::{PointBasedSchema, Points};
 
 use super::{PrimRoute, RouteCtx, track_mesh_projection};
 
@@ -47,11 +47,16 @@ impl PrimRoute for PointsRoute {
         let mut mesh = Mesh::new(PrimitiveTopology::PointList, RenderAssetUsages::default());
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
         let mesh_handle = super::cache::intern_mesh(world, mesh);
-        let material = world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(StandardMaterial::default());
+        let material = super::material::needs_placeholder_material(world, entity).then(|| {
+            world
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial::default())
+        });
         let projected = if let Ok(mut e) = world.get_entity_mut(entity) {
-            e.insert((Mesh3d(mesh_handle), MeshMaterial3d(material)));
+            e.insert(Mesh3d(mesh_handle));
+            if let Some(material) = material {
+                e.insert(MeshMaterial3d(material));
+            }
             true
         } else {
             false

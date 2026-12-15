@@ -329,7 +329,11 @@ fn runtime_payloads_persist_materials_and_distinguish_texture_color_spaces() -> 
             normal_map_texture: Some(linear),
             ..Default::default()
         });
-    world.spawn((UsdPrimRef::new("/World/Triangle"), MeshMaterial3d(material)));
+    world.spawn((
+        UsdPrimRef::new("/World/Triangle"),
+        usd_bevy::route::material::ProjectedSourceMaterial(material.clone()),
+        MeshMaterial3d(material),
+    ));
 
     let prepared = prepare_runtime_payloads(&mut world, &snapshot());
     assert_eq!(prepared.material_by_entity.len(), 1);
@@ -375,7 +379,9 @@ fn runtime_payloads_persist_materials_and_distinguish_texture_color_spaces() -> 
         .iter()
         .find(|(id, _)| id == &bundle.manifest.hierarchy.blob_id)
         .map(|(_, bytes)| {
-            serde_json::from_slice::<crate::document::runtime::delivery::RuntimeHierarchyBlob>(bytes)
+            serde_json::from_slice::<crate::document::runtime::delivery::RuntimeHierarchyBlob>(
+                bytes,
+            )
         })
         .transpose()?
         .expect("hierarchy blob is present");

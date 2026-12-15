@@ -110,10 +110,13 @@ pub fn publish_source_mesh(world: &mut World, identity: SourceMeshIdentity, mesh
     let ctx = RouteCtx::at(&stage, &path, identity.time.map(f64::from_bits));
     if let Some(mesh) = mesh {
         let handle = intern_mesh(world, mesh);
-        let fallback = crate::route::fallback_material(world);
-        world
-            .entity_mut(entity)
-            .insert((Mesh3d(handle.clone()), MeshMaterial3d(fallback)));
+        let fallback = crate::route::material::needs_placeholder_material(world, entity)
+            .then(|| crate::route::fallback_material(world));
+        let mut projected = world.entity_mut(entity);
+        projected.insert(Mesh3d(handle.clone()));
+        if let Some(fallback) = fallback {
+            projected.insert(MeshMaterial3d(fallback));
+        }
         crate::route::track_mesh_projection(world, entity, &handle);
     } else {
         MeshRoute.attach(&ctx, world, entity);

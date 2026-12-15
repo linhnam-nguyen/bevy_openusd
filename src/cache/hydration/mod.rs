@@ -343,6 +343,11 @@ pub(crate) fn standard_material(
         ior: material.ior,
         alpha_mode: alpha_mode(material.alpha_mode),
         double_sided: material.double_sided,
+        cull_mode: if material.double_sided {
+            None
+        } else {
+            Some(bevy::render::render_resource::Face::Back)
+        },
         unlit: material.unlit,
         uv_transform: Affine2 {
             matrix2: Mat2::from_cols(

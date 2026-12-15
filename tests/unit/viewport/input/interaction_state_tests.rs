@@ -33,6 +33,106 @@ fn anchor() -> SceneAnchor {
 }
 
 #[test]
+fn native_inspection_action_requires_current_owner_stamp_and_single_use_token() {
+    use super::super::inspection::InspectionInvocation;
+    use crate::viewport::navigation::section_box::clipping::InspectionTransparency;
+    use viewport_protocol::RenderMode;
+
+    let mut state = InteractionState::default();
+    let owner = SessionId::new("controller");
+    let foreign = SessionId::new("foreign");
+    state.subscribe(Some(owner.clone()));
+    let mut selection = SelectionReadModel::default();
+    selection.targets.push(anchor());
+    let mut inspection = InspectionTransparency::default();
+    let model = state.refresh(stamp(), None, actions(&selection)).unwrap();
+    let request = |session, expected, opacity| InspectionInvocation {
+        session,
+        token: model.token,
+        stamp: expected,
+        opacity,
+    };
+    assert!(
+        state
+            .invoke_inspection(
+                request(&foreign, stamp(), Some(0.35)),
+                stamp(),
+                actions(&selection),
+                RenderMode::Shaded,
+                &mut inspection,
+            )
+            .is_err()
+    );
+    assert!(
+        state
+            .invoke_inspection(
+                request(
+                    &owner,
+                    InteractionStamp {
+                        selection_revision: 99,
+                        ..stamp()
+                    },
+                    Some(0.35)
+                ),
+                stamp(),
+                actions(&selection),
+                RenderMode::Shaded,
+                &mut inspection,
+            )
+            .is_err()
+    );
+    assert!(
+        state
+            .invoke_inspection(
+                request(&owner, stamp(), Some(f32::NAN)),
+                stamp(),
+                actions(&selection),
+                RenderMode::Shaded,
+                &mut inspection,
+            )
+            .is_err()
+    );
+    assert_eq!(inspection.opacity(1, RenderMode::Shaded), None);
+    state
+        .invoke_inspection(
+            request(&owner, stamp(), Some(0.35)),
+            stamp(),
+            actions(&selection),
+            RenderMode::Shaded,
+            &mut inspection,
+        )
+        .unwrap();
+    assert_eq!(inspection.opacity(1, RenderMode::Shaded), Some(0.35));
+    assert!(
+        state
+            .invoke_inspection(
+                request(&owner, stamp(), None),
+                stamp(),
+                actions(&selection),
+                RenderMode::Shaded,
+                &mut inspection,
+            )
+            .is_err()
+    );
+    let model = state.refresh(stamp(), None, actions(&selection)).unwrap();
+    state
+        .invoke_inspection(
+            InspectionInvocation {
+                session: &owner,
+                token: model.token,
+                stamp: stamp(),
+                opacity: None,
+            },
+            stamp(),
+            actions(&selection),
+            RenderMode::Shaded,
+            &mut inspection,
+        )
+        .unwrap();
+    assert_eq!(inspection.opacity(1, RenderMode::Shaded), None);
+}
+
+#[test]
 fn context_preserves_hit_and_requires_current_single_use_token() {
     let mut state = InteractionState::default();
     let owner = SessionId::new("controller");

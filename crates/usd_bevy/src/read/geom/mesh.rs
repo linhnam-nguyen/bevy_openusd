@@ -113,7 +113,7 @@ pub fn read_mesh(stage: &Stage, prim: &Path) -> anyhow::Result<Option<ReadMesh>>
     let display_color = read_primvar_vec3f(stage, prim, "primvars:displayColor")?;
     let display_opacity = read_primvar_float(stage, prim, "primvars:displayOpacity")?;
     let subsets = read_material_subsets(stage, prim)?;
-    let double_sided = read_bool(stage, prim, "doubleSided")?.unwrap_or(false);
+    let double_sided = read_double_sided(stage, prim)?;
     let extent = read_extent(stage, prim)?;
     let subdivision_scheme = read_authored_token(stage, prim, "subdivisionScheme")?
         .as_deref()
@@ -134,6 +134,12 @@ pub fn read_mesh(stage: &Stage, prim: &Path) -> anyhow::Result<Option<ReadMesh>>
         extent,
         subdivision_scheme,
     }))
+}
+
+/// UsdGeomGprim's composed doubleSided opinion defaults to false. An invalid
+/// typed value is not a double-sided opinion. No material binding is involved.
+pub fn read_double_sided(stage: &Stage, prim: &Path) -> anyhow::Result<bool> {
+    Ok(read_bool(stage, prim, "doubleSided")?.unwrap_or(false))
 }
 
 /// Read only the authored local extent without decoding mesh topology or
@@ -226,9 +232,7 @@ fn read_primvar_vec3f(
         .unwrap_or(Interpolation::Vertex);
     let indices = match read_int_array(stage, source_prim, &format!("{name}:indices"))? {
         Some(idx) => idx,
-        None => schema_meta
-            .map(|(_, idx, _)| idx)
-            .unwrap_or_default(),
+        None => schema_meta.map(|(_, idx, _)| idx).unwrap_or_default(),
     };
     Ok(Some(MeshPrimvar {
         values,
@@ -255,9 +259,7 @@ fn read_primvar_float(
         .unwrap_or(Interpolation::Vertex);
     let indices = match read_int_array(stage, source_prim, &format!("{name}:indices"))? {
         Some(idx) => idx,
-        None => schema_meta
-            .map(|(_, idx, _)| idx)
-            .unwrap_or_default(),
+        None => schema_meta.map(|(_, idx, _)| idx).unwrap_or_default(),
     };
     Ok(Some(MeshPrimvar {
         values,
@@ -284,9 +286,7 @@ fn read_primvar_vec2f(
         .unwrap_or(Interpolation::FaceVarying);
     let indices = match read_int_array(stage, source_prim, &format!("{name}:indices"))? {
         Some(idx) => idx,
-        None => schema_meta
-            .map(|(_, idx, _)| idx)
-            .unwrap_or_default(),
+        None => schema_meta.map(|(_, idx, _)| idx).unwrap_or_default(),
     };
     Ok(Some(MeshPrimvar {
         values,

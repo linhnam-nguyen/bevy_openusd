@@ -38,6 +38,144 @@ def Xform "World"
 }
 
 #[test]
+fn repeated_geometry_and_material_projection_preserves_current_binding() {
+    use crate::route::material::{MaterialRoute, ProjectedSourceMaterial, UsdMaterialCache};
+    let stage = UsdSnippet::new(
+        r#"#usda 1.0
+    def Xform "World" {
+        def Material "Steel" {
+            token outputs:surface.connect = </World/Steel/Shader.outputs:surface>
+            def Shader "Shader" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.25, 0.3, 0.4)
+                token outputs:surface
+            }
+        }
+        def Mesh "Triangle" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        ) {
+            rel material:binding = </World/Steel>
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            bool doubleSided = true
+        }
+    }
+    "#,
+    )
+    .open_stage()
+    .unwrap();
+    let path = openusd::sdf::path("/World/Triangle").unwrap();
+    let ctx = RouteCtx::new(&stage, &path);
+    let mut world = World::new();
+    world.init_resource::<Assets<Mesh>>();
+    world.init_resource::<Assets<StandardMaterial>>();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<UsdMaterialCache>();
+    world.init_resource::<ProjectionSeed>();
+    let entity = world.spawn_empty().id();
+    MeshRoute.project(&ctx, &mut world, entity);
+    MaterialRoute.project(&ctx, &mut world, entity);
+    let source = world
+        .get::<ProjectedSourceMaterial>(entity)
+        .unwrap()
+        .0
+        .clone();
+    let provenance = world.resource::<crate::route::material::MaterialProjectionProvenance>();
+    assert_eq!(
+        provenance.status(path.as_str()),
+        Some(crate::route::material::MaterialProjectionStatus::AuthoredConversion)
+    );
+    assert!(
+        world
+            .resource::<Assets<StandardMaterial>>()
+            .get(&source)
+            .unwrap()
+            .double_sided
+    );
+    assert_eq!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        source
+    );
+    // Full geometry and material projection of the SAME entity.
+    MeshRoute.project(&ctx, &mut world, entity);
+    MaterialRoute.project(&ctx, &mut world, entity);
+    assert_eq!(
+        world.get::<ProjectedSourceMaterial>(entity).unwrap().0,
+        source
+    );
+    assert_eq!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        source
+    );
+    // Seeded mesh replacement must not clobber a legitimate temporary binding.
+    let tint = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    world
+        .entity_mut(entity)
+        .insert(MeshMaterial3d(tint.clone()));
+    let mesh = world.get::<Mesh3d>(entity).unwrap().0.clone();
+    world
+        .resource_mut::<ProjectionSeed>()
+        .insert_mesh(path.as_str(), mesh, None);
+    MeshRoute.project(&ctx, &mut world, entity);
+    MaterialRoute.project(&ctx, &mut world, entity);
+    assert_eq!(
+        world.get::<ProjectedSourceMaterial>(entity).unwrap().0,
+        source
+    );
+    assert_eq!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        tint
+    );
+    // Removal alone is not ownership: an ordinary route must recover.
+    world
+        .entity_mut(entity)
+        .remove::<MeshMaterial3d<StandardMaterial>>();
+    MeshRoute.project(&ctx, &mut world, entity);
+    MaterialRoute.project(&ctx, &mut world, entity);
+    assert_eq!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        source
+    );
+    // A real extension claim survives the same geometry/material projection.
+    #[derive(Component)]
+    struct ExtensionBinding;
+    use crate::route::material::MaterialBindingOverride;
+    world
+        .entity_mut(entity)
+        .insert((
+            ExtensionBinding,
+            MaterialBindingOverride::for_component::<ExtensionBinding>(),
+        ))
+        .remove::<MeshMaterial3d<StandardMaterial>>();
+    MeshRoute.project(&ctx, &mut world, entity);
+    MaterialRoute.project(&ctx, &mut world, entity);
+    assert!(
+        world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .is_none()
+    );
+    assert_eq!(
+        world.get::<ProjectedSourceMaterial>(entity).unwrap().0,
+        source
+    );
+}
+
+#[test]
 fn mesh_patch_ignores_non_geometry_changes() {
     for properties in [
         ["xformOp:translate"].as_slice(),

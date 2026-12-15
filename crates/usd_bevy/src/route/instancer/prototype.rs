@@ -15,9 +15,8 @@ use crate::read::shade::{
 };
 use crate::read::xform::read_local_xform_at;
 use crate::route::{
-    RouteCtx, fallback_material, mark_render_projection_dirty, material::intern_material,
-    profile::GeometryProfile, remove_mesh_projection_consumer, track_mesh_projection,
-    xform::UsdFullLocalAffine,
+    RouteCtx, mark_render_projection_dirty, profile::GeometryProfile,
+    remove_mesh_projection_consumer, track_mesh_projection, xform::UsdFullLocalAffine,
 };
 
 /// Source path of a generated renderable within a PointInstancer occurrence.
@@ -63,8 +62,12 @@ impl Prototype {
                     && affine.determinant().is_finite()
                     && affine.determinant() > 1e-12
                     && material.alpha_mode == AlphaMode::Opaque
-                    && !material.double_sided
-                    && material.cull_mode == Some(Face::Back)
+                    && material.cull_mode
+                        == if material.double_sided {
+                            None
+                        } else {
+                            Some(Face::Back)
+                        }
                     && !material.unlit
                     && material.depth_bias == 0.0
                     && material.diffuse_transmission == 0.0
@@ -182,6 +185,7 @@ fn collect(
                     occurrence_bounds.max = occurrence_bounds.max.max(corner);
                 }
             }
+            let double_sided = crate::read::geom::read_double_sided(ctx.stage, path)?;
             let binding = read_material_binding(ctx.stage, path)?;
             let material = binding
                 .as_ref()
@@ -191,9 +195,16 @@ fn collect(
                         prototype.dependencies.extend(dependencies);
                     }
                     let description = read_preview_material(ctx.stage, binding).ok().flatten()?;
-                    intern_material(world, binding.as_str(), &description)
+                    crate::route::material::intern_material_for_geometry(
+                        world,
+                        binding.as_str(),
+                        &description,
+                        double_sided,
+                    )
                 })
-                .unwrap_or_else(|| fallback_material(world));
+                .unwrap_or_else(|| {
+                    crate::route::fallback_material_for_geometry(world, double_sided)
+                });
             prototype.parts.push(Part {
                 path: UsdPrototypePart(Arc::from(path.as_str())),
                 affine,
@@ -303,22 +314,19 @@ fn apply_part(world: &mut World, entity: Entity, part: &Part, masked: bool) {
             .insert(Mesh3d(part.mesh.clone()));
         track_mesh_projection(world, entity, &part.mesh);
     }
-    if world
-        .get::<MeshMaterial3d<StandardMaterial>>(entity)
-        .is_none_or(|material| material.0 != part.material)
-    {
-        world
-            .entity_mut(entity)
-            .insert(MeshMaterial3d(part.material.clone()));
+    if crate::route::material::project_authored_material(world, entity, part.material.clone()) {
         mark_render_projection_dirty(world, entity);
     }
 }
 
 fn remove_renderable(world: &mut World, entity: Entity) {
     if world.get::<Mesh3d>(entity).is_some() {
-        world
-            .entity_mut(entity)
-            .remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>, Aabb)>();
+        world.entity_mut(entity).remove::<(
+            Mesh3d,
+            MeshMaterial3d<StandardMaterial>,
+            Aabb,
+            crate::route::material::ProjectedSourceMaterial,
+        )>();
         remove_mesh_projection_consumer(world, entity);
     }
 }

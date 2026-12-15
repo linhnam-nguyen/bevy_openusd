@@ -457,6 +457,61 @@ impl InteractionState {
         changed.then_some(model)
     }
 
+    fn validate_invocation(
+        &self,
+        session: Option<&SessionId>,
+        token: u64,
+        expected: InteractionStamp,
+        stamp: InteractionStamp,
+    ) -> Result<&InteractionReadModel, &'static str> {
+        let Some(published) = self.published.as_ref() else {
+            return Err("Interaction state is not current");
+        };
+        if !self.subscription.active()
+            || self.subscription.owner() != session
+            || published.token != token
+            || published.stamp != stamp
+            || expected != stamp
+        {
+            return Err("Stale or foreign interaction invocation");
+        }
+        Ok(published)
+    }
+
+    /// Native-only typed action. No wire action ID or frontend control is added.
+    pub(super) fn invoke_inspection(
+        &mut self,
+        request: super::inspection::InspectionInvocation<'_>,
+        stamp: InteractionStamp,
+        actions: ActionContext<'_>,
+        mode: viewport_protocol::RenderMode,
+        inspection: &mut crate::viewport::navigation::section_box::clipping::InspectionTransparency,
+    ) -> Result<(), &'static str> {
+        self.validate_invocation(Some(request.session), request.token, request.stamp, stamp)?;
+        if !actions.ready
+            || !actions.controller
+            || self.owns_pointer()
+            || actions.contextual
+            || stamp.stage_generation == 0
+        {
+            return Err("Inspection action is not currently admitted");
+        }
+        if request.opacity.is_some()
+            && (actions.selection.targets.is_empty()
+                || !matches!(
+                    mode,
+                    viewport_protocol::RenderMode::Shaded
+                        | viewport_protocol::RenderMode::UniformColor
+                ))
+        {
+            return Err("Inspection requires an active selection and supported render mode");
+        }
+        inspection.set(stamp.stage_generation, request.opacity)?;
+        self.published = None;
+        self.context = None;
+        Ok(())
+    }
+
     /// Admit once using live backend context, not a client's cached availability.
     pub(crate) fn invoke(
         &mut self,
@@ -475,17 +530,7 @@ impl InteractionState {
         else {
             return Err("Not an action invocation");
         };
-        let Some(published) = self.published.as_ref() else {
-            return Err("Interaction state is not current");
-        };
-        if !self.subscription.active()
-            || self.subscription.owner() != session
-            || published.token != *token
-            || published.stamp != stamp
-            || *expected != stamp
-        {
-            return Err("Stale or foreign interaction invocation");
-        }
+        let published = self.validate_invocation(session, *token, *expected, stamp)?;
         if self.tool.as_ref().map(|tool| tool.identity.token) != *tool_token {
             return Err("Stale tool token");
         }

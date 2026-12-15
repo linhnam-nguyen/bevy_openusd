@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use crate::live::PerformanceCounters;
 use crate::read::shade::ReadPreviewMaterial;
 
-use super::builder::build_standard_material;
+use super::builder::{apply_face_policy, build_standard_material};
 
 #[derive(Clone, Debug, Default, Resource)]
 pub(crate) struct InitialMaterialMemo {
@@ -33,6 +33,12 @@ pub struct MaterialCacheStats {
     pub cleanup_entities_scanned: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct MaterialVariantKey {
+    binding: String,
+    double_sided: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct CachedMaterial {
     pub(super) descriptor: ReadPreviewMaterial,
@@ -40,19 +46,20 @@ pub(super) struct CachedMaterial {
     texture_context: Option<u64>,
 }
 
-/// Cache of decoded materials keyed by their composed USD Material path.
+/// Cache of decoded materials keyed by their composed USD Material path and
+/// the consuming geometry's authored face policy.
 ///
 /// The descriptor is retained with the handle so a live material edit creates
 /// a fresh asset instead of returning a stale cached handle.
 #[derive(Resource, Default)]
 pub struct UsdMaterialCache {
-    pub(super) materials: HashMap<String, CachedMaterial>,
+    pub(super) materials: HashMap<MaterialVariantKey, CachedMaterial>,
     pub(super) retired_handles: Vec<Handle<StandardMaterial>>,
     pub(super) stats: MaterialCacheStats,
 }
 
 impl UsdMaterialCache {
-    /// Number of composed Material paths currently interned.
+    /// Number of composed material and geometry face-policy variants interned.
     pub fn len(&self) -> usize {
         self.materials.len()
     }
@@ -73,19 +80,24 @@ impl UsdMaterialCache {
     }
 }
 
-pub(in crate::route) fn intern_material(
+pub(in crate::route) fn intern_material_for_geometry(
     world: &mut World,
     binding: &str,
     descriptor: &ReadPreviewMaterial,
+    double_sided: bool,
 ) -> Option<Handle<StandardMaterial>> {
     world.get_resource::<Assets<StandardMaterial>>()?;
+    let key = MaterialVariantKey {
+        binding: binding.to_owned(),
+        double_sided,
+    };
     let texture_context = world
         .get_resource::<super::texture_cache::UsdTextureCache>()
         .map(|cache| cache.context_revision);
 
     let cached = world
         .get_resource::<UsdMaterialCache>()
-        .and_then(|cache| cache.materials.get(binding).cloned());
+        .and_then(|cache| cache.materials.get(&key).cloned());
     let asset_is_alive = cached.as_ref().is_some_and(|entry| {
         world
             .resource::<Assets<StandardMaterial>>()
@@ -115,7 +127,8 @@ pub(in crate::route) fn intern_material(
         }
     }
 
-    let material = build_standard_material(descriptor, world);
+    let mut material = build_standard_material(descriptor, world);
+    apply_face_policy(&mut material, double_sided);
     let handle = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(material);
@@ -124,7 +137,7 @@ pub(in crate::route) fn intern_material(
     }
     if let Some(mut cache) = world.get_resource_mut::<UsdMaterialCache>() {
         cache.materials.insert(
-            binding.to_owned(),
+            key,
             CachedMaterial {
                 descriptor: descriptor.clone(),
                 handle: handle.clone(),
@@ -133,6 +146,15 @@ pub(in crate::route) fn intern_material(
         );
     }
     Some(handle)
+}
+
+/// Material for a consumer using the schema's single-sided default.
+pub(in crate::route) fn intern_material(
+    world: &mut World,
+    binding: &str,
+    descriptor: &ReadPreviewMaterial,
+) -> Option<Handle<StandardMaterial>> {
+    intern_material_for_geometry(world, binding, descriptor, false)
 }
 
 /// Remove retired material assets only after no projected mesh references them.
@@ -162,7 +184,11 @@ pub(super) fn cleanup_retired_materials(world: &mut World) {
             return;
         };
         for handle in retired {
-            if referenced.contains(&handle.id()) {
+            let retained_by_presentation = match &handle {
+                Handle::Strong(strong) => std::sync::Arc::strong_count(strong) > 1,
+                _ => false,
+            };
+            if referenced.contains(&handle.id()) || retained_by_presentation {
                 retained.push(handle);
             } else if assets.remove(handle.id()).is_some() {
                 cleaned += 1;

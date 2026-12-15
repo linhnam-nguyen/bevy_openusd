@@ -4,7 +4,7 @@
 //! projection change. Presentation systems consume this shared set instead of
 //! walking every selected hierarchy independently.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use bevy::camera::primitives::Aabb;
 use bevy::ecs::hierarchy::{ChildOf, Children};
@@ -34,6 +34,7 @@ use membership::{
 use topology::{PendingTopologyProjection, advance_pending_topology};
 
 pub(crate) use bounds::ProjectedWorldBounds;
+pub(super) use membership::{CursorStep, advance_cursor};
 
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SelectedRenderableProjection {
@@ -46,6 +47,9 @@ pub(crate) struct SelectedRenderableProjection {
     renderable_targets: HashMap<Entity, HashSet<SceneAnchor>>,
     target_bounds: HashMap<SceneAnchor, ProjectedWorldBounds>,
     renderables: HashSet<Entity>,
+    // Ordered index of the same union, maintained at refcount transitions.
+    // Consumers can catch up without allocating or walking a full snapshot.
+    renderable_order: BTreeSet<Entity>,
     renderable_refcounts: HashMap<Entity, usize>,
     added_renderables: HashSet<Entity>,
     removed_renderables: HashSet<Entity>,
@@ -68,20 +72,24 @@ pub(crate) struct SelectedRenderableProjection {
     last_topology_work: usize,
 }
 
-#[derive(Debug)]
-struct HierarchyCursor {
+#[derive(Debug, Clone)]
+pub(super) struct HierarchyCursor {
     entity: Entity,
     next_child: usize,
     entered: bool,
 }
 
 impl HierarchyCursor {
-    fn new(entity: Entity) -> Self {
+    pub(super) fn new(entity: Entity) -> Self {
         Self {
             entity,
             next_child: 0,
             entered: false,
         }
+    }
+
+    pub(super) fn entity(&self) -> Entity {
+        self.entity
     }
 }
 
@@ -103,6 +111,10 @@ const MAX_PROJECTION_ENTITIES_PER_UPDATE: usize = 256;
 impl SelectedRenderableProjection {
     pub(crate) fn renderables(&self) -> &HashSet<Entity> {
         &self.renderables
+    }
+
+    pub(crate) fn renderable_order(&self) -> &BTreeSet<Entity> {
+        &self.renderable_order
     }
 
     pub(crate) fn added_renderables(&self) -> &HashSet<Entity> {
@@ -186,34 +198,59 @@ pub(crate) fn register_selection_projection_observers(app: &mut App) {
         .add_observer(queue_mesh_remove)
         .add_observer(queue_child_of_insert)
         .add_observer(queue_child_of_remove);
+    super::color::register_color_source_observers(app);
 }
 
 fn queue_mesh_insert(
     event: On<Insert<Mesh3d>>,
     mut projection: ResMut<SelectedRenderableProjection>,
+    mut color: Option<ResMut<super::color::SelectionColorOverrideState>>,
 ) {
     projection.enqueue_topology(event.entity, false);
+    if let Some(color) = color.as_mut() {
+        color.note_hover_mesh(event.entity);
+    }
 }
 
 fn queue_mesh_remove(
     event: On<Remove<Mesh3d>>,
     mut projection: ResMut<SelectedRenderableProjection>,
+    mut color: Option<ResMut<super::color::SelectionColorOverrideState>>,
 ) {
     projection.enqueue_topology(event.entity, false);
+    if let Some(color) = color.as_mut() {
+        color.note_hover_mesh(event.entity);
+    }
 }
 
 fn queue_child_of_insert(
     event: On<Insert<ChildOf>>,
+    parents: Query<&ChildOf>,
     mut projection: ResMut<SelectedRenderableProjection>,
+    mut color: Option<ResMut<super::color::SelectionColorOverrideState>>,
 ) {
     projection.enqueue_topology(event.entity, true);
+    if let Some(color) = color.as_mut() {
+        color.note_hover_parent(
+            event.entity,
+            parents.get(event.entity).ok().map(|parent| parent.0),
+        );
+    }
 }
 
 fn queue_child_of_remove(
     event: On<Remove<ChildOf>>,
+    parents: Query<&ChildOf>,
     mut projection: ResMut<SelectedRenderableProjection>,
+    mut color: Option<ResMut<super::color::SelectionColorOverrideState>>,
 ) {
     projection.enqueue_topology(event.entity, true);
+    if let Some(color) = color.as_mut() {
+        color.note_hover_parent(
+            event.entity,
+            parents.get(event.entity).ok().map(|parent| parent.0),
+        );
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -292,6 +329,7 @@ pub(crate) fn sync_selected_renderable_projection(
 
     if full_rebuild {
         projection.renderables.clear();
+        projection.renderable_order.clear();
         projection.target_renderables.clear();
         projection.target_renderable_order.clear();
         projection.target_roots.clear();
