@@ -12,14 +12,15 @@ use bevy::prelude::*;
 use usd_bevy::UsdLocalExtent;
 use viewport_protocol::SceneAnchor;
 
-use crate::viewport::presentation::ViewerSettingsState;
-use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::navigation::selection::{
     ProjectedWorldBounds, SelectedRenderableProjection, SelectedTargets,
 };
+use crate::viewport::presentation::ViewerSettingsState;
+use crate::viewport::rendering::scene::SceneAnchorIndex;
 
 mod bounds;
 pub(crate) mod clipping;
+pub(crate) mod crop;
 mod face;
 mod gizmo;
 mod pose;
@@ -33,7 +34,8 @@ pub(crate) use clipping::{
 };
 pub(crate) use face::{SectionBoxFace, SectionBoxFaceDrag, resize_section_box_face};
 pub(crate) use gizmo::{
-    SectionBoxGizmoTarget, capture_section_box_gizmo_transform, sync_section_box_gizmo_target,
+    CropGizmoTarget, SectionBoxGizmoTarget, capture_section_box_gizmo_transform,
+    sync_section_box_gizmo_target,
 };
 pub(crate) use pose::SectionBoxPoseAuthority;
 use pose::{fit_transform, next_bounds_context_generation, next_section_box_pose};

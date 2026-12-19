@@ -103,6 +103,8 @@ pub(crate) fn publish_interaction(
     projection: Option<Res<CurrentHierarchyProjection>>,
     selection: Res<SelectedTargets>,
     section: Res<SectionBoxState>,
+    crop: Option<Res<crate::viewport::navigation::section_box::crop::ViewportCrop>>,
+    crop_fit: crate::viewport::navigation::section_box::crop::CropFitSources,
     settings: Option<Res<ViewerSettingsState>>,
     mount: Option<Res<CameraMount>>,
     gate: ViewerInteractionGate,
@@ -139,7 +141,7 @@ pub(crate) fn publish_interaction(
     } else {
         None
     };
-    let actions = action_context(
+    let mut actions = action_context(
         ready,
         state.has_subscriber(),
         mount.as_deref(),
@@ -149,6 +151,15 @@ pub(crate) fn publish_interaction(
         state.active(),
         state.dragging(),
     );
+    actions.crop = crop
+        .as_ref()
+        .map_or_else(Default::default, |crop| crop.read_model());
+    actions.crop_selection_ready =
+        crop_fit.selection_ready(&selection.0.targets, &scene, selection.revision());
+    if let Some(clip) = view.section_clip.as_ref() {
+        actions.crop.surface_clipping_active = clip.active_volumes();
+        actions.crop.unsupported_surface_count = clip.crop_unsupported_count;
+    }
     if let Some(model) = state.refresh(stamp, raw_hit, actions) {
         if let Some(outbox) = outbox.as_deref_mut() {
             outbox.push(ViewportEventEnvelope::new(
@@ -178,6 +189,8 @@ pub(crate) fn action_context<'a>(
         selection,
         section_enabled: settings.is_some_and(|settings| settings.section_box_enabled()),
         section_visible: section.is_some_and(|section| section.visible),
+        crop: Default::default(),
+        crop_selection_ready: false,
         tool_active,
         tool_dragging,
         target: None,

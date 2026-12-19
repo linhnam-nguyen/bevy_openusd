@@ -40,6 +40,7 @@ pub struct ContextRequest {
 #[serde(rename_all = "snake_case")]
 pub enum InteractionToolKind {
     SectionManipulation,
+    CropManipulation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +59,8 @@ pub struct InteractionReadModel {
     /// Confirmed selection remains in the existing SelectionReadModel. The
     /// stamp binds this projection to that authoritative transaction revision.
     pub active_tool: Option<ActiveInteractionTool>,
+    #[serde(default)]
+    pub crop: super::CropViewState,
     pub available_actions: Vec<String>,
     pub context: Option<ContextRequest>,
 }

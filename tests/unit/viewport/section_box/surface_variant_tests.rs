@@ -160,7 +160,9 @@ fn retirement_retries_delayed_handles_and_preserves_shared_variants() {
     projection.forget_wrapped(first);
     assert!(projection.retirement_queue.is_empty());
     projection.forget_wrapped(second);
-    projection.dependencies.record_prepared(key);
+    projection
+        .dependencies
+        .record_prepared(key, None, SurfacePresentationUniform::default());
     projection.prune_retired_variants(&mut variants, 256);
     assert!(projection.retired_variants.contains(&key));
     assert!(variants.get(id).is_some());
@@ -304,7 +306,9 @@ fn coalesced_asset_epoch_invalidates_cached_dependency_without_scanning_keys() {
         false,
     )
     .unwrap();
-    projection.dependencies.record_prepared(key);
+    projection
+        .dependencies
+        .record_prepared(key, None, SurfacePresentationUniform::default());
     assert!(!projection.dependencies.stale(key));
     let entity = Entity::from_raw_u32(1).unwrap();
     projection.bind_wrapped(entity, key);

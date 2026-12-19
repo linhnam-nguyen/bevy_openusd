@@ -32,6 +32,8 @@ struct FrameIntent {
     stage_changed: bool,
     clipping_changed: bool,
     enabled_changed: bool,
+    crop_changed: bool,
+    crop_transform: Option<Mat4>,
     transform: Mat4,
 }
 
@@ -50,6 +52,7 @@ pub(crate) type ClipSyncParams = (
 pub(crate) fn sync_section_box_clipping(
     world: &mut World,
     system: &mut SystemState<ClipSyncParams>,
+    geometry_changes: &mut SystemState<super::geometry_commit::GeometryChanges<'static, 'static>>,
 ) {
     let source_stage = world
         .get_non_send::<usd_bevy::LiveStage>()
@@ -64,20 +67,21 @@ pub(crate) fn sync_section_box_clipping(
         let intent = begin_frame(&state, &toggles, &mut params, source_stage);
         let mut geometry = ingest_invalidations(&mut params, intent.enabled);
         let active_work = if !finish_idle_frame(&mut params, intent.enabled, geometry.is_empty()) {
-            geometry.extend(prepare_presentation_work(
+            let (prepared_geometry, membership_changed) = prepare_presentation_work(
                 &state,
                 &settings,
                 &hovered_target,
                 &scene_index,
                 &mut params,
                 intent,
-            ));
+            );
+            geometry.extend(prepared_geometry);
             let refresh_examined = params
                 .projection
                 .advance_refresh(intent.enabled, MAX_PRESENTATION_ENTITIES_PER_UPDATE);
             params.diagnostics.work.refresh_examined = refresh_examined;
             let audit_entities = collect_audit_entities(&mut params.projection, intent.enabled);
-            Some((geometry, audit_entities))
+            Some((geometry, audit_entities, membership_changed))
         } else {
             params.diagnostics.work.preparation_time = preparation_started.elapsed();
             None
@@ -85,7 +89,9 @@ pub(crate) fn sync_section_box_clipping(
         (intent, active_work)
     };
     let mut transitions = Vec::new();
-    if let Some((geometry, audit_entities)) = active_work {
+    let mut membership_changed = false;
+    if let Some((geometry, audit_entities, candidates_changed)) = active_work {
+        membership_changed = candidates_changed;
         let audit_routes = capture_binding_snapshots(world, audit_entities.iter().copied());
         let work = {
             let Ok((_, _, _, _, _, mut params)) = system.get_mut(world) else {
@@ -99,6 +105,7 @@ pub(crate) fn sync_section_box_clipping(
             work
         };
         let work_routes = capture_binding_snapshots(world, work.iter().map(|&(entity, _)| entity));
+        super::geometry_commit::admit_binding_checks(world, work.iter().map(|&(entity, _)| entity));
         let Ok((_, settings, _, _, _, mut params)) = system.get_mut(world) else {
             return;
         };
@@ -114,17 +121,22 @@ pub(crate) fn sync_section_box_clipping(
         params.diagnostics.work.reconciliation_time = reconcile_started.elapsed();
     }
     let frame = SurfaceFrameSnapshot::capture(world);
+    let fence = super::geometry_commit::GeometryFence::capture(
+        world,
+        geometry_changes,
+        !transitions.is_empty(),
+    );
     system.apply(world);
 
     let commit_started = std::time::Instant::now();
-    let mut geometry_changed = false;
+    let mut geometry_changed = membership_changed;
     for transition in transitions {
         geometry_changed |= transition.commit(world, &frame);
     }
     // A material transaction rejected by an observer can retain a valid old
     // wrapper. A real plane move still updates that wrapper's geometry; do not
     // publish a picking revision for a transform only the prepared plan saw.
-    let same_stage = frame.stage_is_current(world);
+    let same_stage = frame.is_current(world);
     let plane_writes =
         world.resource_scope(|world, mut projection: Mut<SectionClipProjectionState>| {
             let transform = if projection.clipped_entities.is_empty() {
@@ -134,30 +146,59 @@ pub(crate) fn sync_section_box_clipping(
             } else {
                 projection.last_clip_transform
             };
+            let world_to_box = projection.section_world_to_box.unwrap_or_else(|| {
+                if intent.clipping {
+                    intent.transform.inverse()
+                } else {
+                    Mat4::IDENTITY
+                }
+            });
+            let world_to_crop = projection.crop_world_to_box.unwrap_or_else(|| {
+                intent
+                    .crop_transform
+                    .map_or(Mat4::IDENTITY, |matrix| matrix.inverse())
+            });
             let mut writes = 0;
-            if let Some(transform) = transform
-                && same_stage
-                && projection.last_clip_transform != Some(transform)
+            if same_stage
+                && (intent.crop_changed
+                    || intent.clipping_changed
+                    || (transform.is_some() && projection.last_clip_transform != transform))
             {
+                projection.observe_material_boundary(world);
                 let mut assets = world.resource_mut::<Assets<SectionClipMaterial>>();
-                for key in projection
-                    .active_variant_users
-                    .keys()
-                    .filter(|key| key.clipped)
-                {
-                    if let Some(handle) = projection.material_cache.get(key)
-                        && let Some(material) = assets.get(handle)
-                        && material.extension.clip.world_to_box != transform.inverse()
+                for (key, handle) in &projection.material_cache {
+                    if !key.clipped && !key.cropped {
+                        continue;
+                    }
+                    let uniform = SectionClipUniform {
+                        world_to_box,
+                        enabled: u32::from(key.clipped),
+                        _padding: Vec3::ZERO,
+                        world_to_crop,
+                        crop_enabled: u32::from(key.cropped),
+                        _crop_padding: Vec3::ZERO,
+                    };
+                    if assets
+                        .get(handle)
+                        .is_some_and(|material| material.extension.clip != uniform)
                         && let Some(mut material) = assets.get_mut(handle)
                     {
-                        material.extension.clip.world_to_box = transform.inverse();
+                        material.extension.clip = uniform;
                         writes += 1;
                     }
                 }
+                drop(assets);
+                projection.acknowledge_clip_publication(world);
             }
-            projection.record_geometric_change(geometry_changed, transform);
+            let accepted_transform = if same_stage {
+                intent.clipping.then_some(intent.transform)
+            } else {
+                projection.last_clip_transform
+            };
+            projection.record_geometric_change(geometry_changed || !same_stage, accepted_transform);
             writes
         });
+    fence.finish(world, geometry_changes, &frame);
     let mut projection = world.resource_mut::<SectionClipProjectionState>();
     projection.ordinary_variants.prune();
     let totals = projection.pending.totals();
@@ -168,16 +209,53 @@ pub(crate) fn sync_section_box_clipping(
     let cached_variants = projection.material_cache.len();
     let active_users = projection.active_materials.len();
     drop(projection);
-    let mut diagnostics = world.resource_mut::<SectionClipDiagnostics>();
-    diagnostics.work.shared_variant_writes += plane_writes;
-    diagnostics.work.queue_insertions = totals.0.wrapping_sub(previous.0);
-    diagnostics.work.queue_removals = totals.1.wrapping_sub(previous.1);
-    diagnostics.work.pending = pending;
-    diagnostics.work.retirement_pending = retirement_pending;
-    diagnostics.work.cached_variants = cached_variants;
-    diagnostics.work.active_users = active_users;
-    diagnostics.work.commit_time = commit_started.elapsed();
-    bevy::log::trace!(target: "usdview::section_box", work = ?diagnostics.work, "surface reconciliation");
+    // No resource_scope (which removes/reinserts a resource and may flush
+    // callbacks) after the final geometry/material fence.
+    let (obsolete_unsupported, obsolete_missing) = {
+        let projection = world.resource::<SectionClipProjectionState>();
+        let diagnostics = world.resource::<SectionClipDiagnostics>();
+        let obsolete =
+            |entity: &&Entity| !projection.requires_effect(**entity, intent.opacity.is_some());
+        (
+            diagnostics
+                .unsupported_entities
+                .iter()
+                .filter(obsolete)
+                .copied()
+                .collect::<Vec<_>>(),
+            diagnostics
+                .missing_material_entities
+                .iter()
+                .filter(obsolete)
+                .copied()
+                .collect::<Vec<_>>(),
+        )
+    };
+    {
+        let mut diagnostics = world.resource_mut::<SectionClipDiagnostics>();
+        for entity in obsolete_unsupported {
+            diagnostics.unsupported_entities.remove(&entity);
+        }
+        for entity in obsolete_missing {
+            diagnostics.missing_material_entities.remove(&entity);
+        }
+        diagnostics.work.shared_variant_writes += plane_writes;
+        diagnostics.work.queue_insertions = totals.0.wrapping_sub(previous.0);
+        diagnostics.work.queue_removals = totals.1.wrapping_sub(previous.1);
+        diagnostics.work.pending = pending;
+        diagnostics.work.retirement_pending = retirement_pending;
+        diagnostics.work.cached_variants = cached_variants;
+        diagnostics.work.active_users = active_users;
+        diagnostics.work.commit_time = commit_started.elapsed();
+        bevy::log::trace!(target: "usdview::section_box", work = ?diagnostics.work, "surface reconciliation");
+    }
+    let unsupported_count = super::candidates::unsupported_count(
+        world.resource::<SectionClipProjectionState>(),
+        world.resource::<SectionClipDiagnostics>(),
+    );
+    world
+        .resource_mut::<SectionClipProjectionState>()
+        .crop_unsupported_count = unsupported_count;
 }
 
 /// Generation-local lifecycle and material retirement run even when no work is pending.
@@ -191,6 +269,8 @@ fn begin_frame(
         projection,
         inspection,
         stage_info,
+        crop,
+        crop_geometry,
         diagnostics,
         clip_materials,
         ..
@@ -216,7 +296,22 @@ fn begin_frame(
         .zip(generation)
         .and_then(|(inspection, generation)| inspection.opacity(generation, mode));
     let clipping = state.enabled && state.visible;
-    let enabled = clipping || opacity.is_some();
+    if stage_changed {
+        crop_geometry.retire_bounds();
+    }
+    let crop_pose = crop
+        .as_ref()
+        .filter(|crop| crop.enabled())
+        .map(|crop| &crop.box_pose);
+    let crop_transform = crop_pose.map(|pose| pose.transform.to_matrix());
+    let crop_changed = projection.last_crop_transform != crop_transform;
+    if crop_changed {
+        projection.pick_revision = projection.pick_revision.wrapping_add(1);
+        projection.last_crop_transform = crop_transform;
+        projection.crop_world_to_box =
+            crop_transform.and_then(super::candidates::qualified_inverse);
+    }
+    let enabled = clipping || opacity.is_some() || crop_pose.is_some();
     let clipping_changed = projection.last_clip_requested != clipping;
     let enabled_changed = projection.last_effect_enabled != enabled;
     projection.last_clip_requested = clipping;
@@ -251,6 +346,8 @@ fn begin_frame(
         stage_changed,
         clipping_changed,
         enabled_changed,
+        crop_changed,
+        crop_transform,
         transform: state.transform.to_matrix(),
     }
 }
@@ -327,13 +424,23 @@ fn finish_idle_frame(
     let SectionClipSystemParam {
         projection,
         diagnostics,
+        crop_geometry,
         ..
     } = params;
     if !enabled
         && projection.active_entities.is_empty()
         && geometry_empty
         && projection.pending.is_empty()
+        && projection.crop_candidates.is_empty()
+        && projection.crop_outside.is_empty()
+        && projection.outside_layers.is_empty()
+        && projection.section_candidates.is_empty()
+        && projection.section_outside.is_empty()
+        && projection.geometry_pending.is_empty()
+        && projection.geometry_retry.is_empty()
     {
+        crop_geometry.retire_bounds();
+        projection.crop_unsupported_count = 0;
         projection.last_presentation = None;
         projection.last_targets = None;
         projection.last_projection_generation = None;
@@ -365,13 +472,16 @@ fn prepare_presentation_work(
     scene_index: &SceneAnchorIndex,
     params: &mut SectionClipSystemParam,
     intent: FrameIntent,
-) -> BTreeSet<Entity> {
+) -> (BTreeSet<Entity>, bool) {
     let SectionClipSystemParam {
         projection,
         selected_projection,
         boundary_fallback,
         mesh_hierarchy,
         diagnostics,
+        crop,
+        crop_geometry,
+        commands,
         ..
     } = params;
     let projection = &mut **projection;
@@ -383,7 +493,9 @@ fn prepare_presentation_work(
         stage_changed,
         clipping_changed,
         enabled_changed,
+        crop_changed,
         transform,
+        ..
     } = intent;
     let budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
     let selection = settings.selection();
@@ -416,7 +528,9 @@ fn prepare_presentation_work(
     let selected_generation = selected_projection
         .as_ref()
         .map(|projection| projection.generation());
-    let has_clip_geometry = clipping || !projection.clipped_entities.is_empty();
+    let has_clip_geometry = clipping
+        || !projection.section_candidates.is_empty()
+        || !projection.section_outside.is_empty();
     let selection_changed = projection.last_projection_generation != selected_generation
         || (selected_projection.is_none()
             && (projection.last_targets.as_ref() != Some(&state.targets)
@@ -556,15 +670,42 @@ fn prepare_presentation_work(
         projection.hovered_meshes = next.unwrap_or_default();
         projection.hovered_root = root;
     }
+    if transform_changed || clipping_changed || stage_changed {
+        projection.section_world_to_box = clipping
+            .then_some(transform)
+            .and_then(super::candidates::qualified_inverse);
+    }
+    let crop_pose = crop
+        .as_ref()
+        .filter(|crop| crop.enabled())
+        .map(|crop| &crop.box_pose);
+    // Existing selection deltas are occurrence-local candidate invalidations.
+    let mut candidate_affected: HashSet<_> = geometry.iter().copied().collect();
+    let pick_invalidated = super::candidates::reconcile(
+        projection,
+        crop_geometry,
+        crop_pose,
+        clipping.then_some(state),
+        crop_changed || stage_changed,
+        clipping_changed || transform_changed || stage_changed,
+        &mut candidate_affected,
+        commands,
+    );
+    geometry.extend(candidate_affected);
     // Shaded/UniformColor and coarse scene revisions are not geometric
     // transactions. Actual selected renderable additions/removals already
     // enter the geometric lane above. Mesh replacements preserve the clip
     // volume; scene/resident picking authority is versioned independently.
-    let geometric_transaction = clipping_changed || transform_changed || stage_changed;
+    // A local relation or transform change invalidates picking and its own
+    // route, but does not supersede unrelated presentation work.
+    let geometric_transaction =
+        clipping_changed || crop_changed || transform_changed || stage_changed;
     if geometric_transaction {
         geometry.extend(projection.active_entities.iter().copied());
         if enabled {
             geometry.extend(projection.selected_meshes.iter().copied());
+            geometry.extend(projection.crop_candidates.iter().copied());
+            geometry.extend(projection.section_candidates.iter().copied());
         }
         // The complete current membership will be visited atomically.
         projection.refresh.clear();
@@ -579,7 +720,7 @@ fn prepare_presentation_work(
     projection.last_projection_generation = selected_generation;
     projection.last_presentation = Some(presentation);
 
-    geometry
+    (geometry, pick_invalidated)
 }
 
 fn capture_binding_snapshots(
@@ -715,8 +856,8 @@ fn reconcile_surfaces(
         mode,
         opacity,
         clipping,
-        enabled,
         stage_changed,
+        crop_transform,
         transform,
         ..
     } = intent;
@@ -727,15 +868,16 @@ fn reconcile_surfaces(
             .zip(selected_projection.as_deref())
             .is_some_and(|(fallback, projection)| fallback.contains_mesh(projection, entity))
     };
-    let uniform = SectionClipUniform {
-        world_to_box: if clipping {
+    let world_to_box = projection.section_world_to_box.unwrap_or_else(|| {
+        if clipping {
             transform.inverse()
         } else {
             bevy::math::Mat4::IDENTITY
-        },
-        enabled: u32::from(clipping),
-        _padding: Vec3::ZERO,
-    };
+        }
+    });
+    let world_to_crop = projection.crop_world_to_box.unwrap_or_else(|| {
+        crop_transform.map_or(bevy::math::Mat4::IDENTITY, |matrix| matrix.inverse())
+    });
     let selection_handle = selection_material.as_ref().map(|material| &material.0);
     let hover_handle = hover_material.as_ref().map(|material| &material.0);
     let uniform_handle = uniform_material.as_ref().map(|material| &material.0);
@@ -756,15 +898,18 @@ fn reconcile_surfaces(
             || projection.selected_meshes.contains(&entity),
             |selected| selected.renderables().contains(&entity),
         );
-        let desired = enabled && selected;
-        let entity_opacity = if selected { opacity } else { None };
-        let entity_uniform = if selected && clipping {
-            uniform
-        } else {
-            SectionClipUniform {
-                enabled: 0,
-                ..uniform
-            }
+        let excluded = projection.is_outside(entity);
+        let section_clipped = !excluded && projection.section_candidates.contains(&entity);
+        let cropped = !excluded && projection.crop_candidates.contains(&entity);
+        let entity_opacity = opacity.filter(|_| selected && !excluded);
+        let desired = section_clipped || cropped || entity_opacity.is_some();
+        let entity_uniform = SectionClipUniform {
+            world_to_box,
+            enabled: u32::from(section_clipped),
+            _padding: Vec3::ZERO,
+            world_to_crop,
+            crop_enabled: u32::from(cropped),
+            _crop_padding: Vec3::ZERO,
         };
         projection.dependencies.clear_waiter(entity);
         let Ok((_, standard, clip, underlying, original, selection_base, selection_override)) =
@@ -781,6 +926,7 @@ fn reconcile_surfaces(
         };
         if !desired
             && !projection.active_entities.contains(&entity)
+            && !projection.geometry_pending.contains(&entity)
             && clip.is_none()
             && underlying.is_none()
             && (standard.is_some() || sources.get(entity).is_err())
@@ -957,7 +1103,7 @@ fn reconcile_surfaces(
             let result = resolve(projection, entity_opacity);
             if result.is_none() && entity_opacity.is_some() {
                 unsupported_inspection = true;
-                if entity_uniform.enabled != 0 || recovering {
+                if entity_uniform.enabled != 0 || entity_uniform.crop_enabled != 0 || recovering {
                     resolve(projection, None)
                 } else {
                     None
@@ -996,7 +1142,11 @@ fn reconcile_surfaces(
                 entity, before, plan, composed,
             ));
         } else {
-            if clip.is_some() || underlying.is_some() || (standard.is_none() && source.is_some()) {
+            if clip.is_some()
+                || underlying.is_some()
+                || (standard.is_none() && source.is_some())
+                || (projection.geometry_pending.contains(&entity) && source.is_some())
+            {
                 // Capture ordinary route dependencies now. Reserve a new
                 // variant only at commit, never mutate an existing shared asset.
                 transitions.push(SurfaceBindingTransition::release(

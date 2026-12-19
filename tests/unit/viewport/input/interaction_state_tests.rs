@@ -21,6 +21,8 @@ fn actions(selection: &SelectionReadModel) -> ActionContext<'_> {
         selection,
         section_enabled: true,
         section_visible: true,
+        crop: Default::default(),
+        crop_selection_ready: false,
         tool_active: false,
         tool_dragging: false,
         target: None,
@@ -301,6 +303,35 @@ fn direct_selection_cannot_bypass_tool() {
         command_admission(&ViewportCommand::ClearSelection, false),
         CommandAdmission::Allow
     );
+}
+
+#[test]
+fn crop_selection_readiness_updates_offered_actions_and_live_admission() {
+    let mut state = InteractionState::default();
+    assert!(state.subscribe(None));
+    let selection = SelectionReadModel {
+        targets: vec![anchor()],
+        primary: Some(anchor()),
+    };
+    let unavailable = actions(&selection);
+    let first = state.refresh(stamp(), None, unavailable).unwrap();
+    let id = InteractionActionId::CropSelection.stable_id();
+    assert!(!first.available_actions.iter().any(|a| a == id));
+    let ready = ActionContext {
+        crop_selection_ready: true,
+        ..unavailable
+    };
+    let second = state.refresh(stamp(), None, ready).unwrap();
+    assert!(second.available_actions.iter().any(|a| a == id));
+    assert_ne!(first.token, second.token);
+    let request = InteractionRequest::Invoke {
+        action_id: id.into(),
+        token: second.token,
+        stamp: stamp(),
+        context_id: None,
+        tool_token: None,
+    };
+    assert!(state.invoke(None, &request, stamp(), unavailable).is_err());
 }
 
 #[test]

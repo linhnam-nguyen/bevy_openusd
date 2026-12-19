@@ -634,7 +634,12 @@ pub(super) fn apply_viewport_commands(
                         state.section_box.as_deref_mut(),
                         view.input.as_deref(),
                     ) {
-                        interaction.end_tool(true, section, input);
+                        interaction.end_current_tool(
+                            true,
+                            section,
+                            state.crop.as_deref_mut(),
+                            input,
+                        );
                     }
                 }
                 state.viewer_settings.set_section_box_enabled(enabled);

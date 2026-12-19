@@ -8,7 +8,7 @@
 
 // Revision-bound DOM presentation input and camera projection commands require
 // paired clients/servers. Existing handshake rejects mismatched versions.
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 
 pub use usd_model::{BimPropertyDescriptor, BimPropertyScope, CanonicalValue, UnitId};
 

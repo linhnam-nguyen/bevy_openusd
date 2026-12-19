@@ -9,7 +9,16 @@ const SECTION_BOX_COLOR: Color = Color::srgba(0.15, 0.75, 1.0, 0.9);
 /// Draws exactly one wire box from the aggregate bounds. This is a transient
 /// overlay only; the state remains the sole source for later clipping/gizmo
 /// consumers and no helper entity is created per selected target.
-pub(crate) fn draw_section_box(state: Res<SectionBoxState>, mut gizmos: Gizmos) {
+pub(crate) fn draw_section_box(
+    state: Res<SectionBoxState>,
+    mut gizmos: Gizmos,
+    crop: Option<Res<super::crop::ViewportCrop>>,
+) {
+    if let Some(crop) = crop.as_ref().filter(|crop| crop.enabled()) {
+        for (start, end) in section_box_edges(crop.box_pose.transform) {
+            gizmos.line(start, end, Color::srgba(1.0, 0.72, 0.25, 0.9));
+        }
+    }
     if !state.enabled || !state.visible {
         return;
     }

@@ -129,6 +129,23 @@ pub(crate) struct SelectionColorOverrideState {
 }
 
 impl SelectionColorOverrideState {
+    /// Resolve the template of the applied ordinary owner, not a pending intent
+    /// or the color of a potentially corrupted binding.
+    pub(crate) fn accepted_tint_template<'a>(
+        &self,
+        entity: Entity,
+        world: &'a World,
+    ) -> Option<&'a Handle<StandardMaterial>> {
+        match self.applied_owners.get(&entity)? {
+            PresentationOwner::Selection => world
+                .get_resource::<SelectionColorMaterial>()
+                .map(|material| &material.0),
+            PresentationOwner::Hover => world
+                .get_resource::<HoverColorMaterial>()
+                .map(|material| &material.0),
+        }
+    }
+
     pub(crate) fn is_pending(&self) -> bool {
         self.refresh.is_pending()
             || !self.source_refresh.is_empty()

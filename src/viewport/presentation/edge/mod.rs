@@ -59,6 +59,11 @@ pub(super) fn init_edge_overlay_material(
 /// cached line-list geometry and presentation material.
 pub(super) fn sync_edge_overlays(
     toggles: Res<DisplayToggles>,
+    clipping: Option<Res<crate::viewport::navigation::section_box::SectionClipProjectionState>>,
+    volumes: (
+        Option<Res<crate::viewport::navigation::section_box::SectionBoxState>>,
+        Option<Res<crate::viewport::navigation::section_box::crop::ViewportCrop>>,
+    ),
     mut mesh_assets: ResMut<Assets<Mesh>>,
     material: Option<Res<EdgeOverlayMaterial>>,
     mut cache: ResMut<EdgeOverlayCache>,
@@ -87,7 +92,16 @@ pub(super) fn sync_edge_overlays(
         return;
     };
 
-    stats.enabled = toggles.renderer.edges;
+    let (section, crop) = volumes;
+    // Edge geometry is prepared in Update, before the PostUpdate clip commit.
+    // Suppress it on either current intent or still-accepted volume state.
+    let enabled = toggles.renderer.edges
+        && clipping.as_ref().is_none_or(|clip| !clip.active_volumes())
+        && section
+            .as_ref()
+            .is_none_or(|section| !section.enabled || !section.visible)
+        && crop.as_ref().is_none_or(|crop| !crop.enabled());
+    stats.enabled = enabled;
 
     for source in removed_meshes.read() {
         let Ok(children) = source_children.get(source) else {
@@ -101,8 +115,8 @@ pub(super) fn sync_edge_overlays(
         }
     }
 
-    let edge_toggle_changed = cache.last_enabled != Some(toggles.renderer.edges);
-    cache.last_enabled = Some(toggles.renderer.edges);
+    let edge_toggle_changed = cache.last_enabled != Some(enabled);
+    cache.last_enabled = Some(enabled);
 
     if edge_toggle_changed {
         for (entity, mesh, children) in &sources {
@@ -111,7 +125,7 @@ pub(super) fn sync_edge_overlays(
                 entity,
                 mesh,
                 children,
-                toggles.renderer.edges,
+                enabled,
                 &mut mesh_assets,
                 &material.0,
                 &mut cache,
@@ -126,7 +140,7 @@ pub(super) fn sync_edge_overlays(
                 entity,
                 mesh,
                 children,
-                toggles.renderer.edges,
+                enabled,
                 &mut mesh_assets,
                 &material.0,
                 &mut cache,

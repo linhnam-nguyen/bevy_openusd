@@ -11,6 +11,8 @@ pub(crate) struct ActionContext<'a> {
     pub(crate) selection: &'a SelectionReadModel,
     pub(crate) section_enabled: bool,
     pub(crate) section_visible: bool,
+    pub(crate) crop: viewport_protocol::viewport::interaction::CropViewState,
+    pub(crate) crop_selection_ready: bool,
     pub(crate) tool_active: bool,
     pub(crate) tool_dragging: bool,
     pub(crate) target: Option<&'a SceneAnchor>,
@@ -20,6 +22,9 @@ pub(crate) struct ActionContext<'a> {
 pub(crate) enum ActionResolution {
     Command(ViewportCommand),
     BeginSection,
+    FitCrop { selection: bool },
+    BeginCrop,
+    Uncrop,
     FinishTool,
     CancelTool,
     DismissContext,
@@ -33,7 +38,8 @@ impl ActionContext<'_> {
         if self.tool_active {
             // Active-tool menus consume the same lease actions, tool token
             // and offered action list.
-            return action == Action::CancelTool
+            return (!self.contextual && action == Action::Uncrop && self.crop.pose.is_some())
+                || action == Action::CancelTool
                 || (action == Action::FinishTool && !self.tool_dragging);
         }
         if self.contextual {
@@ -49,6 +55,13 @@ impl ActionContext<'_> {
             Action::FrameSelection | Action::FlyToSelection => {
                 self.camera_free && self.selection.primary.is_some()
             }
+            Action::CropView => self.crop.pose.is_none(),
+            Action::CropSelection => {
+                self.crop.pose.is_none()
+                    && self.crop_selection_ready
+                    && !self.selection.targets.is_empty()
+            }
+            Action::ManipulateCrop | Action::Uncrop => self.crop.pose.is_some(),
             Action::EnableSection => !self.selection.targets.is_empty() && !self.section_enabled,
             Action::ReleaseSection => self.section_enabled,
             Action::ManipulateSection => self.section_enabled && self.section_visible,
@@ -62,6 +75,10 @@ impl ActionContext<'_> {
             return None;
         }
         match action {
+            Action::CropView => Some(FitCrop { selection: false }),
+            Action::CropSelection => Some(FitCrop { selection: true }),
+            Action::ManipulateCrop => Some(BeginCrop),
+            Action::Uncrop => Some(Uncrop),
             Action::SelectContext => Some(Command(ViewportCommand::SelectTarget {
                 target: Some(self.target?.clone()),
             })),

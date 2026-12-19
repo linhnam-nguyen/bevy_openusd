@@ -65,16 +65,8 @@ impl SurfaceVariants {
             return Some(source);
         };
         let (color, texture) = composed_color_and_texture(authored, tint);
-        let matches = |material: &StandardMaterial| {
-            material.base_color == color
-                && material.double_sided == authored.double_sided
-                && material.cull_mode == authored.cull_mode
-                && material.alpha_mode == authored.alpha_mode
-                && material.base_color_texture == texture
-                && (texture.is_none()
-                    || (material.uv_transform == authored.uv_transform
-                        && material.base_color_channel == authored.base_color_channel))
-        };
+        let desired = composed_variant(authored, tint, color, texture);
+        let matches = |material: &StandardMaterial| same_material_content(material, &desired);
         if matches(tint) {
             return Some(template);
         }
@@ -192,6 +184,7 @@ impl SurfaceVariants {
 
 /// A short-lived ordinary variant reservation. Its strong handle prevents
 /// disposal until the physical transition accepts or rejects it.
+#[derive(Debug)]
 pub(crate) struct PreparedOrdinaryVariant {
     key: Option<(AssetId<StandardMaterial>, AssetId<StandardMaterial>)>,
     pub(crate) handle: Handle<StandardMaterial>,
@@ -217,6 +210,27 @@ pub(crate) fn matches_material_snapshot(
         (None, None) => true,
         _ => false,
     }
+}
+
+/// Read-only value qualification using the same builder as ordinary allocation.
+pub(crate) fn matches_ordinary_variant(
+    assets: &Assets<StandardMaterial>,
+    source: &Handle<StandardMaterial>,
+    template: &Handle<StandardMaterial>,
+    binding: &Handle<StandardMaterial>,
+) -> bool {
+    if source == template {
+        return source == binding && assets.contains(source);
+    }
+    let (Some(authored), Some(tint), Some(actual)) = (
+        assets.get(source),
+        assets.get(template),
+        assets.get(binding),
+    ) else {
+        return false;
+    };
+    let (color, texture) = composed_color_and_texture(authored, tint);
+    same_material_content(actual, &composed_variant(authored, tint, color, texture))
 }
 
 /// Ordinary color variants preserve the authored face and alpha policy.
@@ -302,6 +316,7 @@ pub(crate) fn same_material_content(a: &StandardMaterial, b: &StandardMaterial) 
         && a.lightmap_exposure.to_bits() == b.lightmap_exposure.to_bits()
         && std::mem::discriminant(&a.opaque_render_method)
             == std::mem::discriminant(&b.opaque_render_method)
+        && a.has_same_optional_texture_inputs(b)
 }
 
 #[cfg(test)]

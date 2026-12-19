@@ -46,6 +46,8 @@ struct AvailabilityKey {
     camera_free: bool,
     section_enabled: bool,
     section_visible: bool,
+    crop_enabled: bool,
+    crop_selection_ready: bool,
     tool_active: bool,
     tool_dragging: bool,
     selection_revision: u64,
@@ -105,6 +107,45 @@ impl InteractionState {
 
     pub(crate) fn blocked(&self) -> bool {
         self.blocked_gesture.is_some()
+    }
+
+    pub(crate) fn crop_tool_active(&self) -> bool {
+        self.tool.as_ref().is_some_and(|tool| tool.identity.kind == viewport_protocol::viewport::interaction::InteractionToolKind::CropManipulation)
+    }
+
+    pub(crate) fn begin_crop(
+        &mut self,
+        input: &ViewportNavigationInput,
+        origin: &CommandOrigin,
+        scope: super::ToolScope,
+        crop: &crate::viewport::navigation::section_box::crop::ViewportCrop,
+    ) -> bool {
+        if !self.begin_section(true, input, origin, scope, &crop.box_pose) {
+            return false;
+        }
+        if let Some(tool) = self.tool.as_mut() {
+            tool.identity.kind =
+                viewport_protocol::viewport::interaction::InteractionToolKind::CropManipulation;
+        }
+        self.reset_gizmo = true;
+        true
+    }
+
+    /// Select the actual pose owner for all external cancellation paths.
+    pub(crate) fn end_current_tool(
+        &mut self,
+        cancel: bool,
+        section: &mut SectionBoxState,
+        crop: Option<&mut crate::viewport::navigation::section_box::crop::ViewportCrop>,
+        input: &ViewportNavigationInput,
+    ) {
+        if self.crop_tool_active() {
+            if let Some(crop) = crop {
+                self.end_tool(cancel, &mut crop.box_pose, input);
+            }
+        } else {
+            self.end_tool(cancel, section, input);
+        }
     }
 
     pub(super) fn gizmo_reset_pending(&self) -> bool {
@@ -384,6 +425,8 @@ impl InteractionState {
             camera_free: actions.camera_free,
             section_enabled: actions.section_enabled,
             section_visible: actions.section_visible,
+            crop_enabled: actions.crop.pose.is_some(),
+            crop_selection_ready: actions.crop_selection_ready,
             tool_active: actions.tool_active,
             tool_dragging: actions.tool_dragging,
             selection_revision: stamp.selection_revision,
@@ -391,6 +434,7 @@ impl InteractionState {
         let unchanged = self.published.as_ref().is_some_and(|previous| {
             previous.stamp == stamp
                 && previous.active_tool == active_tool
+                && previous.crop == actions.crop
                 && previous.raw_hit.as_ref() == raw_hit
                 && previous.context.as_ref().map(|context| context.id)
                     == self.context_for(stamp).map(|context| context.id)
@@ -434,6 +478,7 @@ impl InteractionState {
             Some(previous)
                 if previous.stamp == stamp
                     && previous.active_tool == active_tool
+                    && previous.crop == actions.crop
                     && previous.available_actions == available_actions
                     && previous.context == context =>
             {
@@ -450,6 +495,7 @@ impl InteractionState {
             active_tool,
             available_actions,
             context,
+            crop: actions.crop,
         };
         let changed = self.published.as_ref() != Some(&model) || self.force_publish;
         self.force_publish = false;
@@ -531,7 +577,9 @@ impl InteractionState {
             return Err("Not an action invocation");
         };
         let published = self.validate_invocation(session, *token, *expected, stamp)?;
-        if self.tool.as_ref().map(|tool| tool.identity.token) != *tool_token {
+        if self.tool.as_ref().map(|tool| tool.identity.token) != *tool_token
+            || published.crop.pose != actions.crop.pose
+        {
             return Err("Stale tool token");
         }
         let action = InteractionActionId::from_id(action_id).ok_or("Unknown interaction action")?;

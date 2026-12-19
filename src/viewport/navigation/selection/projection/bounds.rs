@@ -172,19 +172,19 @@ fn bounds_for_entity(
     let (Some(global), Some(_mesh)) = (global, mesh) else {
         return None;
     };
-    let local = local_extent
-        .map(|extent| ProjectedWorldBounds {
-            min: Vec3::from_array(extent.min),
-            max: Vec3::from_array(extent.max),
+    let local = aabb
+        .map(|aabb| {
+            let center = Vec3::from(aabb.center);
+            let half_extents = Vec3::from(aabb.half_extents);
+            ProjectedWorldBounds {
+                min: center - half_extents,
+                max: center + half_extents,
+            }
         })
         .or_else(|| {
-            aabb.map(|aabb| {
-                let center = Vec3::from(aabb.center);
-                let half_extents = Vec3::from(aabb.half_extents);
-                ProjectedWorldBounds {
-                    min: center - half_extents,
-                    max: center + half_extents,
-                }
+            local_extent.map(|extent| ProjectedWorldBounds {
+                min: Vec3::from_array(extent.min),
+                max: Vec3::from_array(extent.max),
             })
         })?;
     Some(transform_bounds(local, global.to_matrix()))

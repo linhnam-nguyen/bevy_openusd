@@ -158,6 +158,23 @@ impl SelectedRenderableProjection {
             && self.topology_queue.is_empty()
     }
 
+    pub(crate) fn crop_fit_bounds(
+        &self,
+        selection_revision: u64,
+        scene_revision: (u64, u64),
+        target_count: usize,
+    ) -> Option<ProjectedWorldBounds> {
+        if !self.outline_memberships_ready(selection_revision, scene_revision)
+            || self.bounds_requested != Some(true)
+            || !self.pending_bounds.is_empty()
+            || self.target_roots.len() != target_count
+            || self.target_roots.len() != self.target_bounds.len()
+        {
+            return None;
+        }
+        self.aggregate_bounds
+    }
+
     pub(crate) fn aggregate_bounds(&self) -> Option<ProjectedWorldBounds> {
         self.aggregate_bounds
     }
@@ -292,7 +309,8 @@ pub(crate) fn sync_selected_renderable_projection(
     }
 
     let targets = selection.0.targets.clone();
-    let bounds_requested = settings.section_box_enabled()
+    let bounds_requested = !targets.is_empty()
+        || settings.section_box_enabled()
         || policy
             .as_deref()
             .is_some_and(|policy| policy.uses_coarse(projection.renderables.len()));

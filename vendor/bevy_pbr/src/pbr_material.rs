@@ -3,7 +3,7 @@ use bevy_color::{Alpha, ColorToComponents};
 use bevy_material::OpaqueRendererMethod;
 use bevy_math::{Affine2, Affine3, Mat2, Mat3, Vec2, Vec3, Vec4};
 use bevy_mesh::{MeshVertexBufferLayoutRef, UvChannel};
-use bevy_reflect::{std_traits::ReflectDefault, Reflect};
+use bevy_reflect::{Reflect, std_traits::ReflectDefault};
 use bevy_render::{render_asset::RenderAssets, render_resource::*, texture::GpuImage};
 use bevy_shader::ShaderDefVal;
 use bitflags::bitflags;
@@ -971,6 +971,47 @@ impl From<Handle<Image>> for StandardMaterial {
 }
 
 impl StandardMaterial {
+    /// Compare the texture identities and UV inputs compiled into this material.
+    /// Use the dependency's own feature configuration, including feature unification.
+    pub fn has_same_optional_texture_inputs(&self, other: &Self) -> bool {
+        let _ = other;
+        #[cfg(feature = "pbr_transmission_textures")]
+        if self.diffuse_transmission_channel != other.diffuse_transmission_channel
+            || self.diffuse_transmission_texture != other.diffuse_transmission_texture
+            || self.specular_transmission_channel != other.specular_transmission_channel
+            || self.specular_transmission_texture != other.specular_transmission_texture
+            || self.thickness_channel != other.thickness_channel
+            || self.thickness_texture != other.thickness_texture
+        {
+            return false;
+        }
+        #[cfg(feature = "pbr_specular_textures")]
+        if self.specular_channel != other.specular_channel
+            || self.specular_texture != other.specular_texture
+            || self.specular_tint_channel != other.specular_tint_channel
+            || self.specular_tint_texture != other.specular_tint_texture
+        {
+            return false;
+        }
+        #[cfg(feature = "pbr_multi_layer_material_textures")]
+        if self.clearcoat_channel != other.clearcoat_channel
+            || self.clearcoat_texture != other.clearcoat_texture
+            || self.clearcoat_roughness_channel != other.clearcoat_roughness_channel
+            || self.clearcoat_roughness_texture != other.clearcoat_roughness_texture
+            || self.clearcoat_normal_channel != other.clearcoat_normal_channel
+            || self.clearcoat_normal_texture != other.clearcoat_normal_texture
+        {
+            return false;
+        }
+        #[cfg(feature = "pbr_anisotropy_texture")]
+        if self.anisotropy_channel != other.anisotropy_channel
+            || self.anisotropy_texture != other.anisotropy_texture
+        {
+            return false;
+        }
+        true
+    }
+
     #[inline]
     fn uses_screen_space_specular_transmission(&self) -> bool {
         self.specular_transmission > 0.0

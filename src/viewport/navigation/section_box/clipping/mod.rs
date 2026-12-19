@@ -26,7 +26,12 @@ use crate::viewport::rendering::scene::visualization::{
     OriginalRenderMaterial, UniformRenderMaterial,
 };
 
+mod candidates;
+pub(crate) mod caps;
+mod geometry_commit;
 mod inspection;
+mod material_fence;
+mod mesh_bounds;
 mod ownership;
 mod support;
 mod transition;
@@ -78,6 +83,9 @@ struct SectionClipUniform {
     world_to_box: Mat4,
     enabled: u32,
     _padding: Vec3,
+    world_to_crop: Mat4,
+    crop_enabled: u32,
+    _crop_padding: Vec3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, ShaderType)]
@@ -125,11 +133,12 @@ impl From<&SectionClipExtension> for SectionClipMaterialKey {
 
 impl SectionClipExtension {
     pub(crate) fn keeps_world_point(&self, point: Vec3) -> bool {
-        if self.clip.enabled == 0 {
-            return true;
-        }
-        let point = self.clip.world_to_box.transform_point3(point);
-        point.cmpge(Vec3::splat(-0.5)).all() && point.cmple(Vec3::splat(0.5)).all()
+        let inside = |matrix: Mat4| {
+            let local = matrix.transform_point3(point);
+            local.cmpge(Vec3::splat(-0.5)).all() && local.cmple(Vec3::splat(0.5)).all()
+        };
+        (self.clip.enabled == 0 || inside(self.clip.world_to_box))
+            && (self.clip.crop_enabled == 0 || inside(self.clip.world_to_crop))
     }
 }
 
@@ -184,6 +193,7 @@ struct SurfaceVariantKey {
     route: AssetId<StandardMaterial>,
     inspection: bool,
     clipped: bool,
+    cropped: bool,
     // A missing authoritative asset may use a retained representation. Its
     // identity is deliberately not interchangeable with the live-source key.
     recovery: Option<u64>,
@@ -195,6 +205,24 @@ pub(crate) struct SectionClipProjectionState {
     // Only actual clipped membership and plane changes invalidate geometric picking.
     clipped_entities: HashSet<Entity>,
     last_clip_transform: Option<Mat4>,
+    last_crop_transform: Option<Mat4>,
+    crop_world_to_box: Option<Mat4>,
+    section_world_to_box: Option<Mat4>,
+    crop_candidates: HashSet<Entity>,
+    crop_outside: HashSet<Entity>,
+    section_candidates: HashSet<Entity>,
+    section_outside: HashSet<Entity>,
+    // Candidate classifications are provisional until the exclusive frame fence.
+    geometry_checks: HashSet<Entity>,
+    geometry_rejected: HashSet<Entity>,
+    geometry_pending: HashSet<Entity>,
+    geometry_retry: HashSet<Entity>,
+    material_boundary: Option<material_fence::MaterialWriteBoundary>,
+    bounds_invalidated_during_commit: bool,
+    outside_layers: HashMap<Entity, Option<bevy::camera::visibility::RenderLayers>>,
+    pub(crate) crop_unsupported_count: u32,
+    crop_planes: Option<[Vec4; 6]>,
+    section_planes: Option<[Vec4; 6]>,
     last_clip_requested: bool,
     last_effect_enabled: bool,
     last_stage_generation: Option<u64>,
@@ -334,6 +362,9 @@ pub(crate) struct SectionClipSystemParam<'w, 's> {
     boundary_fallback: Option<Res<'w, SelectionBoundaryFallback>>,
     inspection: Option<ResMut<'w, InspectionTransparency>>,
     stage_info: Option<Res<'w, crate::viewport::stage::StageInfo>>,
+    crop: Option<Res<'w, super::crop::ViewportCrop>>,
+    crop_geometry: candidates::CropGeometry<'w, 's>,
+    commands: Commands<'w, 's>,
     diagnostics: ResMut<'w, SectionClipDiagnostics>,
     standard_materials: ResMut<'w, Assets<StandardMaterial>>,
     sources: Query<'w, 's, &'static ProjectedSourceMaterial>,

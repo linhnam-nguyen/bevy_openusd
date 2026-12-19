@@ -15,23 +15,23 @@ use super::state::{
     EditorHistories, RuntimeMutationCoordinator, SceneSearchRequests, ViewportBridgeSet,
 };
 use super::tree::apply_tree_commands;
-use crate::cache::historical_geometry::HistoricalGeometryCache;
-use crate::document::stages::recovery::worker::{RecoveryRuntime, drain_recovery_results};
-use crate::document::stages::recovery::{RecoveryCheckpointWork, RecoverySettings};
 use crate::api::{
     ViewportCommandInbox, ViewportEventOutbox, ViewportReadModelState, ViewportTreeCommandInbox,
 };
 use crate::bim::{
     BimClassificationFieldCatalogueState, BimProvenanceService, ClassificationColorPlan,
 };
+use crate::cache::historical_geometry::HistoricalGeometryCache;
+use crate::document::stages::recovery::worker::{RecoveryRuntime, drain_recovery_results};
+use crate::document::stages::recovery::{RecoveryCheckpointWork, RecoverySettings};
+use crate::semantic::viewport::{
+    RuntimeDeliveryRuntime, SemanticDiffState, SemanticSyncState, SemanticWorkingStore,
+    drain_runtime_delivery_results, flush_pending_runtime_delivery, synchronize_live_stage,
+};
 use crate::viewport::rendering::scene::SelectedTargets;
 use crate::viewport::rendering::scene::{
     ActiveHierarchyProvider, BimClassificationRecipeState, CurrentHierarchyProjection,
     SceneAnchorIndex,
-};
-use crate::semantic::viewport::{
-    RuntimeDeliveryRuntime, SemanticDiffState, SemanticSyncState, SemanticWorkingStore,
-    drain_runtime_delivery_results, flush_pending_runtime_delivery, synchronize_live_stage,
 };
 use crate::viewport::stage::StageInfo;
 use crate::viewport::stage::rehydrate_activation_presentation;
@@ -106,7 +106,8 @@ impl Plugin for ViewportBridgePlugin {
                 (
                     drain_runtime_delivery_results,
                     synchronize_live_stage,
-                    refresh_active_hierarchy_projection,
+                    refresh_active_hierarchy_projection
+                        .before(crate::viewport::navigation::selection::select_point_click),
                     flush_pending_runtime_delivery,
                     drain_recovery_results,
                     checkpoint_recovery,
@@ -138,6 +139,12 @@ impl Plugin for ViewportBridgePlugin {
             )
             .add_systems(
                 Update,
+                reduce_authoritative_events.in_set(ViewportBridgeSet::ReduceEvents),
+            )
+            // Interaction publication now follows current-frame visibility.
+            // Drain only the newly published tail; the transport FIFO is separate.
+            .add_systems(
+                Last,
                 reduce_authoritative_events.in_set(ViewportBridgeSet::ReduceEvents),
             );
         crate::viewport::rendering::scene::index::register_scene_index_observers(app);
@@ -223,7 +230,8 @@ fn emit_viewport_ready(mut outbox: ResMut<ViewportEventOutbox>) {
     ));
 }
 
-pub(crate) fn product_stage_lifecycle_hooks() -> crate::viewport::stage::ProductStageLifecycleHooks {
+pub(crate) fn product_stage_lifecycle_hooks() -> crate::viewport::stage::ProductStageLifecycleHooks
+{
     crate::viewport::stage::ProductStageLifecycleHooks {
         on_reset_derived: |world, activation_generation| {
             if let Some(mut semantic) =

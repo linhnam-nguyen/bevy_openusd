@@ -30,7 +30,7 @@ pub(crate) fn install_application_bus(app: &mut App) {
                 .before(ViewportBridgeSet::ApplyCommands),
         )
         .add_systems(
-            Update,
+            Last,
             publish_authoritative_events.after(ViewportBridgeSet::ReduceEvents),
         );
 }

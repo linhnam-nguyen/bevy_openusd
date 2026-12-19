@@ -35,6 +35,8 @@ use crate::viewport::stage::{
 pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub reload: ResMut<'w, ReloadRequest>,
     pub selected_prim: ResMut<'w, SelectedPrim>,
+    pub crop: Option<ResMut<'w, crate::viewport::navigation::section_box::crop::ViewportCrop>>,
+    pub crop_fit: crate::viewport::navigation::section_box::crop::CropFitSources<'w, 's>,
     pub selected_targets: ResMut<'w, SelectedTargets>,
     pub interaction: Option<ResMut<'w, crate::viewport::navigation::interaction::InteractionState>>,
     pub section_box: Option<ResMut<'w, crate::viewport::navigation::section_box::SectionBoxState>>,

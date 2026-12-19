@@ -479,3 +479,34 @@ fn idle_focus_transfer_preserves_released_context_until_destructive_reset() {
     assert!(!input.can_resolve_pick());
     assert_ne!(input.primary_epoch(), epoch);
 }
+
+#[test]
+fn late_selection_consumer_drains_one_classified_gesture_exactly_once() {
+    let mut input = ViewportNavigationInput::default();
+    input.pointer_position = Some(Vec2::new(10.0, 20.0));
+    input.record_button_state(PointerButtons {
+        secondary: true,
+        ..Default::default()
+    });
+    input.record_button_state(PointerButtons::default());
+    assert!(input.classify_normal_head());
+    // The camera's per-frame reset must not consume the ordered selection FIFO.
+    input.reset_frame_motion();
+    let (edges, overflow) = input.take_selection_edges();
+    assert!(!overflow);
+    assert!(matches!(
+        edges.as_slice(),
+        [
+            GestureEdge {
+                phase: GesturePhase::Press,
+                ..
+            },
+            GestureEdge {
+                phase: GesturePhase::Release,
+                ..
+            }
+        ]
+    ));
+    let (again, overflow) = input.take_selection_edges();
+    assert!(!overflow && again.is_empty());
+}

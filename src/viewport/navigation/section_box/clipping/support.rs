@@ -167,6 +167,7 @@ pub(super) fn surface_variant_key(
         route: composed.route.id(),
         inspection: opacity.is_some(),
         clipped: uniform.enabled != 0,
+        cropped: uniform.crop_enabled != 0,
         recovery: None,
     }
 }
@@ -318,7 +319,11 @@ impl SurfaceMaterialPlan {
                 .retained_sources
                 .get(&self.key)
                 .is_none_or(|old| !same_material_content(&old.material, &self.source));
-        projection.dependencies.record_prepared(self.key);
+        projection.dependencies.record_prepared(
+            self.key,
+            self.route_color,
+            self.desired.extension.surface,
+        );
         projection.remember_source(
             self.key,
             &self.source,

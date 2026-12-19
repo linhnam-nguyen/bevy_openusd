@@ -60,19 +60,19 @@ fn target_bounds(
             continue;
         };
         if let (Some(global), Some(_mesh)) = (global, mesh) {
-            let local_bounds = local_extent
-                .map(|extent| SectionBoxBounds {
-                    min: Vec3::from_array(extent.min),
-                    max: Vec3::from_array(extent.max),
+            let local_bounds = aabb
+                .map(|aabb| {
+                    let center = Vec3::from(aabb.center);
+                    let half_extents = Vec3::from(aabb.half_extents);
+                    SectionBoxBounds {
+                        min: center - half_extents,
+                        max: center + half_extents,
+                    }
                 })
                 .or_else(|| {
-                    aabb.map(|aabb| {
-                        let center = Vec3::from(aabb.center);
-                        let half_extents = Vec3::from(aabb.half_extents);
-                        SectionBoxBounds {
-                            min: center - half_extents,
-                            max: center + half_extents,
-                        }
+                    local_extent.map(|extent| SectionBoxBounds {
+                        min: Vec3::from_array(extent.min),
+                        max: Vec3::from_array(extent.max),
                     })
                 });
             if let Some(local_bounds) = local_bounds {

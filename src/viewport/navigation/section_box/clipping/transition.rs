@@ -36,6 +36,7 @@ pub(super) struct SurfaceFrameSnapshot {
     source_stage: Option<(u64, u64)>,
     source_revision: Option<u64>,
     section: Option<(u64, bool, bool, Mat4)>,
+    crop: Option<(u64, bool, Mat4)>,
     selection_revision: Option<u64>,
     projection_generation: Option<u64>,
     scene: Option<(u64, u64)>,
@@ -85,6 +86,15 @@ impl SurfaceFrameSnapshot {
                     state.transform.to_matrix(),
                 )
             }),
+            crop: world
+                .get_resource::<super::super::crop::ViewportCrop>()
+                .map(|crop| {
+                    (
+                        crop.box_pose.revision,
+                        crop.enabled(),
+                        crop.box_pose.transform.to_matrix(),
+                    )
+                }),
             selection_revision: world
                 .get_resource::<SelectedTargets>()
                 .map(|selected| selected.revision()),
@@ -117,6 +127,8 @@ impl SurfaceFrameSnapshot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct SurfaceBindingSnapshot {
     mesh: Option<AssetId<Mesh>>,
+    // Bitwise identity keeps the existing Eq contract even for nonfinite poses.
+    world_transform: Option<[u32; 16]>,
     source: Option<AssetId<StandardMaterial>>,
     standard: Option<AssetId<StandardMaterial>>,
     wrapper: Option<AssetId<SectionClipMaterial>>,
@@ -136,6 +148,9 @@ impl SurfaceBindingSnapshot {
             claim.is_some_and(|claim| claim.belongs_to::<MeshMaterial3d<SectionClipMaterial>>());
         Self {
             mesh: entity.get::<Mesh3d>().map(|mesh| mesh.0.id()),
+            world_transform: entity
+                .get::<bevy::prelude::GlobalTransform>()
+                .map(|transform| transform.to_matrix().to_cols_array().map(f32::to_bits)),
             source: entity
                 .get::<ProjectedSourceMaterial>()
                 .map(|source| source.0.id()),
@@ -252,6 +267,11 @@ impl SurfaceBindingTransition {
     pub(super) fn commit(mut self, world: &mut World, frame: &SurfaceFrameSnapshot) -> bool {
         let entity = self.entity;
         let key = self.prepared_key();
+        // A geometry decision must not be published from an unaccepted binding.
+        world
+            .resource_mut::<SectionClipProjectionState>()
+            .geometry_rejected
+            .insert(entity);
         if !frame.stage_is_current(world) {
             retire_rejected(world, key);
             return false;
@@ -381,8 +401,14 @@ impl SurfaceBindingTransition {
             BindingAction::Bind { plan, .. } => {
                 let wrote = world.resource_scope(
                     |world, mut projection: Mut<SectionClipProjectionState>| {
-                        let mut assets = world.resource_mut::<Assets<SectionClipMaterial>>();
-                        plan.publish(&mut projection, &mut assets)
+                        projection.observe_material_boundary(world);
+                        let wrote = {
+                            let mut assets = world.resource_mut::<Assets<SectionClipMaterial>>();
+                            plan.publish(&mut projection, &mut assets)
+                        };
+                        // Only the pure publication above is an owned output write.
+                        projection.acknowledge_clip_publication(world);
+                        wrote
                     },
                 );
                 if wrote {
@@ -400,7 +426,9 @@ impl SurfaceBindingTransition {
         let mut projection = world.resource_mut::<SectionClipProjectionState>();
         let changed = if let Some(key) = key {
             projection.bind_wrapped(entity, key);
-            if key.clipped {
+            // The accepted geometric index covers either volume. Inspection
+            // alone is still not a geometric/cap candidate.
+            if key.clipped || key.cropped {
                 projection.clipped_entities.insert(entity)
             } else {
                 projection.clipped_entities.remove(&entity)
@@ -412,6 +440,13 @@ impl SurfaceBindingTransition {
         // observers and deferred hover may have admitted genuine successor work.
         // Owned binding echoes are suppressed while committing; do not erase the
         // successor just because this physical transition succeeded.
+        projection.geometry_rejected.remove(&entity);
+        let accepted_binding = attempt.expected;
+        if let BindingAction::Release(Some(plan)) = self.action
+            && let Some(boundary) = projection.material_boundary.as_mut()
+        {
+            boundary.record_release(entity, accepted_binding, plan);
+        }
         drop(projection);
         world
             .resource_mut::<SectionClipDiagnostics>()
@@ -441,8 +476,9 @@ impl BindingAction {
 
 /// Release dependencies are captured during reconciliation, not after a
 /// preceding entity's observer has had an opportunity to change the source.
-/// The reservation list exists only until this transition returns.
-struct ReleaseMaterialPlan {
+/// Retain successful releases only through the exclusive frame's material fence.
+#[derive(Debug)]
+pub(super) struct ReleaseMaterialPlan {
     composed: ComposedClipRoute,
     dependencies: Vec<(AssetId<StandardMaterial>, Option<StandardMaterial>)>,
     reservations: Vec<PreparedOrdinaryVariant>,
@@ -470,7 +506,7 @@ impl ReleaseMaterialPlan {
         }
     }
 
-    fn is_current(&self, assets: &Assets<StandardMaterial>) -> bool {
+    pub(super) fn is_current(&self, assets: &Assets<StandardMaterial>) -> bool {
         self.dependencies
             .iter()
             .all(|(id, expected)| matches_material_snapshot(assets.get(*id), expected.as_ref()))
@@ -479,7 +515,8 @@ impl ReleaseMaterialPlan {
 
     fn prepare(&mut self, world: &mut World) {
         let source = authored_handle(&self.composed).clone();
-        world.resource_scope(|world, projection: Mut<SectionClipProjectionState>| {
+        world.resource_scope(|world, mut projection: Mut<SectionClipProjectionState>| {
+            projection.observe_material_boundary(world);
             let mut assets = world.resource_mut::<Assets<StandardMaterial>>();
             let original_route = self.composed.route.clone();
             let plan = projection.ordinary_variants.prepare_isolated(
@@ -501,6 +538,10 @@ impl ReleaseMaterialPlan {
                 }
             }
             self.reservations.push(plan);
+            drop(assets);
+            // prepare_isolated only allocates new, unbound assets. No existing
+            // dependency is edited and no component callback runs in this borrow.
+            projection.acknowledge_ordinary_allocation(world);
         });
         let allocations = self
             .reservations

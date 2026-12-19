@@ -91,6 +91,8 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<crate::viewport::navigation::interaction::InteractionState>()
             .init_resource::<crate::viewport::navigation::section_box::clipping::InspectionTransparency>()
             .init_resource::<bevy_glacial::gizmo::mouse_interact::ExternalGizmoInput>()
+            .init_resource::<crate::viewport::navigation::section_box::crop::ViewportCrop>()
+            .add_plugins(crate::viewport::navigation::section_box::clipping::caps::SectionCapsPlugin)
             .add_systems(
                 Update,
                 sync_gizmo_size
@@ -168,6 +170,7 @@ impl Plugin for OverlaysPlugin {
                     apply_shadow_toggle,
                     apply_light_intensity_scale,
                     apply_render_mode,
+                    sync_selection_boundary_fallback,
                 )
                     .chain()
                     .in_set(PresentationOverlaySet::BaseRenderMode),
@@ -175,22 +178,37 @@ impl Plugin for OverlaysPlugin {
             .add_systems(
                 Update,
                 (
-                    (
-                        update_hover_target,
-                        crate::viewport::navigation::selection::select_point_click,
-                        crate::viewport::navigation::interaction::publish_interaction,
-                    )
-                        .chain(),
-                    sync_selection_boundary_fallback,
                     sync_selection_color_overrides,
                     sync_skin_selection_color_overrides,
-                    sync_section_box_clipping,
                     apply_wireframe_toggle,
                     sync_edge_overlays,
                     sync_ground_grid_visibility,
                 )
                     .chain()
                     .in_set(PresentationOverlaySet::SelectionAndOverlays),
+            )
+            // Commit the current world-space proof, render layers and surface
+            // route before any view consumes visibility. The exclusive owner
+            // flushes its deferred commands before returning.
+            .add_systems(
+                PostUpdate,
+                sync_section_box_clipping
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+            )
+            // Picking and published crop status must observe the committed
+            // classification, not the preceding frame's render layers.
+            .add_systems(
+                PostUpdate,
+                (
+                    update_hover_target,
+                    crate::viewport::navigation::selection::select_point_click,
+                    crate::viewport::navigation::interaction::publish_interaction,
+                )
+                    .chain()
+                    .after(sync_section_box_clipping)
+                    .after(bevy::camera::visibility::VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
             );
     }
 
@@ -232,6 +250,9 @@ pub(crate) fn sync_point_instancing_policy(
         && !world
             .resource::<ViewerSettingsState>()
             .section_box_enabled()
+        && world
+            .get_resource::<crate::viewport::navigation::section_box::crop::ViewportCrop>()
+            .is_none_or(|crop| !crop.enabled())
         && world.get_resource::<crate::viewport::navigation::section_box::clipping::InspectionTransparency>()
             .zip(world.get_resource::<crate::viewport::stage::StageInfo>())
             .is_none_or(|(inspection, stage)| inspection.opacity(stage.activation_generation, renderer.render_mode).is_none())

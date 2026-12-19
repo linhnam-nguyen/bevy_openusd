@@ -292,8 +292,14 @@ pub(crate) fn select_point_click(
         crate::viewport::navigation::interaction::ControllerAuthority,
     ),
     stage_info: Option<Res<crate::viewport::stage::StageInfo>>,
-    hierarchy: Option<Res<crate::viewport::rendering::scene::CurrentHierarchyProjection>>,
+    hierarchy_and_caps: (
+        Option<Res<crate::viewport::rendering::scene::CurrentHierarchyProjection>>,
+        Option<
+            Res<crate::viewport::navigation::section_box::clipping::caps::SectionCapQualification>,
+        >,
+    ),
 ) {
+    let (hierarchy, caps) = hierarchy_and_caps;
     if click.input_epoch != input.primary_epoch() {
         click.input_epoch = input.primary_epoch();
         click.press = None;
@@ -303,6 +309,10 @@ pub(crate) fn select_point_click(
     if overflowed
         || gate.locked()
         || !input.pick_admitted()
+        || (caps.as_ref().is_some_and(|caps| caps.0)
+            && section_clip
+                .as_ref()
+                .is_some_and(|clip| clip.active_volumes()))
         || !input.can_resolve_pick()
         || capture.is_some_and(|capture| capture.wants_pointer)
     {
@@ -494,6 +504,17 @@ pub(crate) fn select_point_click(
     // A synchronous rectangle must wait behind every earlier GPU point pick.
     // Resolve against the selection after earlier queued transactions applied.
     if let Some(intent) = click.take_front_rectangle().and_then(|next| next.rectangle) {
+        // The provisional bounds-only rectangle cannot qualify retained
+        // fragments under clipping. Consume this intent, not the next tap.
+        if section_clip
+            .as_ref()
+            .is_some_and(|clip| !clip.bounds_rectangle_admitted())
+            || section_box
+                .as_ref()
+                .is_some_and(|section| section.enabled && section.visible)
+        {
+            return;
+        }
         let current_stamp = stamp_for(next.stamp.gesture_revision);
         if next.stamp.stage_generation != current_stamp.stage_generation
             || next.stamp.hierarchy_revision != current_stamp.hierarchy_revision
@@ -690,6 +711,9 @@ pub(crate) fn update_hover_target(
     section_view: (
         Option<Res<SectionBoxState>>,
         Option<Res<SectionClipProjectionState>>,
+        Option<
+            Res<crate::viewport::navigation::section_box::clipping::caps::SectionCapQualification>,
+        >,
     ),
     clip_materials: Option<Res<Assets<SectionClipMaterial>>>,
     clipped: Query<&MeshMaterial3d<SectionClipMaterial>>,
@@ -725,7 +749,7 @@ pub(crate) fn update_hover_target(
         }
         return;
     }
-    let (section_box, section_clip) = section_view;
+    let (section_box, section_clip, caps) = section_view;
     let (generated_meshes, meshes) = generated_source;
     let Ok((camera_entity, camera, camera_global, camera_local, projection)) = cameras.single()
     else {
@@ -774,6 +798,22 @@ pub(crate) fn update_hover_target(
     }
     // Only a click created in this exact view may own the hover ray and GPU
     // request. Otherwise the cursor can hover normally while click is discarded.
+    // The local cap trial has no qualified visible-surface readback yet.
+    // Keep view observation intact so crop tools and Uncrop stay available.
+    if caps.as_ref().is_some_and(|caps| caps.0)
+        && section_clip
+            .as_ref()
+            .is_some_and(|clip| clip.active_volumes())
+    {
+        hovered.pick_valid = false;
+        hovered.raw_hit = None;
+        hovered.pick_ray = None;
+        hovered.pending_gpu_point_pick = None;
+        hovered.anchor = None;
+        hovered.last_focused = None;
+        hovered.last_click_sequence = None;
+        return;
+    }
     let front = (clicks.input_epoch == input.primary_epoch())
         .then(|| clicks.pending.front())
         .flatten()
@@ -902,6 +942,7 @@ pub(crate) fn update_hover_target(
                 let filter = |entity| {
                     clipped.get(entity).is_err()
                         && generated_meshes.get(entity).is_err()
+                        && section_clip.as_ref().is_none_or(|clip| !clip.is_excluded(entity) && !clip.requires_geometry(entity))
                         && anchor_for_hit(entity, &scene_index, &child_of).is_some()
                 };
                 let settings = MeshRayCastSettings::default().with_filter(&filter);
@@ -915,7 +956,7 @@ pub(crate) fn update_hover_target(
                         });
                 let mut hit = ordinary;
                 for (entity, full, transform, visibility) in &generated_meshes {
-                    if !visibility.get() {
+                    if !visibility.get() || section_clip.as_ref().is_some_and(|clip| clip.is_excluded(entity)) {
                         continue;
                     }
                     let Some(anchor) = anchor_for_hit(entity, &scene_index, &child_of) else {
@@ -929,14 +970,14 @@ pub(crate) fn update_hover_target(
                         mesh,
                         transform,
                         Some(bevy::render::render_resource::Face::Back),
-                        |_| true,
+                        |point| section_clip.as_ref().is_none_or(|clip| clip.keeps_occurrence_point(entity, point)),
                     ) && hit.as_ref().is_none_or(|(_, best)| distance < *best)
                     {
                         hit = Some((anchor, distance));
                     }
                 }
                 for (entity, mesh3d, transform, material_handle, visibility) in &clipped_meshes {
-                    if !visibility.get() {
+                    if !visibility.get() || section_clip.as_ref().is_some_and(|clip| clip.is_excluded(entity)) || generated_meshes.get(entity).is_ok() {
                         continue;
                     }
                     let Some(anchor) = anchor_for_hit(entity, &scene_index, &child_of) else {
@@ -973,7 +1014,7 @@ pub(crate) fn update_hover_target(
                         }
                     }
                 }
-                if let Some(picker) = gpu_picker.as_deref() {
+                if let Some(picker) = gpu_picker.as_deref().filter(|_| section_clip.as_ref().is_none_or(|clip| !clip.active_volumes())) {
                     let depth = hit.as_ref().map_or(f32::INFINITY, |(_, depth)| *depth);
                     hovered.pending_gpu_point_pick = Some((picker.request(ray), depth));
                 }

@@ -11,7 +11,7 @@ use crate::viewport::navigation::input::{
     HostUiInputCapture, ViewerInteractionGate, ViewportNavigationInput,
 };
 use crate::viewport::navigation::section_box::{
-    SectionBoxGizmoTarget, SectionBoxState, SectionClipProjectionState,
+    CropGizmoTarget, SectionBoxGizmoTarget, SectionBoxState, SectionClipProjectionState,
     capture_section_box_gizmo_transform,
 };
 use crate::viewport::navigation::selection::{
@@ -43,9 +43,11 @@ pub(crate) struct GizmoView<'w, 's> {
         (With<GizmoCamera>, Without<SectionBoxGizmoTarget>),
     >,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    all_cameras: Query<'w, 's, &'static Camera, With<Camera3d>>,
     hovered: Res<'w, HoveredTarget>,
     gpu_picker: Option<Res<'w, GpuPointPicker>>,
     section_clip: Option<Res<'w, SectionClipProjectionState>>,
+    hierarchy: Option<Res<'w, CurrentHierarchyProjection>>,
 }
 
 struct QualifiedView<'a> {
@@ -58,7 +60,11 @@ struct QualifiedView<'a> {
 }
 
 impl GizmoView<'_, '_> {
-    fn current(&self, section: &SectionBoxState) -> Option<QualifiedView<'_>> {
+    fn current(
+        &self,
+        section: &SectionBoxState,
+        tool_pose: &SectionBoxState,
+    ) -> Option<QualifiedView<'_>> {
         let mut active = self
             .cameras
             .iter()
@@ -89,10 +95,34 @@ impl GizmoView<'_, '_> {
             global,
             camera_view,
             observed_revision: self.hovered.current_view_revision(full_view),
-            section_revision: section.revision,
+            section_revision: tool_pose.revision,
             scale_factor,
         })
     }
+}
+
+fn capture_valid_pose(
+    authority: &mut InteractionState,
+    input: &mut ViewportNavigationInput,
+    section: &mut SectionBoxState,
+    transform: &mut Transform,
+    target: &GizmoTarget,
+    crop_active: bool,
+) -> bool {
+    if !crop_active {
+        capture_section_box_gizmo_transform(section, *transform, target);
+        return true;
+    }
+    let mut candidate = section.clone();
+    capture_section_box_gizmo_transform(&mut candidate, *transform, target);
+    if super::super::section_box::crop::valid_transform(candidate.transform) {
+        *section = candidate;
+        return true;
+    }
+    authority.end_tool(true, section, input);
+    *transform = section.transform;
+    input.set_tool_ownership(authority.owns_pointer());
+    false
 }
 
 impl QualifiedView<'_> {
@@ -295,12 +325,14 @@ pub(crate) fn prepare_interaction(
     mut input: ResMut<ViewportNavigationInput>,
     mut authority: ResMut<InteractionState>,
     mut section: ResMut<SectionBoxState>,
+    mut crop: Option<ResMut<crate::viewport::navigation::section_box::crop::ViewportCrop>>,
     mut targets: Query<
         (
             Entity,
             &mut Transform,
             &mut GizmoTarget,
             Option<&BoundsGizmoTarget>,
+            Option<&CropGizmoTarget>,
         ),
         (With<SectionBoxGizmoTarget>, Without<GizmoCamera>),
     >,
@@ -311,7 +343,6 @@ pub(crate) fn prepare_interaction(
     selection: Res<SelectedTargets>,
     clicks: Res<PointClick>,
     mount: Option<Res<crate::viewport::navigation::camera::CameraMount>>,
-    hierarchy: Option<Res<CurrentHierarchyProjection>>,
     mut deferred: Local<DeferredPresses>,
     controller: super::ControllerAuthority,
     view: GizmoView,
@@ -352,17 +383,47 @@ pub(crate) fn prepare_interaction(
         selection: selection.revision(),
         stream: input.generation,
     };
-    if authority.reconcile_tool(&input, &mut section, gate.locked(), scope) {
+    let crop_active = authority.crop_tool_active();
+    if let Some(crop) = crop.as_deref_mut() {
+        let invalid_view = view
+            .all_cameras
+            .iter()
+            .filter(|camera| camera.is_active)
+            .count()
+            != 1;
+        if crop_active && (gate.locked() || invalid_view) {
+            authority.end_tool(true, &mut crop.box_pose, &input);
+        }
+        if invalid_view {
+            crop.clear();
+        }
+        crop.retire_unless(stage.as_ref().map(|stage| stage.activation_generation));
+    }
+    let qualified = if crop_active {
+        crop.as_deref()
+            .and_then(|crop| view.current(&section, &crop.box_pose))
+    } else {
+        view.current(&section, &section)
+    };
+    let section: &mut SectionBoxState = if crop_active {
+        let Some(crop) = crop.as_deref_mut() else {
+            return;
+        };
+        &mut crop.box_pose
+    } else {
+        &mut section
+    };
+    if authority.reconcile_tool(&input, section, gate.locked(), scope) {
         input.retire_ordered_input();
     }
     input.set_tool_ownership(authority.owns_pointer());
     if input.ordered_edges_overflowed() {
-        authority.end_tool_now(true, &mut section, &input);
+        authority.end_tool_now(true, section, &input);
         input.retire_ordered_input();
         input.set_tool_ownership(authority.owns_pointer());
         return;
     }
-    if gate.locked() || authority.blocked() {
+    if gate.locked() || authority.blocked() || (crop_active && !authority.crop_tool_active()) {
         return;
     }
     let ui_captured = capture.is_some_and(|capture| capture.wants_pointer);
@@ -376,10 +437,10 @@ pub(crate) fn prepare_interaction(
             crate::viewport::navigation::camera::CameraMount::Arcball
         )
     });
-    let qualified = view.current(&section);
     let context = AdmissionContext {
         scope,
-        hierarchy: hierarchy
+        hierarchy: view
+            .hierarchy
             .as_ref()
             .map_or(0, |projection| projection.revision()),
         epoch: input.primary_epoch(),
@@ -402,15 +463,16 @@ pub(crate) fn prepare_interaction(
         // under the original qualified view, never the live drag storage.
         if context.section_visible
             && !authority.gizmo_reset_pending()
-            && let (Some(view), Ok((entity, transform, _, bounds))) =
+            && let (Some(view), Ok((entity, transform, _, bounds, crop_target))) =
                 (qualified.as_ref(), targets.single_mut())
+            && crop_target.is_some() == crop_active
             && *transform == section.transform
             && bounds.is_some_and(|bounds| {
                 bounds.baseline_generation() == section.bounds_context_generation
             })
         {
             deferred.certify_presses(&input, context, |edge| {
-                let drag = view.press(edge, entity, &input, &section)?;
+                let drag = view.press(edge, entity, &input, section)?;
                 driver.probe_press(
                     drag.last_position,
                     view.camera,
@@ -459,18 +521,18 @@ pub(crate) fn prepare_interaction(
             return;
         }
     }
-    let (Some(view), Ok((entity, mut transform, mut target, bounds))) =
+    let (Some(view), Ok((entity, mut transform, mut target, bounds, crop_target))) =
         (qualified, targets.single_mut())
     else {
         if authority.dragging() {
-            authority.end_tool_now(true, &mut section, &input);
+            authority.end_tool_now(true, section, &input);
             input.retire_ordered_input();
         } else if authority.active() {
             // An explicit lease may precede target creation. Escape still
             // belongs to the lease, even without a renderable gizmo.
             while let Some(edge) = input.pop_ordered_edge() {
                 if edge.phase == GesturePhase::Escape {
-                    authority.end_tool_at(true, &mut section, &input, edge);
+                    authority.end_tool_at(true, section, &input, edge);
                     // A later press keeps its original qualification; only
                     // that press may be rejected after rollback.
                     break;
@@ -482,6 +544,14 @@ pub(crate) fn prepare_interaction(
         input.set_tool_ownership(authority.owns_pointer());
         return;
     };
+    if crop_target.is_some() != crop_active {
+        if authority.dragging() {
+            authority.end_tool_now(true, section, &input);
+            input.retire_ordered_input();
+        }
+        input.set_tool_ownership(authority.owns_pointer());
+        return;
+    }
     let batch_section_revision = section.revision;
     loop {
         if !authority.active() {
@@ -528,7 +598,7 @@ pub(crate) fn prepare_interaction(
             {
                 break;
             }
-            let Some(drag) = view.press(edge, entity, &input, &section) else {
+            let Some(drag) = view.press(edge, entity, &input, section) else {
                 input.reject_unclassified_gesture(edge.gesture_revision);
                 continue;
             };
@@ -559,11 +629,20 @@ pub(crate) fn prepare_interaction(
                     continue;
                 }
             }
-            if !authority.begin_automatic_drag(&mut input, scope, &section, drag) {
+            if !authority.begin_automatic_drag(&mut input, scope, section, drag) {
                 input.retire_ordered_input();
                 break;
             }
-            capture_section_box_gizmo_transform(&mut section, *transform, &target);
+            if !capture_valid_pose(
+                &mut authority,
+                &mut input,
+                section,
+                &mut transform,
+                &target,
+                crop_active,
+            ) {
+                return;
+            }
             *transform = section.transform;
         }
         // Consume one event at a time under the lease that owns it. When a
@@ -574,7 +653,7 @@ pub(crate) fn prepare_interaction(
         };
         match edge.phase {
             GesturePhase::Escape => {
-                authority.end_tool_at(true, &mut section, &input, edge);
+                authority.end_tool_at(true, section, &input, edge);
                 *transform = section.transform;
             }
             GesturePhase::Press
@@ -583,7 +662,7 @@ pub(crate) fn prepare_interaction(
                     && !ui_captured
                     && input.focused =>
             {
-                if let Some(drag) = view.press(edge, entity, &input, &section)
+                if let Some(drag) = view.press(edge, entity, &input, section)
                     && sample(
                         &mut driver,
                         &view,
@@ -598,12 +677,21 @@ pub(crate) fn prepare_interaction(
                 {
                     input.claim_tool_gesture(drag.gesture_revision);
                     authority.start_drag(drag);
-                    capture_section_box_gizmo_transform(&mut section, *transform, &target);
+                    if !capture_valid_pose(
+                        &mut authority,
+                        &mut input,
+                        section,
+                        &mut transform,
+                        &target,
+                        crop_active,
+                    ) {
+                        return;
+                    }
                     *transform = section.transform;
                 }
             }
             GesturePhase::Cancel if authority.drag_for_gesture(edge.gesture_revision).is_some() => {
-                authority.end_tool_at(true, &mut section, &input, edge);
+                authority.end_tool_at(true, section, &input, edge);
                 *transform = section.transform;
             }
             GesturePhase::Navigation(_) => {
@@ -633,11 +721,20 @@ pub(crate) fn prepare_interaction(
                     && (release_position == Some(drag.last_position)
                         || target.latest_result().is_some())
                 {
-                    capture_section_box_gizmo_transform(&mut section, *transform, &target);
+                    if !capture_valid_pose(
+                        &mut authority,
+                        &mut input,
+                        section,
+                        &mut transform,
+                        &target,
+                        crop_active,
+                    ) {
+                        return;
+                    }
                     *transform = section.transform;
-                    authority.capture_release(&mut section);
+                    authority.capture_release(section);
                 } else {
-                    authority.end_tool_at(true, &mut section, &input, edge);
+                    authority.end_tool_at(true, section, &input, edge);
                     *transform = section.transform;
                 }
             }
@@ -660,7 +757,16 @@ pub(crate) fn prepare_interaction(
                 bounds,
             ) == Some(true)
         {
-            capture_section_box_gizmo_transform(&mut section, *transform, &target);
+            if !capture_valid_pose(
+                &mut authority,
+                &mut input,
+                section,
+                &mut transform,
+                &target,
+                crop_active,
+            ) {
+                return;
+            }
             *transform = section.transform;
             if target.latest_result().is_some() {
                 if let Some(position) =
@@ -672,7 +778,7 @@ pub(crate) fn prepare_interaction(
             }
         } else {
             bevy::log::debug!(target: "viewport::interaction", press_view = drag.press_view_revision, "retired unqualified gizmo drag");
-            authority.end_tool_now(true, &mut section, &input);
+            authority.end_tool_now(true, section, &input);
             input.retire_ordered_input();
         }
     }

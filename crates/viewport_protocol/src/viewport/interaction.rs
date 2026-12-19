@@ -16,6 +16,8 @@ pub struct RectangleSelectionIntent {
     pub operation: SelectionOperation,
 }
 
+mod crop;
+pub use crop::{CropBoxPose, CropViewState, MIN_CROP_HALF_EXTENT};
 mod state;
 pub use state::{
     ActiveInteractionTool, ContextRequest, GeometricHit, InteractionReadModel, InteractionRequest,
@@ -87,6 +89,9 @@ pub enum InteractionActionId {
     EnableSection,
     ReleaseSection,
     CropView,
+    CropSelection,
+    ManipulateCrop,
+    Uncrop,
     AlignToSurface,
     Isolate,
     SelectContext,
@@ -99,13 +104,16 @@ pub enum InteractionActionId {
 }
 
 impl InteractionActionId {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::ClearSelection,
         Self::FrameSelection,
         Self::FlyToSelection,
         Self::EnableSection,
         Self::ReleaseSection,
         Self::CropView,
+        Self::CropSelection,
+        Self::ManipulateCrop,
+        Self::Uncrop,
         Self::AlignToSurface,
         Self::Isolate,
         Self::SelectContext,
@@ -126,6 +134,9 @@ impl InteractionActionId {
             Self::EnableSection => "section.enable",
             Self::ReleaseSection => "section.release",
             Self::CropView => "crop.activate",
+            Self::CropSelection => "crop.fit_selection",
+            Self::ManipulateCrop => "crop.manipulate",
+            Self::Uncrop => "crop.release",
             Self::AlignToSurface => "surface.align",
             Self::Isolate => "selection.isolate",
             Self::SelectContext => "context.select",

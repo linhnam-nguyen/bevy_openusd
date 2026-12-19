@@ -14,6 +14,9 @@ use super::{
 #[derive(Component, Debug, Copy, Clone)]
 pub(crate) struct SectionBoxGizmoTarget;
 
+#[derive(Component)]
+pub(crate) struct CropGizmoTarget;
+
 /// Capture a result immediately after the admitted Glacial sample. The
 /// aggregate Section Box remains renderer-local and never authors USD.
 pub(crate) fn capture_section_box_gizmo_transform(
@@ -65,19 +68,32 @@ fn apply_section_box_face_drag(state: &mut SectionBoxState, face: SectionBoxFace
         state.revision = state.revision.saturating_add(1);
     }
 }
-
 /// Ensures that the effective Section Box has exactly one transient Glacial
 /// target while visible and none while disabled or unresolved.
 pub(crate) fn sync_section_box_gizmo_target(
     mut commands: Commands,
     state: Res<SectionBoxState>,
+    crop: Option<Res<super::crop::ViewportCrop>>,
     mut targets: Query<
-        (Entity, &mut Transform, Option<&BoundsGizmoTarget>),
+        (
+            Entity,
+            &mut Transform,
+            Option<&BoundsGizmoTarget>,
+            Option<&CropGizmoTarget>,
+        ),
         With<SectionBoxGizmoTarget>,
     >,
     gate: crate::viewport::navigation::input::ViewerInteractionGate,
     mut interaction: Option<ResMut<crate::viewport::navigation::interaction::InteractionState>>,
 ) {
+    let crop_active = interaction
+        .as_deref()
+        .is_some_and(|interaction| interaction.crop_tool_active());
+    let state = if crop_active {
+        crop.as_deref().map_or(&*state, |crop| &crop.box_pose)
+    } else {
+        &*state
+    };
     let reset = interaction.as_deref_mut().is_some_and(|interaction| {
         let reset = interaction.take_gizmo_reset();
         reset || interaction.blocked()
@@ -90,7 +106,11 @@ pub(crate) fn sync_section_box_gizmo_target(
     }
 
     let mut retained = false;
-    for (entity, mut transform, bounds_target) in &mut targets {
+    for (entity, mut transform, bounds_target, crop_target) in &mut targets {
+        if crop_target.is_some() != crop_active {
+            commands.entity(entity).despawn();
+            continue;
+        }
         if !retained {
             retained = true;
             if *transform != state.transform {
@@ -110,13 +130,20 @@ pub(crate) fn sync_section_box_gizmo_target(
     }
 
     if !retained {
-        commands.spawn((
-            Name::new("AggregateSectionBoxGizmo"),
+        let mut target = commands.spawn((
+            Name::new(if crop_active {
+                "ViewportCropGizmo"
+            } else {
+                "AggregateSectionBoxGizmo"
+            }),
             state.transform,
             GizmoTarget::default(),
             BoundsGizmoTarget::new(state.bounds_context_generation),
             SectionBoxGizmoTarget,
         ));
+        if crop_active {
+            target.insert(CropGizmoTarget);
+        }
     }
 }
 

@@ -18,6 +18,36 @@
   ],
   "reviewed_path_only_attachments": [
     {
+      "owner_file": "crates/viewport_protocol/src/viewport/interaction/crop.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/viewport_protocol/tests/unit/interaction/crop_view.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/section_box/clipping/candidates.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/section_box/candidate_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/section_box/clipping/caps/topology.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/section_box/cap_topology_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/section_box/clipping/mesh_bounds.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/section_box/mesh_bounds_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/section_box/crop.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/section_box/crop_tests.rs"
+    },
+    {
       "owner_file": "crates/viewport_streaming/src/application/interface.rs",
       "module_path": "",
       "mod_name": "controller_fence_tests",

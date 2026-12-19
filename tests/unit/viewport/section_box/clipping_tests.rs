@@ -16,6 +16,7 @@ fn clipping_test_app() -> App {
         .add_plugins(AssetPlugin::default())
         .init_asset::<StandardMaterial>()
         .init_asset::<SectionClipMaterial>()
+        .init_asset::<Mesh>()
         .insert_resource(section_box)
         .insert_resource(ViewerSettingsState::default())
         .insert_resource(DisplayToggles::default())
@@ -29,6 +30,1356 @@ fn clipping_test_app() -> App {
 }
 
 #[test]
+fn section_and_crop_use_intersection_not_union() {
+    let extension = SectionClipExtension {
+        clip: SectionClipUniform {
+            world_to_box: Mat4::from_scale(Vec3::splat(0.5)),
+            enabled: 1,
+            world_to_crop: Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0)),
+            crop_enabled: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(extension.keeps_world_point(Vec3::new(0.75, 0.0, 0.0)));
+    assert!(!extension.keeps_world_point(Vec3::ZERO));
+    assert!(!extension.keeps_world_point(Vec3::new(1.25, 0.0, 0.0)));
+    let mut uncropped = extension;
+    uncropped.clip.crop_enabled = 0;
+    assert!(uncropped.keeps_world_point(Vec3::ZERO));
+    assert!(!uncropped.keeps_world_point(Vec3::new(1.25, 0.0, 0.0)));
+}
+
+#[test]
+fn crop_only_route_enters_accepted_geometry_and_uncrop_releases_it() {
+    use crate::viewport::navigation::section_box::crop::ViewportCrop;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::mesh::PrimitiveTopology;
+    use usd_bevy::UsdPrimRef;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    use viewport_protocol::viewport::interaction::CropBoxPose;
+
+    let mut app = clipping_test_app();
+    {
+        let mut section = app.world_mut().resource_mut::<SectionBoxState>();
+        section.enabled = false;
+        section.visible = false;
+    }
+    let mut crop = ViewportCrop::default();
+    crop.restore(
+        1,
+        CropBoxPose {
+            center: [0.0; 3],
+            half_extents: [0.5; 3],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        },
+    )
+    .expect("valid crop");
+    app.insert_resource(crop);
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    );
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    let source = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            Mesh3d(mesh),
+            GlobalTransform::IDENTITY,
+            MeshMaterial3d(source.clone()),
+            ProjectedSourceMaterial(source.clone()),
+            UsdPrimRef {
+                path: "/World/CropOnly".to_owned(),
+            },
+        ))
+        .id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let projection = app.world().resource::<SectionClipProjectionState>();
+    assert!(projection.clipped_entities.contains(&entity));
+    let key = projection
+        .active_materials
+        .get(&entity)
+        .expect("accepted crop route");
+    assert!(key.cropped && !key.clipped);
+    assert_committed_ownership(app.world());
+    app.world_mut().resource_mut::<ViewportCrop>().clear();
+    for _ in 0..4 {
+        app.update();
+    }
+    assert!(
+        !app.world()
+            .resource::<SectionClipProjectionState>()
+            .clipped_entities
+            .contains(&entity)
+    );
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .is_none()
+    );
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        source
+    );
+}
+
+#[test]
+fn rejected_crop_binding_masks_until_current_source_recovers() {
+    use crate::viewport::navigation::section_box::crop::ViewportCrop;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::mesh::PrimitiveTopology;
+    use usd_bevy::UsdPrimRef;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    use viewport_protocol::viewport::interaction::CropBoxPose;
+
+    let mut app = clipping_test_app();
+    {
+        let mut section = app.world_mut().resource_mut::<SectionBoxState>();
+        section.enabled = false;
+        section.visible = false;
+    }
+    let mut crop = ViewportCrop::default();
+    crop.restore(
+        1,
+        CropBoxPose {
+            center: [0.0; 3],
+            half_extents: [0.5; 3],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        },
+    )
+    .expect("valid crop");
+    app.insert_resource(crop);
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    );
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    let source = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            Mesh3d(mesh),
+            GlobalTransform::IDENTITY,
+            MeshMaterial3d(source.clone()),
+            ProjectedSourceMaterial(source.clone()),
+            UsdPrimRef {
+                path: "/World/CropOnly".to_owned(),
+            },
+        ))
+        .id();
+    app.add_observer(
+        |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+         sources: Query<&ProjectedSourceMaterial>,
+         mut materials: ResMut<Assets<StandardMaterial>>,
+         mut fired: Local<bool>| {
+            if !*fired
+                && let Ok(source) = sources.get(event.entity)
+                && let Some(mut material) = materials.get_mut(&source.0)
+            {
+                *fired = true;
+                material.base_color = Color::srgb(0.9, 0.1, 0.2);
+            }
+        },
+    );
+    let original = bevy::camera::visibility::RenderLayers::layer(3);
+    app.world_mut().entity_mut(entity).insert(original.clone());
+    app.update();
+    {
+        let projection = app.world().resource::<SectionClipProjectionState>();
+        assert!(projection.geometry_pending.contains(&entity));
+        assert!(projection.is_excluded(entity));
+        assert!(!projection.clipped_entities.contains(&entity));
+        assert!(!projection.keeps_occurrence_point(entity, Vec3::ZERO));
+        assert_eq!(
+            app.world()
+                .get::<bevy::camera::visibility::RenderLayers>(entity),
+            Some(&bevy::camera::visibility::RenderLayers::none())
+        );
+    }
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(
+        app.world()
+            .get::<bevy::camera::visibility::RenderLayers>(entity),
+        Some(&original)
+    );
+    let projection = app.world().resource::<SectionClipProjectionState>();
+    assert!(projection.clipped_entities.contains(&entity));
+    let key = projection
+        .active_materials
+        .get(&entity)
+        .expect("accepted crop route");
+    assert!(key.cropped && !key.clipped);
+    assert_committed_ownership(app.world());
+    app.world_mut().resource_mut::<ViewportCrop>().clear();
+    for _ in 0..4 {
+        app.update();
+    }
+    assert!(
+        !app.world()
+            .resource::<SectionClipProjectionState>()
+            .clipped_entities
+            .contains(&entity)
+    );
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .is_none()
+    );
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        source
+    );
+}
+
+// Use the production clipping system and observers, not a second transaction.
+fn material_fence_fixture() -> (App, Handle<Mesh>) {
+    use crate::viewport::navigation::section_box::crop::ViewportCrop;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::mesh::PrimitiveTopology;
+    use viewport_protocol::viewport::interaction::CropBoxPose;
+
+    let mut app = clipping_test_app();
+    {
+        let mut section = app.world_mut().resource_mut::<SectionBoxState>();
+        section.enabled = false;
+        section.visible = false;
+    }
+    let mut crop = ViewportCrop::default();
+    crop.restore(
+        1,
+        CropBoxPose {
+            center: [0.0; 3],
+            half_extents: [0.5; 3],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        },
+    )
+    .expect("valid crop");
+    app.insert_resource(crop);
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    );
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    (app, mesh)
+}
+
+fn material_fence_source(app: &mut App) -> Handle<StandardMaterial> {
+    app.world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default())
+}
+
+fn material_fence_occurrence(
+    app: &mut App,
+    mesh: &Handle<Mesh>,
+    material: &Handle<StandardMaterial>,
+    path: &str,
+) -> Entity {
+    use usd_bevy::UsdPrimRef;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    app.world_mut()
+        .spawn((
+            Mesh3d(mesh.clone()),
+            GlobalTransform::IDENTITY,
+            MeshMaterial3d(material.clone()),
+            ProjectedSourceMaterial(material.clone()),
+            UsdPrimRef {
+                path: path.to_owned(),
+            },
+        ))
+        .id()
+}
+
+fn assert_material_fence_accepted(world: &World, entity: Entity) {
+    let projection = world.resource::<SectionClipProjectionState>();
+    assert!(
+        projection.clipped_entities.contains(&entity),
+        "{entity:?} not accepted"
+    );
+    assert!(!projection.geometry_pending.contains(&entity));
+    let key = projection.active_materials[&entity];
+    let handle = &world
+        .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+        .unwrap()
+        .0;
+    let clip = world
+        .resource::<Assets<SectionClipMaterial>>()
+        .get(handle)
+        .unwrap();
+    assert!(super::material_fence::accepted_variant_current(
+        projection,
+        key,
+        world.resource::<Assets<StandardMaterial>>(),
+        clip,
+    ));
+}
+
+fn assert_material_fence_withdrawn(world: &World, entity: Entity) {
+    use bevy::camera::visibility::RenderLayers;
+    let projection = world.resource::<SectionClipProjectionState>();
+    assert!(
+        projection.geometry_pending.contains(&entity),
+        "{entity:?} not pending"
+    );
+    assert!(projection.is_excluded(entity));
+    assert!(!projection.clipped_entities.contains(&entity));
+    assert!(!projection.keeps_occurrence_point(entity, Vec3::ZERO));
+    assert_eq!(
+        world.get::<RenderLayers>(entity),
+        Some(&RenderLayers::none())
+    );
+}
+
+#[test]
+fn late_ordinary_route_rejects_the_other_valid_tint() {
+    run_ordinary_route_mutation(OrdinaryRouteMutation::SelectionAsHover);
+    run_ordinary_route_mutation(OrdinaryRouteMutation::HoverAsSelection);
+}
+
+#[test]
+fn late_ordinary_route_rejects_corrupted_uniform_base_content() {
+    run_ordinary_route_mutation(OrdinaryRouteMutation::UniformAssetAsAuthored);
+}
+
+#[test]
+fn late_ordinary_route_rejects_an_authored_binding_for_a_uniform_base() {
+    run_ordinary_route_mutation(OrdinaryRouteMutation::UniformBindingAsAuthored);
+}
+
+#[derive(Clone, Copy)]
+enum OrdinaryRouteMutation {
+    SelectionAsHover,
+    HoverAsSelection,
+    UniformAssetAsAuthored,
+    UniformBindingAsAuthored,
+}
+
+fn run_ordinary_route_mutation(mutation: OrdinaryRouteMutation) {
+    use crate::viewport::navigation::selection::{
+        HoverColorMaterial, SelectedRenderableProjection, SelectedTargets, SelectionBaseMaterial,
+        SelectionColorMaterial, SelectionColorOverride, SelectionColorOverrideState,
+        register_selection_projection_observers, sync_selected_renderable_projection,
+        sync_selection_color_overrides,
+    };
+    use crate::viewport::presentation::UniformRenderMaterial;
+    use crate::viewport::presentation::material::{
+        SurfaceVariants, matches_ordinary_variant, same_material_content,
+    };
+    use bevy::camera::visibility::RenderLayers;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    use viewport_protocol::{ColorRgb8, RenderMode, SceneAnchor, SelectionReadModel};
+
+    let selected = !matches!(mutation, OrdinaryRouteMutation::HoverAsSelection);
+    let base_asset = matches!(mutation, OrdinaryRouteMutation::UniformAssetAsAuthored);
+    let base_binding = matches!(mutation, OrdinaryRouteMutation::UniformBindingAsAuthored);
+    let wrong_base = base_asset || base_binding;
+    let (mut app, mesh) = material_fence_fixture();
+    app.init_resource::<SelectedTargets>()
+        .init_resource::<SelectedRenderableProjection>()
+        .init_resource::<SelectionColorOverrideState>();
+    register_selection_projection_observers(&mut app);
+    app.add_systems(
+        Update,
+        (
+            sync_selected_renderable_projection,
+            sync_selection_color_overrides,
+        )
+            .chain()
+            .before(sync_section_box_clipping),
+    );
+    let (source, selection, hover, uniform) = {
+        let mut assets = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        (
+            assets.add(StandardMaterial {
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            assets.add(StandardMaterial::default()),
+            assets.add(StandardMaterial::default()),
+            assets.add(StandardMaterial {
+                base_color: Color::srgb(0.35, 0.35, 0.35),
+                ..default()
+            }),
+        )
+    };
+    app.insert_resource(SelectionColorMaterial(selection.clone()))
+        .insert_resource(HoverColorMaterial(hover.clone()))
+        .insert_resource(UniformRenderMaterial(uniform.clone()));
+    {
+        let mut settings = app.world_mut().resource_mut::<ViewerSettingsState>();
+        settings.0.selection.color_change_enabled = true;
+        settings.0.selection.hover_color_change_enabled = true;
+        settings.0.selection.selection_color = ColorRgb8::new(0x10, 0x80, 0xF0);
+        settings.0.selection.hover_color = ColorRgb8::new(0xF0, 0x80, 0x10);
+    }
+    if wrong_base {
+        app.world_mut()
+            .resource_mut::<DisplayToggles>()
+            .renderer
+            .render_mode = RenderMode::UniformColor;
+    }
+    let a_source = material_fence_source(&mut app);
+    let c_source = material_fence_source(&mut app);
+    let a = material_fence_occurrence(&mut app, &mesh, &a_source, "/World/Trigger");
+    let b = material_fence_occurrence(&mut app, &mesh, &source, "/World/Ordinary");
+    let c = material_fence_occurrence(&mut app, &mesh, &c_source, "/World/Unrelated");
+    let inside = Transform::from_scale(Vec3::splat(0.1));
+    let original = RenderLayers::layer(3);
+    app.world_mut()
+        .entity_mut(b)
+        .insert((inside, GlobalTransform::from(inside), original.clone()));
+    let independent_source = material_fence_source(&mut app);
+    let independent =
+        material_fence_occurrence(&mut app, &mesh, &independent_source, "/World/Independent");
+    let independent_binding = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgb(0.2, 0.9, 0.3),
+            ..default()
+        });
+    app.world_mut().entity_mut(independent).insert((
+        inside,
+        GlobalTransform::from(inside),
+        MeshMaterial3d(independent_binding.clone()),
+    ));
+    let anchor = SceneAnchor::active_session("/World/Ordinary");
+    app.insert_resource(SceneAnchorIndex::from_test_entity(anchor.clone(), b));
+    app.world_mut().resource_mut::<HoveredTarget>().anchor = Some(anchor.clone());
+    if selected {
+        app.world_mut()
+            .resource_mut::<SelectedTargets>()
+            .replace(SelectionReadModel {
+                primary: Some(anchor.clone()),
+                targets: vec![anchor.clone()],
+            })
+            .expect("valid selection");
+    }
+    for _ in 0..8 {
+        app.update();
+    }
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(b)
+            .is_none()
+    );
+    assert_eq!(app.world().get::<RenderLayers>(b), Some(&original));
+    assert_material_fence_accepted(app.world(), c);
+    assert!(super::material_fence::ordinary_route_current(
+        app.world(),
+        b
+    ));
+    let expected_template = if selected { &selection } else { &hover };
+    assert_eq!(
+        app.world()
+            .resource::<SelectionColorOverrideState>()
+            .accepted_tint_template(b, app.world()),
+        Some(expected_template),
+    );
+    let binding = app
+        .world()
+        .get::<MeshMaterial3d<StandardMaterial>>(b)
+        .unwrap()
+        .0
+        .clone();
+    let base = app
+        .world()
+        .get::<SelectionBaseMaterial>(b)
+        .unwrap()
+        .0
+        .clone();
+    let (authored_before, uniform_before, base_before, tint_before) = {
+        let assets = app.world().resource::<Assets<StandardMaterial>>();
+        if wrong_base {
+            assert_ne!(base, source);
+            assert_ne!(base, uniform);
+            assert!(matches_ordinary_variant(assets, &source, &uniform, &base));
+            assert!(!same_material_content(
+                assets.get(&source).unwrap(),
+                assets.get(&base).unwrap(),
+            ));
+        }
+        (
+            assets.get(&source).unwrap().clone(),
+            assets.get(&uniform).unwrap().clone(),
+            assets.get(&base).unwrap().clone(),
+            assets.get(&binding).unwrap().clone(),
+        )
+    };
+    if base_binding {
+        // Binding-only invalidation: this observer cannot write any asset.
+        let authored_base = source.clone();
+        app.add_observer(
+            move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+                  mut bases: Query<&mut SelectionBaseMaterial>,
+                  mut fired: Local<bool>| {
+                if event.entity == a && !*fired {
+                    *fired = true;
+                    bases.get_mut(b).unwrap().0 = authored_base.clone();
+                }
+            },
+        );
+    } else {
+        let changed = if base_asset {
+            base.clone()
+        } else {
+            binding.clone()
+        };
+        let alternative = {
+            let mut assets = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+            let alternative_handle = if base_asset {
+                source.clone()
+            } else {
+                let template = if selected { &hover } else { &selection };
+                SurfaceVariants::default().resolve(&mut assets, &source, template)
+            };
+            assert_ne!(changed, alternative_handle);
+            let alternative = assets.get(&alternative_handle).unwrap().clone();
+            assert!(!same_material_content(
+                assets.get(&changed).unwrap(),
+                &alternative
+            ));
+            alternative
+        };
+        // Asset-only invalidation: no query or command can edit B's bindings.
+        app.add_observer(
+            move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+                  mut assets: ResMut<Assets<StandardMaterial>>,
+                  mut fired: Local<bool>| {
+                if event.entity == a && !*fired {
+                    *fired = true;
+                    *assets.get_mut(&changed).unwrap() = alternative.clone();
+                }
+            },
+        );
+    }
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    // Check the same update, before either ordinary owner can repair B.
+    assert_material_fence_withdrawn(app.world(), b);
+    assert!(!super::material_fence::ordinary_route_current(
+        app.world(),
+        b
+    ));
+    assert_material_fence_accepted(app.world(), c);
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(b)
+            .unwrap()
+            .0,
+        binding
+    );
+    let expected_base = if base_binding { &source } else { &base };
+    assert_eq!(
+        &app.world().get::<SelectionBaseMaterial>(b).unwrap().0,
+        expected_base
+    );
+    assert!(app.world().get::<SelectionColorOverride>(b).is_some());
+    assert_eq!(
+        app.world().get::<ProjectedSourceMaterial>(b).unwrap().0,
+        source
+    );
+    assert_eq!(
+        app.world()
+            .resource::<SelectionColorOverrideState>()
+            .accepted_tint_template(b, app.world()),
+        Some(expected_template),
+    );
+    {
+        let assets = app.world().resource::<Assets<StandardMaterial>>();
+        assert!(same_material_content(
+            assets.get(&source).unwrap(),
+            &authored_before
+        ));
+        assert!(same_material_content(
+            assets.get(&uniform).unwrap(),
+            &uniform_before
+        ));
+        if base_asset {
+            assert!(same_material_content(
+                assets.get(&base).unwrap(),
+                &authored_before
+            ));
+            assert!(same_material_content(
+                assets.get(&binding).unwrap(),
+                &tint_before
+            ));
+        } else if base_binding {
+            assert!(same_material_content(
+                assets.get(&base).unwrap(),
+                &base_before
+            ));
+            assert!(same_material_content(
+                assets.get(&binding).unwrap(),
+                &tint_before
+            ));
+        }
+    }
+    assert!(
+        !app.world()
+            .resource::<SectionClipProjectionState>()
+            .is_excluded(independent)
+    );
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(independent)
+            .unwrap()
+            .0,
+        independent_binding
+    );
+    for _ in 0..8 {
+        app.update();
+    }
+    assert!(super::material_fence::ordinary_route_current(
+        app.world(),
+        b
+    ));
+    assert!(
+        !app.world()
+            .resource::<SectionClipProjectionState>()
+            .is_excluded(b)
+    );
+    assert_eq!(app.world().get::<RenderLayers>(b), Some(&original));
+    if wrong_base {
+        let recovered = &app.world().get::<SelectionBaseMaterial>(b).unwrap().0;
+        assert!(matches_ordinary_variant(
+            app.world().resource::<Assets<StandardMaterial>>(),
+            &source,
+            &uniform,
+            recovered,
+        ));
+        assert_material_fence_accepted(app.world(), c);
+        // A real render-mode transition changes the exact base policy.
+        for mode in [RenderMode::Shaded, RenderMode::UniformColor] {
+            app.world_mut()
+                .resource_mut::<DisplayToggles>()
+                .renderer
+                .render_mode = mode;
+            for _ in 0..8 {
+                app.update();
+            }
+            let recovered = &app.world().get::<SelectionBaseMaterial>(b).unwrap().0;
+            if mode == RenderMode::Shaded {
+                assert_eq!(recovered, &source);
+            } else {
+                assert!(matches_ordinary_variant(
+                    app.world().resource::<Assets<StandardMaterial>>(),
+                    &source,
+                    &uniform,
+                    recovered,
+                ));
+            }
+            assert!(super::material_fence::ordinary_route_current(
+                app.world(),
+                b
+            ));
+            assert_eq!(app.world().get::<RenderLayers>(b), Some(&original));
+        }
+    }
+    // A real tint-policy transition, unlike asset corruption, must be accepted.
+    if selected {
+        app.world_mut()
+            .resource_mut::<SelectedTargets>()
+            .clear()
+            .unwrap();
+    } else {
+        app.world_mut()
+            .resource_mut::<SelectedTargets>()
+            .replace(SelectionReadModel {
+                primary: Some(anchor.clone()),
+                targets: vec![anchor],
+            })
+            .unwrap();
+    }
+    for _ in 0..8 {
+        app.update();
+    }
+    let next_template = if selected { &hover } else { &selection };
+    assert_eq!(
+        app.world()
+            .resource::<SelectionColorOverrideState>()
+            .accepted_tint_template(b, app.world()),
+        Some(next_template),
+    );
+    assert!(super::material_fence::ordinary_route_current(
+        app.world(),
+        b
+    ));
+    assert_eq!(app.world().get::<RenderLayers>(b), Some(&original));
+}
+
+#[test]
+fn late_generated_clip_asset_mutation_withdraws_its_users() {
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+
+    let (mut app, mesh) = material_fence_fixture();
+    let a_source = material_fence_source(&mut app);
+    let b_source = material_fence_source(&mut app);
+    let c_source = material_fence_source(&mut app);
+    let a = material_fence_occurrence(&mut app, &mesh, &a_source, "/World/Trigger");
+    let b = material_fence_occurrence(&mut app, &mesh, &b_source, "/World/SharedB");
+    let c = material_fence_occurrence(&mut app, &mesh, &b_source, "/World/SharedC");
+    let unrelated = material_fence_occurrence(&mut app, &mesh, &c_source, "/World/Other");
+    for _ in 0..8 {
+        app.update();
+    }
+    let changed = app
+        .world()
+        .get::<MeshMaterial3d<SectionClipMaterial>>(b)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(c)
+            .unwrap()
+            .0,
+        changed
+    );
+    app.add_observer(
+        move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+              mut assets: ResMut<Assets<SectionClipMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == a && !*fired {
+                *fired = true;
+                assets.get_mut(&changed).unwrap().base.base_color = Color::srgb(0.9, 0.0, 0.2);
+            }
+        },
+    );
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    assert_material_fence_withdrawn(app.world(), b);
+    assert_material_fence_withdrawn(app.world(), c);
+    assert_material_fence_accepted(app.world(), unrelated);
+    for _ in 0..8 {
+        app.update();
+    }
+    for entity in [a, b, c, unrelated] {
+        assert_material_fence_accepted(app.world(), entity);
+    }
+}
+
+#[test]
+fn late_release_reservation_mutation_during_layer_restoration_recovers() {
+    use crate::viewport::navigation::section_box::crop::ViewportCrop;
+    use crate::viewport::presentation::UniformRenderMaterial;
+    use crate::viewport::presentation::material::{
+        matches_ordinary_variant, same_material_content,
+    };
+    use bevy::camera::visibility::RenderLayers;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    use viewport_protocol::RenderMode;
+
+    let (mut app, mesh) = material_fence_fixture();
+    let a_source = material_fence_source(&mut app);
+    let (b_source, uniform) = {
+        let mut assets = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        (
+            assets.add(StandardMaterial {
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            assets.add(StandardMaterial {
+                base_color: Color::srgb(0.4, 0.5, 0.6),
+                ..default()
+            }),
+        )
+    };
+    app.insert_resource(UniformRenderMaterial(uniform.clone()));
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::UniformColor;
+    let a = material_fence_occurrence(&mut app, &mesh, &a_source, "/World/ReleaseTrigger");
+    let b = material_fence_occurrence(&mut app, &mesh, &b_source, "/World/Released");
+    let unrelated_source = material_fence_source(&mut app);
+    let unrelated = material_fence_occurrence(
+        &mut app,
+        &mesh,
+        &unrelated_source,
+        "/World/ReleaseUnrelated",
+    );
+    let original_layers = app.world().get::<RenderLayers>(b).cloned();
+    assert!(original_layers.is_none());
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_material_fence_accepted(app.world(), b);
+    assert_material_fence_accepted(app.world(), unrelated);
+    let changed = b_source.clone();
+    app.add_observer(
+        move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+              mut assets: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == a && !*fired {
+                *fired = true;
+                assets.get_mut(&changed).unwrap().alpha_mode = AlphaMode::Blend;
+            }
+        },
+    );
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    assert_material_fence_withdrawn(app.world(), b);
+    let (authored_before, template_before) = {
+        let assets = app.world().resource::<Assets<StandardMaterial>>();
+        (
+            assets.get(&b_source).unwrap().clone(),
+            assets.get(&uniform).unwrap().clone(),
+        )
+    };
+    let expected_roughness = template_before.perceptual_roughness;
+    assert_ne!(expected_roughness, 0.123);
+    let authored = b_source.clone();
+    let template = uniform.clone();
+    app.add_observer(
+        move |event: On<Remove<RenderLayers>>,
+              bindings: Query<&MeshMaterial3d<StandardMaterial>>,
+              mut assets: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == b && !*fired {
+                let binding = &bindings
+                    .get(b)
+                    .expect("ordinary release precedes restoration")
+                    .0;
+                assert_ne!(*binding, authored);
+                assert_ne!(*binding, template);
+                *fired = true;
+                assets.get_mut(binding).unwrap().perceptual_roughness = 0.123;
+            }
+        },
+    );
+    app.world_mut().resource_mut::<ViewportCrop>().clear();
+    app.update();
+    assert_material_fence_withdrawn(app.world(), b);
+    let binding = &app
+        .world()
+        .get::<MeshMaterial3d<StandardMaterial>>(b)
+        .unwrap()
+        .0;
+    assert_eq!(
+        app.world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(binding)
+            .unwrap()
+            .perceptual_roughness,
+        0.123
+    );
+    assert!(!super::material_fence::ordinary_route_current(
+        app.world(),
+        b
+    ));
+    assert!(
+        !app.world()
+            .resource::<SectionClipProjectionState>()
+            .is_excluded(unrelated)
+    );
+    assert!(super::material_fence::ordinary_route_current(
+        app.world(),
+        unrelated
+    ));
+    // The existing geometry retry lane re-prepares the ordinary release. No
+    // asset, binding, or pending state is manually repaired by the fixture.
+    for _ in 0..8 {
+        app.update();
+    }
+    let world = app.world();
+    let projection = world.resource::<SectionClipProjectionState>();
+    for entity in [a, b, unrelated] {
+        assert!(!projection.is_excluded(entity));
+        assert!(!projection.geometry_pending.contains(&entity));
+        assert!(!projection.geometry_retry.contains(&entity));
+        assert!(!projection.active_materials.contains_key(&entity));
+        assert!(!projection.active_entities.contains(&entity));
+        assert!(!projection.clipped_entities.contains(&entity));
+        assert!(!projection.outside_layers.contains_key(&entity));
+        assert!(
+            world
+                .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+                .is_none()
+        );
+        assert!(super::material_fence::ordinary_route_current(world, entity));
+    }
+    assert!(projection.material_boundary.is_none());
+    assert_eq!(world.get::<RenderLayers>(b).cloned(), original_layers);
+    let binding = &world.get::<MeshMaterial3d<StandardMaterial>>(b).unwrap().0;
+    let assets = world.resource::<Assets<StandardMaterial>>();
+    assert!(matches_ordinary_variant(
+        assets, &b_source, &uniform, binding
+    ));
+    assert_eq!(
+        assets.get(binding).unwrap().perceptual_roughness,
+        expected_roughness
+    );
+    assert!(same_material_content(
+        assets.get(&b_source).unwrap(),
+        &authored_before
+    ));
+    assert!(same_material_content(
+        assets.get(&uniform).unwrap(),
+        &template_before
+    ));
+}
+
+#[test]
+fn late_distinct_source_mutation_with_shared_users_withdraws_only_stale_material() {
+    use bevy::camera::visibility::RenderLayers;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    let (mut app, mesh) = material_fence_fixture();
+    let a_source = material_fence_source(&mut app);
+    let b_source = material_fence_source(&mut app);
+    let unrelated_source = material_fence_source(&mut app);
+    let a = material_fence_occurrence(&mut app, &mesh, &a_source, "/World/A");
+    let b = material_fence_occurrence(&mut app, &mesh, &b_source, "/World/B");
+    let c = material_fence_occurrence(&mut app, &mesh, &b_source, "/World/C");
+    let unrelated = material_fence_occurrence(&mut app, &mesh, &unrelated_source, "/World/D");
+    let original = RenderLayers::layer(3);
+    app.world_mut().entity_mut(b).insert(original.clone());
+    for _ in 0..8 {
+        app.update();
+    }
+    for entity in [a, b, c, unrelated] {
+        assert_material_fence_accepted(app.world(), entity);
+    }
+    let stable = app
+        .world()
+        .get::<MeshMaterial3d<SectionClipMaterial>>(unrelated)
+        .unwrap()
+        .0
+        .clone();
+    let changed = b_source.clone();
+    app.add_observer(
+        move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+              mut materials: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == a && !*fired {
+                *fired = true;
+                let mut source = materials.get_mut(&changed).unwrap();
+                source.alpha_mode = AlphaMode::Mask(0.35);
+                source.base_color = Color::srgb(0.1, 0.2, 0.8);
+            }
+        },
+    );
+    // Only A receives a component change. B/C have stable, distinct source
+    // identity from A, and the callback edits the value of their shared asset.
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    assert_material_fence_withdrawn(app.world(), b);
+    assert_material_fence_withdrawn(app.world(), c);
+    assert_material_fence_accepted(app.world(), unrelated);
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(unrelated)
+            .unwrap()
+            .0,
+        stable
+    );
+    for _ in 0..8 {
+        app.update();
+    }
+    for entity in [a, b, c, unrelated] {
+        assert_material_fence_accepted(app.world(), entity);
+    }
+    assert_eq!(app.world().get::<RenderLayers>(b), Some(&original));
+    assert!(app.world().get::<RenderLayers>(c).is_none());
+    let binding = app
+        .world()
+        .get::<MeshMaterial3d<SectionClipMaterial>>(b)
+        .unwrap();
+    let clip = app
+        .world()
+        .resource::<Assets<SectionClipMaterial>>()
+        .get(&binding.0)
+        .unwrap();
+    assert_eq!(clip.base.alpha_mode, AlphaMode::Mask(0.35));
+    assert_eq!(clip.base.base_color, Color::srgb(0.1, 0.2, 0.8));
+    // The cap collector additionally requires opaque authored alpha, so this
+    // newly qualified masked route cannot be admitted as a cap solid.
+    assert_ne!(clip.base.alpha_mode, AlphaMode::Opaque);
+}
+
+#[test]
+fn late_material_mutation_during_layer_repair_is_caught_before_consumption() {
+    run_material_fence_cascade(3);
+    run_material_fence_cascade(5);
+}
+
+fn run_material_fence_cascade(affected_count: usize) {
+    use bevy::camera::visibility::RenderLayers;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    let (mut app, mesh) = material_fence_fixture();
+    let sources: Vec<_> = (0..affected_count + 2)
+        .map(|_| material_fence_source(&mut app))
+        .collect();
+    let entities: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            material_fence_occurrence(&mut app, &mesh, source, &format!("/World/M{i}"))
+        })
+        .collect();
+    for _ in 0..8 {
+        app.update();
+    }
+    for &entity in &entities {
+        assert_material_fence_accepted(app.world(), entity);
+    }
+    let a = entities[0];
+    let source_b = sources[1].clone();
+    app.add_observer(
+        move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+              mut materials: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == a && !*fired {
+                *fired = true;
+                materials.get_mut(&source_b).unwrap().base_color = Color::srgb(0.3, 0.0, 0.0);
+            }
+        },
+    );
+    // B initially has no explicit RenderLayers, so withdrawing it invokes
+    // Insert. That observer mutates C, whose withdrawal then mutates D.
+    let cascade: Vec<_> = (1..affected_count)
+        .map(|index| (entities[index], sources[index + 1].clone()))
+        .collect();
+    app.add_observer(
+        move |event: On<Insert<RenderLayers>>, mut materials: ResMut<Assets<StandardMaterial>>| {
+            if let Some((_, next)) = cascade.iter().find(|(entity, _)| *entity == event.entity) {
+                materials.get_mut(next).unwrap().base_color = Color::srgb(0.0, 0.3, 0.0);
+            }
+        },
+    );
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    for &entity in &entities[1..=affected_count] {
+        assert_material_fence_withdrawn(app.world(), entity);
+    }
+    if affected_count == 3 {
+        assert_material_fence_accepted(app.world(), entities[affected_count + 1]);
+    } else {
+        // Bounded targeted repair exhausted: all current relevant rows were
+        // logically withdrawn before the final callback-capable masks.
+        assert_material_fence_withdrawn(app.world(), entities[affected_count + 1]);
+    }
+    for _ in 0..8 {
+        app.update();
+    }
+    for &entity in &entities {
+        assert_material_fence_accepted(app.world(), entity);
+    }
+    for &entity in &entities {
+        assert!(app.world().get::<RenderLayers>(entity).is_none());
+    }
+}
+
+#[test]
+fn material_change_during_original_layer_restoration_withdraws_other_accepted_user() {
+    use bevy::camera::visibility::RenderLayers;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+
+    let (mut app, mesh) = material_fence_fixture();
+    let source_a = material_fence_source(&mut app);
+    let source_b = material_fence_source(&mut app);
+    let source_c = material_fence_source(&mut app);
+    let a = material_fence_occurrence(&mut app, &mesh, &source_a, "/World/RestoreA");
+    let b = material_fence_occurrence(&mut app, &mesh, &source_b, "/World/RestoreB");
+    let c = material_fence_occurrence(&mut app, &mesh, &source_c, "/World/RestoreC");
+    for _ in 0..8 {
+        app.update();
+    }
+    let changed = source_b.clone();
+    app.add_observer(
+        move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+              mut materials: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == a && !*fired {
+                *fired = true;
+                materials.get_mut(&changed).unwrap().base_color = Color::srgb(0.7, 0.1, 0.1);
+            }
+        },
+    );
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    assert_material_fence_withdrawn(app.world(), b);
+    assert_material_fence_accepted(app.world(), c);
+    // B originally had no explicit layer; successful recovery removes the
+    // temporary mask. Mutate C from that restoration callback, not a bind.
+    let changed = source_c.clone();
+    app.add_observer(
+        move |event: On<Remove<RenderLayers>>,
+              mut materials: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == b && !*fired {
+                *fired = true;
+                materials.get_mut(&changed).unwrap().alpha_mode = AlphaMode::Blend;
+            }
+        },
+    );
+    let mut observed_restore = false;
+    for _ in 0..8 {
+        app.update();
+        if app.world().get::<RenderLayers>(b).is_none() {
+            // Inspect the exact update where the callback ran, before another
+            // reconciliation has an opportunity to repair C.
+            assert_material_fence_withdrawn(app.world(), c);
+            observed_restore = true;
+            break;
+        }
+    }
+    assert!(
+        observed_restore,
+        "original layer restoration never completed"
+    );
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_material_fence_accepted(app.world(), b);
+    assert_material_fence_accepted(app.world(), c);
+}
+
+#[test]
+fn late_material_removal_recreation_and_uncrop_preserve_original_layer() {
+    use crate::viewport::navigation::section_box::crop::ViewportCrop;
+    use bevy::camera::visibility::RenderLayers;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    let (mut app, mesh) = material_fence_fixture();
+    let source_a = material_fence_source(&mut app);
+    let source_b = material_fence_source(&mut app);
+    let a = material_fence_occurrence(&mut app, &mesh, &source_a, "/World/RemovalA");
+    let b = material_fence_occurrence(&mut app, &mesh, &source_b, "/World/RemovalB");
+    let original = RenderLayers::layer(5);
+    app.world_mut().entity_mut(b).insert(original.clone());
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_material_fence_accepted(app.world(), b);
+    let removed = source_b.id();
+    app.add_observer(
+        move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+              mut materials: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == a && !*fired {
+                *fired = true;
+                materials.remove(removed);
+            }
+        },
+    );
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    assert_material_fence_withdrawn(app.world(), b);
+    app.world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .insert(
+            removed,
+            StandardMaterial {
+                base_color: Color::srgb(0.2, 0.8, 0.1),
+                ..default()
+            },
+        )
+        .expect("same-ID material recreation");
+    app.world_mut().resource_mut::<ViewportCrop>().clear();
+    for _ in 0..8 {
+        app.update();
+    }
+    let projection = app.world().resource::<SectionClipProjectionState>();
+    assert!(!projection.geometry_pending.contains(&b));
+    assert!(!projection.clipped_entities.contains(&b));
+    assert_eq!(app.world().get::<RenderLayers>(b), Some(&original));
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(b)
+            .unwrap()
+            .0,
+        source_b
+    );
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(b)
+            .is_none()
+    );
+    app.world_mut().despawn(b);
+    app.update();
+    assert!(
+        !app.world()
+            .resource::<SectionClipProjectionState>()
+            .geometry_pending
+            .contains(&b)
+    );
+}
+
+#[test]
+fn owned_clip_publications_do_not_withdraw_unrelated_accepted_geometry() {
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+    let (mut app, mesh) = material_fence_fixture();
+    let source_a = material_fence_source(&mut app);
+    let source_b = material_fence_source(&mut app);
+    let a = material_fence_occurrence(&mut app, &mesh, &source_a, "/World/GeneratedA");
+    let b = material_fence_occurrence(&mut app, &mesh, &source_b, "/World/GeneratedB");
+    for _ in 0..8 {
+        app.update();
+    }
+    let stable = app
+        .world()
+        .get::<MeshMaterial3d<SectionClipMaterial>>(b)
+        .unwrap()
+        .0
+        .clone();
+    for _ in 0..6 {
+        let replacement = material_fence_source(&mut app);
+        app.world_mut()
+            .entity_mut(a)
+            .insert(ProjectedSourceMaterial(replacement));
+        app.update();
+        assert_material_fence_accepted(app.world(), b);
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<SectionClipMaterial>>(b)
+                .unwrap()
+                .0,
+            stable
+        );
+    }
+}
+
+#[test]
+fn pending_material_recovery_after_uncrop_retains_independent_object_section() {
+    use crate::viewport::navigation::section_box::{SectionBoxClipPlanes, crop::ViewportCrop};
+    use crate::viewport::navigation::selection::SelectionColorMaterial;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+
+    let (mut app, mesh) = material_fence_fixture();
+    let source_a = material_fence_source(&mut app);
+    let source_b = material_fence_source(&mut app);
+    let a = material_fence_occurrence(&mut app, &mesh, &source_a, "/World/SectionA");
+    let b = material_fence_occurrence(&mut app, &mesh, &source_b, "/World/SectionB");
+    let tint = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgb(0.1, 0.6, 0.8),
+            ..default()
+        });
+    app.insert_resource(SelectionColorMaterial(tint));
+    app.world_mut()
+        .resource_mut::<ViewerSettingsState>()
+        .0
+        .selection
+        .color_change_enabled = false;
+    {
+        // Same isolated selection fixture used by the existing clipping tests.
+        let mut projection = app.world_mut().resource_mut::<SectionClipProjectionState>();
+        projection.selected_meshes.extend([a, b]);
+        projection.last_targets = Some(Vec::new());
+        projection.last_scene_revision = Some(0);
+        projection.last_resident_binding_revision = Some(0);
+    }
+    {
+        let mut section = app.world_mut().resource_mut::<SectionBoxState>();
+        section.enabled = true;
+        section.visible = true;
+        section.transform = Transform::IDENTITY;
+        section.clip_planes = SectionBoxClipPlanes::from_transform(section.transform);
+        section.revision += 1;
+    }
+    for _ in 0..8 {
+        app.update();
+    }
+    for entity in [a, b] {
+        assert_material_fence_accepted(app.world(), entity);
+        let projection = app.world().resource::<SectionClipProjectionState>();
+        let key = projection.active_materials[&entity];
+        assert!(key.clipped && key.cropped);
+    }
+    // Normal selected tint publication is a known owned output write.
+    app.world_mut()
+        .resource_mut::<ViewerSettingsState>()
+        .0
+        .selection
+        .color_change_enabled = true;
+    app.update();
+    for entity in [a, b] {
+        assert_material_fence_accepted(app.world(), entity);
+    }
+    let changed = source_b.clone();
+    app.add_observer(
+        move |event: On<Insert<MeshMaterial3d<SectionClipMaterial>>>,
+              mut materials: ResMut<Assets<StandardMaterial>>,
+              mut fired: Local<bool>| {
+            if event.entity == a && !*fired {
+                *fired = true;
+                materials.get_mut(&changed).unwrap().alpha_mode = AlphaMode::Blend;
+            }
+        },
+    );
+    let replacement = material_fence_source(&mut app);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(ProjectedSourceMaterial(replacement));
+    app.update();
+    assert_material_fence_withdrawn(app.world(), b);
+    app.world_mut().resource_mut::<ViewportCrop>().clear();
+    for _ in 0..8 {
+        app.update();
+    }
+    for entity in [a, b] {
+        assert_material_fence_accepted(app.world(), entity);
+        let projection = app.world().resource::<SectionClipProjectionState>();
+        let key = projection.active_materials[&entity];
+        assert!(key.clipped && !key.cropped);
+    }
+}
+
+#[test]
 fn clip_uniform_uses_one_shared_box_space_transform() {
     let transform =
         Transform::from_translation(Vec3::new(2.0, 3.0, 4.0)).with_scale(Vec3::splat(8.0));
@@ -36,6 +1387,7 @@ fn clip_uniform_uses_one_shared_box_space_transform() {
         world_to_box: transform.to_matrix().inverse(),
         enabled: 1,
         _padding: Vec3::ZERO,
+        ..Default::default()
     };
 
     assert_eq!(uniform.enabled, 1);
@@ -1777,6 +3129,7 @@ fn prepare_binding_for_commit_test(
         world_to_box: Mat4::IDENTITY,
         enabled: 1,
         _padding: Vec3::ZERO,
+        ..Default::default()
     };
     let key = surface_variant_key(&composed, uniform, None);
     let plan = world.resource_scope(|world, mut projection: Mut<SectionClipProjectionState>| {
@@ -1832,7 +3185,10 @@ fn assert_committed_ownership(world: &World) {
                 .0,
             projection.material_cache.get(&key).unwrap()
         );
-        assert_eq!(projection.clipped_entities.contains(&entity), key.clipped);
+        assert_eq!(
+            projection.clipped_entities.contains(&entity),
+            key.clipped || key.cropped
+        );
         *counted.entry(key).or_insert(0) += 1;
     }
     assert_eq!(counted, projection.active_variant_users);

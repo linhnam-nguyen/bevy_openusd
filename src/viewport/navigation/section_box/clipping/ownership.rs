@@ -7,10 +7,12 @@ use bevy::asset::{AssetId, Assets, Handle};
 use bevy::ecs::lifecycle::{Insert, Remove};
 use bevy::ecs::observer::On;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
-use bevy::prelude::{App, Entity, Mesh3d, ResMut};
+use bevy::prelude::{App, Color, Entity, Mesh3d, ResMut};
 use usd_bevy::route::material::{MaterialBindingOverride, ProjectedSourceMaterial};
 
-use super::{SectionClipMaterial, SectionClipProjectionState, SurfaceVariantKey};
+use super::{
+    SectionClipMaterial, SectionClipProjectionState, SurfacePresentationUniform, SurfaceVariantKey,
+};
 
 type MaterialId = AssetId<StandardMaterial>;
 
@@ -32,11 +34,20 @@ fn dependencies(key: SurfaceVariantKey) -> impl Iterator<Item = MaterialId> {
     .flatten()
 }
 
+/// The accepted policy of a shared material; the authored snapshot remains
+/// in retained_sources. This proof has exactly the prepared key's lifetime.
+#[derive(Debug)]
+struct PreparedSurface {
+    revisions: (u64, u64, u64),
+    route_color: Option<Color>,
+    surface: SurfacePresentationUniform,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct SurfaceDependencies {
     // Only assets referenced by resident cache keys need revision state.
     revisions: HashMap<MaterialId, (usize, u64)>,
-    prepared: HashMap<SurfaceVariantKey, (u64, u64, u64)>,
+    prepared: HashMap<SurfaceVariantKey, PreparedSurface>,
     global_revision: u64,
     active: HashMap<MaterialId, HashSet<Entity>>,
     waiting: HashMap<MaterialId, HashSet<Entity>>,
@@ -54,17 +65,42 @@ impl SurfaceDependencies {
     }
 
     pub(super) fn stale(&self, key: SurfaceVariantKey) -> bool {
-        self.prepared.get(&key) != Some(&self.revisions(key))
+        self.prepared.get(&key).map(|proof| proof.revisions) != Some(self.revisions(key))
     }
 
-    pub(super) fn record_prepared(&mut self, key: SurfaceVariantKey) {
+    pub(super) fn record_prepared(
+        &mut self,
+        key: SurfaceVariantKey,
+        route_color: Option<Color>,
+        surface: SurfacePresentationUniform,
+    ) {
         if !self.prepared.contains_key(&key) {
             for id in dependencies(key) {
                 self.revisions.entry(id).or_default().0 += 1;
             }
         }
         let revisions = self.revisions(key);
-        self.prepared.insert(key, revisions);
+        self.prepared.insert(
+            key,
+            PreparedSurface {
+                revisions,
+                route_color,
+                surface,
+            },
+        );
+    }
+
+    pub(super) fn accepted_policy(
+        &self,
+        key: SurfaceVariantKey,
+    ) -> Option<(Option<Color>, SurfacePresentationUniform)> {
+        self.prepared
+            .get(&key)
+            .map(|proof| (proof.route_color, proof.surface))
+    }
+
+    pub(super) fn active_users(&self, id: MaterialId) -> impl Iterator<Item = Entity> + '_ {
+        self.active.get(&id).into_iter().flatten().copied()
     }
 
     fn remove_prepared(&mut self, key: SurfaceVariantKey) {

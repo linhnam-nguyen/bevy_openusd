@@ -20,6 +20,9 @@ struct SectionClipExtension {
     world_to_box: mat4x4<f32>,
     enabled: u32,
     _padding: vec3<f32>,
+    world_to_crop: mat4x4<f32>,
+    crop_enabled: u32,
+    _crop_padding: vec3<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
@@ -29,7 +32,10 @@ fn section_clip_discards(world_position: vec4<f32>) {
     let box_position = section_clip.world_to_box * world_position;
     let inside_box = all(box_position.xyz >= vec3(-0.5))
         && all(box_position.xyz <= vec3(0.5));
-    if section_clip.enabled != 0u && !inside_box {
+    let crop_position = section_clip.world_to_crop * world_position;
+    let inside_crop = all(crop_position.xyz >= vec3(-0.5))
+        && all(crop_position.xyz <= vec3(0.5));
+    if (section_clip.enabled != 0u && !inside_box) || (section_clip.crop_enabled != 0u && !inside_crop) {
         discard;
     }
 }
