@@ -48,6 +48,7 @@ mod mesh_material;
 mod parallax;
 mod pbr_material;
 mod prepass;
+mod presentation_lighting;
 mod render;
 mod ssao;
 mod ssr;
@@ -60,7 +61,7 @@ pub use atmosphere::*;
 use bevy_light::{
     AmbientLight, DirectionalLight, PointLight, RectLight, ShadowFilteringMethod, SpotLight,
 };
-use bevy_shader::{load_shader_library, ShaderRef};
+use bevy_shader::{ShaderRef, load_shader_library};
 pub use cluster::*;
 pub use decal::clustered::ClusteredDecalPlugin;
 pub use extended_material::*;
@@ -73,6 +74,7 @@ pub use mesh_material::*;
 pub use parallax::*;
 pub use pbr_material::*;
 pub use prepass::*;
+pub use presentation_lighting::{CameraRelativeLighting, PreparedCameraLighting};
 pub use render::*;
 pub use ssao::*;
 pub use ssr::*;
@@ -105,6 +107,8 @@ use bevy_ecs::prelude::*;
 use bevy_image::{Image, ImageSampler};
 use bevy_material::AlphaMode;
 use bevy_render::{
+    ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderDebugFlags, RenderStartup,
+    RenderSystems,
     camera::sort_cameras,
     extract_resource::ExtractResourcePlugin,
     render_resource::{
@@ -112,8 +116,6 @@ use bevy_render::{
         TextureUsages, TextureViewDescriptor, TextureViewDimension,
     },
     sync_component::SyncComponentPlugin,
-    ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderDebugFlags, RenderStartup,
-    RenderSystems,
 };
 
 use std::path::PathBuf;
@@ -376,6 +378,7 @@ impl Plugin for PbrPlugin {
                 ExtractSchedule,
                 (
                     extract_lights,
+                    presentation_lighting::extract_camera_relative_lighting,
                     extract_ambient_light_resource,
                     extract_ambient_light,
                     extract_shadow_filtering_method,

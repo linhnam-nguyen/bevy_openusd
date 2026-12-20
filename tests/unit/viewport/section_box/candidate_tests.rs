@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn occlusion_rejects_applied_and_retiring_clip_projection() {
+    let mut projection = SectionClipProjectionState::default();
+    let entity = Entity::PLACEHOLDER;
+    assert!(projection.occlusion_compatible());
+    projection.last_clip_requested = true;
+    assert!(!projection.occlusion_compatible());
+    projection.last_clip_requested = false;
+    projection.last_crop_transform = Some(Mat4::IDENTITY);
+    assert!(!projection.occlusion_compatible());
+    projection.last_crop_transform = None;
+    projection.active_entities.insert(entity);
+    assert!(!projection.occlusion_compatible());
+    projection.active_entities.clear();
+    projection.clipped_entities.insert(entity);
+    assert!(!projection.occlusion_compatible());
+    projection.clipped_entities.clear();
+    projection.crop_outside.insert(entity);
+    assert!(!projection.occlusion_compatible());
+    projection.crop_outside.clear();
+    projection.pending.extend([entity]);
+    assert!(!projection.occlusion_compatible());
+    projection.pending.clear();
+    projection.section_meshes.insert(entity);
+    assert!(!projection.occlusion_compatible());
+    projection.section_meshes.clear();
+    assert!(projection.occlusion_compatible());
+}
+
+#[test]
 fn classification_does_not_conflate_outside_with_intersecting() {
     let mut intersecting = HashSet::new();
     let mut outside = HashSet::new();

@@ -2,7 +2,7 @@ use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
 use bevy_camera::primitives::{
-    face_index_to_name, CascadesFrusta, CubeMapFace, CubemapFrusta, Frustum, CUBE_MAP_FACES,
+    CUBE_MAP_FACES, CascadesFrusta, CubeMapFace, CubemapFrusta, Frustum, face_index_to_name,
 };
 use bevy_camera::visibility::{
     CascadesVisibleEntities, CubemapVisibleEntities, RenderLayers, ViewVisibility,
@@ -19,20 +19,20 @@ use bevy_ecs::{
     prelude::*,
     system::{SystemParam, SystemState},
 };
-use bevy_light::cascade::Cascade;
-use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectType};
 use bevy_light::SunDisk;
+use bevy_light::cascade::Cascade;
+use bevy_light::cluster::assign::{ClusterableObjectType, calculate_cluster_factors};
 use bevy_light::{
-    spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
-    Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
-    PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
+    AmbientLight, CascadeShadowConfig, Cascades, DirectionalLight, DirectionalLightShadowMap,
+    GlobalAmbientLight, PointLight, PointLightShadowMap, RectLight, ShadowFilteringMethod,
+    SpotLight, VolumetricLight, spot_light_clip_from_view, spot_light_world_from_view,
 };
 use bevy_log::warn_once;
 use bevy_material::{
-    key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     MaterialProperties,
+    key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
 };
-use bevy_math::{ops, proj, Mat4, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
+use bevy_math::{Mat4, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles, ops, proj};
 use bevy_mesh::{Mesh3d, MeshVertexBufferLayoutRef};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
@@ -52,12 +52,7 @@ use bevy_render::view::{
     RenderVisibleEntities, VisibilityExtractionSystemParam,
 };
 use bevy_render::{
-    batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
-    camera::SortedCameras,
-    mesh::allocator::MeshAllocator,
-    view::{NoIndirectDrawing, RetainedViewEntity},
-};
-use bevy_render::{
+    Extract,
     mesh::RenderMesh,
     render_asset::RenderAssets,
     render_phase::*,
@@ -65,7 +60,12 @@ use bevy_render::{
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
     texture::*,
     view::ExtractedView,
-    Extract,
+};
+use bevy_render::{
+    batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
+    camera::SortedCameras,
+    mesh::allocator::MeshAllocator,
+    view::{NoIndirectDrawing, RetainedViewEntity},
 };
 use bevy_shape::{HalfSpace, ViewFrustum};
 use bevy_transform::{components::GlobalTransform, prelude::Transform};
@@ -1115,9 +1115,11 @@ pub fn prepare_lights(
         Query<&mut DirectionalLightViewEntities>,
     ),
     sorted_cameras: Res<SortedCameras>,
-    (gpu_preprocessing_support, decals): (
+    (gpu_preprocessing_support, decals, policy, mut prepared): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
+        Option<Res<CameraRelativeLighting>>,
+        Option<ResMut<PreparedCameraLighting>>,
     ),
     (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
         Query<&ShadowView>,
@@ -1127,6 +1129,9 @@ pub fn prepare_lights(
 ) {
     let views_iter = views.iter();
     let views_count = views_iter.len();
+    if let Some(ref mut prepared) = prepared {
+        prepared.view = None;
+    }
     let Some(mut view_gpu_lights_writer) =
         light_meta
             .view_gpu_lights
@@ -1134,6 +1139,38 @@ pub fn prepare_lights(
     else {
         return;
     };
+
+    let policy = policy.as_deref().copied().unwrap_or_default();
+    let qualified = if views_count == 1 && prepared.is_some() {
+        views
+            .iter()
+            .next()
+            .and_then(|(view, main, _, _, layers, _, _)| {
+                let key = policy.key_light?;
+                if policy.camera != Some(main) {
+                    return None;
+                }
+                directional_lights
+                    .iter()
+                    .any(|(_, light, _, light_layers)| {
+                        light.id() == key && light_layers.intersects(layers.unwrap_or_default())
+                    })
+                    .then_some((view, key))
+            })
+    } else {
+        None
+    };
+    let override_active = qualified.is_some();
+    let admitted_directional = |main: Entity| {
+        if let Some((_, key)) = qualified {
+            main == key
+        } else {
+            policy.key_light != Some(main)
+        }
+    };
+    if let Some(ref mut prepared) = prepared {
+        prepared.view = qualified.map(|(view, _)| view);
+    }
 
     // Pre-calculate for PointLights
     let cube_face_rotations = CUBE_MAP_FACES
@@ -1149,6 +1186,7 @@ pub fn prepare_lights(
         .collect::<Vec<_>>();
     let mut directional_light_entities: Vec<_> = directional_lights
         .iter()
+        .filter(|(_, main, _, _)| admitted_directional(main.id()))
         .map(|(entity, _, _, _)| entity)
         .collect::<Vec<_>>();
     let rect_light_entities: Vec<_> = rect_lights
@@ -1222,18 +1260,21 @@ pub fn prepare_lights(
 
     let point_light_volumetric_enabled_count = point_lights
         .iter()
+        .filter(|_| !override_active)
         .filter(|(_, _, light, _, _, _)| light.volumetric && light.spot_light_angles.is_none())
         .count()
         .min(max_texture_cubes);
 
     let point_light_shadow_maps_count = point_lights
         .iter()
+        .filter(|_| !override_active)
         .filter(|light| light.2.shadow_maps_enabled && light.2.spot_light_angles.is_none())
         .count()
         .min(max_texture_cubes);
 
     let directional_volumetric_enabled_count = directional_lights
         .iter()
+        .filter(|(_, main, _, _)| admitted_directional(main.id()))
         .take(MAX_DIRECTIONAL_LIGHTS)
         .filter(|(_, _, light, _)| light.volumetric)
         .count()
@@ -1241,6 +1282,7 @@ pub fn prepare_lights(
 
     let directional_shadow_enabled_count = directional_lights
         .iter()
+        .filter(|(_, main, _, _)| admitted_directional(main.id()))
         .take(MAX_DIRECTIONAL_LIGHTS)
         .filter(|(_, _, light, _)| light.shadow_maps_enabled)
         .count()
@@ -1254,12 +1296,14 @@ pub fn prepare_lights(
 
     let spot_light_volumetric_enabled_count = point_lights
         .iter()
+        .filter(|_| !override_active)
         .filter(|(_, _, light, _, _, _)| light.volumetric && light.spot_light_angles.is_some())
         .count()
         .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
 
     let spot_light_shadow_maps_count = point_lights
         .iter()
+        .filter(|_| !override_active)
         .filter(|(_, _, light, _, _, _)| {
             light.shadow_maps_enabled && light.spot_light_angles.is_some()
         })
@@ -1313,7 +1357,7 @@ pub fn prepare_lights(
             flags |= PointLightFlags::SHADOW_MAPS_ENABLED;
         }
 
-        if light.contact_shadows_enabled {
+        if !override_active && light.contact_shadows_enabled {
             flags |= PointLightFlags::CONTACT_SHADOWS_ENABLED;
         }
 
@@ -1375,9 +1419,13 @@ pub fn prepare_lights(
                 light_custom_data,
                 // premultiply color by intensity
                 // we don't use the alpha at all, so no reason to multiply only [0..3]
-                color_inverse_square_range: (light.color.to_vec4() * light.intensity)
-                    .xyz()
-                    .extend(1.0 / (light.range * light.range)),
+                color_inverse_square_range: (if override_active {
+                    Vec4::ZERO
+                } else {
+                    light.color.to_vec4() * light.intensity
+                })
+                .xyz()
+                .extend(1.0 / (light.range * light.range)),
                 position_radius: light.transform.translation().extend(light.radius),
                 flags: flags.bits(),
                 shadow_depth_bias: light.shadow_depth_bias,
@@ -1414,9 +1462,13 @@ pub fn prepare_lights(
                 .gpu_clustered_lights
                 .add(GpuClusteredLight {
                     light_custom_data: Vec4::from(light.transform.rotation()),
-                    color_inverse_square_range: (light.color.to_vec4() * light.intensity)
-                        .xyz()
-                        .extend(light.height),
+                    color_inverse_square_range: (if override_active {
+                        Vec4::ZERO
+                    } else {
+                        light.color.to_vec4() * light.intensity
+                    })
+                    .xyz()
+                    .extend(light.height),
                     position_radius: light.transform.translation().extend(light.width),
                     flags: PointLightFlags::RECT_LIGHT.bits(),
                     shadow_depth_bias: 0.0,
@@ -1575,6 +1627,12 @@ pub fn prepare_lights(
 
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
+    if override_active {
+        for (_, _, _, mut shadow_views, _, _) in &mut point_lights {
+            despawn_entities(&mut commands, mem::take(&mut shadow_views.0));
+        }
+    }
+
     // TODO: this should select lights based on relevance to the view instead of the first ones that show up in a query
     for light_entity in point_light_entities
         .iter()
@@ -1590,7 +1648,7 @@ pub fn prepare_lights(
             (point_light_frusta, _),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
+        if override_active || !light.shadow_maps_enabled {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
@@ -1665,7 +1723,7 @@ pub fn prepare_lights(
             (_, spot_light_frustum),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
+        if override_active || !light.shadow_maps_enabled {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
@@ -1755,7 +1813,16 @@ pub fn prepare_lights(
             brightness: ambient_light.brightness,
             affects_lightmapped_meshes: ambient_light.affects_lightmapped_meshes,
         };
-        let ambient_light = maybe_ambient_override.unwrap_or(&ambient_light);
+        let studio_ambient = AmbientLight {
+            color: Color::WHITE,
+            brightness: 200.0,
+            affects_lightmapped_meshes: true,
+        };
+        let ambient_light = if override_active {
+            &studio_ambient
+        } else {
+            maybe_ambient_override.unwrap_or(&ambient_light)
+        };
 
         let mut gpu_directional_lights = [GpuDirectionalLight::default(); MAX_DIRECTIONAL_LIGHTS];
         let mut num_directional_cascades_enabled_for_this_view = 0usize;
@@ -1867,15 +1934,11 @@ pub fn prepare_lights(
 
         // directional lights
         // clear entities for lights that don't intersect the layer
-        for light_entity in directional_light_entities.iter().filter(|light_entity| {
-            !directional_lights
-                .get(**light_entity)
-                .unwrap()
-                .3
-                .intersects(view_layers)
-        }) {
-            let Ok(mut light_view_entities) =
-                directional_light_view_entities.get_mut(*light_entity)
+        for (light_entity, main, _, layers) in &directional_lights {
+            if admitted_directional(main.id()) && layers.intersects(view_layers) {
+                continue;
+            }
+            let Ok(mut light_view_entities) = directional_light_view_entities.get_mut(light_entity)
             else {
                 continue;
             };
@@ -2069,7 +2132,7 @@ pub fn prepare_lights(
         // We could introduce such a thing, but it may not be worth it for this fallback path that's only used
         // when we have too few storage buffers to cluster area lights.
         gpu_lights.n_rect_lights = 0;
-        if !rect_lights_are_clustered {
+        if !rect_lights_are_clustered && !override_active {
             // TODO use light_render_layers whenever that is supported for rect_lights
             for (index, (_, _, rect_light, _)) in
                 rect_lights.iter().enumerate().take(MAX_RECT_LIGHTS)

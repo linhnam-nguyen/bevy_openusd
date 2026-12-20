@@ -389,6 +389,21 @@ impl SectionClipProjectionState {
         !self.active_volumes()
     }
 
+    /// The occlusion trial must not run while a clipping/inspection projection
+    /// is active or while its previous membership/material bindings are retiring.
+    pub(crate) fn occlusion_compatible(&self) -> bool {
+        !self.active_volumes()
+            && self.active_entities.is_empty()
+            && self.clipped_entities.is_empty()
+            && self.pending.is_empty()
+            && self.crop_candidates.is_empty()
+            && self.section_candidates.is_empty()
+            && self.section_meshes.is_empty()
+            && self.crop_outside.is_empty()
+            && self.section_outside.is_empty()
+            && self.outside_layers.is_empty()
+    }
+
     pub(crate) fn selection_planes(&self, entity: Entity) -> Option<Vec<Vec4>> {
         if self.is_excluded(entity) {
             return None;

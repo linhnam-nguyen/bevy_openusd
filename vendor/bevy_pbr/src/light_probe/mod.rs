@@ -2,7 +2,7 @@
 
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetId;
-use bevy_camera::{visibility::VisibleEntities, Camera3d};
+use bevy_camera::{Camera3d, visibility::VisibleEntities};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
@@ -15,11 +15,12 @@ use bevy_ecs::{
 use bevy_extract::extract_instances::ExtractInstancesPlugin;
 use bevy_image::Image;
 use bevy_light::{
-    cluster::ClusterVisibilityClass, EnvironmentMapLight, IrradianceVolume, LightProbe,
+    EnvironmentMapLight, IrradianceVolume, LightProbe, cluster::ClusterVisibilityClass,
 };
 use bevy_math::{Affine3A, FloatOrd, Mat4, Quat, Vec3, Vec4};
 use bevy_platform::collections::HashMap;
 use bevy_render::{
+    Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
     render_asset::RenderAssets,
     render_resource::{DynamicUniformBuffer, Sampler, ShaderType, TextureView},
     renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice, RenderQueue},
@@ -27,7 +28,6 @@ use bevy_render::{
     sync_world::{MainEntity, MainEntityHashMap, RenderEntity},
     texture::{FallbackImage, GpuImage},
     view::ExtractedView,
-    Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 use bevy_shader::load_shader_library;
 use bevy_transform::prelude::GlobalTransform;
@@ -471,6 +471,7 @@ fn gather_light_probes<C>(
 // the type of light probe. It collects light probes of all types together into
 // a single structure, ready to be passed to the shader.
 fn upload_light_probes(
+    prepared: Option<Res<crate::presentation_lighting::PreparedCameraLighting>>,
     mut commands: Commands,
     views: Query<Entity, With<ExtractedView>>,
     mut light_probes_buffer: ResMut<LightProbesBuffer>,
@@ -560,6 +561,20 @@ fn upload_light_probes(
             );
         }
 
+        // Preserve actual probe binding and index topology, suppress only
+        // illumination for the exact positively admitted view.
+        if prepared
+            .as_ref()
+            .is_some_and(|prepared| prepared.view == Some(view_entity))
+        {
+            light_probes_uniform.intensity_for_view = 0.0;
+            for probe in &mut light_probes_uniform.reflection_probes {
+                probe.intensity = 0.0;
+            }
+            for probe in &mut light_probes_uniform.irradiance_volumes {
+                probe.intensity = 0.0;
+            }
+        }
         // Queue the view's uniforms to be written to the GPU.
         let uniform_offset = writer.write(&light_probes_uniform);
 

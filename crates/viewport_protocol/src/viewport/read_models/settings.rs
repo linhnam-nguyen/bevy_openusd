@@ -12,6 +12,8 @@ pub struct ViewerEnvironmentSettings {
     pub grid_color: ColorRgb8,
     pub background_color: ColorRgb8,
     pub default_surface_color: ColorRgb8,
+    #[serde(default)]
+    pub camera_relative_lighting: bool,
 }
 
 impl Default for ViewerEnvironmentSettings {
@@ -20,6 +22,7 @@ impl Default for ViewerEnvironmentSettings {
             grid_color: ColorRgb8::new(0x6B, 0x72, 0x80),
             background_color: ColorRgb8::new(0x11, 0x18, 0x27),
             default_surface_color: ColorRgb8::new(0x9C, 0xA3, 0xAF),
+            camera_relative_lighting: false,
         }
     }
 }
@@ -168,6 +171,9 @@ pub struct ViewerSettingsReadModel {
     pub sampling: SamplingReadModel,
     pub selection: SelectionPresentationSettings,
     pub section_box: SectionBoxReadModel,
+    /// Presentation admission, not a rendered-frame receipt.
+    #[serde(default)]
+    pub camera_relative_lighting_admitted: bool,
     pub capabilities: ViewerSettingsCapabilities,
 }
 

@@ -22,6 +22,7 @@ fn supported_viewer_settings_round_trip_through_bridge_and_snapshot() {
         grid_color: ColorRgb8::new(0x10, 0x20, 0x30),
         background_color: ColorRgb8::new(0x40, 0x50, 0x60),
         default_surface_color: ColorRgb8::new(0x70, 0x80, 0x90),
+        camera_relative_lighting: true,
     };
     let selection = SelectionPresentationSettings {
         boundary_enabled: false,

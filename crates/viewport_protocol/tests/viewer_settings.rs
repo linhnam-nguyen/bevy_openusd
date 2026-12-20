@@ -10,6 +10,7 @@ fn environment_settings_round_trip_with_explicit_wire_values() {
         grid_color: ColorRgb8::new(0x12, 0x34, 0x56),
         background_color: ColorRgb8::new(0x20, 0x30, 0x40),
         default_surface_color: ColorRgb8::new(0xA0, 0xB0, 0xC0),
+        camera_relative_lighting: true,
     };
 
     let json = serde_json::to_string(&settings).expect("environment settings serialize");
@@ -328,6 +329,7 @@ fn viewer_settings_commands_are_typed_and_do_not_expose_provider_or_geometry_int
         grid_color: ColorRgb8::new(0x6B, 0x72, 0x80),
         background_color: ColorRgb8::new(0x11, 0x18, 0x27),
         default_surface_color: ColorRgb8::new(0x9C, 0xA3, 0xAF),
+        camera_relative_lighting: false,
     };
     let selection = SelectionPresentationSettings {
         boundary_enabled: true,
@@ -373,6 +375,7 @@ fn authoritative_viewer_settings_read_model_round_trips_capabilities_and_section
         },
         selection: SelectionPresentationSettings::default(),
         section_box: SectionBoxReadModel { enabled: true },
+        camera_relative_lighting_admitted: false,
         capabilities: ViewerSettingsCapabilities {
             ray_traced_supported: false,
             dlss_available: false,

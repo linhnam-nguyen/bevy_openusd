@@ -2,6 +2,7 @@
 
 pub(crate) mod debug;
 pub(crate) mod gpu_limits;
+pub(crate) mod occlusion;
 pub(crate) mod offscreen;
 pub(crate) mod sampling;
 pub(crate) mod solari;

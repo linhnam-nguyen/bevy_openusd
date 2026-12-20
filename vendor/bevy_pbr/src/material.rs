@@ -1,5 +1,7 @@
 use crate::*;
 use alloc::sync::Arc;
+
+mod route_registry;
 use bevy_asset::prelude::AssetChanged;
 use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
 use bevy_camera::visibility::ViewVisibility;
@@ -69,6 +71,7 @@ use core::{
     hash::Hash,
     marker::PhantomData,
 };
+pub use route_registry::MaterialRouteRegistry;
 use smallvec::SmallVec;
 use tracing::error;
 
@@ -444,6 +447,14 @@ where
     M::Data: PartialEq + Eq + Hash + Clone,
 {
     fn build(&self, app: &mut App) {
+        let component = app.world_mut().register_component::<MeshMaterial3d<M>>();
+        app.init_resource::<MaterialRouteRegistry>();
+        app.world_mut()
+            .resource_mut::<MaterialRouteRegistry>()
+            .register(
+                component,
+                TypeId::of::<M>() == TypeId::of::<StandardMaterial>(),
+            );
         app.init_asset::<M>()
             .register_type::<MeshMaterial3d<M>>()
             .init_resource::<EntitiesNeedingSpecialization<M>>()
@@ -1482,6 +1493,15 @@ impl DefaultOpaqueRendererMethod {
 
     pub fn deferred() -> Self {
         DefaultOpaqueRendererMethod(OpaqueRendererMethod::Deferred)
+    }
+
+    /// Whether a standard material resolves to the actual forward route.
+    pub fn standard_material_is_forward(&self, material: &StandardMaterial) -> bool {
+        match material.opaque_render_method {
+            OpaqueRendererMethod::Forward => true,
+            OpaqueRendererMethod::Auto => matches!(self.0, OpaqueRendererMethod::Forward),
+            _ => false,
+        }
     }
 
     pub fn set_to_forward(&mut self) {

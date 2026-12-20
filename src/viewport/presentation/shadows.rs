@@ -32,7 +32,11 @@ pub(super) fn capture_original_shadow_settings(
     mut cmds: Commands,
     mut dir: Query<
         (Entity, &mut DirectionalLight),
-        (Added<DirectionalLight>, Without<OriginalShadowEnabled>),
+        (
+            Added<DirectionalLight>,
+            Without<OriginalShadowEnabled>,
+            Without<super::lighting::CameraRelativeKeyLight>,
+        ),
     >,
     mut pt: Query<(Entity, &mut PointLight), (Added<PointLight>, Without<OriginalShadowEnabled>)>,
     mut sp: Query<(Entity, &mut SpotLight), (Added<SpotLight>, Without<OriginalShadowEnabled>)>,
@@ -60,6 +64,36 @@ pub(super) fn capture_original_shadow_settings(
             toggles.renderer.shadows && authored,
         );
         cmds.entity(entity).insert(OriginalShadowEnabled(authored));
+    }
+}
+
+/// Reprojected source lights can change while the global toggle is unchanged.
+pub(super) fn sync_reprojected_shadow_settings(
+    toggles: Res<DisplayToggles>,
+    mut directional: Query<
+        (&mut DirectionalLight, &OriginalShadowEnabled),
+        Changed<OriginalShadowEnabled>,
+    >,
+    mut points: Query<(&mut PointLight, &OriginalShadowEnabled), Changed<OriginalShadowEnabled>>,
+    mut spots: Query<(&mut SpotLight, &OriginalShadowEnabled), Changed<OriginalShadowEnabled>>,
+) {
+    for (mut light, source) in &mut directional {
+        set_shadow_enabled(
+            &mut light.shadow_maps_enabled,
+            toggles.renderer.shadows && source.0,
+        );
+    }
+    for (mut light, source) in &mut points {
+        set_shadow_enabled(
+            &mut light.shadow_maps_enabled,
+            toggles.renderer.shadows && source.0,
+        );
+    }
+    for (mut light, source) in &mut spots {
+        set_shadow_enabled(
+            &mut light.shadow_maps_enabled,
+            toggles.renderer.shadows && source.0,
+        );
     }
 }
 

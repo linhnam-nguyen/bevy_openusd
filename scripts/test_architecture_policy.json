@@ -18,6 +18,18 @@
   ],
   "reviewed_path_only_attachments": [
     {
+      "owner_file": "src/viewport/presentation/lighting.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/rendering/presentation/lighting_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/rendering/occlusion.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/rendering/occlusion_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/navigation/interaction/surface.rs",
       "module_path": "",
       "mod_name": "tests",

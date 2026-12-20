@@ -26,6 +26,7 @@ use crate::viewport::rendering::scene::SelectionPresentationPolicy;
 
 mod edge;
 mod environment;
+mod lighting;
 pub(crate) mod material;
 pub(crate) mod queues;
 mod render_mode;
@@ -112,6 +113,14 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<HoverPickStats>()
             .init_resource::<SectionBoxState>()
             .init_resource::<SelectedRenderableProjection>()
+            .init_resource::<bevy::pbr::CameraRelativeLighting>()
+            .add_plugins(crate::viewport::rendering::occlusion::QualifiedOcclusionPlugin)
+            .configure_sets(PostUpdate, crate::viewport::rendering::occlusion::LightingAdmissionSet
+                .before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, (
+                lighting::sync_camera_relative_lighting,
+                sync_shadow_cascade_distance,
+            ).chain().in_set(crate::viewport::rendering::occlusion::LightingAdmissionSet))
             .init_resource::<SectionClipProjectionState>()
             .init_resource::<SelectionBoundaryFallback>()
             .init_resource::<SectionClipDiagnostics>()
@@ -163,9 +172,10 @@ impl Plugin for OverlaysPlugin {
                 Update,
                 (
                     sync_ground_grid_to_scene,
+                    shadows::sync_reprojected_shadow_settings,
                     sync_background_color,
                     sync_fallback_surface_color,
-                    sync_shadow_cascade_distance,
+
                     capture_original_light_levels,
                     capture_original_shadow_settings,
                     apply_shadow_toggle,
@@ -305,20 +315,19 @@ fn sync_gizmo_size(
     }
 }
 
-#[derive(Component, Debug, Copy, Clone)]
-pub struct OriginalIlluminance(pub f32);
-
-#[derive(Component, Debug, Copy, Clone)]
-pub struct OriginalLightIntensity(pub f32);
-
-#[derive(Component, Debug, Copy, Clone)]
-pub struct OriginalShadowEnabled(pub bool);
+pub use usd_bevy::route::light::{
+    OriginalIlluminance, OriginalLightIntensity, OriginalShadowEnabled,
+};
 
 fn capture_original_light_levels(
     mut cmds: Commands,
     dir: Query<
         (Entity, &DirectionalLight),
-        (Added<DirectionalLight>, Without<OriginalIlluminance>),
+        (
+            Added<DirectionalLight>,
+            Without<OriginalIlluminance>,
+            Without<lighting::CameraRelativeKeyLight>,
+        ),
     >,
     pt: Query<(Entity, &PointLight), (Added<PointLight>, Without<OriginalLightIntensity>)>,
     sp: Query<(Entity, &SpotLight), (Added<SpotLight>, Without<OriginalLightIntensity>)>,
@@ -345,13 +354,22 @@ fn apply_light_intensity_scale(
 ) {
     let scale = toggles.light_intensity_scale;
     for (mut light, authored) in &mut dir {
-        light.illuminance = authored.0 * scale;
+        let desired = authored.0 * scale;
+        if light.illuminance != desired {
+            light.illuminance = desired;
+        }
     }
     for (mut light, authored) in &mut pt {
-        light.intensity = authored.0 * scale;
+        let desired = authored.0 * scale;
+        if light.intensity != desired {
+            light.intensity = desired;
+        }
     }
     for (mut light, authored) in &mut sp {
-        light.intensity = authored.0 * scale;
+        let desired = authored.0 * scale;
+        if light.intensity != desired {
+            light.intensity = desired;
+        }
     }
 }
 

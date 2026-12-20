@@ -15,11 +15,11 @@
 use bevy::prelude::*;
 use std::f32::consts::PI;
 
+use openusd::vt::Value;
 use openusd_schemas::lux::{
     CylinderLight, CylinderLightSchema, DiskLight, DiskLightSchema, DistantLight, LightAPI,
     RectLight, RectLightSchema, ShapingAPI, SphereLight, SphereLightSchema,
 };
-use openusd::vt::Value;
 
 use super::{PrimRoute, RouteCtx};
 
@@ -39,6 +39,15 @@ pub enum UsdAreaLight {
 const DISTANT_LUX_SCALE: f32 = 10_000.0;
 /// USD point/sphere intensity → Bevy luminous intensity (lumens), rough.
 const POINT_LUMEN_SCALE: f32 = 1_000.0;
+
+#[derive(Component, Debug, Copy, Clone)]
+pub struct OriginalIlluminance(pub f32);
+
+#[derive(Component, Debug, Copy, Clone)]
+pub struct OriginalLightIntensity(pub f32);
+
+#[derive(Component, Debug, Copy, Clone)]
+pub struct OriginalShadowEnabled(pub bool);
 
 /// Decoded UsdLux common inputs.
 struct LuxInputs {
@@ -78,7 +87,11 @@ fn cone_angle(ctx: &RouteCtx) -> Option<f32> {
     let shaping = ShapingAPI::get(ctx.stage, ctx.path.clone())
         .ok()
         .flatten()?;
-    shaping.shaping_cone_angle_attr().get::<f32>().ok().flatten()
+    shaping
+        .shaping_cone_angle_attr()
+        .get::<f32>()
+        .ok()
+        .flatten()
 }
 
 /// Maps UsdLux prims to Bevy light components.
@@ -170,18 +183,26 @@ impl PrimRoute for LightRoute {
         e.remove::<PointLight>();
         e.remove::<SpotLight>();
         e.remove::<UsdAreaLight>();
+        e.remove::<OriginalIlluminance>();
+        e.remove::<OriginalLightIntensity>();
+        e.remove::<OriginalShadowEnabled>();
         if let Some(area) = lux.area {
             e.insert(area);
         }
 
         match kind {
             "distant" => {
-                e.insert(DirectionalLight {
-                    color: lux.color,
-                    illuminance: lux.intensity * DISTANT_LUX_SCALE,
-                    shadow_maps_enabled: true,
-                    ..default()
-                });
+                let illuminance = lux.intensity * DISTANT_LUX_SCALE;
+                e.insert((
+                    DirectionalLight {
+                        color: lux.color,
+                        illuminance,
+                        shadow_maps_enabled: true,
+                        ..default()
+                    },
+                    OriginalIlluminance(illuminance),
+                    OriginalShadowEnabled(true),
+                ));
             }
             _ => {
                 let intensity = lux.intensity * POINT_LUMEN_SCALE;
@@ -193,23 +214,31 @@ impl PrimRoute for LightRoute {
                 let shadow_maps_enabled = !matches!(lux.area, Some(UsdAreaLight::Cylinder { .. }));
                 if let Some(cone_deg) = lux.cone_angle {
                     let outer = (cone_deg * PI / 180.0).clamp(0.0, PI / 2.0);
-                    e.insert(SpotLight {
-                        color: lux.color,
-                        intensity,
-                        radius,
-                        outer_angle: outer,
-                        inner_angle: outer * 0.9,
-                        shadow_maps_enabled,
-                        ..default()
-                    });
+                    e.insert((
+                        SpotLight {
+                            color: lux.color,
+                            intensity,
+                            radius,
+                            outer_angle: outer,
+                            inner_angle: outer * 0.9,
+                            shadow_maps_enabled,
+                            ..default()
+                        },
+                        OriginalLightIntensity(intensity),
+                        OriginalShadowEnabled(shadow_maps_enabled),
+                    ));
                 } else {
-                    e.insert(PointLight {
-                        color: lux.color,
-                        intensity,
-                        radius,
-                        shadow_maps_enabled,
-                        ..default()
-                    });
+                    e.insert((
+                        PointLight {
+                            color: lux.color,
+                            intensity,
+                            radius,
+                            shadow_maps_enabled,
+                            ..default()
+                        },
+                        OriginalLightIntensity(intensity),
+                        OriginalShadowEnabled(shadow_maps_enabled),
+                    ));
                 }
             }
         }
