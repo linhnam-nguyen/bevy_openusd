@@ -29,7 +29,10 @@ fn opening_the_workspace_leaves_legacy_root_migration_to_activation() {
 
     let service = ProjectApplicationService::open(&registry_path).unwrap();
     assert_eq!(
-        ManifestStore::read_validated(&project_root).unwrap().raw().root,
+        ManifestStore::read_validated(&project_root)
+            .unwrap()
+            .raw()
+            .root,
         ProjectRoot::Empty
     );
 
@@ -45,6 +48,71 @@ fn opening_the_workspace_leaves_legacy_root_migration_to_activation() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn rejected_native_import_authorization_precedes_legacy_manifest_migration() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("native-legacy");
+    usd_git::Repository::init(&root).unwrap();
+    let manifest = ProjectManifestV1::new(
+        usd_project::ProjectId::new_v4(),
+        "Native Legacy",
+        ProjectRoot::Empty,
+        Vec::new(),
+        Vec::new(),
+    );
+    fs::create_dir_all(root.join(".usdhub")).unwrap();
+    fs::write(
+        root.join(".usdhub/project.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let registry_path = directory.path().join("workspace.json");
+    let mut service = ProjectApplicationService::open(&registry_path).unwrap();
+    let inspection = service.inspect_project(&root).unwrap();
+    assert_eq!(
+        inspection.classification,
+        project_protocol::ProjectInspectionClassification::NativeUsdHub
+    );
+    assert!(!root.join("project.json").exists());
+    let before = snapshot(&root);
+    let registry_before = fs::read(&registry_path).ok();
+    let mut called = false;
+    let error = service
+        .import_project_guarded(&root, &inspection, |target| {
+            called = true;
+            assert_eq!(target, root);
+            Err(ProjectWriteError::ConcurrentChange)
+        })
+        .unwrap_err();
+    assert!(called);
+    assert!(matches!(error, ProjectWriteError::ConcurrentChange));
+    assert_eq!(snapshot(&root), before);
+    assert!(root.join(".usdhub/project.json").is_file());
+    assert!(!root.join("project.json").exists());
+    assert_eq!(fs::read(&registry_path).ok(), registry_before);
+}
+
+#[test]
+fn rejected_final_import_authorization_preserves_repository_and_registry() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("adoptable");
+    usd_git::Repository::init(&root).unwrap();
+    let registry_path = directory.path().join("workspace.json");
+    let mut service = ProjectApplicationService::open(&registry_path).unwrap();
+    let inspection = service.inspect_project(&root).unwrap();
+    let before = snapshot(&root);
+    let registry_before = fs::read(&registry_path).ok();
+    let error = service
+        .import_project_guarded(&root, &inspection, |target| {
+            assert_eq!(target, root);
+            Err(ProjectWriteError::ConcurrentChange)
+        })
+        .unwrap_err();
+    assert!(matches!(error, ProjectWriteError::ConcurrentChange));
+    assert_eq!(snapshot(&root), before);
+    assert_eq!(fs::read(&registry_path).ok(), registry_before);
 }
 
 #[test]

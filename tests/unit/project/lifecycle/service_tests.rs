@@ -13,6 +13,25 @@ use crate::project::catalog::manifest_store::ManifestStore;
 use crate::project::catalog::workspace_registry::WorkspaceRegistry;
 
 #[test]
+fn rejected_final_create_authorization_does_not_create_or_register() {
+    let directory = tempdir().unwrap();
+    let registry_path = directory.path().join("workspace.json");
+    let parent = directory.path().join("projects");
+    fs::create_dir(&parent).unwrap();
+    let mut service = ProjectApplicationService::open(&registry_path).unwrap();
+    let registry_before = fs::read(&registry_path).ok();
+    let error = service
+        .create_project_guarded(&parent, "Blocked", |target| {
+            assert_eq!(target, parent.join("Blocked"));
+            Err(ProjectWriteError::ConcurrentChange)
+        })
+        .unwrap_err();
+    assert!(matches!(error, ProjectWriteError::ConcurrentChange));
+    assert!(!parent.join("Blocked").exists());
+    assert_eq!(fs::read(&registry_path).ok(), registry_before);
+}
+
+#[test]
 fn create_project_keeps_head_unborn_and_registers_last() {
     let directory = tempdir().unwrap();
     let parent = directory.path().join("projects");
@@ -87,10 +106,16 @@ fn missing_project_can_be_unregistered_but_cannot_be_deleted() -> anyhow::Result
     let mut service = ProjectApplicationService::open(&registry_path)?;
     assert!(matches!(
         service.delete_project(project_id),
-        Err(ProjectWriteError::Failed { code: ProjectWriteErrorCode::ProjectDeleteFailed })
+        Err(ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::ProjectDeleteFailed
+        })
     ));
     service.remove_project(project_id)?;
-    assert!(WorkspaceRegistry::load(&registry_path)?.get(project_id).is_none());
+    assert!(
+        WorkspaceRegistry::load(&registry_path)?
+            .get(project_id)
+            .is_none()
+    );
     assert!(!missing_root.exists());
     Ok(())
 }
@@ -108,10 +133,16 @@ fn delete_project_refuses_an_active_cache_pin() -> anyhow::Result<()> {
 
     assert!(matches!(
         service.delete_project(project.id),
-        Err(ProjectWriteError::Failed { code: ProjectWriteErrorCode::Busy })
+        Err(ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::Busy
+        })
     ));
     assert!(root.is_dir());
-    assert!(WorkspaceRegistry::load(&registry_path)?.get(project.id).is_some());
+    assert!(
+        WorkspaceRegistry::load(&registry_path)?
+            .get(project.id)
+            .is_some()
+    );
     drop(pin);
     Ok(())
 }

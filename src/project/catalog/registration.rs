@@ -15,6 +15,7 @@ pub(crate) fn create_project(
     service: &mut ProjectApplicationService,
     parent: &Path,
     name: &str,
+    authorize: impl FnOnce(&Path) -> Result<(), ProjectWriteError>,
 ) -> Result<ProjectSummary, ProjectWriteError> {
     validate_project_name(name)?;
     if !parent.is_dir() {
@@ -31,8 +32,13 @@ pub(crate) fn create_project(
     }
 
     let mut journal = CreateProjectJournal::default();
-    fs::create_dir(&project_root).map_err(|_| ProjectWriteError::Failed {
-        code: ProjectWriteErrorCode::FilesystemFailure,
+    authorize(&project_root)?;
+    fs::create_dir(&project_root).map_err(|error| ProjectWriteError::Failed {
+        code: if error.kind() == std::io::ErrorKind::AlreadyExists {
+            ProjectWriteErrorCode::ProjectAlreadyExists
+        } else {
+            ProjectWriteErrorCode::FilesystemFailure
+        },
     })?;
     journal.project_dir_created = true;
 
@@ -114,6 +120,7 @@ pub(crate) fn import_project(
     service: &mut ProjectApplicationService,
     project_root: &Path,
     expected: &ProjectInspection,
+    authorize: impl FnOnce(&Path) -> Result<(), ProjectWriteError>,
 ) -> Result<ProjectSummary, ProjectWriteError> {
     let current = inspection::inspect_project(project_root)?;
     if current != *expected {
@@ -122,6 +129,8 @@ pub(crate) fn import_project(
 
     match current.classification {
         ProjectInspectionClassification::NativeUsdHub => {
+            // read_validated can recover or migrate the repository and write its manifest.
+            authorize(project_root)?;
             let manifest = ManifestStore::read_validated(project_root).map_err(|_| {
                 ProjectWriteError::Failed {
                     code: ProjectWriteErrorCode::ManifestUnavailable,
@@ -182,7 +191,7 @@ pub(crate) fn import_project(
             Ok(summary)
         }
         ProjectInspectionClassification::AdoptableGit => {
-            adopt_git_project(service, project_root, &current)
+            adopt_git_project(service, project_root, &current, authorize)
         }
         ProjectInspectionClassification::Incompatible => Err(ProjectWriteError::Invalid {
             code: ProjectWriteErrorCode::IncompatibleRepository,
@@ -194,12 +203,14 @@ fn adopt_git_project(
     service: &mut ProjectApplicationService,
     project_root: &Path,
     inspection: &ProjectInspection,
+    authorize: impl FnOnce(&Path) -> Result<(), ProjectWriteError>,
 ) -> Result<ProjectSummary, ProjectWriteError> {
     let layout = ProjectStorageLayout::new(project_root);
     let had_manifest = layout.readable_manifest_path().is_file();
     let had_scenes = layout.scenes_dir().exists();
     let had_cache = layout.cache_dir().exists();
     let had_recovery = layout.recovery_dir().exists();
+    authorize(project_root)?;
     let ignore = install_managed_ignore(project_root).map_err(|error| {
         if error.to_string().contains("broad") {
             ProjectWriteError::Invalid {
@@ -281,13 +292,7 @@ fn adopt_git_project(
 }
 
 fn validate_project_name(name: &str) -> Result<(), ProjectWriteError> {
-    if name.trim().is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
+    if project_protocol::validate_project_name(name).is_err() {
         return Err(ProjectWriteError::Invalid {
             code: ProjectWriteErrorCode::InvalidProjectName,
         });

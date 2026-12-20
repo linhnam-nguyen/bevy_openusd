@@ -10,9 +10,7 @@ use usd_project::{ProjectCapabilities, ProjectManifestV1, ProjectSummary};
 use super::repository_summary;
 use crate::project::storage::{ProjectStorageLayout, has_broad_usdhub_ignore, read_gitignore};
 
-pub(crate) fn inspect_project(
-    project_root: &Path,
-) -> Result<ProjectInspection, ProjectWriteError> {
+pub(crate) fn inspect_project(project_root: &Path) -> Result<ProjectInspection, ProjectWriteError> {
     let repository = match usd_git::Repository::open(project_root) {
         Ok(repository) => repository,
         Err(_) => {
@@ -100,7 +98,7 @@ pub(crate) fn inspect_project(
         classification,
         display_name,
         warnings,
-        fingerprint: repository_fingerprint(&repository, &layout)?,
+        fingerprint: repository_fingerprint(&repository, &layout, tracked_cache, tracked_recovery)?,
     })
 }
 
@@ -116,6 +114,8 @@ fn unopened_fingerprint(project_root: &Path) -> String {
 fn repository_fingerprint(
     repository: &usd_git::Repository,
     layout: &ProjectStorageLayout,
+    tracked_cache: bool,
+    tracked_recovery: bool,
 ) -> Result<String, ProjectWriteError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&fs::read(layout.readable_manifest_path()).unwrap_or_default());
@@ -144,22 +144,8 @@ fn repository_fingerprint(
         hasher.update(branch.tip.to_string().as_bytes());
     }
     for (prefix, tracked) in [
-        (
-            ".usdhub/cache",
-            repository
-                .has_tracked_path_prefix(".usdhub/cache")
-                .map_err(|_| ProjectWriteError::Failed {
-                    code: ProjectWriteErrorCode::RepositoryUnavailable,
-                })?,
-        ),
-        (
-            ".usdhub/recovery",
-            repository
-                .has_tracked_path_prefix(".usdhub/recovery")
-                .map_err(|_| ProjectWriteError::Failed {
-                    code: ProjectWriteErrorCode::RepositoryUnavailable,
-                })?,
-        ),
+        (".usdhub/cache", tracked_cache),
+        (".usdhub/recovery", tracked_recovery),
     ] {
         hasher.update(prefix.as_bytes());
         hasher.update(&[tracked as u8]);

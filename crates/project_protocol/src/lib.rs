@@ -22,7 +22,9 @@ pub use activation::{
 pub use command::{PROJECT_READ_PROTOCOL_VERSION, ProjectReadCommand, ProjectReadReply};
 pub use error::{ProjectReadError, ProjectReadErrorCode};
 pub use location::{
-    LocalSelectionToken, LocalSelectionView, ProjectLocationKind, ProjectLocationResult,
+    LocalSelectionToken, LocalSelectionView, ProjectDirectoryKind, ProjectDirectoryReconciliation,
+    ProjectDirectoryRequest, ProjectDirectorySelection, ProjectLocationKind, ProjectLocationResult,
+    ProjectNameError, validate_project_name,
 };
 pub use model_preparation::{
     PROJECT_MODEL_PREPARATION_PROTOCOL_VERSION, ProjectModelPreparationCommand,

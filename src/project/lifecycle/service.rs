@@ -43,7 +43,18 @@ impl ProjectApplicationService {
         parent: &Path,
         name: &str,
     ) -> Result<ProjectSummary, ProjectWriteError> {
-        crate::project::catalog::registration::create_project(self, parent, name)
+        self.create_project_guarded(parent, name, |_| Ok(()))
+    }
+
+    /// Run the host's final authorization check immediately before directory creation.
+    /// Existing path-based storage is not atomic against hostile directory substitution.
+    pub fn create_project_guarded(
+        &mut self,
+        parent: &Path,
+        name: &str,
+        authorize: impl FnOnce(&Path) -> Result<(), ProjectWriteError>,
+    ) -> Result<ProjectSummary, ProjectWriteError> {
+        crate::project::catalog::registration::create_project(self, parent, name, authorize)
     }
 
     pub fn import_project(
@@ -51,7 +62,22 @@ impl ProjectApplicationService {
         project_root: &Path,
         expected: &ProjectInspection,
     ) -> Result<ProjectSummary, ProjectWriteError> {
-        crate::project::catalog::registration::import_project(self, project_root, expected)
+        self.import_project_guarded(project_root, expected, |_| Ok(()))
+    }
+
+    /// Run the host's final authorization check after fresh inspection and before adoption.
+    pub fn import_project_guarded(
+        &mut self,
+        project_root: &Path,
+        expected: &ProjectInspection,
+        authorize: impl FnOnce(&Path) -> Result<(), ProjectWriteError>,
+    ) -> Result<ProjectSummary, ProjectWriteError> {
+        crate::project::catalog::registration::import_project(
+            self,
+            project_root,
+            expected,
+            authorize,
+        )
     }
 
     pub fn create_scene(
@@ -116,12 +142,16 @@ impl ProjectApplicationService {
             });
         }
         let tombstone = parent.join(format!(".{name}.usdhub-delete-{}", Uuid::new_v4()));
-        let active_pins = crate::cache::retention::load_active_pins(&project_root)
-            .map_err(|_| ProjectWriteError::Failed {
-                code: ProjectWriteErrorCode::Busy,
+        let active_pins =
+            crate::cache::retention::load_active_pins(&project_root).map_err(|_| {
+                ProjectWriteError::Failed {
+                    code: ProjectWriteErrorCode::Busy,
+                }
             })?;
         if !active_pins.is_empty() {
-            return Err(ProjectWriteError::Failed { code: ProjectWriteErrorCode::Busy });
+            return Err(ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::Busy,
+            });
         }
         // Windows cannot rename the Project directory while its transaction
         // lock file is open. This check covers pins already admitted.
@@ -266,7 +296,8 @@ impl ProjectApplicationService {
     pub fn repair_project_timelines(
         &mut self,
         project_id: usd_project::ProjectId,
-    ) -> Result<crate::project::scene::timeline::ProjectTimelineRepairReport, ProjectWriteError> {
+    ) -> Result<crate::project::scene::timeline::ProjectTimelineRepairReport, ProjectWriteError>
+    {
         let publisher = self.publication_coordinator.publisher(project_id);
         let _publication = publisher
             .lock()
@@ -301,10 +332,17 @@ impl ProjectApplicationService {
                     id: scene_id.to_string(),
                 });
             }
-            match self.cache_warm.enqueue_targets_for_mutation(project_root, cache_targets) {
-                Ok(true) => {},
-                Ok(false) => log::warn!("timeline repair committed; cache warm admission unavailable"),
-                Err(error) => log::warn!("timeline repair committed; cache warm admission failed: {error:#}"),
+            match self
+                .cache_warm
+                .enqueue_targets_for_mutation(project_root, cache_targets)
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    log::warn!("timeline repair committed; cache warm admission unavailable")
+                }
+                Err(error) => {
+                    log::warn!("timeline repair committed; cache warm admission failed: {error:#}")
+                }
             }
         }
         Ok(report)
