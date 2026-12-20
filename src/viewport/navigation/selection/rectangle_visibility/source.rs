@@ -12,7 +12,7 @@ use bevy::camera::{
 };
 use bevy::core_pipeline::prepass::{DeferredPrepass, DepthPrepass};
 use bevy::ecs::change_detection::{DetectChanges, Tick};
-use bevy::ecs::system::SystemParam;
+use bevy::ecs::system::{NonSendMarker, SystemParam};
 use bevy::mesh::{PrimitiveTopology, morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
@@ -406,11 +406,17 @@ fn triangle_vertices(mesh: &Mesh, budget: usize) -> Option<Vec<[f32; 3]>> {
 // Read the actual main world after transform/visibility propagation, not a
 // subset of the entities frozen at preparation. The render-world submission
 // requires this positive qualification on its current extraction.
+//
+// `FrameSources` reads `Option<NonSend<LiveStage>>` from `MainWorld`, but
+// `Extract::init_access` only registers `Res<MainWorld>` and does not propagate
+// non-sendness to the `ExtractSchedule` system; pin this system to the main
+// thread via `NonSendMarker`.
 pub(super) fn extract_request(
     trial: Res<VisibilityTrial>,
     sources: Extract<VisibilitySources>,
     frame: Extract<FrameSources>,
     index: Extract<Option<Res<SceneAnchorIndex>>>,
+    _main_thread: NonSendMarker,
 ) {
     let Some(request) = trial.next() else {
         return;

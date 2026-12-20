@@ -94,3 +94,18 @@ fn newly_visible_unqualified_mesh_rejects_complete_source() {
             .is_err()
     );
 }
+
+#[test]
+fn extract_request_is_pinned_to_main_thread_for_non_send_live_stage() {
+    use bevy::ecs::system::{IntoSystem, System};
+    use bevy::render::MainWorld;
+
+    let mut render_world = World::new();
+    render_world.insert_resource(MainWorld::default());
+    let mut system = IntoSystem::into_system(extract_request);
+    system.initialize(&mut render_world);
+    assert!(
+        !system.is_send(),
+        "extract_request accesses NonSend<LiveStage> via Extract<FrameSources> and must stay on the main thread"
+    );
+}
