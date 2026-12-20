@@ -420,3 +420,49 @@ fn backpressured_selection_is_attempted_once_then_deferred() {
     assert_eq!(state.last_batch_work(), 1);
     assert_eq!(state.pending_len(), 0);
 }
+
+#[test]
+fn logical_nonresident_selection_admits_only_qualified_cache_member() -> anyhow::Result<()> {
+    let scene_id = SceneId::new_v4();
+    let live = child_live_stage()?;
+    let hierarchy =
+        crate::cache::scene::hierarchy::build_logical_hierarchy_from_stage(&live.stage, None)?;
+    let mut index = SceneAnchorIndex::default();
+    index.install_logical_hierarchy(hierarchy, 1);
+    let target = SceneAnchor::active_session("/SceneRoot/Leaf");
+    let missing = SceneAnchor::active_session("/SceneRoot/Missing");
+    assert!(index.contains_logical_anchor(&target));
+    assert!(index.resolve(&target).is_none());
+    assert!(!index.contains_logical_anchor(&missing));
+    let mut selection = SelectedTargets::default();
+    selection.add_many(vec![target.clone(), missing.clone()], Some(target.clone()))?;
+    let mut app = selection_app(
+        selection,
+        index,
+        presentation(
+            scene_id,
+            1,
+            vec![
+                entry(scene_id, &target.prim_path, 1),
+                entry(scene_id, &missing.prim_path, 2),
+            ],
+        ),
+    );
+    app.update();
+    let key = ScenePayloadKey {
+        scene_id,
+        blob_hash: digest(1),
+    };
+    let unrelated = ScenePayloadKey {
+        scene_id,
+        blob_hash: digest(2),
+    };
+    let authority = app.world().resource::<ResidencyAuthority>();
+    assert!(
+        authority
+            .reasons(&key)
+            .is_some_and(|reasons| reasons.contains(&ResidencyReason::Selected))
+    );
+    assert!(authority.reasons(&unrelated).is_none());
+    Ok(())
+}

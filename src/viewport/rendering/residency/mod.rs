@@ -13,6 +13,8 @@ mod projection;
 mod repair;
 mod selection;
 mod spatial;
+mod spatial_selection;
+pub(crate) use spatial_selection::CanonicalSpatialStamp;
 mod viewpoint;
 mod visual_composition;
 pub(crate) use visual_composition::{EditPayloadPins, VisualStreamingHealth};
@@ -80,6 +82,7 @@ impl Plugin for ResidencyPlugin {
                 Update,
                 (
                     sync_scene_cache_candidates,
+                    spatial_selection::sync_canonical_spatial_membership,
                     sync_animation_residency,
                     sync_active_viewpoint_residency,
                     sync_selected_residency,
@@ -179,7 +182,8 @@ fn dispatch_source_meshes(world: &mut World) {
                 return None;
             }
             let scene = world.get_resource::<SceneAnchorIndex>()?;
-            let selection = world.get_resource::<crate::viewport::rendering::scene::SelectedTargets>()?;
+            let selection =
+                world.get_resource::<crate::viewport::rendering::scene::SelectedTargets>()?;
             Some(SourceDemandStamp {
                 context: live.visual_context_id(),
                 generation: projection.generation(),
@@ -296,7 +300,7 @@ fn sync_scene_cache_candidates(
     mut commands: Commands,
 ) {
     let Some(presentation) = presentation else {
-        authority.retire();
+        authority.retire_camera_cache();
         *catalog = ScenePayloadCatalog::default();
         repairs.clear();
         projection.retire(&mut commands);

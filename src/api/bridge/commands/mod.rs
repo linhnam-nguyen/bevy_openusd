@@ -38,70 +38,84 @@ pub(super) fn reject_locked_viewport_commands(
     if !gate.locked() {
         return;
     }
-    inbox.retain(|ViewportCommandWork { envelope, origin }| {
-        let permitted = envelope.protocol_version != PROTOCOL_VERSION
-            || (candidate
-                .as_ref()
-                .is_some_and(|candidate| candidate.cached_playback_ready())
-                && matches!(
-                    &envelope.command,
-                    ViewportCommand::SetPlayback { .. } | ViewportCommand::Seek { .. }
-                ))
-            || matches!(
-                envelope.command,
-                ViewportCommand::RequestSnapshot
-                    | ViewportCommand::Interaction {
+    inbox.retain(
+        |ViewportCommandWork {
+             envelope, origin, ..
+         }| {
+            let permitted = envelope.protocol_version != PROTOCOL_VERSION
+                || (candidate
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.cached_playback_ready())
+                    && matches!(
+                        &envelope.command,
+                        ViewportCommand::SetPlayback { .. } | ViewportCommand::Seek { .. }
+                    ))
+                || matches!(
+                    envelope.command,
+                    ViewportCommand::RequestSnapshot | ViewportCommand::Interaction {
                         request:
                             viewport_protocol::viewport::interaction::InteractionRequest::Subscribe
                     }
-                    | ViewportCommand::RequestBimClassificationFieldCatalogue { .. }
-                    | ViewportCommand::RequestSceneChildren { .. }
-                    | ViewportCommand::SearchScene { .. }
-                    | ViewportCommand::SearchBim { .. }
-                    | ViewportCommand::RequestBimProperties
-                    | ViewportCommand::RequestBimPropertyProvenance { .. }
-                    | ViewportCommand::RequestHierarchyChildren { .. }
-                    | ViewportCommand::SearchHierarchy { .. }
-                    | ViewportCommand::SetHierarchySource { .. }
-                    | ViewportCommand::SetBimClassificationRecipe { .. }
-                    | ViewportCommand::SelectTarget { .. }
-                    | ViewportCommand::ReplaceSelection { .. }
-                    | ViewportCommand::AddSelectionTarget { .. }
-                    | ViewportCommand::AddSelectionTargets { .. }
-                    | ViewportCommand::RemoveSelectionTarget { .. }
-                    | ViewportCommand::RemoveSelectionTargets { .. }
-                    | ViewportCommand::ClearSelection
-                    | ViewportCommand::SetSubtreeVisibility { .. }
-                    | ViewportCommand::SetHierarchyNodeVisibility { .. }
-                    | ViewportCommand::ReloadSession
-            );
-        if !permitted {
-            let reason = if gate.transition() {
-                "Viewer interaction is unavailable while the Project scene is activating"
-            } else {
-                VIEWER_BINDING_PENDING
-            };
-            reject_for_origin(
-                &mut outbox,
-                origin,
-                envelope.request_id.clone(),
-                reason.to_owned(),
-            );
-        }
-        permitted
-    });
+                        | ViewportCommand::RequestBimClassificationFieldCatalogue { .. }
+                        | ViewportCommand::RequestSceneChildren { .. }
+                        | ViewportCommand::SearchScene { .. }
+                        | ViewportCommand::SearchBim { .. }
+                        | ViewportCommand::RequestBimProperties
+                        | ViewportCommand::RequestBimPropertyProvenance { .. }
+                        | ViewportCommand::RequestHierarchyChildren { .. }
+                        | ViewportCommand::SearchHierarchy { .. }
+                        | ViewportCommand::SetHierarchySource { .. }
+                        | ViewportCommand::SetBimClassificationRecipe { .. }
+                        | ViewportCommand::SelectTarget { .. }
+                        | ViewportCommand::ReplaceSelection { .. }
+                        | ViewportCommand::AddSelectionTarget { .. }
+                        | ViewportCommand::AddSelectionTargets { .. }
+                        | ViewportCommand::RemoveSelectionTarget { .. }
+                        | ViewportCommand::RemoveSelectionTargets { .. }
+                        | ViewportCommand::ClearSelection
+                        | ViewportCommand::SetSubtreeVisibility { .. }
+                        | ViewportCommand::SetHierarchyNodeVisibility { .. }
+                        | ViewportCommand::ReloadSession
+                );
+            if !permitted {
+                let reason = if gate.transition() {
+                    "Viewer interaction is unavailable while the Project scene is activating"
+                } else {
+                    VIEWER_BINDING_PENDING
+                };
+                reject_for_origin(
+                    &mut outbox,
+                    origin,
+                    envelope.request_id.clone(),
+                    reason.to_owned(),
+                );
+            }
+            permitted
+        },
+    );
 }
 
 pub(super) fn apply_viewport_commands(
     mut inbox: ResMut<ViewportCommandInbox>,
     mut outbox: ResMut<ViewportEventOutbox>,
-    mut state: ApplyViewportCommandState<'_, '_>,
+    mut access: ParamSet<(
+        ApplyViewportCommandState<'_, '_>,
+        crate::viewport::navigation::selection::rectangle_transaction::RectangleCommandValidation<
+            '_,
+            '_,
+        >,
+    )>,
     authority: ControllerAuthority,
 ) {
-    while let Some(ViewportCommandWork {
-        mut envelope,
-        origin,
-    }) = inbox.pop_qualified()
+    while let Some((
+        ViewportCommandWork {
+            mut envelope,
+            origin,
+            group,
+            ..
+        },
+        qualification,
+    )) = inbox.pop_for_execution()
     {
         let request_id = envelope.request_id.clone();
         if envelope.protocol_version != PROTOCOL_VERSION {
@@ -128,6 +142,40 @@ pub(super) fn apply_viewport_commands(
         } else {
             None
         };
+        let qualification = match qualification {
+            Ok(proof) => proof,
+            Err(reason) => {
+                reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                continue;
+            }
+        };
+        if let Some(proof) = qualification.as_ref()
+            && let Err(reason) = access.p1().validate(proof)
+        {
+            reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+            continue;
+        }
+        if let Some((_, proof)) = group.as_ref()
+            && let Err(reason) = access.p1().validate_group(proof)
+        {
+            reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+            continue;
+        }
+        let mut state = access.p0();
+        if (qualification.is_some() || group.is_some())
+            && (state.candidate.is_some()
+                || !state.spawned.0
+                || state.timeline_interaction.locked()
+                || state.reload.requested)
+        {
+            reject_for_origin(
+                &mut outbox,
+                &origin,
+                request_id,
+                "Selection canonical activation changed before execution".to_owned(),
+            );
+            continue;
+        }
         let active_generation = state.configuration.p0().activation_generation;
         let qualified_generation = state
             .candidate
@@ -257,6 +305,172 @@ pub(super) fn apply_viewport_commands(
                 ),
             }
             continue;
+        }
+        if let ViewportCommand::SelectHierarchyGroup { intent } = &envelope.command {
+            // Tree clicks use logical authority, independent of camera and
+            // rectangle geometry readiness. No candidate-stage or stale
+            // provider operation is translated to physical selection.
+            if state.candidate.is_some()
+                || !state.spawned.0
+                || state.timeline_interaction.locked()
+                || state.reload.requested
+            {
+                reject_for_origin(
+                    &mut outbox,
+                    &origin,
+                    request_id,
+                    "Hierarchy group selection is unavailable during activation".to_owned(),
+                );
+                continue;
+            }
+            let mut intent = intent.clone();
+            if intent.frame && intent.selection_revision != state.selected_targets.revision() {
+                let selection_revision = state.selected_targets.revision();
+                let scene_revision = state.scene_index.revision();
+                if state.tree_commands.consume_group_click(
+                    &origin,
+                    &intent,
+                    active_generation,
+                    scene_revision,
+                    selection_revision,
+                ) {
+                    intent.selection_revision = selection_revision;
+                } else {
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Hierarchy focus click receipt is stale or unavailable".to_owned(),
+                    );
+                    continue;
+                }
+            }
+            match selection_dispatch::resolve_group_command(
+                &intent,
+                state.current_projection.as_deref(),
+                &state.scene_index,
+                &state.selected_targets,
+            ) {
+                Ok(command) if intent.frame => {
+                    let ViewportCommand::ReplaceSelection { targets, primary } = &command else {
+                        reject_for_origin(
+                            &mut outbox,
+                            &origin,
+                            request_id,
+                            "Invalid hierarchy framing operation".to_owned(),
+                        );
+                        continue;
+                    };
+                    let expected_targets = targets.clone();
+                    let expected_primary = primary.clone();
+                    let mut proof = intent.clone();
+                    if state.selected_targets.0.targets != expected_targets
+                        || state.selected_targets.0.primary != expected_primary
+                    {
+                        let before = state.selected_targets.revision();
+                        let _ = selection_dispatch::apply_selection_command(
+                            command,
+                            request_id.clone(),
+                            &origin,
+                            &mut outbox,
+                            &mut state.selected_prim,
+                            &mut state.selected_targets,
+                            &state.scene_index,
+                        );
+                        if state.selected_targets.revision() == before {
+                            continue;
+                        }
+                    }
+                    // The owner must have confirmed the complete selection,
+                    // not merely accepted a command envelope.
+                    if state.selected_targets.0.targets != expected_targets
+                        || state.selected_targets.0.primary != expected_primary
+                    {
+                        continue;
+                    }
+                    let Some(target) = state.selected_targets.0.primary.clone() else {
+                        reject_for_origin(
+                            &mut outbox,
+                            &origin,
+                            request_id,
+                            "Confirmed hierarchy group has no primary target".to_owned(),
+                        );
+                        continue;
+                    };
+                    proof.selection_revision = state.selected_targets.revision();
+                    let scene_revision = state.scene_index.revision();
+                    state.queue_tree_command(
+                        ViewportTreeCommand::FocusGroup {
+                            request_id,
+                            target,
+                            intent: proof,
+                            scene_revision,
+                            generation: 0,
+                        },
+                        origin,
+                        active_generation,
+                        &mut outbox,
+                    );
+                    continue;
+                }
+                Ok(command) if !intent.additive => {
+                    let ViewportCommand::ReplaceSelection { targets, primary } = &command else {
+                        reject_for_origin(
+                            &mut outbox,
+                            &origin,
+                            request_id,
+                            "Invalid hierarchy selection operation".to_owned(),
+                        );
+                        continue;
+                    };
+                    let expected_targets = targets.clone();
+                    let expected_primary = primary.clone();
+                    let before = state.selected_targets.revision();
+                    let _ = selection_dispatch::apply_selection_command(
+                        command,
+                        request_id,
+                        &origin,
+                        &mut outbox,
+                        &mut state.selected_prim,
+                        &mut state.selected_targets,
+                        &state.scene_index,
+                    );
+                    let selection_revision = state.selected_targets.revision();
+                    let scene_revision = state.scene_index.revision();
+                    if intent.mode == viewport_protocol::HierarchyGroupSelectionMode::All
+                        && before.checked_add(1) == Some(selection_revision)
+                        && state.selected_targets.0.targets == expected_targets
+                        && state.selected_targets.0.primary == expected_primary
+                    {
+                        state.tree_commands.remember_group_click(
+                            origin.clone(),
+                            intent,
+                            active_generation,
+                            scene_revision,
+                            selection_revision,
+                        );
+                    }
+                    if let Some(prior) = state
+                        .tree_commands
+                        .cancel_focus_if_stale(selection_revision, scene_revision)
+                        && prior.origin != origin
+                    {
+                        reject_for_origin(
+                            &mut outbox,
+                            &prior.origin,
+                            prior.command.request_id().clone(),
+                            "Focus request was superseded by selection from another command origin"
+                                .to_owned(),
+                        );
+                    }
+                    continue;
+                }
+                Ok(command) => envelope.command = command,
+                Err(reason) => {
+                    reject_for_origin(&mut outbox, &origin, request_id, reason);
+                    continue;
+                }
+            }
         }
         let Some((command, request_id)) = selection_dispatch::apply_selection_command(
             envelope.command,

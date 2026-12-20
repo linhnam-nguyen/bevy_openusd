@@ -16,6 +16,7 @@ use viewport_protocol::{
     PrimNodeReadModel, SceneAnchor, SceneChildrenPage, SceneReadModel,
 };
 
+pub(crate) mod selection;
 pub(super) mod visibility;
 
 /// Session-local provider selection. The recipe is retained with the
@@ -149,6 +150,8 @@ impl HierarchyVisibilityIndex {
 #[derive(Clone, Debug)]
 pub(crate) struct HierarchyPageIndex {
     by_id: HashMap<HierarchyNodeId, usize>,
+    selection_anchor_rows: HashMap<SceneAnchor, Option<usize>>,
+    ambiguous_selection_ids: std::collections::HashSet<HierarchyNodeId>,
     /// One range per node plus slot zero for roots. The range points into the
     /// single dense child-order array, so a page never rebuilds a parent map.
     child_ranges: Vec<Range<usize>>,
@@ -197,7 +200,8 @@ impl CurrentHierarchyProjection {
                     .parent
                     .as_ref()
                     .and_then(|parent| ids.get(parent).cloned());
-                let has_children = node.has_children || parents_with_children.contains(&node.anchor);
+                let has_children =
+                    node.has_children || parents_with_children.contains(&node.anchor);
                 HierarchyNodeReadModel::scene(
                     ids[&node.anchor].clone(),
                     parent_id,
@@ -359,12 +363,13 @@ impl CurrentHierarchyProjection {
 
 impl HierarchyPageIndex {
     pub(crate) fn from_read_model(read_model: &HierarchyReadModel) -> Self {
-        let by_id = read_model
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| (node.id.clone(), index))
-            .collect::<HashMap<_, _>>();
+        let mut by_id = HashMap::with_capacity(read_model.nodes.len());
+        let mut ambiguous_selection_ids = std::collections::HashSet::new();
+        for (index, node) in read_model.nodes.iter().enumerate() {
+            if by_id.insert(node.id.clone(), index).is_some() {
+                ambiguous_selection_ids.insert(node.id.clone());
+            }
+        }
         // Build a compact topology once at publication time. Queries use only
         // the parent node id, a range lookup, and the requested page slice.
         let mut children_by_parent = vec![Vec::new(); read_model.nodes.len() + 1];
@@ -390,6 +395,8 @@ impl HierarchyPageIndex {
 
         Self {
             by_id,
+            selection_anchor_rows: selection::anchored_rows(read_model),
+            ambiguous_selection_ids,
             child_ranges,
             child_order,
         }

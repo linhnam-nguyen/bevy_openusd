@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use usd_model::{CanonicalValue, EntityKey, EntitySnapshot, SemanticProperty, SemanticSnapshot};
 use viewport_protocol::{
-    BimFieldKey, ClassificationRecipe, HierarchyNodeId, HierarchyNodeReadModel, HierarchyReadModel,
-    HierarchySource, SceneAnchor, UNCLASSIFIED_LABEL,
+    BimFieldKey, ClassificationRecipe, HierarchyNodeId, HierarchyNodeKind, HierarchyNodeReadModel,
+    HierarchyReadModel, HierarchySource, SceneAnchor, UNCLASSIFIED_LABEL,
 };
 
 use crate::viewport::rendering::scene::{HierarchyVisibilityIndex, HierarchyVisibilityTarget};
@@ -216,11 +216,13 @@ impl ClassificationIndex {
 
     fn node_read_model(&self, index: usize) -> HierarchyNodeReadModel {
         let node = &self.nodes[index];
-        HierarchyNodeReadModel::virtual_node(
+        HierarchyNodeReadModel::virtual_node_with_kind(
             node.id.clone(),
             node.parent.map(|parent| self.nodes[parent].id.clone()),
             node.label.clone(),
             node.breadcrumb.clone(),
+            HierarchyNodeKind::Group,
+            true,
             !node.children.is_empty() || !node.leaves.is_empty(),
         )
     }

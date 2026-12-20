@@ -57,7 +57,11 @@ impl SceneAnchorIndex {
         presentation: Option<StagePresentationContext>,
     ) -> CurrentHierarchyProjection {
         let projection = self.install_logical_hierarchy(candidate, activation_generation);
-        self.canonical_hierarchy_stamp = Some(CanonicalHierarchyStamp::new(live, activation_generation, presentation));
+        self.canonical_hierarchy_stamp = Some(CanonicalHierarchyStamp::new(
+            live,
+            activation_generation,
+            presentation,
+        ));
         self.canonical_hierarchy_needs_reconciliation = true;
         projection
     }
@@ -68,6 +72,57 @@ impl SceneAnchorIndex {
 
     pub(crate) fn logical_hierarchy_available(&self) -> bool {
         self.logical_authority && self.logical_available
+    }
+
+    /// Only the canonical hierarchy owner can certify occurrence membership.
+    /// A matching cached descriptor or a complete resident ECS list is not
+    /// equivalent. Authoring generations change synchronously before notices.
+    pub(crate) fn canonical_spatial_membership_current(&self, live: &usd_bevy::LiveStage) -> bool {
+        self.logical_hierarchy_available()
+            && self.logical_occurrences.canonical
+            && self
+                .canonical_hierarchy_stamp
+                .as_ref()
+                .is_some_and(|stamp| {
+                    self.active_activation_generation == Some(stamp.activation_generation)
+                        && stamp.stage_identity == live.stage_identity()
+                        && stamp.revision == live.current_revision()
+                        && stamp.authoring_generation == live.authoring_generation()
+                })
+    }
+
+    /// Include collapsed geometry sources and unresolved branches, not just
+    /// displayed rows or resident bindings. A support part maps to its closest
+    /// selectable physical ancestor; failure to map is explicit at query time.
+    pub(crate) fn canonical_spatial_membership(
+        &self,
+        live: &usd_bevy::LiveStage,
+    ) -> Option<Vec<(SceneAnchor, Option<SceneAnchor>, bool)>> {
+        if !self.canonical_spatial_membership_current(live) {
+            return None;
+        }
+        let mut result = Vec::with_capacity(self.logical_occurrences.occurrences.len());
+        for (source, row) in &self.logical_occurrences.occurrences {
+            let mut cursor = Some(source);
+            let mut target = None;
+            for _ in 0..1024 {
+                let Some(anchor) = cursor else {
+                    break;
+                };
+                if self.logical_index_by_anchor.contains_key(anchor) {
+                    target = Some(anchor.clone());
+                    break;
+                }
+                cursor = self
+                    .logical_occurrences
+                    .occurrences
+                    .get(anchor)
+                    .and_then(|occurrence| occurrence.parent.as_ref());
+            }
+            result.push((source.clone(), target, row.children_unknown));
+        }
+        result.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Some(result)
     }
 
     fn clear_logical_projection(&mut self) {
@@ -130,8 +185,8 @@ impl SceneAnchorIndex {
     /// is retained separately. No pending target authorizes a new command.
     pub(crate) fn retains_logical_selection(&self, anchor: &SceneAnchor) -> bool {
         self.contains_logical_anchor(anchor)
-            || (self.logical_authority && (!self.logical_available
-                || self.logical_occurrences.absence_unknown(anchor)))
+            || (self.logical_authority
+                && (!self.logical_available || self.logical_occurrences.absence_unknown(anchor)))
     }
 
     /// Replace logical authority, including a valid empty namespace. Only
@@ -152,17 +207,22 @@ impl SceneAnchorIndex {
         self.canonical_hierarchy_needs_reconciliation = false;
         let LogicalHierarchyCandidate { records, forest } = candidate;
         let logical_index_by_anchor: HashMap<SceneAnchor, usize> = records
-            .iter().enumerate()
-            .map(|(index, record)| (record.anchor.clone(), index)).collect();
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (record.anchor.clone(), index))
+            .collect();
         self.visibility_scopes.retain(|anchor, _| {
             forest.occurrences.contains_key(anchor) || forest.absence_unknown(anchor)
         });
         // Prune obsolete resident mappings; an old ECS entity cannot authorize
         // a deleted logical command target. Transparent support entities can
         // be rebound independently when the renderer admits them.
-        let obsolete: Vec<_> = self.by_entity.iter()
+        let obsolete: Vec<_> = self
+            .by_entity
+            .iter()
             .filter(|(_, anchor)| !forest.occurrences.contains_key(*anchor))
-            .map(|(&entity, _)| entity).collect();
+            .map(|(&entity, _)| entity)
+            .collect();
         for entity in obsolete {
             self.evict_resident_entity(entity);
         }
@@ -172,11 +232,19 @@ impl SceneAnchorIndex {
         self.logical_available = true;
         self.logical_occurrences = forest;
         self.recompute_visibility_overrides();
-        self.nodes = self.logical_records.iter().map(|record| {
-            record.to_prim_read_model(self.visibility_overrides.get(&record.anchor).copied())
-        }).collect();
-        self.node_index_by_anchor = self.nodes.iter().enumerate()
-            .map(|(index, node)| (node.anchor.clone(), index)).collect();
+        self.nodes = self
+            .logical_records
+            .iter()
+            .map(|record| {
+                record.to_prim_read_model(self.visibility_overrides.get(&record.anchor).copied())
+            })
+            .collect();
+        self.node_index_by_anchor = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.anchor.clone(), index))
+            .collect();
         self.visual_unload_rows.clear();
         self.dense = DenseSceneIndex::from_nodes(&self.nodes, &self.by_anchor);
         self.published_revision = self.published_revision.saturating_add(1);
@@ -190,14 +258,19 @@ impl SceneAnchorIndex {
     /// Path-only semantic targets can address qualified collapsed support prims,
     /// but never a missing occurrence or a failed candidate.
     pub(crate) fn accepts_logical_prim_path(&self, path: &str) -> bool {
-        !self.logical_authority || (self.logical_available
-            && self.logical_occurrences.occurrences.contains_key(&SceneAnchor::active_session(path)))
+        !self.logical_authority
+            || (self.logical_available
+                && self
+                    .logical_occurrences
+                    .occurrences
+                    .contains_key(&SceneAnchor::active_session(path)))
     }
 
     pub(crate) fn contains_logical_anchor(&self, anchor: &SceneAnchor) -> bool {
         if self.logical_authority {
-            self.logical_available && (self.logical_index_by_anchor.contains_key(anchor)
-                || self.is_point_target(anchor))
+            self.logical_available
+                && (self.logical_index_by_anchor.contains_key(anchor)
+                    || self.is_point_target(anchor))
         } else {
             self.dense.by_anchor.contains_key(anchor) || self.by_anchor.contains_key(anchor)
         }
@@ -210,7 +283,10 @@ impl SceneAnchorIndex {
     /// Effective visibility for a qualified occurrence, including authored state.
     pub(crate) fn logical_visibility(&self, anchor: &SceneAnchor) -> Option<bool> {
         let occurrence = self.logical_occurrences.occurrences.get(anchor)?;
-        Some(self.visibility_override(anchor).unwrap_or(occurrence.authored_visible))
+        Some(
+            self.visibility_override(anchor)
+                .unwrap_or(occurrence.authored_visible),
+        )
     }
 
     fn recompute_visibility_overrides(&mut self) {
@@ -226,7 +302,9 @@ impl SceneAnchorIndex {
                 if effective.contains_key(anchor) || chain.len() >= occurrences.len() {
                     break;
                 }
-                let Some(occurrence) = occurrences.get(anchor) else { break; };
+                let Some(occurrence) = occurrences.get(anchor) else {
+                    break;
+                };
                 chain.push(anchor.clone());
                 next = occurrence.parent.as_ref();
             }
@@ -240,7 +318,8 @@ impl SceneAnchorIndex {
                 effective.insert(anchor, inherited);
             }
         }
-        self.visibility_overrides = effective.into_iter()
+        self.visibility_overrides = effective
+            .into_iter()
             .filter_map(|(anchor, scope)| scope.map(|(_, visible)| (anchor, visible)))
             .collect();
     }
@@ -260,8 +339,11 @@ impl SceneAnchorIndex {
             self.refresh_scoped_visibility();
         } else {
             // Legacy/point-instance targets retain their established behavior.
+            self.visibility_sequence = self.visibility_sequence.saturating_add(1);
             let mut affected = self.dense.subtree_anchors(root);
-            if affected.is_empty() { affected.push(root.clone()); }
+            if affected.is_empty() {
+                affected.push(root.clone());
+            }
             for anchor in affected {
                 self.visibility_overrides.insert(anchor.clone(), visible);
                 self.dense.set_visibility(&anchor, visible);
@@ -277,14 +359,18 @@ impl SceneAnchorIndex {
 
     fn record_visibility_scope(&mut self, root: &SceneAnchor, visible: bool) {
         self.visibility_sequence = self.visibility_sequence.saturating_add(1);
-        self.visibility_scopes.insert(root.clone(), (self.visibility_sequence, visible));
+        self.visibility_scopes
+            .insert(root.clone(), (self.visibility_sequence, visible));
     }
 
     fn refresh_scoped_visibility(&mut self) {
         self.recompute_visibility_overrides();
         for record in &self.logical_records {
-            let effective = self.visibility_overrides.get(&record.anchor)
-                .copied().unwrap_or(record.authored_visible);
+            let effective = self
+                .visibility_overrides
+                .get(&record.anchor)
+                .copied()
+                .unwrap_or(record.authored_visible);
             self.dense.set_visibility(&record.anchor, effective);
             if let Some(&index) = self.node_index_by_anchor.get(&record.anchor)
                 && let Some(node) = self.nodes.get_mut(index)
@@ -308,9 +394,13 @@ impl SceneAnchorIndex {
             self.refresh_scoped_visibility();
             return;
         }
-        let anchors: Vec<SceneAnchor> = paths.iter()
-            .flat_map(|path| self.dense.anchors_for_prim_path(path)).collect();
-        for anchor in anchors { self.set_logical_subtree_visibility(&anchor, visible); }
+        let anchors: Vec<SceneAnchor> = paths
+            .iter()
+            .flat_map(|path| self.dense.anchors_for_prim_path(path))
+            .collect();
+        for anchor in anchors {
+            self.set_logical_subtree_visibility(&anchor, visible);
+        }
     }
 
     /// Remove residency, never the canonical namespace or its scoped intents.
@@ -323,8 +413,12 @@ impl SceneAnchorIndex {
             if self.by_anchor.get(&anchor) == Some(&entity) {
                 self.resident_binding_revision = self.resident_binding_revision.wrapping_add(1);
                 self.by_anchor.remove(&anchor);
-                if let Some(replacement) = self.occurrence_index.resolve(&anchor.prim_path)
-                    .iter().copied().find(|candidate| self.by_entity.get(candidate) == Some(&anchor))
+                if let Some(replacement) = self
+                    .occurrence_index
+                    .resolve(&anchor.prim_path)
+                    .iter()
+                    .copied()
+                    .find(|candidate| self.by_entity.get(candidate) == Some(&anchor))
                 {
                     self.by_anchor.insert(anchor.clone(), replacement);
                     self.dense.bind_entity(&anchor, replacement);
@@ -346,7 +440,11 @@ impl SceneAnchorIndex {
                 unmapped.push(entity);
                 continue;
             }
-            if self.by_entity.get(&entity).is_some_and(|previous| previous != &anchor) {
+            if self
+                .by_entity
+                .get(&entity)
+                .is_some_and(|previous| previous != &anchor)
+            {
                 self.evict_resident_entity(entity);
             }
             let representative = *self.by_anchor.entry(anchor.clone()).or_insert_with(|| {
@@ -366,9 +464,13 @@ impl SceneAnchorIndex {
     }
 
     pub(crate) fn resident_visibility_intents(&self) -> Vec<(Entity, bool)> {
-        self.by_entity.iter().filter_map(|(&entity, anchor)| {
-            self.visibility_override(anchor).map(|visible| (entity, visible))
-        }).collect()
+        self.by_entity
+            .iter()
+            .filter_map(|(&entity, anchor)| {
+                self.visibility_override(anchor)
+                    .map(|visible| (entity, visible))
+            })
+            .collect()
     }
 
     pub(crate) fn prim_projection(&self) -> CurrentHierarchyProjection {

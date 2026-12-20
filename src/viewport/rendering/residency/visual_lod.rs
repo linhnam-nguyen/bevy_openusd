@@ -22,6 +22,17 @@ pub(crate) struct AuthoredLodState {
     cleanup_failures: u8,
 }
 
+impl AuthoredLodState {
+    pub(super) fn rectangle_source_complete(&self) -> bool {
+        !self.reset_pending
+            && self.pending.is_empty()
+            && self
+                .candidates
+                .values()
+                .all(|candidate| candidate.active_detail.is_none())
+    }
+}
+
 #[derive(Debug)]
 struct Candidate {
     bounds: Bounds3,

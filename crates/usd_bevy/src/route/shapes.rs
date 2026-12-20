@@ -91,6 +91,28 @@ fn shape_mesh(ctx: &RouteCtx) -> Option<Mesh> {
     }
 }
 
+/// Selection uses the same procedural geometry as the renderer, but rejects
+/// invalid dimensions before asking Bevy to construct a mesh. No authored
+/// USD state or render assets are changed by this read.
+pub(crate) fn qualified_selection_shape_mesh(ctx: &RouteCtx) -> Option<Mesh> {
+    let prim = ctx.stage.prim(ctx.path.clone()).ok()?;
+    let dimensions: &[(&str, f32)] = match ctx.type_name.as_deref()? {
+        "Cube" => &[("size", 2.0)],
+        "Sphere" => &[("radius", 1.0)],
+        "Cylinder" | "Cone" => &[("radius", 1.0), ("height", 2.0)],
+        "Capsule" => &[("radius", 0.5), ("height", 1.0)],
+        "Plane" => &[("width", 1.0), ("length", 1.0)],
+        _ => return None,
+    };
+    if dimensions.iter().any(|&(name, default)| {
+        let value = f32_attr(prim.attribute(name), default);
+        !value.is_finite() || value <= 0.0
+    }) {
+        return None;
+    }
+    shape_mesh(ctx)
+}
+
 fn shape_patch_relevant(changed: &[&str]) -> bool {
     changed.is_empty()
         || changed.iter().any(|property| {

@@ -47,7 +47,9 @@ fn native_inspection_action_requires_current_owner_stamp_and_single_use_token() 
     let mut selection = SelectionReadModel::default();
     selection.targets.push(anchor());
     let mut inspection = InspectionTransparency::default();
-    let model = state.refresh(stamp(), None, actions(&selection)).unwrap();
+    let model = state
+        .refresh(stamp(), None, None, actions(&selection))
+        .unwrap();
     let request = |session, expected, opacity| InspectionInvocation {
         session,
         token: model.token,
@@ -116,7 +118,9 @@ fn native_inspection_action_requires_current_owner_stamp_and_single_use_token() 
             )
             .is_err()
     );
-    let model = state.refresh(stamp(), None, actions(&selection)).unwrap();
+    let model = state
+        .refresh(stamp(), None, None, actions(&selection))
+        .unwrap();
     state
         .invoke_inspection(
             InspectionInvocation {
@@ -149,10 +153,11 @@ fn context_preserves_hit_and_requires_current_single_use_token() {
         Vec2::new(4.0, 5.0),
         Vec2::splat(100.0),
         Some(hit.clone()),
+        Some(hit.anchor.clone()),
         stamp(),
     );
     let model = state
-        .refresh(stamp(), Some(&hit), actions(&selection))
+        .refresh(stamp(), Some(&hit), Some(&hit.anchor), actions(&selection))
         .unwrap();
     let context = model.context.as_ref().unwrap();
     assert_eq!(context.raw_hit.as_ref(), Some(&hit));
@@ -267,7 +272,7 @@ fn unoffered_action_is_not_admitted_when_live_context_changes() {
     authority.subscribe(Some(owner.clone()));
     let selection = SelectionReadModel::default();
     let model = authority
-        .refresh(stamp(), None, actions(&selection))
+        .refresh(stamp(), None, None, actions(&selection))
         .unwrap();
     let selection = SelectionReadModel::from_legacy_target(Some(anchor()));
     let request = InteractionRequest::Invoke {
@@ -314,14 +319,14 @@ fn crop_selection_readiness_updates_offered_actions_and_live_admission() {
         primary: Some(anchor()),
     };
     let unavailable = actions(&selection);
-    let first = state.refresh(stamp(), None, unavailable).unwrap();
+    let first = state.refresh(stamp(), None, None, unavailable).unwrap();
     let id = InteractionActionId::CropSelection.stable_id();
     assert!(!first.available_actions.iter().any(|a| a == id));
     let ready = ActionContext {
         crop_selection_ready: true,
         ..unavailable
     };
-    let second = state.refresh(stamp(), None, ready).unwrap();
+    let second = state.refresh(stamp(), None, None, ready).unwrap();
     assert!(second.available_actions.iter().any(|a| a == id));
     assert_ne!(first.token, second.token);
     let request = InteractionRequest::Invoke {

@@ -108,6 +108,12 @@ pub(crate) fn publish_interaction(
     settings: Option<Res<ViewerSettingsState>>,
     mount: Option<Res<CameraMount>>,
     gate: ViewerInteractionGate,
+    mut group_cache: Local<
+        Option<(
+            (u64, u64, viewport_protocol::HierarchySource, u64, u64),
+            viewport_protocol::HierarchyGroupCoverageSnapshot,
+        )>,
+    >,
     mut outbox: Option<ResMut<ViewportEventOutbox>>,
 ) {
     if !state.has_subscriber() || !view.controller.is_current(state.subscriber_session()) {
@@ -160,7 +166,49 @@ pub(crate) fn publish_interaction(
         actions.crop.surface_clipping_active = clip.active_volumes();
         actions.crop.unsupported_surface_count = clip.crop_unsupported_count;
     }
-    if let Some(model) = state.refresh(stamp, raw_hit, actions) {
+    let resolved = raw_hit.and_then(|_| {
+        view.hovered
+            .as_ref()
+            .and_then(|hovered| hovered.anchor.as_ref())
+    });
+    let logical_hover = raw_hit.and_then(|_| {
+        let provider = projection.as_deref()?;
+        view.hovered
+            .as_ref()?
+            .logical_hover_group(scene.revision(), provider)
+    });
+    if let Some(provider) = projection
+        .as_deref()
+        .filter(|_| !gate.locked() && spawned.as_ref().is_some_and(|spawned| spawned.0))
+    {
+        let key = (
+            stamp.stage_generation,
+            stamp.scene_revision,
+            provider.source(),
+            provider.revision(),
+            selection.revision(),
+        );
+        if group_cache
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != key)
+        {
+            *group_cache = Some((
+                key,
+                provider.group_coverage_snapshot(&scene, &selection.0, selection.revision()),
+            ));
+        }
+    } else {
+        *group_cache = None;
+    }
+    let group_coverage = group_cache.as_ref().map(|(_, coverage)| coverage);
+    if let Some(model) = state.refresh_with_logical_hover(
+        stamp,
+        raw_hit,
+        resolved,
+        logical_hover.as_ref(),
+        group_coverage,
+        actions,
+    ) {
         if let Some(outbox) = outbox.as_deref_mut() {
             outbox.push(ViewportEventEnvelope::new(
                 None,

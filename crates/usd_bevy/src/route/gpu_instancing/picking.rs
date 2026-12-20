@@ -146,6 +146,15 @@ pub(super) struct PickMesh {
 }
 
 impl PickMesh {
+    pub(super) fn selection_vertices(&self) -> &[[f32; 4]] {
+        &self.vertices
+    }
+
+    pub(super) fn selection_bounds(&self) -> Option<(Vec3, Vec3)> {
+        // The immutable indexed triangle source was qualified at construction.
+        Some((self.min, self.max))
+    }
+
     pub(super) fn read(mesh: &Mesh) -> Option<Self> {
         let VertexAttributeValues::Float32x3(positions) =
             mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
@@ -161,12 +170,18 @@ impl PickMesh {
             .iter()
             .map(|i| positions.get(i).map(|p| [p[0], p[1], p[2], 1.0]))
             .collect();
-        let aabb = mesh.get_aabb()?;
-        Some(Self {
-            vertices: vertices?,
-            min: aabb.min().into(),
-            max: aabb.max().into(),
-        })
+        let vertices = vertices?;
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for vertex in &vertices {
+            let point = Vec4::from_array(*vertex).truncate();
+            if !point.is_finite() {
+                return None;
+            }
+            min = min.min(point);
+            max = max.max(point);
+        }
+        Some(Self { vertices, min, max })
     }
 
     pub(super) fn triangles(&self) -> usize {

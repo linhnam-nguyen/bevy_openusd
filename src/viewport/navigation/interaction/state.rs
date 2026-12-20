@@ -366,6 +366,7 @@ impl InteractionState {
         position: Vec2,
         viewport: Vec2,
         raw_hit: Option<GeometricHit>,
+        resolved_target: Option<viewport_protocol::SceneAnchor>,
         stamp: InteractionStamp,
     ) {
         if self.owns_pointer()
@@ -376,9 +377,7 @@ impl InteractionState {
             return;
         }
         let id = self.next_token();
-        // The current resolver is identity; hierarchy promotion replaces only
-        // resolved_target, never the underlying geometric hit.
-        let resolved_target = raw_hit.as_ref().map(|hit| hit.anchor.clone());
+        // Preserve the geometric hit independently of the resolved target.
         self.context = Some(PendingContext {
             stamp,
             request: ContextRequest {
@@ -404,8 +403,27 @@ impl InteractionState {
         &mut self,
         stamp: InteractionStamp,
         raw_hit: Option<&GeometricHit>,
+        resolved_hover: Option<&viewport_protocol::SceneAnchor>,
         actions: ActionContext<'_>,
     ) -> Option<InteractionReadModel> {
+        self.refresh_with_logical_hover(stamp, raw_hit, resolved_hover, None, None, actions)
+    }
+
+    pub(super) fn refresh_with_logical_hover(
+        &mut self,
+        stamp: InteractionStamp,
+        raw_hit: Option<&GeometricHit>,
+        resolved_hover: Option<&viewport_protocol::SceneAnchor>,
+        logical_hover: Option<&viewport_protocol::HierarchyGroupHover>,
+        group_coverage: Option<&viewport_protocol::HierarchyGroupCoverageSnapshot>,
+        actions: ActionContext<'_>,
+    ) -> Option<InteractionReadModel> {
+        let logical_hover = raw_hit.and(logical_hover);
+        let resolved_hover = if logical_hover.is_some() {
+            None
+        } else {
+            resolved_hover
+        };
         if self
             .context
             .as_ref()
@@ -436,6 +454,9 @@ impl InteractionState {
                 && previous.active_tool == active_tool
                 && previous.crop == actions.crop
                 && previous.raw_hit.as_ref() == raw_hit
+                && previous.resolved_hover.as_ref() == resolved_hover
+                && previous.logical_hover.as_ref() == logical_hover
+                && previous.group_coverage.as_ref() == group_coverage
                 && previous.context.as_ref().map(|context| context.id)
                     == self.context_for(stamp).map(|context| context.id)
         });
@@ -490,7 +511,9 @@ impl InteractionState {
             session: self.subscription.owner().cloned(),
             token,
             stamp,
-            resolved_hover: raw_hit.map(|hit| hit.anchor.clone()),
+            resolved_hover: resolved_hover.cloned(),
+            logical_hover: logical_hover.cloned(),
+            group_coverage: group_coverage.cloned(),
             raw_hit: raw_hit.cloned(),
             active_tool,
             available_actions,

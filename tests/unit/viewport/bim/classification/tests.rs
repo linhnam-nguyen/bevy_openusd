@@ -284,7 +284,7 @@ fn classification_groups_by_arbitrary_property_and_reuses_projected_leaf_name() 
         .find(|node| node.id == width_200)
         .expect("200 width group row");
     assert_eq!(width_group.kind, HierarchyNodeKind::Group);
-    assert!(!width_group.selectable);
+    assert!(width_group.selectable);
     let leaves = service
         .classification_page(&recipe, Some(&width_200), 0, 20)
         .expect("arbitrary property leaves");

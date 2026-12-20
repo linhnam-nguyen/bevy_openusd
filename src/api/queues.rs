@@ -17,6 +17,13 @@ pub(crate) enum ViewportTreeCommand {
         scene_revision: u64,
         generation: u64,
     },
+    FocusGroup {
+        request_id: RequestId,
+        target: SceneAnchor,
+        intent: viewport_protocol::HierarchyGroupSelectionIntent,
+        scene_revision: u64,
+        generation: u64,
+    },
     SetSubtreeVisibility {
         request_id: RequestId,
         target: SceneAnchor,
@@ -34,6 +41,7 @@ impl ViewportTreeCommand {
     pub(crate) fn request_id(&self) -> &RequestId {
         match self {
             Self::Focus { request_id, .. }
+            | Self::FocusGroup { request_id, .. }
             | Self::SetSubtreeVisibility { request_id, .. }
             | Self::SetHierarchyNodeVisibility { request_id, .. } => request_id,
         }
@@ -47,14 +55,75 @@ pub(crate) struct ViewportTreeWork {
     pub(crate) stage_generation: Option<u64>,
 }
 
+/// A short-lived receipt for the first click of a browser double click.
+/// It is issued only after the actual group replacement succeeds.
+struct GroupClickReceipt {
+    origin: CommandOrigin,
+    intent: viewport_protocol::HierarchyGroupSelectionIntent,
+    stage_generation: u64,
+    scene_revision: u64,
+    confirmed_revision: u64,
+    recorded: std::time::Instant,
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ViewportTreeCommandInbox {
     pending: VecDeque<ViewportTreeWork>,
     pending_focus: Option<ViewportTreeWork>,
     next_focus_generation: u64,
+    group_click: Option<GroupClickReceipt>,
 }
 
 impl ViewportTreeCommandInbox {
+    pub(crate) fn remember_group_click(
+        &mut self,
+        origin: CommandOrigin,
+        intent: viewport_protocol::HierarchyGroupSelectionIntent,
+        stage_generation: u64,
+        scene_revision: u64,
+        confirmed_revision: u64,
+    ) {
+        self.group_click = Some(GroupClickReceipt {
+            origin,
+            intent,
+            stage_generation,
+            scene_revision,
+            confirmed_revision,
+            recorded: std::time::Instant::now(),
+        });
+    }
+
+    pub(crate) fn consume_group_click(
+        &mut self,
+        origin: &CommandOrigin,
+        intent: &viewport_protocol::HierarchyGroupSelectionIntent,
+        stage_generation: u64,
+        scene_revision: u64,
+        selection_revision: u64,
+    ) -> bool {
+        let matched = self.group_click.as_ref().is_some_and(|receipt| {
+            intent.frame
+                && !intent.additive
+                && !receipt.intent.frame
+                && !receipt.intent.additive
+                && &receipt.origin == origin
+                && receipt.intent.source == intent.source
+                && receipt.intent.mode == intent.mode
+                && receipt.intent.node_id == intent.node_id
+                && receipt.intent.hierarchy_revision == intent.hierarchy_revision
+                && receipt.intent.selection_revision == intent.selection_revision
+                && receipt.stage_generation == stage_generation
+                && receipt.scene_revision == scene_revision
+                && receipt.confirmed_revision == selection_revision
+                && intent.selection_revision.checked_add(1) == Some(selection_revision)
+                && receipt.recorded.elapsed() <= std::time::Duration::from_secs(2)
+        });
+        if matched {
+            self.group_click = None;
+        }
+        matched
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.pending_focus.is_none()
     }
@@ -63,7 +132,9 @@ impl ViewportTreeCommandInbox {
         &mut self,
         mut work: ViewportTreeWork,
     ) -> Option<ViewportTreeWork> {
-        if let ViewportTreeCommand::Focus { generation, .. } = &mut work.command {
+        if let ViewportTreeCommand::Focus { generation, .. }
+        | ViewportTreeCommand::FocusGroup { generation, .. } = &mut work.command
+        {
             self.next_focus_generation = self.next_focus_generation.saturating_add(1);
             *generation = self.next_focus_generation;
             let different_origin = self
@@ -101,17 +172,25 @@ impl ViewportTreeCommandInbox {
         selection_revision: u64,
         scene_revision: u64,
     ) -> Option<ViewportTreeWork> {
-        let stale = self.pending_focus.as_ref().is_some_and(|command| {
-            let ViewportTreeCommand::Focus {
-                selection_revision: expected_selection,
-                scene_revision: expected_scene,
-                ..
-            } = &command.command
-            else {
-                return false;
-            };
-            *expected_selection != selection_revision || *expected_scene != scene_revision
-        });
+        let stale = self
+            .pending_focus
+            .as_ref()
+            .is_some_and(|command| match &command.command {
+                ViewportTreeCommand::Focus {
+                    selection_revision: expected_selection,
+                    scene_revision: expected_scene,
+                    ..
+                } => *expected_selection != selection_revision || *expected_scene != scene_revision,
+                ViewportTreeCommand::FocusGroup {
+                    intent,
+                    scene_revision: expected_scene,
+                    ..
+                } => {
+                    intent.selection_revision != selection_revision
+                        || *expected_scene != scene_revision
+                }
+                _ => false,
+            });
         if stale {
             self.pending_focus.take()
         } else {

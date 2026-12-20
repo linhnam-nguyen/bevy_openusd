@@ -73,8 +73,7 @@ impl ResidencyAuthority {
                 CameraRegion::around(sample.position, sample.search_radius, sample.preload_margin);
             (
                 scene.generation,
-                scene
-                    .spatial
+                self.spatial
                     .candidates(region)
                     .filter(|candidate| {
                         candidate.admitted_to(&admission) && admits_visibility(candidate)

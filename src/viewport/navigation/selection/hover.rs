@@ -5,6 +5,10 @@
 
 use std::collections::VecDeque;
 
+use super::hierarchy_focus::{FocusDirection, FocusScope, HierarchyHoverFocus};
+use super::rectangle_frame::{FrameRevision, FrameRoute, FrameSources};
+use super::rectangle_selection::RectangleSources;
+use super::rectangle_transaction::{Execution, RectangleWork, publish_rectangle};
 use bevy::camera::primitives::MeshAabb;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
@@ -13,9 +17,8 @@ use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings};
 use bevy::prelude::*;
 use bevy::render::render_resource::Face;
 use usd_bevy::route::gpu_instancing::GpuPointPicker;
-use usd_bevy::route::instancer::UsdOccurrenceBounds;
+use viewport_protocol::SceneAnchor;
 use viewport_protocol::viewport::interaction::SelectionOperation;
-use viewport_protocol::{MAX_SELECTION_TARGETS, SceneAnchor};
 
 use crate::viewport::navigation::input::navigation::{GestureEdge, GesturePhase, PickGestureKind};
 use crate::viewport::navigation::input::{
@@ -37,6 +40,7 @@ use viewport_protocol::viewport::interaction::{InteractionStamp, RectangleSelect
 #[derive(Resource, Debug, Default, Clone)]
 pub(crate) struct HoveredTarget {
     pub(crate) anchor: Option<SceneAnchor>,
+    hierarchy_focus: HierarchyHoverFocus,
     pub(crate) raw_hit: Option<viewport_protocol::viewport::interaction::GeometricHit>,
     pick_valid: bool,
     pick_ray: Option<Ray3d>,
@@ -83,6 +87,44 @@ impl HoveredTarget {
             Some(hit) => PickOutcome::Hit(hit),
             None => PickOutcome::Miss,
         }
+    }
+
+    pub(crate) fn logical_hover_group(
+        &self,
+        scene_revision: u64,
+        provider: &crate::viewport::rendering::scene::CurrentHierarchyProjection,
+    ) -> Option<viewport_protocol::HierarchyGroupHover> {
+        let PickOutcome::Hit(hit) = self.pick_outcome() else {
+            return None;
+        };
+        let members = self
+            .hierarchy_focus
+            .group_members(scene_revision, &hit.anchor, provider)?;
+        let node_id = self.hierarchy_focus.group_id()?.clone();
+        let availability = if members.is_ok() {
+            viewport_protocol::HierarchyGroupHoverAvailability::Available
+        } else {
+            viewport_protocol::HierarchyGroupHoverAvailability::Unavailable
+        };
+        Some(viewport_protocol::HierarchyGroupHover {
+            source: provider.source(),
+            node_id,
+            availability,
+        })
+    }
+
+    pub(crate) fn group_hover_members(
+        &self,
+        scene_revision: u64,
+        provider: &crate::viewport::rendering::scene::CurrentHierarchyProjection,
+    ) -> Option<&[SceneAnchor]> {
+        // Pending or unavailable picks never authorize aggregate highlights.
+        let PickOutcome::Hit(hit) = self.pick_outcome() else {
+            return None;
+        };
+        self.hierarchy_focus
+            .group_members(scene_revision, &hit.anchor, provider)?
+            .ok()
     }
 
     pub(crate) fn current_view_revision(&self, stamp: Option<PickViewStamp>) -> Option<u64> {
@@ -174,6 +216,7 @@ struct QueuedPickIntent {
     rectangle: Option<RectangleSelectionIntent>,
     kind: PickGestureKind,
     stamp: InteractionStamp,
+    source_revision: Option<FrameRevision>,
     origin: CommandOrigin,
 }
 
@@ -186,6 +229,7 @@ struct StampedPress {
     view_epoch: u64,
     scene_revision: u64,
     stamp: InteractionStamp,
+    source_revision: Option<FrameRevision>,
     origin: CommandOrigin,
 }
 
@@ -210,6 +254,7 @@ impl StampedPress {
 pub(crate) struct PointClick {
     press: Option<StampedPress>,
     pending: VecDeque<QueuedPickIntent>,
+    pub(super) rectangle_work: RectangleWork,
     next_sequence: u64,
     input_epoch: u64,
 }
@@ -261,7 +306,7 @@ impl PointClick {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_point_click(
     mut input: ResMut<ViewportNavigationInput>,
-    hovered: Res<HoveredTarget>,
+    mut hovered: ResMut<HoveredTarget>,
     index: Res<SceneAnchorIndex>,
     capture: Option<Res<HostUiInputCapture>>,
     inbox: Option<ResMut<ViewportCommandInbox>>,
@@ -280,12 +325,13 @@ pub(crate) fn select_point_click(
     gpu_picker: Option<Res<GpuPointPicker>>,
     section_box: Option<Res<SectionBoxState>>,
     section_clip: Option<Res<SectionClipProjectionState>>,
-    occurrences: Query<(
-        Entity,
-        &GlobalTransform,
-        &UsdOccurrenceBounds,
-        &InheritedVisibility,
-    )>,
+    rectangle: (
+        RectangleSources,
+        super::rectangle_visibility::VisibilitySources,
+        FrameSources,
+        bevy::ecs::system::SystemChangeTick,
+        Option<ResMut<crate::viewport::presentation::ViewportEventOutbox>>,
+    ),
     selection: Res<super::SelectedTargets>,
     (mut interaction, controller): (
         Option<ResMut<crate::viewport::navigation::interaction::InteractionState>>,
@@ -300,7 +346,29 @@ pub(crate) fn select_point_click(
     ),
 ) {
     let (hierarchy, caps) = hierarchy_and_caps;
+    let (rectangle_sources, visibility, frame_sources, frame_tick, mut outbox) = rectangle;
+    let head = click
+        .pending
+        .front()
+        .filter(|next| next.rectangle.is_some())
+        .map(|next| next.sequence);
+    click.rectangle_work.retain(head);
+    let steps = input.take_hierarchy_steps();
+    if let Some(trial) = visibility.trial.as_ref() {
+        trial.retain(
+            click
+                .pending
+                .front()
+                .filter(|next| next.rectangle.is_some_and(|intent| intent.visible_only))
+                .map(|next| next.sequence),
+        );
+    }
     if click.input_epoch != input.primary_epoch() {
+        hovered.hierarchy_focus.clear();
+        click.rectangle_work.retire();
+        if let Some(trial) = visibility.trial.as_ref() {
+            trial.retain(None);
+        }
         click.input_epoch = input.primary_epoch();
         click.press = None;
         click.pending.clear();
@@ -314,8 +382,16 @@ pub(crate) fn select_point_click(
                 .as_ref()
                 .is_some_and(|clip| clip.active_volumes()))
         || !input.can_resolve_pick()
-        || capture.is_some_and(|capture| capture.wants_pointer)
+        || capture
+            .as_ref()
+            .is_some_and(|capture| capture.wants_pointer)
     {
+        hovered.hierarchy_focus.clear();
+        click.rectangle_work.retire();
+        hovered.anchor = None;
+        if let Some(trial) = visibility.trial.as_ref() {
+            trial.retain(None);
+        }
         click.press = None;
         click.pending.clear();
         return;
@@ -369,6 +445,114 @@ pub(crate) fn select_point_click(
     } else {
         edges
     };
+    let scope = FocusScope {
+        session: interaction
+            .as_ref()
+            .and_then(|state| state.subscriber_session().cloned()),
+        stage_generation: stage_info
+            .as_ref()
+            .map_or(0, |stage| stage.activation_generation),
+        scene_revision: index.revision(),
+        stream_generation: input.generation,
+    };
+    let pending = matches!(hovered.pick_outcome(), PickOutcome::Pending);
+    let raw = match hovered.pick_outcome() {
+        PickOutcome::Hit(hit) => Some(hit.anchor.clone()),
+        _ => None,
+    };
+    let can_step = edges.is_empty()
+        && click.pending.is_empty()
+        && click.press.is_none()
+        && input.idle_for_actions()
+        && !capture
+            .as_ref()
+            .is_some_and(|capture| capture.wants_keyboard);
+    if let Some(provider) = hierarchy.as_deref() {
+        if !pending {
+            let point = raw
+                .as_ref()
+                .is_some_and(|anchor| index.is_point_target(anchor));
+            // Step only an already observed chain; a stale Tab cannot promote a new hit.
+            if can_step
+                && !steps.is_empty()
+                && raw
+                    .as_ref()
+                    .is_some_and(|anchor| hovered.hierarchy_focus.matches(&scope, anchor, provider))
+            {
+                for reverse in steps {
+                    if let Err(error) = hovered.hierarchy_focus.step_qualified_point(
+                        &scope,
+                        raw.as_ref(),
+                        provider,
+                        if reverse {
+                            FocusDirection::Child
+                        } else {
+                            FocusDirection::Parent
+                        },
+                        point,
+                        Some(&index),
+                    ) {
+                        bevy::log::warn!(
+                            target: "viewport::selection",
+                            ?error,
+                            "Hierarchy focus step unavailable"
+                        );
+                    }
+                }
+            }
+            let focus = hovered
+                .hierarchy_focus
+                .synchronize_qualified_point(&scope, raw.as_ref(), provider, point, Some(&index))
+                .ok()
+                .flatten()
+                .cloned();
+            hovered.hierarchy_focus.resolve_group(provider, &index);
+            hovered.anchor = focus.filter(|anchor| {
+                index.contains_logical_anchor(anchor) || index.is_point_target(anchor)
+            });
+        } else {
+            hovered.anchor = None;
+        }
+    } else {
+        hovered.hierarchy_focus.clear();
+        hovered.anchor = raw.clone().filter(|anchor| {
+            index.contains_logical_anchor(anchor) || index.is_point_target(anchor)
+        });
+    }
+    // No geometry metadata traversal while idle. Keep a monotonic proof for
+    // all in-flight presses and rectangle FIFO intents, not ordinary hover.
+    let active_revisions = click
+        .press
+        .iter()
+        .filter_map(|press| press.source_revision)
+        .chain(
+            click
+                .pending
+                .iter()
+                .filter(|next| next.rectangle.is_some())
+                .filter_map(|next| next.source_revision),
+        );
+    let canonical_active = active_revisions
+        .clone()
+        .any(|proof| proof.route == FrameRoute::Canonical);
+    let resident_active = active_revisions
+        .clone()
+        .any(|proof| proof.route == FrameRoute::Resident);
+    // Only new presses request a new proof; an old press keeps its route even
+    // if modifiers change before release. Multiple FIFO gestures can coexist.
+    let new_through = edges
+        .iter()
+        .any(|edge| edge.phase == GesturePhase::Press && !edge.modifiers.alt);
+    let new_visible = edges
+        .iter()
+        .any(|edge| edge.phase == GesturePhase::Press && edge.modifiers.alt);
+    click.rectangle_work.observe(
+        &frame_sources,
+        canonical_active,
+        resident_active,
+        new_through,
+        new_visible,
+    );
     let stamp_for = |gesture_revision| InteractionStamp {
         stage_generation: stage_info
             .as_ref()
@@ -400,6 +584,9 @@ pub(crate) fn select_point_click(
                 view_epoch: hovered.pick_view_epoch,
                 scene_revision: index.revision(),
                 stamp: stamp_for(edge.gesture_revision),
+                source_revision: click
+                    .rectangle_work
+                    .press_revision(frame_tick.this_run(), edge.modifiers.alt),
                 origin: input.command_origin().clone(),
             });
             continue;
@@ -443,16 +630,12 @@ pub(crate) fn select_point_click(
             continue;
         }
         let rectangle = if moved {
-            // The provisional rectangle query only qualifies additive selection.
-            // Resolve it at the FIFO head; other operations need qualified geometry.
-            if operation != SelectionOperation::Add {
-                continue;
-            }
             Some(RectangleSelectionIntent {
                 start: start.to_array(),
                 end: end.to_array(),
                 viewport_size: edge.viewport_size.to_array(),
                 operation,
+                visible_only: press.edge.modifiers.alt,
             })
         } else {
             None
@@ -479,6 +662,7 @@ pub(crate) fn select_point_click(
             rectangle,
             kind: edge.kind,
             stamp: press.stamp,
+            source_revision: press.source_revision,
             origin: press.origin,
         });
     }
@@ -501,42 +685,46 @@ pub(crate) fn select_point_click(
             "discarded click after camera/view or presentation revision changed");
         return;
     }
-    // A synchronous rectangle must wait behind every earlier GPU point pick.
-    // Resolve against the selection after earlier queued transactions applied.
-    if let Some(intent) = click.take_front_rectangle().and_then(|next| next.rectangle) {
-        // The provisional bounds-only rectangle cannot qualify retained
-        // fragments under clipping. Consume this intent, not the next tap.
-        if section_clip
-            .as_ref()
-            .is_some_and(|clip| !clip.bounds_rectangle_admitted())
-            || section_box
-                .as_ref()
-                .is_some_and(|section| section.enabled && section.visible)
-        {
-            return;
-        }
+    if let Some(intent) = next.rectangle {
         let current_stamp = stamp_for(next.stamp.gesture_revision);
-        if next.stamp.stage_generation != current_stamp.stage_generation
-            || next.stamp.hierarchy_revision != current_stamp.hierarchy_revision
-        {
-            return;
-        }
-        if let Ok((_, camera, transform, _, _)) = cameras.single()
-            && let Some(targets) = point_box_targets(
-                camera,
-                transform,
-                Vec2::from_array(intent.start),
-                Vec2::from_array(intent.end),
-                Vec2::from_array(intent.viewport_size),
-                &occurrences,
+        let execution = if next.stamp != current_stamp {
+            Execution::Complete(Err(
+                "Selection or view changed during rectangle gesture".to_owned()
+            ))
+        } else if let Ok((entity, camera, transform, _, _)) = cameras.single() {
+            click.rectangle_work.execute(
+                next.sequence,
+                next.source_revision,
+                intent,
+                (entity, camera, transform),
+                &rectangle_sources,
+                &visibility,
                 &index,
                 &selection,
-                intent.operation,
+                section_clip.as_deref(),
+                section_box.as_deref(),
             )
-            && let Some(command) = intent.operation.rectangle(targets)
-        {
-            inbox.send_for_origin(next.origin, command);
+        } else {
+            Execution::Complete(Err("Rectangle view unavailable".to_owned()))
+        };
+        let Execution::Complete(result) = execution else {
+            return;
+        };
+        let _ = click.take_front_rectangle();
+        click.rectangle_work.retain(None);
+        if let Some(trial) = visibility.trial.as_ref() {
+            trial.retain(None);
         }
+        publish_rectangle(
+            next.sequence,
+            intent,
+            next.stamp,
+            input.primary_epoch(),
+            next.origin,
+            result,
+            &mut inbox,
+            outbox.as_deref_mut(),
+        );
         return;
     }
     // Hover updates before click in the Overlays Update chain. When a new tap
@@ -576,105 +764,86 @@ pub(crate) fn select_point_click(
                     next.pointer,
                     next.viewport_size,
                     raw_hit.cloned(),
+                    hovered.anchor.clone(),
                     next.stamp,
                 );
             }
         }
         return;
     }
+    if let Some(hit) = raw_hit
+        && let Some(provider) = hierarchy.as_deref()
+        && let Some(group) = hovered.hierarchy_focus.group_id()
+    {
+        let result = hovered
+            .hierarchy_focus
+            .group_members(index.revision(), &hit.anchor, provider)
+            .ok_or("Hierarchy group membership is no longer current".to_owned())
+            .and_then(|members| {
+                members.map_err(|error| format!("Hierarchy group unavailable: {error:?}"))
+            })
+            .and_then(|members| {
+                super::rectangle_selection::checked_targets(
+                    members.to_vec(),
+                    next.operation,
+                    &selection.0.targets,
+                )
+                .map(|targets| (targets, members.to_vec()))
+                .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok((targets, members)) => {
+                let primary = targets.first().cloned();
+                if let Some(mut command) = next.operation.rectangle(targets) {
+                    if let viewport_protocol::ViewportCommand::ReplaceSelection {
+                        primary: selected_primary,
+                        ..
+                    }
+                    | viewport_protocol::ViewportCommand::AddSelectionTargets {
+                        primary: selected_primary,
+                        ..
+                    } = &mut command
+                    {
+                        *selected_primary = primary;
+                    }
+                    inbox.send_group(
+                        next.origin,
+                        command,
+                        super::rectangle_transaction::GroupCommandProof {
+                            source: provider.source(),
+                            group: group.clone(),
+                            members,
+                            stamp: current_stamp,
+                            input_epoch: input.primary_epoch(),
+                            viewport_size: next.viewport_size,
+                        },
+                    );
+                }
+            }
+            Err(reason) => {
+                if let Some(outbox) = outbox.as_deref_mut() {
+                    outbox.push(
+                        viewport_protocol::ViewportEventEnvelope::new(
+                            None,
+                            viewport_protocol::ViewportEvent::CommandRejected {
+                                request_id: format!("group-{}", next.sequence),
+                                reason,
+                            },
+                        )
+                        .for_session_only(next.origin.session()),
+                    );
+                }
+            }
+        }
+        return;
+    }
     let Some(anchor) = raw_hit
-        .map(|hit| &hit.anchor)
-        .filter(|anchor| index.is_point_target(anchor))
+        .and(hovered.anchor.as_ref())
+        .filter(|anchor| index.contains_logical_anchor(anchor) || index.is_point_target(anchor))
     else {
         return;
     };
     inbox.send_for_origin(next.origin, next.operation.point(anchor.clone()));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn point_box_targets(
-    camera: &Camera,
-    camera_transform: &GlobalTransform,
-    start: Vec2,
-    end: Vec2,
-    input_viewport: Vec2,
-    occurrences: &Query<(
-        Entity,
-        &GlobalTransform,
-        &UsdOccurrenceBounds,
-        &InheritedVisibility,
-    )>,
-    index: &SceneAnchorIndex,
-    selection: &super::SelectedTargets,
-    operation: SelectionOperation,
-) -> Option<Vec<SceneAnchor>> {
-    let viewport = camera.logical_viewport_size()?;
-    if !viewport.is_finite() || viewport.cmple(Vec2::ZERO).any() {
-        return None;
-    }
-    if operation != SelectionOperation::Add {
-        return None;
-    }
-    let available = MAX_SELECTION_TARGETS.saturating_sub(selection.0.targets.len());
-    if available == 0 {
-        return Some(Vec::new());
-    }
-    let start = map_pointer_to_camera_viewport(start, input_viewport, viewport);
-    let end = map_pointer_to_camera_viewport(end, input_viewport, viewport);
-    let rectangle =
-        Rect::from_corners(start, end).intersect(Rect::from_corners(Vec2::ZERO, viewport));
-    let previous: std::collections::HashSet<_> = selection.0.targets.iter().collect();
-    let mut selected = std::collections::BTreeSet::new();
-    for (entity, transform, bounds, visibility) in occurrences {
-        if !visibility.get() {
-            continue;
-        }
-        let (mut min, mut max) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
-        for corner in 0..8 {
-            let point = Vec3::new(
-                if corner & 1 == 0 {
-                    bounds.min.x
-                } else {
-                    bounds.max.x
-                },
-                if corner & 2 == 0 {
-                    bounds.min.y
-                } else {
-                    bounds.max.y
-                },
-                if corner & 4 == 0 {
-                    bounds.min.z
-                } else {
-                    bounds.max.z
-                },
-            );
-            if let Ok(projected) =
-                camera.world_to_viewport(camera_transform, transform.transform_point(point))
-            {
-                min = min.min(projected);
-                max = max.max(projected);
-            }
-        }
-        if !min.is_finite()
-            || min.x > rectangle.max.x
-            || max.x < rectangle.min.x
-            || min.y > rectangle.max.y
-            || max.y < rectangle.min.y
-        {
-            continue;
-        }
-        if let Some(anchor) = index.anchor_for(entity) {
-            let eligible = !previous.contains(&anchor);
-            if eligible {
-                selected.insert(anchor);
-                if selected.len() > available {
-                    // Do not submit a partial replace or remove transaction.
-                    return None;
-                }
-            }
-        }
-    }
-    Some(selected.into_iter().collect())
 }
 
 /// Renderer diagnostics used by the B5 performance evidence packet.
@@ -1190,7 +1359,7 @@ pub(in crate::viewport::navigation) fn map_pointer_to_camera_viewport(
 }
 
 /// Resolves a mesh hit on a projected child entity to its owning prim.
-fn anchor_for_hit(
+pub(super) fn anchor_for_hit(
     mut entity: Entity,
     scene_index: &SceneAnchorIndex,
     child_of: &Query<&ChildOf>,

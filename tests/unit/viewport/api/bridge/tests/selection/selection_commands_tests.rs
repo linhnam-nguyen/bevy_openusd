@@ -40,6 +40,73 @@ fn next_event(app: &mut App) -> ViewportEventEnvelope {
         .expect("selection command must publish an event")
 }
 
+#[test]
+fn rectangle_rejects_after_an_earlier_queued_selection_executes() {
+    use crate::viewport::navigation::selection::rectangle_transaction::tests::proof_for_selection_revision;
+    let mut app = selection_test_app();
+    let revision = app.world().resource::<SelectedTargets>().revision();
+    let id = {
+        let mut inbox = app.world_mut().resource_mut::<ViewportCommandInbox>();
+        inbox.send(ViewportCommand::SelectTarget {
+            target: Some(anchor(FIRST)),
+        });
+        inbox.send_rectangle(
+            crate::viewport::presentation::queues::CommandOrigin::TrustedLocal,
+            ViewportCommand::ReplaceSelection {
+                targets: vec![anchor(SECOND)],
+                primary: None,
+            },
+            proof_for_selection_revision(revision),
+        )
+    };
+    app.update();
+    assert!(matches!(
+        next_event(&mut app).event,
+        ViewportEvent::SelectionDeltaApplied { .. }
+    ));
+    assert!(
+        matches!(next_event(&mut app).event, ViewportEvent::CommandRejected { request_id, reason }
+        if request_id == id && reason.contains("intervening command"))
+    );
+    let selection = app.world().resource::<SelectedTargets>();
+    assert_eq!(selection.0.targets, vec![anchor(FIRST)]);
+    assert_eq!(selection.revision(), revision + 1);
+}
+
+#[test]
+fn rectangle_revalidates_selection_revision_at_actual_dispatch() {
+    use crate::viewport::navigation::selection::rectangle_transaction::tests::proof_for_selection_revision;
+    let mut app = selection_test_app();
+    let revision = app.world().resource::<SelectedTargets>().revision();
+    let id = app
+        .world_mut()
+        .resource_mut::<ViewportCommandInbox>()
+        .send_rectangle(
+            crate::viewport::presentation::queues::CommandOrigin::TrustedLocal,
+            ViewportCommand::ReplaceSelection {
+                targets: vec![anchor(SECOND)],
+                primary: None,
+            },
+            proof_for_selection_revision(revision),
+        );
+    // A renderer-owned selection mutation outside the inbox is not detectable
+    // by the command-consumption fence alone. The real dispatcher must reject it.
+    app.world_mut()
+        .resource_mut::<SelectedTargets>()
+        .replace(SelectionReadModel::from_legacy_target(Some(anchor(FIRST))))
+        .unwrap();
+    let current = app.world().resource::<SelectedTargets>().revision();
+    assert_ne!(current, revision);
+    app.update();
+    assert!(
+        matches!(next_event(&mut app).event, ViewportEvent::CommandRejected { request_id, reason }
+        if request_id == id && reason == "Rectangle selection revision changed before execution")
+    );
+    let selection = app.world().resource::<SelectedTargets>();
+    assert_eq!(selection.0.targets, vec![anchor(FIRST)]);
+    assert_eq!(selection.revision(), current);
+}
+
 fn reduce_next_selection_delta(
     app: &mut App,
     client_selection: &mut SelectionReadModel,

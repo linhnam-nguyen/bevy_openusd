@@ -83,6 +83,83 @@ pub struct HierarchyVisibilityIntent {
     pub visible: bool,
 }
 
+/// Availability of the current provider's logical hover target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HierarchyGroupHoverAvailability {
+    Available,
+    Unavailable,
+}
+
+/// A logical group focus has no synthetic SceneAnchor. Its revision and
+/// controller scope are supplied by the enclosing InteractionReadModel.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HierarchyGroupHover {
+    pub source: HierarchySource,
+    pub node_id: HierarchyNodeId,
+    pub availability: HierarchyGroupHoverAvailability,
+}
+
+/// Confirmed coverage of a logical group's complete physical membership.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HierarchyGroupCoverage {
+    #[default]
+    Unavailable,
+    None,
+    Partial,
+    Full,
+}
+
+/// Sparse coverage of groups affected by confirmed selection. Omitted groups
+/// are unselected only if complete is true; a failed/bounded projection never
+/// fabricates a None or Full state from loaded UI pages.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HierarchyGroupCoverageSnapshot {
+    pub source: HierarchySource,
+    pub hierarchy_revision: u64,
+    pub selection_revision: u64,
+    pub complete: bool,
+    pub groups: std::collections::BTreeMap<HierarchyNodeId, HierarchyGroupCoverage>,
+}
+
+impl HierarchyGroupCoverageSnapshot {
+    pub fn coverage(&self, node: &HierarchyNodeId) -> HierarchyGroupCoverage {
+        self.groups.get(node).copied().unwrap_or(if self.complete {
+            HierarchyGroupCoverage::None
+        } else {
+            HierarchyGroupCoverage::Unavailable
+        })
+    }
+}
+
+/// Hierarchy membership filtering, independent of camera or GPU occlusion.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HierarchyGroupSelectionMode {
+    #[default]
+    All,
+    Visible,
+}
+
+/// Select a logical group or selectable physical row from the displayed provider.
+/// Membership is resolved by the backend, never by a paged client tree.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HierarchyGroupSelectionIntent {
+    pub source: HierarchySource,
+    pub node_id: HierarchyNodeId,
+    pub hierarchy_revision: u64,
+    pub selection_revision: u64,
+    #[serde(default)]
+    pub mode: HierarchyGroupSelectionMode,
+    /// With a modifier, remove an entirely selected group, otherwise add it.
+    pub additive: bool,
+    /// Replace (or retain an already confirmed group), then frame its full
+    /// bounds. Never reinterpret a modifier toggle as a focus operation.
+    #[serde(default)]
+    pub frame: bool,
+}
+
 /// Semantic kind of one row in the active hierarchy provider.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,6 +325,10 @@ pub struct HierarchyPageReference {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HierarchySearchMatch {
     pub node_id: HierarchyNodeId,
+    /// Eligibility is projected by the authoritative provider, not inferred
+    /// from whichever hierarchy pages the client has loaded.
+    #[serde(default)]
+    pub selectable_group: bool,
     pub name: String,
     pub breadcrumb: String,
     pub anchor: Option<SceneAnchor>,

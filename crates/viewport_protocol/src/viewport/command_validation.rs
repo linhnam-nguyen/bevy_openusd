@@ -69,6 +69,17 @@ impl ViewportCommand {
                     target.validate()?;
                 }
             }
+            Self::SelectHierarchyGroup { intent } => {
+                hierarchy_id("hierarchy.group_id", &intent.node_id)?;
+                if (intent.frame && intent.additive)
+                    || (intent.mode == super::hierarchy::HierarchyGroupSelectionMode::Visible
+                        && (intent.frame || intent.additive))
+                {
+                    return Err(ProtocolValidationError::InvalidInput {
+                        field: "hierarchy.group_frame",
+                    });
+                }
+            }
             Self::ReplaceSelection { targets, primary } => {
                 SelectionReadModel::validate_parts(targets, primary.as_ref())?;
             }

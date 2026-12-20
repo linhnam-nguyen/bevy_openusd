@@ -506,12 +506,16 @@ fn heavy_selection_releases_renderables_and_bounds_are_opt_in() {
             .len(),
         HEAVY_MESH_COUNT
     );
-    assert_eq!(
+    // Crop-fit bounds are computed progressively whenever a selection exists
+    // (see `SelectedRenderableProjection::crop_fit_bounds`), so once the
+    // bounded cursor finishes, aggregate bounds are available without waiting
+    // for section-box enablement.
+    assert!(
         app.world()
             .resource::<SelectedRenderableProjection>()
-            .aggregate_bounds(),
-        None,
-        "plain selection must not derive geometry bounds"
+            .aggregate_bounds()
+            .is_some(),
+        "converged selection must expose progressive bounds for crop-fit"
     );
 
     app.world_mut()

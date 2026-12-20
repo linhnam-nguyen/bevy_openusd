@@ -14,6 +14,7 @@ pub struct RectangleSelectionIntent {
     pub end: [f32; 2],
     pub viewport_size: [f32; 2],
     pub operation: SelectionOperation,
+    pub visible_only: bool,
 }
 
 mod crop;
@@ -49,7 +50,7 @@ impl SelectionOperation {
     #[must_use]
     pub fn rectangle(self, targets: Vec<SceneAnchor>) -> Option<ViewportCommand> {
         match self {
-            Self::Replace if !targets.is_empty() => Some(ViewportCommand::ReplaceSelection {
+            Self::Replace => Some(ViewportCommand::ReplaceSelection {
                 targets,
                 primary: None,
             }),
@@ -60,7 +61,7 @@ impl SelectionOperation {
             Self::Remove if !targets.is_empty() => {
                 Some(ViewportCommand::RemoveSelectionTargets { targets })
             }
-            Self::Replace | Self::Add | Self::Remove => None,
+            Self::Add | Self::Remove => None,
         }
     }
 

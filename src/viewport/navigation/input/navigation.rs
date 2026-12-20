@@ -230,6 +230,7 @@ pub(crate) struct ViewportNavigationInput {
     /// are not the same interaction scale as a native Bevy window. Native
     /// input resets this to `1.0` and is therefore unchanged.
     pub(crate) pan_multiplier: f32,
+    hierarchy_steps: VecDeque<bool>,
     gesture: GestureArbitration,
     // The live invocation revision is independent of the admitted tool press.
     gesture_revision: u64,
@@ -272,6 +273,7 @@ impl Default for ViewportNavigationInput {
             focused: true,
             generation: 0,
             pan_multiplier: 1.0,
+            hierarchy_steps: VecDeque::new(),
             gesture: GestureArbitration::default(),
             gesture_revision: 0,
             physical_gesture_id: 0,
@@ -350,6 +352,19 @@ impl ViewportNavigationInput {
         self.focused || self.focus_admission == FocusAdmission::MenuTransfer
     }
 
+    pub(crate) fn record_hierarchy_step(&mut self, reverse: bool) {
+        if self.focused
+            && self.pick_admitted()
+            && self.idle_for_actions()
+            && self.pointer_position.is_some()
+            && self.hierarchy_steps.len() < 32
+        {
+            self.hierarchy_steps.push_back(reverse);
+        }
+    }
+    pub(crate) fn take_hierarchy_steps(&mut self) -> Vec<bool> {
+        self.hierarchy_steps.drain(..).collect()
+    }
     pub(crate) fn idle_for_actions(&self) -> bool {
         self.buttons == PointerButtons::default()
             && self.wheel_delta == Vec2::ZERO
@@ -893,6 +908,7 @@ impl ViewportNavigationInput {
     }
 
     fn cancel_primary_input(&mut self) {
+        self.hierarchy_steps.clear();
         self.selection_owner = None;
         self.tool_gesture_id = None;
         self.camera_authorized = false;
@@ -1048,6 +1064,14 @@ impl ViewportNavigationInput {
                 self.focused = true;
                 if pressed && !repeat && code == "Escape" {
                     self.cancel_gesture();
+                } else if pressed
+                    && !repeat
+                    && code == "Tab"
+                    && !modifiers.control
+                    && !modifiers.meta
+                    && !modifiers.alt
+                {
+                    self.record_hierarchy_step(modifiers.shift);
                 }
                 self.note_remote_activity();
             }
@@ -1134,6 +1158,7 @@ impl ViewportNavigationInput {
     /// Capture loss is not a new stream. Keep the sequence and generation
     /// fences so late packets cannot rebind the viewport to an obsolete stream.
     pub(crate) fn transfer_focus(&mut self) {
+        self.hierarchy_steps.clear();
         if self.buttons != PointerButtons::default() {
             self.release_input();
             return;
@@ -1313,6 +1338,20 @@ pub(crate) fn apply_local_navigation_input(
                         && key.state.is_pressed() && !key.repeat)
             {
                 input.cancel_gesture();
+            }
+            if !locked
+                && !capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.wants_keyboard)
+                && matches!(event, WindowEvent::KeyboardInput(key)
+                    if key.window == window_entity && key.key_code == KeyCode::Tab
+                        && key.state.is_pressed() && !key.repeat)
+                && !input.modifiers.control
+                && !input.modifiers.meta
+                && !input.modifiers.alt
+            {
+                let reverse = input.modifiers.shift;
+                input.record_hierarchy_step(reverse);
             }
             let viewport_size = input.viewport_size;
             ordered_native.apply_event(event, window_entity, viewport_size, !locked, &mut input);

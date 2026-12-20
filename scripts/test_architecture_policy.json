@@ -18,6 +18,72 @@
   ],
   "reviewed_path_only_attachments": [
     {
+      "owner_file": "src/api/bridge/commands/selection_dispatch.rs",
+      "module_path": "",
+      "mod_name": "group_capacity_tests",
+      "target": "tests/unit/viewport/api/bridge/tests/selection/group_capacity_tests.rs"
+    },
+    {
+      "owner_file": "crates/usd_bevy/src/live/source_mesh.rs",
+      "module_path": "",
+      "mod_name": "selection_source_tests",
+      "target": "crates/usd_bevy/tests/unit/live/canonical_selection_source_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/rendering/residency/spatial_selection.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/residency/canonical_spatial_selection_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/rectangle_transaction.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/rectangle_transaction_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/rectangle_frame.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/rectangle_frame_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/rectangle_visibility/source.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/rectangle_depth_source_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/rectangle_visibility/mod.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/rectangle_visibility_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/rectangle_selection.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/rectangle_selection_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/rectangle_geometry.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/rectangle_geometry_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/selection/hierarchy_focus.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/hierarchy_focus_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/rendering/scene/hierarchy/selection.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/selection/provider_chain_tests.rs"
+    },
+    {
       "owner_file": "crates/viewport_protocol/src/viewport/interaction/crop.rs",
       "module_path": "",
       "mod_name": "tests",

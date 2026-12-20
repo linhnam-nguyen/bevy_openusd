@@ -53,6 +53,10 @@ fn rectangle_waits_behind_unresolved_point_and_retains_its_view() {
         rectangle: None,
         kind: PickGestureKind::Selection,
         stamp,
+        source_revision: Some(FrameRevision {
+            route: FrameRoute::Resident,
+            revision: 1,
+        }),
     };
     let rectangle = QueuedPickIntent {
         sequence: 2,
@@ -62,6 +66,7 @@ fn rectangle_waits_behind_unresolved_point_and_retains_its_view() {
             end: [50.0, 50.0],
             viewport_size: [800.0, 600.0],
             operation: SelectionOperation::Add,
+            visible_only: false,
         }),
         ..point.clone()
     };

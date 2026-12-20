@@ -97,7 +97,7 @@ pub(crate) struct SelectionColorOverrideState {
     // Hover rows are tagged with user/root intent, not topology passes.
     // Old intent is retired by bounded work; same-root repair preserves tint.
     hovered_meshes: BTreeMap<Entity, u64>,
-    hover_root: Option<Entity>,
+    hover_roots: BTreeSet<Entity>,
     hover_generation: u64,
     hover_discovery: Option<HoverDiscovery>,
     // Derived visited membership, never a second hierarchy: used only to
@@ -224,7 +224,10 @@ pub(crate) fn sync_selection_color_overrides(
     mut material_assets: ResMut<Assets<StandardMaterial>>,
     toggles: Option<Res<DisplayToggles>>,
     uniform: Option<Res<UniformRenderMaterial>>,
-    stage: Option<Res<StageInfo>>,
+    (stage, hierarchy): (
+        Option<Res<StageInfo>>,
+        Option<Res<crate::viewport::rendering::scene::CurrentHierarchyProjection>>,
+    ),
     (mesh_hierarchy, parents): (Query<(Option<&Children>, Option<&Mesh3d>)>, Query<&ChildOf>),
     mut meshes: Query<(
         Entity,
@@ -322,15 +325,25 @@ pub(crate) fn sync_selection_color_overrides(
     if state.last_key.as_ref() != Some(&key) {
         state.last_key = Some(key);
     }
-    let root = if !coarse && presentation.hover_color_change_enabled {
-        hovered_target
+    let mut roots = BTreeSet::new();
+    if !coarse && presentation.hover_color_change_enabled {
+        if let Some(members) = hierarchy.as_deref().and_then(|provider| {
+            hovered_target.group_hover_members(scene_index.revision(), provider)
+        }) {
+            roots.extend(
+                members
+                    .iter()
+                    .filter_map(|anchor| scene_index.resolve(anchor)),
+            );
+        } else if let Some(root) = hovered_target
             .anchor
             .as_ref()
             .and_then(|anchor| scene_index.resolve(anchor))
-    } else {
-        None
-    };
-    state.prepare_hover(root, stage_changed, &mesh_hierarchy, &parents);
+        {
+            roots.insert(root);
+        }
+    }
+    state.prepare_hover(roots, stage_changed, &mesh_hierarchy, &parents);
     // Audit only live applied users. This is intentionally independent of
     // AssetEvent volume: actual effective dependency changes, not unrelated
     // or self-generated publication events, admit reconciliation work.

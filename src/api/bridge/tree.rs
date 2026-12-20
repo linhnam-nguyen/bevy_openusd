@@ -102,6 +102,32 @@ pub(super) fn apply_tree_commands(
             );
             continue;
         }
+        // Normalise only after the authority/stage/tool checks. The group
+        // proof is retained independently from the primary anchor used in
+        // the existing camera transition event.
+        let (command, group) = match command {
+            ViewportTreeCommand::FocusGroup {
+                request_id,
+                target,
+                intent,
+                scene_revision,
+                generation,
+            } => {
+                let selection_revision = intent.selection_revision;
+                (
+                    ViewportTreeCommand::Focus {
+                        request_id,
+                        target,
+                        mode: viewport_protocol::FocusMode::FrameTarget,
+                        selection_revision,
+                        scene_revision,
+                        generation,
+                    },
+                    Some(intent),
+                )
+            }
+            command => (command, None),
+        };
         if locked && matches!(command, ViewportTreeCommand::Focus { .. }) {
             let ViewportTreeCommand::Focus { request_id, .. } = command else {
                 unreachable!("focus guard matched non-focus command");
@@ -158,14 +184,84 @@ pub(super) fn apply_tree_commands(
                     continue;
                 };
 
-                let canonical = live_stage.as_deref().map_or(Ok(None), |stage| {
-                    let unique_prim = target.instance_context.is_none()
-                        && matches!(
-                            scene_index.resolve_all_by_prim_path(&target.prim_path),
-                            [only] if *only == entity
-                        );
-                    focus_bounds_for_payload(stage, &target.prim_path, unique_prim)
-                });
+                let group_bounds = if let Some(proof) = group.as_ref() {
+                    let result = (|| {
+                        if current_projection.source() != proof.source
+                            || current_projection.revision() != proof.hierarchy_revision
+                            || selection.0.primary.as_ref() != Some(&target)
+                        {
+                            return Err("Hierarchy focus provider or primary changed");
+                        }
+                        let members = current_projection
+                            .aggregate_members(&proof.node_id, &scene_index)
+                            .map_err(|_| "Hierarchy focus membership is incomplete")?;
+                        if members != selection.0.targets {
+                            return Err("Hierarchy focus selection was superseded");
+                        }
+                        let mut budget = 100_000usize;
+                        let mut seen = HashSet::new();
+                        let mut min = Vec3::splat(f32::INFINITY);
+                        let mut max = Vec3::splat(f32::NEG_INFINITY);
+                        for member in &members {
+                            let root = scene_index
+                                .resolve(member)
+                                .ok_or("Hierarchy focus member is not resident")?;
+                            let canonical = live_stage.as_deref().map_or(Ok(None), |stage| {
+                                let unique = member.instance_context.is_none()
+                                    && matches!(scene_index.resolve_all_by_prim_path(&member.prim_path), [only] if *only == root);
+                                focus_bounds_for_payload(stage, &member.prim_path, unique)
+                            })?;
+                            let bounds = if let Some(bounds) = canonical {
+                                bounds
+                            } else {
+                                strict_group_bounds(
+                                    root,
+                                    &transforms,
+                                    &child_of,
+                                    &extents,
+                                    &aabbs,
+                                    &meshes,
+                                    &children,
+                                    &mut seen,
+                                    &mut budget,
+                                )?
+                            };
+                            if !bounds.0.is_finite()
+                                || !bounds.1.is_finite()
+                                || !bounds.0.cmple(bounds.1).all()
+                            {
+                                return Err("Hierarchy focus member has invalid bounds");
+                            }
+                            min = min.min(bounds.0);
+                            max = max.max(bounds.1);
+                        }
+                        if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+                            return Err("Hierarchy focus has no complete bounds");
+                        }
+                        Ok((min, max))
+                    })();
+                    match result {
+                        Ok(bounds) => Some(bounds),
+                        Err(reason) => {
+                            reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let canonical = if group_bounds.is_some() {
+                    Ok(group_bounds)
+                } else {
+                    live_stage.as_deref().map_or(Ok(None), |stage| {
+                        let unique_prim = target.instance_context.is_none()
+                            && matches!(
+                                scene_index.resolve_all_by_prim_path(&target.prim_path),
+                                [only] if *only == entity
+                            );
+                        focus_bounds_for_payload(stage, &target.prim_path, unique_prim)
+                    })
+                };
                 let canonical = match canonical {
                     Ok(bounds) => bounds,
                     Err(reason) => {
@@ -231,6 +327,15 @@ pub(super) fn apply_tree_commands(
                     &config,
                 ) {
                     FramingOutcome::Fit(fit) => fit,
+                    FramingOutcome::Deferred if group.is_some() => {
+                        reject_for_origin(
+                            &mut outbox,
+                            &origin,
+                            request_id,
+                            "Hierarchy focus camera is not ready; retry framing".to_owned(),
+                        );
+                        continue;
+                    }
                     FramingOutcome::Deferred => {
                         inbox.defer_focus(ViewportTreeWork {
                             command: ViewportTreeCommand::Focus {
@@ -269,10 +374,12 @@ pub(super) fn apply_tree_commands(
                 if let Some(mount) = camera_mount.as_deref_mut() {
                     *mount = CameraMount::Arcball;
                 }
-                selected.0 = Some(entity);
-                selection
-                    .replace(SelectionReadModel::from_legacy_target(Some(target.clone())))
-                    .expect("focused target must satisfy the protocol invariant");
+                if group.is_none() {
+                    selected.0 = Some(entity);
+                    selection
+                        .replace(SelectionReadModel::from_legacy_target(Some(target.clone())))
+                        .expect("focused target must satisfy the protocol invariant");
+                }
                 *fly_to = FlyTo {
                     start_focus: camera.focus,
                     start_distance: camera.distance,
@@ -300,12 +407,15 @@ pub(super) fn apply_tree_commands(
                         },
                     ));
                 }
-                emit_selection_delta(request_id.clone(), &selection, &mut outbox);
+                if group.is_none() {
+                    emit_selection_delta(request_id.clone(), &selection, &mut outbox);
+                }
                 outbox.push(ViewportEventEnvelope::new(
                     Some(request_id),
                     ViewportEvent::CameraTransitionStarted { target, mode },
                 ));
             }
+            ViewportTreeCommand::FocusGroup { .. } => unreachable!("normalised group focus"),
             ViewportTreeCommand::SetSubtreeVisibility {
                 request_id,
                 target,
@@ -475,6 +585,96 @@ fn set_subtree_visibility_for_roots(
             stack.extend(entity_children.iter());
         }
     }
+}
+
+/// Strict group framing never accepts a partial subtree or a guessed origin.
+/// A shared budget caps all traversal and transform-chain work in a request.
+#[allow(clippy::too_many_arguments)]
+fn strict_group_bounds(
+    root: Entity,
+    transforms: &Query<&Transform>,
+    child_of: &Query<Option<&ChildOf>>,
+    extents: &Query<&usd_bevy::UsdLocalExtent>,
+    aabbs: &Query<Option<&bevy::camera::primitives::Aabb>>,
+    meshes: &Query<Option<&Mesh3d>>,
+    children: &Query<&Children>,
+    seen: &mut HashSet<Entity>,
+    budget: &mut usize,
+) -> Result<(Vec3, Vec3), &'static str> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut stack = vec![root];
+    seen.clear();
+    while let Some(entity) = stack.pop() {
+        *budget = budget
+            .checked_sub(1)
+            .ok_or("Hierarchy focus traversal exceeds budget")?;
+        if !seen.insert(entity) {
+            return Err("Hierarchy focus subtree contains a cycle");
+        }
+        let bounds = if let Ok(extent) = extents.get(entity) {
+            Some((Vec3::from_array(extent.min), Vec3::from_array(extent.max)))
+        } else if let Ok(Some(aabb)) = aabbs.get(entity) {
+            Some((
+                Vec3::from(aabb.center - aabb.half_extents),
+                Vec3::from(aabb.center + aabb.half_extents),
+            ))
+        } else if meshes.get(entity).ok().flatten().is_some() {
+            return Err("Hierarchy focus mesh bounds are pending");
+        } else {
+            None
+        };
+        if let Some((lo, hi)) = bounds {
+            if !lo.is_finite() || !hi.is_finite() || !lo.cmple(hi).all() {
+                return Err("Hierarchy focus local bounds are invalid");
+            }
+            let mut depth = 0usize;
+            let mut current = Some(entity);
+            while let Some(node) = current {
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or("Hierarchy focus transform exceeds budget")?;
+                depth += 1;
+                if depth > 1024 {
+                    return Err("Hierarchy focus transform chain exceeds depth");
+                }
+                current = child_of.get(node).ok().flatten().map(ChildOf::parent);
+            }
+            let matrix = world_matrix(entity, transforms, child_of)
+                .ok_or("Hierarchy focus transform unavailable")?;
+            if !matrix.is_finite() {
+                return Err("Hierarchy focus transform invalid");
+            }
+            let mut local_min = Vec3::splat(f32::INFINITY);
+            let mut local_max = Vec3::splat(f32::NEG_INFINITY);
+            for i in 0..8 {
+                let p = matrix.transform_point3(Vec3::new(
+                    if i & 1 == 0 { lo.x } else { hi.x },
+                    if i & 2 == 0 { lo.y } else { hi.y },
+                    if i & 4 == 0 { lo.z } else { hi.z },
+                ));
+                if !p.is_finite() {
+                    return Err("Hierarchy focus transformed bounds invalid");
+                }
+                local_min = local_min.min(p);
+                local_max = local_max.max(p);
+            }
+            min = min.min(local_min);
+            max = max.max(local_max);
+        }
+        if let Ok(descendants) = children.get(entity) {
+            if descendants.len() > *budget
+                || stack.len().saturating_add(descendants.len()) > *budget
+            {
+                return Err("Hierarchy focus traversal exceeds budget");
+            }
+            stack.extend(descendants.iter());
+        }
+    }
+    if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+        return Err("Hierarchy focus member has no qualified bounds");
+    }
+    Ok((min, max))
 }
 
 enum EntityFocusBounds {

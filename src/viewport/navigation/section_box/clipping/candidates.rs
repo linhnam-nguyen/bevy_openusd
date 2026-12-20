@@ -389,6 +389,18 @@ impl SectionClipProjectionState {
         !self.active_volumes()
     }
 
+    pub(crate) fn selection_planes(&self, entity: Entity) -> Option<Vec<Vec4>> {
+        if self.is_excluded(entity) {
+            return None;
+        }
+        if (self.crop_candidates.contains(&entity) && self.crop_planes.is_none())
+            || (self.section_candidates.contains(&entity) && self.section_planes.is_none())
+        {
+            return None;
+        }
+        Some(self.occurrence_planes(entity))
+    }
+
     pub(super) fn occurrence_planes(&self, entity: Entity) -> Vec<Vec4> {
         let mut result = Vec::with_capacity(12);
         if self.is_excluded(entity) {

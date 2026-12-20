@@ -17,7 +17,9 @@ mod read_models;
 pub use bim::*;
 pub use hierarchy::{
     ClassificationColorEntry, ClassificationColorIntent, ClassificationColorSource,
-    HierarchyChildrenPage, HierarchyNodeId, HierarchyNodeKind, HierarchyNodeReadModel,
+    HierarchyChildrenPage, HierarchyGroupCoverage, HierarchyGroupCoverageSnapshot,
+    HierarchyGroupHover, HierarchyGroupHoverAvailability, HierarchyGroupSelectionIntent,
+    HierarchyGroupSelectionMode, HierarchyNodeId, HierarchyNodeKind, HierarchyNodeReadModel,
     HierarchyNodeVisibility, HierarchyPageReference, HierarchyReadModel, HierarchySearchMatch,
     HierarchySource, HierarchyVisibilityIntent, HierarchyVisibilityState,
 };

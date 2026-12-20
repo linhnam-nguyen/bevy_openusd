@@ -49,6 +49,9 @@ pub(crate) fn search_hierarchy_generic(
         .take(limit)
         .map(|node| HierarchySearchMatch {
             node_id: node.id.clone(),
+            selectable_group: node.selectable
+                && node.anchor.is_none()
+                && node.kind == viewport_protocol::HierarchyNodeKind::Group,
             name: node.name.clone(),
             breadcrumb: node.breadcrumb.clone(),
             anchor: node.anchor.clone(),

@@ -93,6 +93,7 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<bevy_glacial::gizmo::mouse_interact::ExternalGizmoInput>()
             .init_resource::<crate::viewport::navigation::section_box::crop::ViewportCrop>()
             .add_plugins(crate::viewport::navigation::section_box::clipping::caps::SectionCapsPlugin)
+            .add_plugins(crate::viewport::navigation::selection::rectangle_visibility::RectangleVisibilityPlugin)
             .add_systems(
                 Update,
                 sync_gizmo_size

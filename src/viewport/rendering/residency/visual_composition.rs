@@ -29,6 +29,10 @@ pub(crate) struct VisualCompositionState {
 }
 
 impl VisualCompositionState {
+    pub(super) fn rectangle_source_complete(&self) -> bool {
+        !self.recovering && self.camera_unloaded.is_empty()
+    }
+
     /// A derived cache payload rejected on this device cannot justify further
     /// camera unloading. Use the existing conservative native recovery route.
     pub(super) fn request_cache_failure_recovery(&mut self) {

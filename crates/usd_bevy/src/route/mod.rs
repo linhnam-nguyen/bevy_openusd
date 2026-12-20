@@ -297,7 +297,9 @@ impl SchemaRegistry {
         self.routes.push(Arc::new(route));
     }
 
-    pub(crate) fn has_only_builtin_routes(&self) -> bool {
+    /// Whether source-only readers can use the built-in route census. This is
+    /// not a guarantee about arbitrary reflect-authored components.
+    pub fn has_only_builtin_routes(&self) -> bool {
         self.builtins_only
     }
 

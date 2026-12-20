@@ -9,10 +9,16 @@ use viewport_protocol::{
 };
 
 pub(crate) mod color;
+mod hierarchy_focus;
 pub(crate) mod hover;
 mod outline;
 mod presentation;
 mod projection;
+mod rectangle_frame;
+mod rectangle_geometry;
+mod rectangle_selection;
+pub(crate) mod rectangle_transaction;
+pub(crate) mod rectangle_visibility;
 
 pub(crate) use color::{
     HoverColorMaterial, SelectionBaseMaterial, SelectionColorMaterial, SelectionColorOverride,

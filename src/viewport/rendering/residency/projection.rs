@@ -42,6 +42,12 @@ pub(crate) struct SceneResidencyProjection {
 }
 
 impl SceneResidencyProjection {
+    pub(crate) fn rectangle_source_complete(&self) -> bool {
+        self.entries
+            .values()
+            .all(|entry| entry.entity.is_some() && entry.mesh.is_some())
+    }
+
     pub(crate) fn install_scene(&mut self, payloads: &[SceneSpatialPayload]) {
         self.entries.clear();
         self.payload_occurrences.clear();

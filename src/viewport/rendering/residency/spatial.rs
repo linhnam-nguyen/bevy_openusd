@@ -9,6 +9,7 @@ use usd_project::ScenePlacementTransform;
 
 use super::authority::{ResidencyAuthority, ScenePayloadKey};
 use super::camera::CameraAdmission;
+use super::spatial_selection::{CanonicalPopulation, CanonicalSpatialMember};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SceneSpatialPayload {
     pub(crate) address: SceneCacheAddress,
@@ -166,26 +167,80 @@ impl CameraRegion {
         AABB::from_corners(self.min, self.max)
     }
 }
+/// Camera admission bounds and qualified canonical geometry bounds have
+/// different authority. Store them in the same R-tree, with explicit roles;
+/// a camera-only (possibly approximate) leaf can never exclude a selection.
+#[derive(Clone, Debug)]
+pub(super) enum SpatialLeaf {
+    Camera(SceneSpatialPayload),
+    Canonical(CanonicalSpatialMember),
+}
+
+impl RTreeObject for SpatialLeaf {
+    type Envelope = AABB<[f64; 3]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        match self {
+            Self::Camera(payload) => payload.envelope(),
+            Self::Canonical(member) => AABB::from_corners(member.bounds.min, member.bounds.max),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CameraCandidateIndex {
-    tree: RTree<SceneSpatialPayload>,
+    pub(super) tree: RTree<SpatialLeaf>,
+    pub(super) canonical: CanonicalPopulation,
+    camera_count: usize,
 }
 impl CameraCandidateIndex {
     pub(crate) fn from_payloads(payloads: Vec<SceneSpatialPayload>) -> Self {
-        Self {
-            tree: RTree::bulk_load(payloads),
-        }
+        let mut index = Self::default();
+        index.replace_camera_payloads(payloads);
+        index
+    }
+
+    pub(super) fn replace_camera_payloads(&mut self, payloads: Vec<SceneSpatialPayload>) {
+        self.camera_count = payloads.len();
+        let mut leaves: Vec<_> = self
+            .tree
+            .iter()
+            .filter_map(|leaf| match leaf {
+                SpatialLeaf::Canonical(_) => Some(leaf.clone()),
+                SpatialLeaf::Camera(_) => None,
+            })
+            .collect();
+        leaves.extend(payloads.into_iter().map(SpatialLeaf::Camera));
+        self.tree = RTree::bulk_load(leaves);
+    }
+
+    pub(super) fn replace_canonical_members(&mut self, members: Vec<CanonicalSpatialMember>) {
+        let mut leaves: Vec<_> = self
+            .tree
+            .iter()
+            .filter_map(|leaf| match leaf {
+                SpatialLeaf::Camera(_) => Some(leaf.clone()),
+                SpatialLeaf::Canonical(_) => None,
+            })
+            .collect();
+        leaves.extend(members.into_iter().map(SpatialLeaf::Canonical));
+        self.tree = RTree::bulk_load(leaves);
     }
 
     pub(crate) fn candidates(
         &self,
         region: CameraRegion,
     ) -> impl Iterator<Item = &SceneSpatialPayload> {
-        self.tree.locate_in_envelope_intersecting(region.envelope())
+        self.tree
+            .locate_in_envelope_intersecting(region.envelope())
+            .filter_map(|leaf| match leaf {
+                SpatialLeaf::Camera(payload) => Some(payload),
+                SpatialLeaf::Canonical(_) => None,
+            })
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.tree.size()
+        self.camera_count
     }
 }
 fn normalized_bounds(bounds: Bounds3) -> ([f64; 3], [f64; 3]) {

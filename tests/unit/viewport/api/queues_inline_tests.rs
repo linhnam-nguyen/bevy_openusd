@@ -103,3 +103,31 @@ fn stale_focus_is_removed_when_selection_revision_changes() {
     assert_eq!(inbox.pending_focus_count(), 0);
     assert!(inbox.pop().is_none());
 }
+
+#[test]
+fn group_click_receipt_is_single_use_and_revision_bound() {
+    let mut inbox = ViewportTreeCommandInbox::default();
+    let intent = viewport_protocol::HierarchyGroupSelectionIntent {
+        source: HierarchySource::BimClassification,
+        node_id: HierarchyNodeId::new("group"),
+        hierarchy_revision: 10,
+        selection_revision: 20,
+        mode: viewport_protocol::HierarchyGroupSelectionMode::All,
+        additive: false,
+        frame: false,
+    };
+    inbox.remember_group_click(CommandOrigin::TrustedLocal, intent.clone(), 1, 2, 21);
+    let mut frame = intent.clone();
+    frame.frame = true;
+    assert!(!inbox.consume_group_click(&CommandOrigin::TrustedLocal, &frame, 9, 2, 21));
+    assert!(!inbox.consume_group_click(&CommandOrigin::TrustedLocal, &frame, 1, 3, 21));
+    assert!(!inbox.consume_group_click(&CommandOrigin::TrustedLocal, &frame, 1, 2, 22));
+    let mut wrong_mode = frame.clone();
+    wrong_mode.mode = viewport_protocol::HierarchyGroupSelectionMode::Visible;
+    assert!(!inbox.consume_group_click(&CommandOrigin::TrustedLocal, &wrong_mode, 1, 2, 21));
+    let mut wrong = frame.clone();
+    wrong.node_id = HierarchyNodeId::new("other");
+    assert!(!inbox.consume_group_click(&CommandOrigin::TrustedLocal, &wrong, 1, 2, 21));
+    assert!(inbox.consume_group_click(&CommandOrigin::TrustedLocal, &frame, 1, 2, 21));
+    assert!(!inbox.consume_group_click(&CommandOrigin::TrustedLocal, &frame, 1, 2, 21));
+}

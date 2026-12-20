@@ -260,11 +260,23 @@ fn advance_selection_queue(
         if !selection.0.targets.contains(&work.target) {
             continue;
         }
-        let Some(entity) = scene_index.resolve(&work.target) else {
-            continue;
-        };
-        let Some(anchor) = scene_index.anchor_for(entity) else {
-            continue;
+        // A canonical path-only occurrence may be selected before its
+        // disposable render entity exists. Resolve the exact logical key
+        // directly through the existing cache lookup and residency owner.
+        let anchor = if work.target.session_id.is_none()
+            && work.target.instance_context.is_none()
+            && scene_index.has_logical_authority()
+            && scene_index.contains_logical_anchor(&work.target)
+        {
+            work.target.clone()
+        } else {
+            let Some(entity) = scene_index.resolve(&work.target) else {
+                continue;
+            };
+            let Some(anchor) = scene_index.anchor_for(entity) else {
+                continue;
+            };
+            anchor
         };
         let Some(lookup) = state.lookup.as_ref() else {
             continue;

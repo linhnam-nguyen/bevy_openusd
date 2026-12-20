@@ -3,7 +3,7 @@
 //! The ECS hierarchy remains authoritative. This owner remembers only derived
 //! discoveries, the current traversal path and incremental cleanup progress.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use bevy::ecs::hierarchy::ChildOf;
@@ -21,6 +21,7 @@ pub(super) struct HoverNode {
 #[derive(Debug, Clone)]
 pub(super) struct HoverDiscovery {
     stack: Vec<HierarchyCursor>,
+    remaining_roots: VecDeque<Entity>,
     visited: HashSet<Entity>,
     // Index of the live traversal stack, not a hierarchy copy. Parent-change
     // notifications can invalidate one suffix in expected O(1) time.
@@ -31,11 +32,14 @@ pub(super) struct HoverDiscovery {
 }
 
 impl HoverDiscovery {
-    fn new(root: Entity, topology_revision: u64, cleanup_needed: bool) -> Self {
+    fn new(roots: &BTreeSet<Entity>, topology_revision: u64, cleanup_needed: bool) -> Self {
+        let mut remaining_roots: VecDeque<_> = roots.iter().copied().collect();
+        let root = remaining_roots.pop_front();
         Self {
-            stack: vec![HierarchyCursor::new(root)],
+            stack: root.into_iter().map(HierarchyCursor::new).collect(),
+            remaining_roots,
             visited: HashSet::new(),
-            path: HashMap::from([(root, 0)]),
+            path: root.into_iter().map(|entity| (entity, 0)).collect(),
             discard_from: None,
             topology_revision,
             cleanup_needed,
@@ -70,6 +74,12 @@ impl HoverDiscovery {
                 return CursorStep::Progress;
             }
             self.discard_from = None;
+        }
+        if self.stack.is_empty()
+            && let Some(root) = self.remaining_roots.pop_front()
+        {
+            self.stack.push(HierarchyCursor::new(root));
+            self.path.insert(root, 0);
         }
         let before = self.stack.len();
         let previous = self.stack.last().map(HierarchyCursor::entity);
@@ -136,7 +146,7 @@ impl SelectionColorOverrideState {
     fn note_hover_topology(&mut self, entity: Entity, parent: Option<Entity>) {
         self.hover_topology_notifications = self.hover_topology_notifications.saturating_add(1);
         let relevant = |entity| {
-            self.hover_root == Some(entity)
+            self.hover_roots.contains(&entity)
                 || self
                     .hover_discovery
                     .as_ref()
@@ -146,7 +156,7 @@ impl SelectionColorOverrideState {
                     .get(&entity)
                     .is_some_and(|node| node.intent == self.hover_generation)
         };
-        if self.hover_root.is_some() && (relevant(entity) || parent.is_some_and(relevant)) {
+        if !self.hover_roots.is_empty() && (relevant(entity) || parent.is_some_and(relevant)) {
             self.hover_topology_revision = self.hover_topology_revision.wrapping_add(1);
             self.hover_topology_relevant = self.hover_topology_relevant.saturating_add(1);
             self.hover_topology_dirty = true;
@@ -156,9 +166,9 @@ impl SelectionColorOverrideState {
     fn start_hover_pass(&mut self) {
         self.hover_pass = self.hover_pass.wrapping_add(1);
         self.hover_topology_dirty = false;
-        self.hover_discovery = self.hover_root.map(|root| {
+        self.hover_discovery = (!self.hover_roots.is_empty()).then(|| {
             HoverDiscovery::new(
-                root,
+                &self.hover_roots,
                 self.hover_topology_revision,
                 !self.hover_nodes.is_empty(),
             )
@@ -197,20 +207,20 @@ impl SelectionColorOverrideState {
 
     pub(super) fn prepare_hover(
         &mut self,
-        root: Option<Entity>,
+        roots: BTreeSet<Entity>,
         stage_changed: bool,
         hierarchy: &Query<(Option<&Children>, Option<&Mesh3d>)>,
         parents: &Query<&ChildOf>,
     ) {
         let mut budget = MAX_PRESENTATION_ENTITIES_PER_UPDATE;
-        if stage_changed || self.hover_root != root {
-            self.hover_root = root;
+        if stage_changed || self.hover_roots != roots {
+            self.hover_roots = roots;
             self.hover_generation = self.hover_generation.wrapping_add(1);
             self.priority_hover = None;
             self.hover_cleanup = None;
             self.start_hover_pass();
             self.refresh.request_hover();
-            if let Some(root) = root {
+            if let Some(root) = self.hover_roots.first().copied() {
                 // Directly hovered meshes respond before bulk discovery or
                 // a full selected/old-hover reconciliation backlog.
                 let mesh_present = hierarchy.get(root).is_ok_and(|(_, mesh)| mesh.is_some());
@@ -252,7 +262,7 @@ impl SelectionColorOverrideState {
                 if pending {
                     self.hover_cleanup = Some(cleanup);
                 }
-            } else if self.hover_topology_dirty && self.hover_root.is_some() {
+            } else if self.hover_topology_dirty && !self.hover_roots.is_empty() {
                 // Coalesce a follow-up pass, never rewind the running pass.
                 self.start_hover_pass();
             } else {
@@ -275,7 +285,7 @@ impl SelectionColorOverrideState {
                 // whole cleanup cursor. The coalesced follow-up will retry it.
                 return true;
             }
-            if self.hover_root == Some(ancestry.next) {
+            if self.hover_roots.contains(&ancestry.next) {
                 if let Ok((_, mesh)) = hierarchy.get(ancestry.entity) {
                     self.observe_hover_node(ancestry.entity, mesh.is_some(), false);
                 } else {

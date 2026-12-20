@@ -227,14 +227,26 @@ impl GpuInstance {
     }
 
     /// Where a prototype-space sphere lands in instancer space.
-    fn sphere(&self, sphere: Vec4) -> (Vec3, f32) {
+    fn decoded_rotation(&self) -> Quat {
         let unpack = |v: u32| {
             let snorm = |b: u32| (f32::from(b as u16 as i16) / 32767.0).max(-1.0);
             (snorm(v & 0xffff), snorm(v >> 16))
         };
         let (x, y) = unpack(self.rotation[0]);
         let (z, w) = unpack(self.rotation[1]);
-        let rotation = Quat::from_xyzw(x, y, z, w).normalize();
+        Quat::from_xyzw(x, y, z, w).normalize()
+    }
+
+    fn selection_matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(
+            Vec3::from_array(self.scale),
+            self.decoded_rotation(),
+            Vec3::from_array(self.translation),
+        )
+    }
+
+    fn sphere(&self, sphere: Vec4) -> (Vec3, f32) {
+        let rotation = self.decoded_rotation();
         let scale = Vec3::from_array(self.scale);
         let center = rotation * (sphere.truncate() * scale) + Vec3::from_array(self.translation);
         (center, sphere.w * scale.abs().max_element())
@@ -333,6 +345,31 @@ pub struct UsdInstancedDraw {
 }
 
 impl UsdInstancedDraw {
+    /// All enabled physical rows, not just camera-visible or compacted slots.
+    pub fn selection_rows(&self) -> impl Iterator<Item = (i64, Mat4)> + '_ {
+        self.chunk
+            .logical_ids
+            .iter()
+            .copied()
+            .zip(&self.chunk.instances)
+            .zip(&self.chunk.enabled)
+            .filter_map(|((id, instance), enabled)| {
+                (*enabled != 0).then(|| (id, instance.selection_matrix() * self.part))
+            })
+    }
+
+    pub fn selection_instancer(&self) -> &str {
+        &self.instancer
+    }
+
+    pub fn selection_vertices(&self) -> &[[f32; 4]] {
+        self.pick_mesh.selection_vertices()
+    }
+
+    pub fn selection_bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.pick_mesh.selection_bounds()
+    }
+
     /// How many instances this draw covers before culling.
     pub fn instance_count(&self) -> usize {
         self.chunk.instances.len()

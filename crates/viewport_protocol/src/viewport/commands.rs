@@ -4,7 +4,9 @@ use crate::{PROTOCOL_VERSION, RequestId, SessionId};
 
 use super::bim::{BimPropertyMutation, BimSearchQuery, ClassificationRecipe};
 use super::editor::{EditorValue, RuntimeMutationBatch};
-use super::hierarchy::{ClassificationColorIntent, HierarchyNodeId, HierarchySource};
+use super::hierarchy::{
+    ClassificationColorIntent, HierarchyGroupSelectionIntent, HierarchyNodeId, HierarchySource,
+};
 use super::read_models::{
     CameraProjectionMode, CameraSource, CurveTuning, FocusMode, GroundGridOrigin, OverlayKind,
     RendererConfiguration, SamplingPreference, SceneAnchor, SelectionPresentationSettings,
@@ -79,6 +81,10 @@ pub enum ViewportCommand {
     ReloadSession,
     SelectTarget {
         target: Option<SceneAnchor>,
+    },
+    /// Resolve a real provider group and apply one physical selection transaction.
+    SelectHierarchyGroup {
+        intent: HierarchyGroupSelectionIntent,
     },
     /// Replaces the complete selection set. `primary`, when present, must be
     /// one of the supplied targets.

@@ -1,7 +1,7 @@
 use usd_project::SceneId;
 
 use super::super::loader::BoundedLoader;
-use super::super::spatial::{CameraCandidateIndex, SceneSpatialPayload};
+use super::super::spatial::SceneSpatialPayload;
 use super::{ActiveScene, DEFAULT_LOADER_CAPACITY, ResidencyAuthority};
 
 impl ResidencyAuthority {
@@ -19,6 +19,11 @@ impl ResidencyAuthority {
 
     pub(crate) fn retire(&mut self) {
         self.retire_all_residency();
+        self.spatial.retire_canonical_population();
+    }
+
+    pub(in crate::viewport::rendering::residency) fn retire_camera_cache(&mut self) {
+        self.retire_all_residency();
     }
 
     pub(crate) fn install_scene(
@@ -29,10 +34,10 @@ impl ResidencyAuthority {
     ) {
         self.retire_all_residency();
         self.scene_generations.insert(scene_id, generation);
+        self.spatial.replace_camera_payloads(payloads);
         self.active_scene = Some(ActiveScene {
             scene_id,
             generation,
-            spatial: CameraCandidateIndex::from_payloads(payloads),
         });
         self.last_camera = None;
     }
@@ -56,7 +61,11 @@ impl ResidencyAuthority {
         self.cpu_used = 0;
         self.cpu_reserved = 0;
         self.gpu_used = 0;
-        self.active_scene = None;
+        // Camera cache retirement is not canonical source retirement. Native
+        // selection membership is retired independently by its stage proof.
+        if self.active_scene.take().is_some() {
+            self.spatial.replace_camera_payloads(Vec::new());
+        }
         self.camera_keys.clear();
         self.camera_retry_keys.clear();
         self.last_camera = None;

@@ -25,9 +25,10 @@ impl SceneAnchorIndex {
     }
 
     pub(crate) fn resolve(&self, anchor: &SceneAnchor) -> Option<Entity> {
-        if self.has_logical_authority() && (!self.logical_hierarchy_available()
-            || (!self.logical_occurrences.occurrences.contains_key(anchor)
-                && !self.is_point_target(anchor)))
+        if self.has_logical_authority()
+            && (!self.logical_hierarchy_available()
+                || (!self.logical_occurrences.occurrences.contains_key(anchor)
+                    && !self.is_point_target(anchor)))
         {
             return None;
         }
@@ -49,6 +50,74 @@ impl SceneAnchorIndex {
             return &[];
         }
         self.occurrence_index.resolve(prim_path)
+    }
+
+    /// Until the semantic provider can certify its population independently,
+    /// retain the conservative completeness gate for classification groups.
+    pub(crate) fn qualified_group_membership(&self) -> bool {
+        self.logical_authority
+            && self.logical_available
+            && self.logical_occurrences.canonical
+            && !self
+                .logical_occurrences
+                .occurrences
+                .values()
+                .any(|row| row.children_unknown)
+    }
+
+    /// Exact physical membership, independent of renderer residency. A
+    /// semantic leaf naming an unresolved row is not a complete member.
+    /// Only call inside a transaction that checked qualified_group_membership
+    /// on this same immutable index. Avoid O(scene size) per physical member.
+    pub(crate) fn group_member_in_qualified_population(&self, anchor: &SceneAnchor) -> bool {
+        self.contains_logical_anchor(anchor)
+            && (self.is_point_target(anchor)
+                || self
+                    .logical_occurrences
+                    .occurrences
+                    .get(anchor)
+                    .is_some_and(|row| !row.children_unknown))
+    }
+
+    /// Path-only classification leaves need the logical occurrence population,
+    /// not the reverse index of render-resident entities.
+    pub(crate) fn logical_path_members_in_qualified_population(
+        &self,
+        path: &str,
+    ) -> Option<Vec<SceneAnchor>> {
+        let members = self.dense.anchors_for_prim_path(path);
+        if members.is_empty()
+            || members.len() > viewport_protocol::MAX_SELECTION_TARGETS
+            || members
+                .iter()
+                .any(|anchor| !self.group_member_in_qualified_population(anchor))
+        {
+            return None;
+        }
+        Some(members)
+    }
+
+    /// Effective scene visibility, without a guessed Visible fallback.
+    /// Logical members remain queryable even when their renderer is unloaded.
+    pub(crate) fn effective_selection_visibility(&self, anchor: &SceneAnchor) -> Option<bool> {
+        if let Some(visible) = self.logical_visibility(anchor) {
+            return Some(visible);
+        }
+        if self.is_point_target(anchor) {
+            return match self.point_occurrences.visibility(anchor)? {
+                HierarchyVisibilityState::Visible => Some(true),
+                HierarchyVisibilityState::Hidden => Some(false),
+                HierarchyVisibilityState::Mixed => None,
+            };
+        }
+        if self.has_logical_authority() {
+            return None;
+        }
+        self.dense
+            .by_anchor
+            .get(anchor)
+            .and_then(|index| self.dense.node(*index))
+            .map(|node| node.visible)
     }
 
     pub(crate) fn visibility_for_anchor(&self, anchor: &SceneAnchor) -> HierarchyVisibilityState {
@@ -79,8 +148,12 @@ impl SceneAnchorIndex {
             .filter_map(|index| self.dense.node(*index))
             .map(|node| HierarchyVisibilityState::from_visible(node.visible));
         let Some(first) = states.next() else {
-            return self.logical_visibility(&SceneAnchor::active_session(prim_path))
-                .map_or(HierarchyVisibilityState::Visible, HierarchyVisibilityState::from_visible);
+            return self
+                .logical_visibility(&SceneAnchor::active_session(prim_path))
+                .map_or(
+                    HierarchyVisibilityState::Visible,
+                    HierarchyVisibilityState::from_visible,
+                );
         };
         if states.all(|state| state == first) {
             first
@@ -97,10 +170,17 @@ impl SceneAnchorIndex {
             .map(|node| node.anchor.clone())
             .or_else(|| self.by_entity.get(&entity).cloned())
             .or_else(|| self.point_occurrences.anchor_for(entity))
-            .filter(|anchor| !self.has_logical_authority()
-                || (self.logical_hierarchy_available()
-                    && (self.logical_occurrences.occurrences.contains_key(anchor)
-                        || self.is_point_target(anchor))))
+            .filter(|anchor| {
+                !self.has_logical_authority()
+                    || (self.logical_hierarchy_available()
+                        && (self.logical_occurrences.occurrences.contains_key(anchor)
+                            || self.is_point_target(anchor)))
+            })
+    }
+
+    /// Synchronous logical visibility intent revision for canonical geometry proofs.
+    pub(crate) fn selection_visibility_revision(&self) -> u64 {
+        self.visibility_sequence
     }
 
     pub(crate) fn revision(&self) -> u64 {

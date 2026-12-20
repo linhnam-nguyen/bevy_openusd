@@ -89,7 +89,6 @@ struct PayloadRecord {
 struct ActiveScene {
     scene_id: SceneId,
     generation: u64,
-    spatial: CameraCandidateIndex,
 }
 
 #[derive(Resource, Debug)]
@@ -113,6 +112,8 @@ pub(crate) struct ResidencyAuthority {
     cpu_reserved: u64,
     gpu_used: u64,
     active_scene: Option<ActiveScene>,
+    // One spatial owner, including native stages without a Scene cache.
+    pub(super) spatial: CameraCandidateIndex,
     camera_keys: BTreeSet<ScenePayloadKey>,
     camera_retry_keys: BTreeSet<ScenePayloadKey>,
     last_camera: Option<CameraSample>,
@@ -126,6 +127,11 @@ impl Default for ResidencyAuthority {
 }
 
 impl ResidencyAuthority {
+    pub(crate) fn rectangle_source_complete(&self) -> bool {
+        self.visual_composition.rectangle_source_complete()
+            && self.authored_lods.rectangle_source_complete()
+    }
+
     pub(crate) fn with_budgets(budgets: ResidencyBudgets) -> Self {
         Self {
             budgets,
@@ -147,6 +153,7 @@ impl ResidencyAuthority {
             cpu_reserved: 0,
             gpu_used: 0,
             active_scene: None,
+            spatial: CameraCandidateIndex::default(),
             camera_keys: BTreeSet::new(),
             camera_retry_keys: BTreeSet::new(),
             last_camera: None,

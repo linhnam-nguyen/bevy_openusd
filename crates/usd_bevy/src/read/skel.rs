@@ -413,3 +413,320 @@ pub fn skinned_points_at(
         Ok(None)
     }
 }
+
+/// Selection uses an explicit evaluated pose, never a permissive rest-pose
+/// fallback. Work is charged after decoding each source array and before
+/// deformation. The application owns the stage/time revision fence.
+fn charge_selection_work(remaining: &mut usize, amount: usize) -> Option<()> {
+    *remaining = remaining.checked_sub(amount)?;
+    Some(())
+}
+
+/// The renderer's native skinning route accepts one to sixteen normalized
+/// influences. Reject ambiguous/malformed bindings instead of truncating.
+/// This evaluates the canonical USD geometry; renderer-specific numerical
+/// equivalence is a separate qualification obligation.
+pub(crate) fn selection_deformed_points(
+    stage: &Stage,
+    mesh_path: &Path,
+    rest_points: &[[f32; 3]],
+    time: f64,
+    remaining: &mut usize,
+) -> Option<Vec<[f32; 3]>> {
+    if !time.is_finite() || rest_points.is_empty() {
+        return None;
+    }
+    let binding = binding_of(stage, mesh_path)?;
+    let skeleton_path = binding.skeleton.as_ref()?;
+    let skeleton = Skeleton::get(stage, skeleton_path.clone()).ok()??;
+    let resolver = SkeletonQuery::new(&skeleton).ok()??;
+    let joint_count = resolver.joint_order().len();
+    if joint_count == 0 || joint_count > usize::from(u16::MAX) + 1 {
+        return None;
+    }
+    charge_selection_work(remaining, joint_count.checked_mul(64)?)?;
+    let api = &binding.binding;
+    let authored = |attribute: Attribute| -> Option<Option<Attribute>> {
+        Some(attribute.has_authored_value().ok()?.then_some(attribute))
+    };
+    let indices = authored(api.joint_indices_attr())?;
+    let weights = authored(api.joint_weights_attr())?;
+    if indices.is_some() != weights.is_some() {
+        return None;
+    }
+    let skinned = indices.is_some();
+    let animation = match animation_source(stage, skeleton_path, &binding) {
+        Some(path) => Some(AnimQuery::new(Animation::get(stage, path).ok()??).ok()?),
+        None => None,
+    };
+    let morphed =
+        selection_morph_points(stage, api, animation.as_ref(), rest_points, time, remaining)?;
+    if !skinned {
+        return Some(morphed);
+    }
+    // Native and extended routes share the same validated joint influence
+    // census. Time-varying influence arrays are not a supported native route.
+    for attr in [indices.as_ref()?, weights.as_ref()?] {
+        if attr.num_time_samples().ok()? != 0 {
+            return None;
+        }
+    }
+    let properties = BindingProperties {
+        joint_indices: indices,
+        joint_weights: weights,
+        skinning_method: authored(api.skinning_method_attr())?,
+        geom_bind_transform: authored(api.geom_bind_transform_attr())?,
+        joints: authored(api.joints_attr())?,
+        ..BindingProperties::default()
+    };
+    let skinning = SkinningQuery::new(
+        api.prim().clone(),
+        properties,
+        resolver.joint_order().to_vec(),
+        Vec::<String>::new(),
+    )
+    .ok()?;
+    if !skinning.has_joint_influences()
+        || skinning.skinning_method().ok()?
+            != Some(openusd_schemas::skel::SkinningMethod::ClassicLinear)
+        || skinning.geom_bind_transform(None).ok()? != gf::Mat4d::IDENTITY
+        || skinning
+            .geom_bind_transform_attr()
+            .is_some_and(|attr| attr.num_time_samples().map_or(true, |count| count != 0))
+    {
+        return None;
+    }
+    let order = skinning.joint_order().unwrap_or(&[]);
+    let selected_count = if order.is_empty() {
+        joint_count
+    } else {
+        order.len()
+    };
+    if !order.is_empty() {
+        let joint_names = resolver
+            .joint_order()
+            .iter()
+            .collect::<std::collections::HashSet<_>>();
+        let mut seen = std::collections::HashSet::new();
+        if order
+            .iter()
+            .any(|name| !joint_names.contains(name) || !seen.insert(name))
+        {
+            return None;
+        }
+    }
+    let width = skinning.influences_per_component().max(1);
+    let input_count = if skinning.is_rigidly_deformed() {
+        1
+    } else {
+        rest_points.len()
+    };
+    charge_selection_work(remaining, input_count.checked_mul(width)?.checked_mul(2)?)?;
+    charge_selection_work(
+        remaining,
+        rest_points.len().checked_mul(width)?.checked_mul(16)?,
+    )?;
+    // This existing production validator distinguishes Standard4/Extended16
+    // from malformed or truncated influence sets. No new approximation.
+    crate::mesh::skin_fidelity(&skinning, rest_points.len(), selected_count).ok()?;
+    let rest = resolver.rest_local_transforms()?;
+    let inverse = resolver.inverse_bind_transforms()?;
+    if rest.len() != joint_count
+        || inverse.len() != joint_count
+        || rest
+            .iter()
+            .chain(inverse)
+            .any(|matrix| matrix.0.iter().any(|v| !v.is_finite()))
+    {
+        return None;
+    }
+    let locals = if let Some(anim) = animation.as_ref() {
+        let order = anim.joint_order();
+        charge_selection_work(remaining, order.len().checked_mul(64)?)?;
+        let joint_names = resolver
+            .joint_order()
+            .iter()
+            .collect::<std::collections::HashSet<_>>();
+        let mut seen = std::collections::HashSet::new();
+        if order
+            .iter()
+            .any(|name| !joint_names.contains(name) || !seen.insert(name))
+        {
+            return None;
+        }
+        if order.is_empty() {
+            rest.to_vec()
+        } else {
+            let sampled = anim.joint_local_transforms(TimeCode::new(time)).ok()??;
+            if sampled.len() != order.len() {
+                return None;
+            }
+            let mapper = AnimMapper::new(order, resolver.joint_order());
+            let mut mapped = rest.to_vec();
+            if !mapper.remap_into(&sampled, &mut mapped) {
+                return None;
+            }
+            mapped
+        }
+    } else {
+        rest.to_vec()
+    };
+    if locals.len() != joint_count || locals.iter().any(|m| m.0.iter().any(|v| !v.is_finite())) {
+        return None;
+    }
+    let skel = joint_local_to_skel_space(&locals, resolver.topology(), None)?;
+    let transforms = skinning_transforms(&skel, inverse)?;
+    if transforms.len() != joint_count
+        || transforms
+            .iter()
+            .any(|m| m.0.iter().any(|v| !v.is_finite()))
+    {
+        return None;
+    }
+    let pose = openusd_schemas::skel::Pose::from(transforms);
+    let points = morphed.into_iter().map(gf::Vec3f::from).collect::<Vec<_>>();
+    let evaluated = skinning
+        .skinned_points(&pose, &points, TimeCode::new(time))
+        .ok()??;
+    if evaluated.len() != rest_points.len() {
+        return None;
+    }
+    let evaluated = evaluated
+        .into_iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect::<Vec<_>>();
+    evaluated
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(evaluated)
+}
+
+fn selection_morph_points(
+    stage: &Stage,
+    api: &SkelBindingAPI,
+    animation: Option<&AnimQuery>,
+    rest: &[[f32; 3]],
+    time: f64,
+    remaining: &mut usize,
+) -> Option<Vec<[f32; 3]>> {
+    let names = api
+        .blend_shapes_attr()
+        .cast::<Vec<String>>()
+        .ok()?
+        .unwrap_or_default();
+    let targets = api.blend_shape_targets().ok()?;
+    if names.len() != targets.len() {
+        return None;
+    }
+    charge_selection_work(remaining, rest.len())?;
+    if names.is_empty() {
+        return Some(rest.to_vec());
+    }
+    if names.len() > bevy::mesh::morph::MAX_MORPH_WEIGHTS {
+        return None;
+    }
+    let anim = animation?;
+    let order = anim.blend_shape_order();
+    let weights = anim.blend_shape_weights(TimeCode::new(time)).ok()??;
+    if order.len() != weights.len() || weights.iter().any(|w| !w.is_finite()) {
+        return None;
+    }
+    charge_selection_work(remaining, order.len().checked_add(names.len())?)?;
+    let mut by_name = std::collections::HashMap::new();
+    for (name, weight) in order.iter().zip(weights) {
+        if by_name.insert(name.as_str(), weight).is_some() {
+            return None;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut owned: Vec<(f32, Vec<gf::Vec3f>, Vec<i32>)> = Vec::new();
+    for (name, target) in names.iter().zip(targets) {
+        if !seen.insert(name) {
+            return None;
+        }
+        let weight = by_name.get(name.as_str()).copied().unwrap_or(0.0);
+        let shape = BlendShape::get(stage, target).ok()??;
+        let offsets = shape.offsets().ok()??;
+        let indices = shape.point_indices().ok()?.unwrap_or_default();
+        let count = if indices.is_empty() {
+            rest.len()
+        } else {
+            indices.len()
+        };
+        charge_selection_work(remaining, offsets.len().checked_add(indices.len())?)?;
+        if offsets.len() != count
+            || offsets
+                .iter()
+                .any(|v| !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite())
+        {
+            return None;
+        }
+        let mut unique = std::collections::HashSet::new();
+        if indices
+            .iter()
+            .any(|&i| usize::try_from(i).map_or(true, |i| i >= rest.len() || !unique.insert(i)))
+        {
+            return None;
+        }
+        // Inbetween interpolation uses the same canonical OpenUSD helper as
+        // SkinRoute; every authored input is validated, never silently skipped.
+        let inbetweens = shape.inbetweens().ok()?;
+        let mut samples = Vec::new();
+        let mut sample_weights = std::collections::HashSet::new();
+        for entry in inbetweens {
+            let w = entry.weight().ok()??;
+            let o = entry.offsets().ok()??;
+            charge_selection_work(remaining, o.len().checked_add(1)?)?;
+            if !w.is_finite()
+                || o.len() != count
+                || o.iter()
+                    .any(|v| !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite())
+                || !sample_weights.insert(if w == 0.0 { 0 } else { w.to_bits() })
+            {
+                return None;
+            }
+            samples.push((w, o));
+        }
+        if weight == 0.0 {
+            continue;
+        }
+        charge_selection_work(remaining, count.checked_mul(4)?)?;
+        if samples.is_empty() {
+            owned.push((weight, offsets, indices));
+        } else {
+            let refs: Vec<InbetweenRef> = samples.iter().map(|(w, o)| (*w, o.as_slice())).collect();
+            let resolved = resolve_blend_shape_offsets(weight, &refs, &offsets)?;
+            owned.push((1.0, resolved, indices));
+        }
+    }
+    if owned.is_empty() {
+        return Some(rest.to_vec());
+    }
+    let shapes: Vec<BlendShapeWeighted> = owned
+        .iter()
+        .map(|(weight, offsets, indices)| BlendShapeWeighted {
+            weight: *weight,
+            offsets,
+            point_indices: indices,
+        })
+        .collect();
+    let points = rest
+        .iter()
+        .copied()
+        .map(gf::Vec3f::from)
+        .collect::<Vec<_>>();
+    let morphed = apply_blend_shapes(&points, &shapes)?;
+    if morphed.len() != rest.len() {
+        return None;
+    }
+    let morphed = morphed
+        .into_iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect::<Vec<_>>();
+    morphed
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(morphed)
+}

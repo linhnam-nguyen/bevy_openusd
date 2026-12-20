@@ -68,6 +68,7 @@ pub(super) fn sync_viewport_input(
         Move(egui::Pos2),
         Scroll(Vec2),
         Escape,
+        HierarchyStep(bool),
         FocusAmbiguous,
     }
     // egui 0.37 may clear keyboard focus during begin_pass on Escape.
@@ -117,6 +118,15 @@ pub(super) fn sync_viewport_input(
                     key: egui::Key::Escape,
                     ..
                 } => None,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                    Some(OrderedViewportEvent::HierarchyStep(modifiers.shift))
+                }
                 egui::Event::Key { pressed: true, .. } => {
                     Some(OrderedViewportEvent::FocusAmbiguous)
                 }
@@ -179,6 +189,12 @@ pub(super) fn sync_viewport_input(
             OrderedViewportEvent::Escape => {
                 if viewport_accepts_escape {
                     nav.cancel_gesture();
+                }
+                continue;
+            }
+            OrderedViewportEvent::HierarchyStep(reverse) => {
+                if viewport_accepts_escape && ordered_cursor_in_viewport {
+                    nav.record_hierarchy_step(reverse);
                 }
                 continue;
             }

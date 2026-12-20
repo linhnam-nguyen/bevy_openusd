@@ -673,6 +673,7 @@ fn queued_click_rejects_changed_view_and_returned_camera_pose() {
         section_clip_revision: Some(7),
     };
     let click = QueuedPickIntent {
+        source_revision: None,
         sequence: 1,
         origin: CommandOrigin::TrustedLocal,
         pointer: Vec2::new(200.0, 100.0),
@@ -770,6 +771,7 @@ fn queued_click_rejects_changed_view_and_returned_camera_pose() {
         generation: 10,
     };
     let stamped = StampedPress {
+        source_revision: None,
         edge: primary_down,
         origin: CommandOrigin::TrustedLocal,
         view_stamp: base,
@@ -843,6 +845,7 @@ fn queued_click_remains_valid_only_in_unchanged_view() {
         section_clip_revision: None,
     };
     let click = QueuedPickIntent {
+        source_revision: None,
         sequence: 42,
         origin: CommandOrigin::TrustedLocal,
         pointer: Vec2::new(20.0, 30.0),

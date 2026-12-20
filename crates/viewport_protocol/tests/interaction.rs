@@ -29,11 +29,10 @@ fn modifier_priority_and_empty_candidate_transactions() {
         }),
         SelectionOperation::Remove
     );
-    for operation in [
-        SelectionOperation::Replace,
-        SelectionOperation::Add,
-        SelectionOperation::Remove,
-    ] {
+    assert!(
+        matches!(SelectionOperation::Replace.rectangle(Vec::new()), Some(viewport_protocol::ViewportCommand::ReplaceSelection { targets, primary: None }) if targets.is_empty())
+    );
+    for operation in [SelectionOperation::Add, SelectionOperation::Remove] {
         assert!(operation.rectangle(Vec::new()).is_none());
     }
 }

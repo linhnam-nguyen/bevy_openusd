@@ -56,6 +56,12 @@ pub struct InteractionReadModel {
     pub stamp: InteractionStamp,
     pub raw_hit: Option<GeometricHit>,
     pub resolved_hover: Option<SceneAnchor>,
+    /// Logical focus is published separately from the original geometric hit.
+    /// Old peers can omit it; absence never creates a physical target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_hover: Option<crate::HierarchyGroupHover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_coverage: Option<crate::HierarchyGroupCoverageSnapshot>,
     /// Confirmed selection remains in the existing SelectionReadModel. The
     /// stamp binds this projection to that authoritative transaction revision.
     pub active_tool: Option<ActiveInteractionTool>,

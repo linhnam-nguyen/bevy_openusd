@@ -899,7 +899,8 @@ fn reconcile_surfaces(
             |selected| selected.renderables().contains(&entity),
         );
         let excluded = projection.is_outside(entity);
-        let section_clipped = !excluded && projection.section_candidates.contains(&entity);
+        let section_clipped =
+            selected && !excluded && projection.section_candidates.contains(&entity);
         let cropped = !excluded && projection.crop_candidates.contains(&entity);
         let entity_opacity = opacity.filter(|_| selected && !excluded);
         let desired = section_clipped || cropped || entity_opacity.is_some();
