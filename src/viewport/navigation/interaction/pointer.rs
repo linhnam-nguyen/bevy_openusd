@@ -383,6 +383,52 @@ pub(crate) fn prepare_interaction(
         selection: selection.revision(),
         stream: input.generation,
     };
+    if authority.alignment_active() {
+        authority.reconcile_alignment(
+            &input,
+            gate.locked()
+                || view
+                    .all_cameras
+                    .iter()
+                    .filter(|camera| camera.is_active)
+                    .count()
+                    != 1,
+            scope,
+        );
+        input.set_surface_ownership(authority.alignment_active());
+        input.set_tool_ownership(authority.owns_pointer());
+        if authority.alignment_active() {
+            if input.ordered_edges_overflowed() {
+                authority.end_alignment(&input);
+                input.retire_ordered_input();
+                input.set_surface_ownership(false);
+                input.set_tool_ownership(authority.owns_pointer());
+                return;
+            }
+            if !gate.locked()
+                && !authority.blocked()
+                && !capture.is_some_and(|capture| capture.wants_pointer)
+                && input.can_resolve_pick()
+                && !input.has_selection_owner()
+                && !clicks.has_ordered_work(input.primary_epoch())
+            {
+                if input.take_escape_head() {
+                    authority.end_alignment(&input);
+                    input.set_surface_ownership(false);
+                    input.set_tool_ownership(authority.owns_pointer());
+                    return;
+                }
+                input.prune_unowned_prefix();
+                input.drop_navigation_head();
+                input.classify_normal_head();
+            }
+        }
+        return;
+    }
+    if input.surface_pick_active() {
+        input.set_surface_ownership(false);
+        input.set_tool_ownership(authority.owns_pointer());
+    }
     let crop_active = authority.crop_tool_active();
     if let Some(crop) = crop.as_deref_mut() {
         let invalid_view = view
@@ -644,6 +690,35 @@ pub(crate) fn prepare_interaction(
                 return;
             }
             *transform = section.transform;
+        }
+        if let Some(tool_context) = input.take_tool_context() {
+            if !authority.dragging()
+                && !ui_captured
+                && input.focused
+                && input.idle_for_actions()
+                && tool_context.gesture_revision == input.gesture_revision()
+                && tool_context.generation == input.generation
+                && tool_context.viewport_size == input.viewport_size
+            {
+                if let (Some(position), Some(camera_revision)) =
+                    (tool_context.position, view.observed_revision)
+                {
+                    let stamp = viewport_protocol::viewport::interaction::InteractionStamp {
+                        stage_generation: scope.stage,
+                        scene_revision: scope.scene,
+                        hierarchy_revision: context.hierarchy,
+                        stream_generation: scope.stream,
+                        camera_revision,
+                        selection_revision: scope.selection,
+                        gesture_revision: tool_context.gesture_revision,
+                    };
+                    if position.cmpge(Vec2::ZERO).all()
+                        && position.cmple(tool_context.viewport_size).all()
+                    {
+                        authority.accept_tool_context(position, tool_context.viewport_size, stamp);
+                    }
+                }
+            }
         }
         // Consume one event at a time under the lease that owns it. When a
         // release or Escape ends the lease, the next iteration re-arbitrates

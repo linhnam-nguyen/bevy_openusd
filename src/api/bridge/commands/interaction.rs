@@ -13,7 +13,10 @@ use crate::viewport::navigation::interaction::{
 pub(super) fn resolve_request(
     request: &InteractionRequest,
     origin: &crate::api::CommandOrigin,
+    request_id: &str,
+    source_frame: Option<&crate::viewport::navigation::selection::rectangle_frame::FrameStamp>,
     state: &mut ApplyViewportCommandState<'_, '_>,
+    outbox: &mut crate::api::ViewportEventOutbox,
     _permit: &ControllerEffectPermit<'_>,
 ) -> Result<Option<ViewportCommand>, &'static str> {
     // The caller already qualified this origin under the execution fence.
@@ -30,20 +33,22 @@ pub(super) fn resolve_request(
     if state.candidate.is_some() || state.timeline_interaction.locked() || !state.spawned.0 {
         return Err("Interaction is unavailable during stage activation");
     }
-    let view = state.camera_access.p0();
-    let Some(input) = view.input.as_deref() else {
-        return Err("Viewport input unavailable");
+    let (stamp, ready) = {
+        let view = state.camera_access.p0();
+        if view.input.is_none() {
+            return Err("Viewport input unavailable");
+        }
+        view.stamp(
+            state.configuration.p0().activation_generation,
+            state.scene_index.revision(),
+            state
+                .current_projection
+                .as_ref()
+                .map_or(0, |projection| projection.revision()),
+            state.selected_targets.revision(),
+            state.section_box.as_deref(),
+        )
     };
-    let (stamp, ready) = view.stamp(
-        state.configuration.p0().activation_generation,
-        state.scene_index.revision(),
-        state
-            .current_projection
-            .as_ref()
-            .map_or(0, |projection| projection.revision()),
-        state.selected_targets.revision(),
-        state.section_box.as_deref(),
-    );
     let mut actions = action_context(
         !interaction.blocked() && (ready || interaction.active()),
         interaction.has_subscriber(),
@@ -54,6 +59,7 @@ pub(super) fn resolve_request(
         interaction.active(),
         interaction.dragging(),
     );
+    actions.alignment_active = interaction.alignment_active();
     actions.crop = state
         .crop
         .as_ref()
@@ -63,9 +69,182 @@ pub(super) fn resolve_request(
         &state.scene_index,
         stamp.selection_revision,
     );
+    let scope = ToolScope {
+        stage: stamp.stage_generation,
+        scene: stamp.scene_revision,
+        selection: stamp.selection_revision,
+        stream: stamp.stream_generation,
+    };
+    if matches!(
+        request,
+        InteractionRequest::Invoke {
+            action_id,
+            context_id: Some(_),
+            ..
+        } if matches!(action_id.as_str(), "context.frame" | "section.enable" | "surface.align")
+    ) && !interaction.context_frame_matches(stamp, source_frame)
+    {
+        return Err("Context geometry changed or is not qualified");
+    }
+    // Full contextual geometry is rechecked above; repeat scoped bounds only
+    // for the action that needs them, not Hide/Select or toolbar hover.
+    let revalidate_bounds = matches!(
+        request,
+        InteractionRequest::Invoke {
+            action_id,
+            context_id: Some(_),
+            ..
+        } if matches!(action_id.as_str(), "context.frame" | "section.enable")
+    );
+    interaction.qualify_actions(
+        stamp,
+        &mut actions,
+        &state.scene_index,
+        &state.crop_fit,
+        revalidate_bounds,
+    );
     let resolution = interaction.invoke(origin.session(), request, stamp, actions)?;
     match resolution {
         ActionResolution::Command(command) => Ok(Some(command)),
+        ActionResolution::Visibility { mode, targets } => {
+            state.queue_tree_command(
+                crate::api::ViewportTreeCommand::ScopedVisibility {
+                    request_id: request_id.to_owned(),
+                    mode,
+                    targets,
+                    selection_revision: stamp.selection_revision,
+                    scene_revision: stamp.scene_revision,
+                    stage_generation: stamp.stage_generation,
+                    source_session: origin.session().cloned(),
+                    stream_generation: stamp.stream_generation,
+                    gesture_revision: stamp.gesture_revision,
+                },
+                origin.clone(),
+                stamp.stage_generation,
+                outbox,
+            );
+            Ok(None)
+        }
+        ActionResolution::Frame { targets } => {
+            let bounds = match targets.as_deref() {
+                None => state
+                    .crop_fit
+                    .bounds(None, &state.scene_index, stamp.selection_revision),
+                Some(targets) if targets == state.selected_targets.0.targets.as_slice() => state
+                    .crop_fit
+                    .bounds(Some(targets), &state.scene_index, stamp.selection_revision),
+                Some(targets) if source_frame.is_some() => state
+                    .crop_fit
+                    .contextual_bounds(targets, &state.scene_index),
+                _ => None,
+            }
+            .ok_or("Complete framing bounds unavailable")?;
+            if !matches!(
+                *state.camera_mount,
+                crate::viewport::navigation::camera::CameraMount::Arcball
+            ) {
+                return Err("Authored camera is mounted");
+            }
+            let config = state
+                .camera_navigation
+                .as_deref()
+                .copied()
+                .unwrap_or_default();
+            let mut cameras = state.camera_access.p1();
+            let (_, camera, mut transform, mut rig, mut projection, mut orbit) = cameras
+                .single_mut()
+                .map_err(|_| "Free camera unavailable")?;
+            if !camera.is_active {
+                return Err("Free camera unavailable");
+            }
+            use crate::viewport::navigation::camera::{
+                FramingOutcome, apply_framing_fit, effective_viewport_size, frame_bounds_for_camera,
+            };
+            let size = effective_viewport_size(Some(camera));
+            let FramingOutcome::Fit(fit) =
+                frame_bounds_for_camera(Some(bounds), &rig, &projection, size, &config)
+            else {
+                return Err("Cannot frame scope in the current camera");
+            };
+            apply_framing_fit(
+                fit,
+                &mut rig,
+                &mut transform,
+                Some(&mut orbit),
+                Some(&mut projection),
+                size,
+            );
+            state.fly_to.cancel();
+            Ok(None)
+        }
+        ActionResolution::SectionScope(targets) => {
+            if targets == state.selected_targets.0.targets {
+                return Ok(Some(ViewportCommand::SetSectionBox { enabled: true }));
+            }
+            if source_frame.is_none()
+                || state
+                    .crop_fit
+                    .contextual_bounds(&targets, &state.scene_index)
+                    .is_none()
+            {
+                return Err("Complete contextual Section Box bounds unavailable");
+            }
+            let section = state
+                .section_box
+                .as_deref_mut()
+                .ok_or("Section Box unavailable")?;
+            section.set_context_targets(targets, stamp.stage_generation);
+            Ok(Some(ViewportCommand::SetSectionBox { enabled: true }))
+        }
+        ActionResolution::BeginAlignment => {
+            let view = state.camera_access.p0();
+            let Some(input) = view.input.as_deref() else {
+                return Err("Viewport input unavailable");
+            };
+            if input.buttons != viewport_protocol::PointerButtons::default()
+                || !interaction.begin_alignment(input, origin, scope)
+            {
+                return Err("Cannot start surface alignment during another gesture");
+            }
+            state.fly_to.cancel();
+            Ok(None)
+        }
+        ActionResolution::AlignSurface(surface) => {
+            if source_frame != Some(surface.frame.as_ref()) {
+                return Err("Surface geometry changed after the pick");
+            }
+            if !matches!(
+                *state.camera_mount,
+                crate::viewport::navigation::camera::CameraMount::Arcball
+            ) {
+                return Err("Authored camera is mounted");
+            }
+            {
+                let mut cameras = state.camera_access.p1();
+                let (_, camera, mut transform, mut rig, projection, mut orbit) = cameras
+                    .single_mut()
+                    .map_err(|_| "Free camera unavailable")?;
+                if !camera.is_active {
+                    return Err("Free camera unavailable");
+                }
+                let candidate = crate::viewport::navigation::interaction::aligned_rig(
+                    &rig,
+                    &transform,
+                    &projection,
+                    surface.point,
+                    surface.normal,
+                )
+                .ok_or("Surface cannot be aligned in the current camera")?;
+                crate::viewport::navigation::camera::apply_rig(&candidate, &mut transform);
+                *rig = candidate;
+                crate::viewport::navigation::camera::sync_pan_orbit_from_arcball(&rig, &mut orbit);
+            }
+            state.fly_to.cancel();
+            if let Some(input) = state.camera_access.p0().input.as_deref() {
+                interaction.end_alignment(input);
+            }
+            Ok(None)
+        }
         ActionResolution::FitCrop { selection } => {
             let targets = selection.then_some(state.selected_targets.0.targets.as_slice());
             let (min, max) = state
@@ -78,18 +257,12 @@ pub(super) fn resolve_request(
         }
         ActionResolution::BeginCrop => {
             let crop = state.crop.as_deref().ok_or("Crop unavailable")?;
+            let view = state.camera_access.p0();
+            let Some(input) = view.input.as_deref() else {
+                return Err("Viewport input unavailable");
+            };
             if input.buttons != viewport_protocol::PointerButtons::default()
-                || !interaction.begin_crop(
-                    input,
-                    origin,
-                    ToolScope {
-                        stage: stamp.stage_generation,
-                        scene: stamp.scene_revision,
-                        selection: stamp.selection_revision,
-                        stream: stamp.stream_generation,
-                    },
-                    crop,
-                )
+                || !interaction.begin_crop(input, origin, scope, crop)
             {
                 return Err("Cannot start crop manipulation during another gesture");
             }
@@ -98,6 +271,10 @@ pub(super) fn resolve_request(
         ActionResolution::Uncrop => {
             if interaction.crop_tool_active() {
                 let crop = state.crop.as_deref_mut().ok_or("Crop unavailable")?;
+                let view = state.camera_access.p0();
+                let Some(input) = view.input.as_deref() else {
+                    return Err("Viewport input unavailable");
+                };
                 interaction.end_tool(true, &mut crop.box_pose, input);
             }
             state.crop.as_deref_mut().ok_or("Crop unavailable")?.clear();
@@ -107,19 +284,12 @@ pub(super) fn resolve_request(
             let Some(section) = state.section_box.as_deref() else {
                 return Err("Section Box is unavailable");
             };
+            let view = state.camera_access.p0();
+            let Some(input) = view.input.as_deref() else {
+                return Err("Viewport input unavailable");
+            };
             if input.buttons != viewport_protocol::PointerButtons::default()
-                || !interaction.begin_section(
-                    true,
-                    input,
-                    origin,
-                    ToolScope {
-                        stage: stamp.stage_generation,
-                        scene: stamp.scene_revision,
-                        selection: stamp.selection_revision,
-                        stream: stamp.stream_generation,
-                    },
-                    section,
-                )
+                || !interaction.begin_section(true, input, origin, scope, section)
             {
                 return Err("Cannot start section manipulation during another gesture");
             }
@@ -129,6 +299,10 @@ pub(super) fn resolve_request(
             if interaction.tool_origin() != Some(origin) {
                 return Err("The active tool belongs to a different controller");
             }
+            let view = state.camera_access.p0();
+            let Some(input) = view.input.as_deref() else {
+                return Err("Viewport input unavailable");
+            };
             if matches!(resolution, ActionResolution::FinishTool)
                 && (interaction.dragging() || input.buttons.primary)
             {

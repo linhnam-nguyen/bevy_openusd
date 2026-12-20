@@ -126,3 +126,78 @@ fn independent_fences_do_not_share_revision_or_aba_state() {
     resident.observe(Some(stamp));
     assert!(!resident.matches(resident_revision));
 }
+
+#[test]
+fn per_hit_static_surface_alignment_allows_unrelated_deformed_sibling_and_rejects_unsupported_hits()
+{
+    let mut world = World::new();
+    let static_entity = world.spawn_empty().id();
+    let skinned_entity = world.spawn_empty().id();
+    let morphed_entity = world.spawn_empty().id();
+    let packed_entity = world.spawn_empty().id();
+    let lod_entity = world.spawn_empty().id();
+    let untracked_entity = world.spawn_empty().id();
+
+    let static_ticks = [
+        Some(Tick::new(1)),
+        None,
+        None,
+        Some(Tick::new(1)),
+        None,
+        None,
+        None,
+        None,
+    ];
+    let mut skinned_ticks = static_ticks;
+    skinned_ticks[6] = Some(Tick::new(2));
+    let mut morphed_ticks = static_ticks;
+    morphed_ticks[7] = Some(Tick::new(3));
+    let mut packed_ticks = static_ticks;
+    packed_ticks[1] = Some(Tick::new(4));
+    let mut lod_ticks = static_ticks;
+    lod_ticks[2] = Some(Tick::new(5));
+
+    let mut stamp = fixture_stamp();
+    resident_proof(&mut stamp).sources.insert(
+        static_entity,
+        GeometryStamp {
+            ticks: static_ticks,
+        },
+    );
+    assert!(
+        stamp.static_surface_alignment_ready_for(static_entity),
+        "static CPU triangle hit alone must qualify"
+    );
+
+    resident_proof(&mut stamp).sources.insert(
+        skinned_entity,
+        GeometryStamp {
+            ticks: skinned_ticks,
+        },
+    );
+    resident_proof(&mut stamp).sources.insert(
+        morphed_entity,
+        GeometryStamp {
+            ticks: morphed_ticks,
+        },
+    );
+    resident_proof(&mut stamp).sources.insert(
+        packed_entity,
+        GeometryStamp {
+            ticks: packed_ticks,
+        },
+    );
+    resident_proof(&mut stamp)
+        .sources
+        .insert(lod_entity, GeometryStamp { ticks: lod_ticks });
+
+    assert!(
+        stamp.static_surface_alignment_ready_for(static_entity),
+        "unrelated deformed/packed/LOD siblings must not disqualify a static CPU hit"
+    );
+    assert!(!stamp.static_surface_alignment_ready_for(skinned_entity));
+    assert!(!stamp.static_surface_alignment_ready_for(morphed_entity));
+    assert!(!stamp.static_surface_alignment_ready_for(packed_entity));
+    assert!(!stamp.static_surface_alignment_ready_for(lod_entity));
+    assert!(!stamp.static_surface_alignment_ready_for(untracked_entity));
+}

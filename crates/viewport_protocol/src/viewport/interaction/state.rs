@@ -41,6 +41,7 @@ pub struct ContextRequest {
 pub enum InteractionToolKind {
     SectionManipulation,
     CropManipulation,
+    SurfaceAlignment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

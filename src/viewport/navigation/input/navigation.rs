@@ -240,6 +240,9 @@ pub(crate) struct ViewportNavigationInput {
     travel_start: Option<Vec2>,
     travel_dragged: bool,
     tool_owns_pointer: bool,
+    surface_pick: bool,
+    tool_context: Option<GestureEdge>,
+    tool_context_release: Option<GestureEdge>,
     focus_admission: FocusAdmission,
     pub(crate) logical_pixels_per_input_unit: f32,
     primary_edges: VecDeque<GestureEdge>,
@@ -281,6 +284,9 @@ impl Default for ViewportNavigationInput {
             travel_start: None,
             travel_dragged: false,
             tool_owns_pointer: false,
+            surface_pick: false,
+            tool_context: None,
+            tool_context_release: None,
             focus_admission: FocusAdmission::Armed,
             logical_pixels_per_input_unit: 1.0,
             primary_edges: VecDeque::new(),
@@ -344,7 +350,7 @@ impl ViewportNavigationInput {
     }
 
     pub(crate) fn pick_admitted(&self) -> bool {
-        !self.tool_owns_pointer
+        !self.tool_owns_pointer || self.surface_pick
     }
 
     /// An idle focus transfer preserves released gestures for resolution.
@@ -370,6 +376,39 @@ impl ViewportNavigationInput {
             && self.wheel_delta == Vec2::ZERO
             && !self.has_selection_owner()
             && self.primary_edges.is_empty()
+    }
+
+    pub(crate) fn surface_pick_active(&self) -> bool {
+        self.surface_pick
+    }
+
+    pub(crate) fn take_tool_context(&mut self) -> Option<GestureEdge> {
+        self.tool_context_release.take()
+    }
+
+    pub(crate) fn set_surface_ownership(&mut self, owned: bool) {
+        if self.surface_pick != owned {
+            self.surface_pick = owned;
+            self.set_tool_ownership(owned);
+        }
+    }
+
+    pub(crate) fn take_escape_head(&mut self) -> bool {
+        if self
+            .primary_edges
+            .front()
+            .is_some_and(|edge| edge.phase == GesturePhase::Escape)
+        {
+            self.primary_edges.pop_front();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn drop_navigation_head(&mut self) {
+        while self.navigation_at_head() {
+            self.primary_edges.pop_front();
+        }
     }
 
     pub(crate) fn set_tool_ownership(&mut self, owned: bool) {
@@ -603,7 +642,9 @@ impl ViewportNavigationInput {
     }
 
     pub(crate) fn classify_normal_head(&mut self) -> bool {
-        if self.selection_owner.is_some() || self.tool_owns_pointer || self.primary_edges_overflowed
+        if self.selection_owner.is_some()
+            || (self.tool_owns_pointer && !self.surface_pick)
+            || self.primary_edges_overflowed
         {
             return false;
         }
@@ -827,6 +868,8 @@ impl ViewportNavigationInput {
             if let Some(kind) = kind {
                 self.record_pick_edge(GesturePhase::Cancel, kind, position, modifiers, buttons);
             }
+            self.tool_context = None;
+            self.tool_context_release = None;
             self.reset_frame_motion();
         }
         let after = self.gesture.owner();
@@ -836,6 +879,24 @@ impl ViewportNavigationInput {
             self.tool_gesture_id = None;
             self.travel_start = position;
             self.travel_dragged = false;
+            if self.tool_owns_pointer && !self.surface_pick && after == GestureOwner::Context {
+                self.tool_context_release = None;
+                self.tool_context = Some(GestureEdge {
+                    phase: GesturePhase::Press,
+                    buttons,
+                    kind: PickGestureKind::Context,
+                    dragged: false,
+                    gesture_revision: self.physical_gesture_id,
+                    position,
+                    modifiers,
+                    viewport_size: self.viewport_size,
+                    generation: self.generation,
+                });
+            }
+        }
+        if self.tool_owns_pointer && !self.surface_pick && (buttons.primary || buttons.auxiliary) {
+            self.tool_context = None;
+            self.tool_context_release = None;
         }
         self.observe_gesture_position(position);
         let pick_owner = |owner| matches!(owner, GestureOwner::Selection | GestureOwner::Context);
@@ -852,6 +913,25 @@ impl ViewportNavigationInput {
             } else {
                 PickGestureKind::Selection
             };
+            if self.tool_owns_pointer && !self.surface_pick && before == GestureOwner::Context {
+                if let Some(press) = self.tool_context.take() {
+                    if !self.travel_dragged
+                        && press
+                            .position
+                            .zip(position)
+                            .is_some_and(|(start, end)| !self.moved_beyond_threshold(start, end))
+                        && press.generation == self.generation
+                        && press.viewport_size == self.viewport_size
+                    {
+                        self.tool_context_release = Some(GestureEdge {
+                            phase: GesturePhase::Release,
+                            buttons,
+                            position,
+                            ..press
+                        });
+                    }
+                }
+            }
             self.record_pick_edge(GesturePhase::Release, kind, position, modifiers, buttons);
         }
         if after == GestureOwner::Idle {
@@ -909,6 +989,8 @@ impl ViewportNavigationInput {
 
     fn cancel_primary_input(&mut self) {
         self.hierarchy_steps.clear();
+        self.tool_context = None;
+        self.tool_context_release = None;
         self.selection_owner = None;
         self.tool_gesture_id = None;
         self.camera_authorized = false;

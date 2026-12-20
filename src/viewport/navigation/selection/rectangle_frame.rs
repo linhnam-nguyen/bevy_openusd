@@ -79,7 +79,7 @@ enum GeometryProof {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct FrameStamp {
+pub(crate) struct FrameStamp {
     scene: u64,
     hierarchy: Option<u64>,
     stage: Option<u64>,
@@ -97,6 +97,24 @@ fn changed<T: DetectChanges>(value: Option<T>) -> Option<Tick> {
 }
 
 impl FrameStamp {
+    /// Static CPU triangles describe only an ordinary, unskinned, unmorphed
+    /// resident mesh source. Qualify the hit entity itself so unrelated
+    /// deformed siblings do not block a valid static hit, while hits on
+    /// deformed, packed, generated-LOD, canonical, or untracked entities fail
+    /// closed.
+    pub(crate) fn static_surface_alignment_ready_for(&self, entity: Entity) -> bool {
+        match &self.geometry {
+            GeometryProof::Resident(proof) => proof.sources.get(&entity).is_some_and(|source| {
+                source.ticks[0].is_some()
+                    && source.ticks[1].is_none()
+                    && source.ticks[2].is_none()
+                    && source.ticks[6].is_none()
+                    && source.ticks[7].is_none()
+            }),
+            GeometryProof::Canonical { .. } => false,
+        }
+    }
+
     pub(super) fn route(&self) -> FrameRoute {
         match &self.geometry {
             GeometryProof::Canonical { .. } => FrameRoute::Canonical,

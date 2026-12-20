@@ -115,8 +115,32 @@ pub(crate) struct CropFitSources<'w, 's> {
     cameras: Query<'w, 's, &'static Camera, With<Camera3d>>,
     projected:
         Option<Res<'w, crate::viewport::navigation::selection::SelectedRenderableProjection>>,
+    contextual_renderables: Query<'w, 's, super::bounds::ContextualRenderableItem<'static>>,
 }
 impl CropFitSources<'_, '_> {
+    pub(crate) fn contextual_bounds(
+        &self,
+        targets: &[SceneAnchor],
+        index: &SceneAnchorIndex,
+    ) -> Option<(Vec3, Vec3)> {
+        if self
+            .cameras
+            .iter()
+            .filter(|camera| camera.is_active)
+            .count()
+            != 1
+        {
+            return None;
+        }
+        super::bounds::contextual_bounds(targets, index, &self.contextual_renderables)
+            .map(|bounds| (bounds.min, bounds.max))
+    }
+
+    pub(crate) fn scene_ready(&self, index: &SceneAnchorIndex, selection_revision: u64) -> bool {
+        self.bounds(None, index, selection_revision)
+            .is_some_and(|(min, max)| min.is_finite() && max.is_finite() && min.cmple(max).all())
+    }
+
     pub(crate) fn selection_ready(
         &self,
         targets: &[SceneAnchor],

@@ -245,3 +245,454 @@ fn material_only_component_change_does_not_reconcile_section_box() {
             .is_some()
     );
 }
+
+fn logical_record(
+    path: &str,
+    parent: Option<&str>,
+    child_count: u32,
+) -> crate::cache::scene::hierarchy::LogicalPrimRecord {
+    use crate::cache::contract::HierarchyChildCount;
+    crate::cache::scene::hierarchy::LogicalPrimRecord {
+        anchor: SceneAnchor::active_session(path),
+        parent: parent.map(SceneAnchor::active_session),
+        prim_path: path.to_owned(),
+        label: path.rsplit('/').next().unwrap_or(path).to_owned(),
+        display_name: None,
+        type_name: Some(if child_count > 0 { "Xform" } else { "Mesh" }.to_owned()),
+        child_count: HierarchyChildCount::Known(child_count),
+        authored_visible: true,
+        geometry_ref: None,
+    }
+}
+
+fn build_parent_with_two_children_app(
+    canonical: bool,
+    children_unknown: bool,
+    bind_second_child: bool,
+) -> (App, SceneAnchor, Entity, Entity, Entity) {
+    use crate::cache::scene::hierarchy::{
+        LogicalHierarchyCandidate, LogicalOccurrence, LogicalOccurrenceForest,
+    };
+    use std::collections::HashMap;
+
+    let mut app = App::new();
+    let parent_anchor = SceneAnchor::active_session("/World/Parent");
+    let child_a_anchor = SceneAnchor::active_session("/World/Parent/ChildA");
+    let child_b_anchor = SceneAnchor::active_session("/World/Parent/ChildB");
+
+    let child_a = app
+        .world_mut()
+        .spawn((
+            Mesh3d::default(),
+            GlobalTransform::from_xyz(1.0, 0.0, 0.0),
+            Aabb::from_min_max(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(1.0, 2.0, 3.0)),
+        ))
+        .id();
+    let child_b = app
+        .world_mut()
+        .spawn((
+            Mesh3d::default(),
+            GlobalTransform::from_xyz(10.0, 0.0, 0.0),
+            Aabb::from_min_max(Vec3::new(0.0, -1.0, -1.0), Vec3::new(2.0, 3.0, 5.0)),
+        ))
+        .id();
+    let parent = app
+        .world_mut()
+        .spawn(GlobalTransform::IDENTITY)
+        .add_children(&[child_a, child_b])
+        .id();
+
+    let records = vec![
+        logical_record("/World/Parent", None, 2),
+        logical_record("/World/Parent/ChildA", Some("/World/Parent"), 0),
+        logical_record("/World/Parent/ChildB", Some("/World/Parent"), 0),
+    ];
+    let occurrences = HashMap::from([
+        (
+            parent_anchor.clone(),
+            LogicalOccurrence {
+                parent: None,
+                children_unknown,
+                authored_visible: true,
+            },
+        ),
+        (
+            child_a_anchor.clone(),
+            LogicalOccurrence {
+                parent: Some(parent_anchor.clone()),
+                children_unknown: false,
+                authored_visible: true,
+            },
+        ),
+        (
+            child_b_anchor.clone(),
+            LogicalOccurrence {
+                parent: Some(parent_anchor.clone()),
+                children_unknown: false,
+                authored_visible: true,
+            },
+        ),
+    ]);
+
+    let mut index = SceneAnchorIndex::default();
+    index.install_logical_hierarchy(
+        LogicalHierarchyCandidate {
+            records,
+            forest: LogicalOccurrenceForest {
+                occurrences,
+                canonical,
+            },
+        },
+        1,
+    );
+    index.bind_authority_test_resident(parent, &parent_anchor.prim_path);
+    index.bind_authority_test_resident(child_a, &child_a_anchor.prim_path);
+    if bind_second_child {
+        index.bind_authority_test_resident(child_b, &child_b_anchor.prim_path);
+    }
+    app.insert_resource(index);
+
+    (app, parent_anchor, parent, child_a, child_b)
+}
+
+fn eval_contextual_bounds(app: &mut App, targets: Vec<SceneAnchor>) -> Option<SectionBoxBounds> {
+    #[derive(Resource, Default)]
+    struct ResultSlot(Option<SectionBoxBounds>);
+    #[derive(Resource)]
+    struct InputTargets(Vec<SceneAnchor>);
+
+    fn system(
+        targets: Res<InputTargets>,
+        index: Res<SceneAnchorIndex>,
+        renderables: Query<bounds::ContextualRenderableItem<'_>>,
+        mut slot: ResMut<ResultSlot>,
+    ) {
+        slot.0 = bounds::contextual_bounds(&targets.0, &index, &renderables);
+    }
+
+    app.insert_resource(InputTargets(targets));
+    app.insert_resource(ResultSlot::default());
+    app.add_systems(Update, system);
+    app.update();
+    app.world().resource::<ResultSlot>().0
+}
+
+#[test]
+fn contextual_bounds_returns_exact_union_when_all_logical_children_are_qualified() {
+    let (mut app, parent_anchor, _, _, _) = build_parent_with_two_children_app(true, false, true);
+    let result = eval_contextual_bounds(&mut app, vec![parent_anchor]);
+    assert_eq!(
+        result,
+        Some(bounds(
+            Vec3::new(0.0, -2.0, -3.0),
+            Vec3::new(12.0, 3.0, 5.0),
+        ))
+    );
+}
+
+#[test]
+fn contextual_bounds_rejects_partial_residency_when_logical_child_is_unbound() {
+    let (mut app, parent_anchor, _, _, _) = build_parent_with_two_children_app(true, false, false);
+    let result = eval_contextual_bounds(&mut app, vec![parent_anchor]);
+    assert_eq!(result, None);
+}
+
+#[test]
+fn contextual_bounds_rejects_nested_unsupported_descendant_even_with_resident_sibling() {
+    use crate::viewport::rendering::residency::GeneratedLodSource;
+    use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
+
+    let (mut app, parent_anchor, _, _, child_b) =
+        build_parent_with_two_children_app(true, false, true);
+    app.world_mut()
+        .entity_mut(child_b)
+        .insert(GeneratedLodSource(Handle::default()));
+    assert_eq!(
+        eval_contextual_bounds(&mut app, vec![parent_anchor.clone()]),
+        None
+    );
+
+    let (mut app, parent_anchor, _, _, child_b) =
+        build_parent_with_two_children_app(true, false, true);
+    app.world_mut()
+        .entity_mut(child_b)
+        .insert(SkinnedMesh::default());
+    assert_eq!(
+        eval_contextual_bounds(&mut app, vec![parent_anchor.clone()]),
+        None
+    );
+
+    let (mut app, parent_anchor, _, _, child_b) =
+        build_parent_with_two_children_app(true, false, true);
+    app.world_mut()
+        .entity_mut(child_b)
+        .insert(MeshMorphWeights::Value { weights: vec![0.5] });
+    assert_eq!(eval_contextual_bounds(&mut app, vec![parent_anchor]), None);
+}
+
+#[test]
+fn contextual_bounds_rejects_empty_noncanonical_unknown_and_non_finite_inputs() {
+    let (mut app, _, _, _, _) = build_parent_with_two_children_app(true, false, true);
+    assert_eq!(eval_contextual_bounds(&mut app, Vec::new()), None);
+
+    let (mut app, parent_anchor, _, _, _) = build_parent_with_two_children_app(false, false, true);
+    assert_eq!(eval_contextual_bounds(&mut app, vec![parent_anchor]), None);
+
+    let (mut app, parent_anchor, _, _, _) = build_parent_with_two_children_app(true, true, true);
+    assert_eq!(eval_contextual_bounds(&mut app, vec![parent_anchor]), None);
+
+    let (mut app, parent_anchor, _, child_a, _) =
+        build_parent_with_two_children_app(true, false, true);
+    app.world_mut()
+        .entity_mut(child_a)
+        .insert(GlobalTransform::from_xyz(f32::NAN, 0.0, 0.0));
+    assert_eq!(eval_contextual_bounds(&mut app, vec![parent_anchor]), None);
+
+    let (mut app, parent_anchor, _, child_a, _) =
+        build_parent_with_two_children_app(true, false, true);
+    app.world_mut().entity_mut(child_a).insert(Aabb {
+        center: Vec3::ZERO.into(),
+        half_extents: Vec3::new(-1.0, 1.0, 1.0).into(),
+    });
+    assert_eq!(eval_contextual_bounds(&mut app, vec![parent_anchor]), None);
+}
+
+#[test]
+fn active_contextual_section_clears_instead_of_partial_refit_on_residency_loss() {
+    let (mut app, parent_anchor, _, _, child_b) =
+        build_parent_with_two_children_app(true, false, true);
+    let mut settings = ViewerSettingsState::default();
+    settings.set_section_box_enabled(true);
+    let mut state = SectionBoxState::default();
+    state.set_context_targets(vec![parent_anchor], 0);
+    app.insert_resource(settings)
+        .insert_resource(SelectedTargets::default())
+        .insert_resource(state)
+        .add_systems(Update, sync_section_box_state);
+    app.update();
+
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(state.visible);
+    assert_eq!(
+        state.bounds,
+        Some(bounds(
+            Vec3::new(0.0, -2.0, -3.0),
+            Vec3::new(12.0, 3.0, 5.0),
+        ))
+    );
+
+    // Losing residency for one expected logical child must invalidate the active
+    // contextual section rather than silently shrinking it to ChildA's bounds.
+    app.world_mut()
+        .resource_mut::<SceneAnchorIndex>()
+        .evict_resident_entity(child_b);
+    app.update();
+
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(!state.visible);
+    assert_eq!(state.bounds, None);
+    assert_eq!(state.transform, Transform::IDENTITY);
+    assert_eq!(state.clip_planes, SectionBoxClipPlanes::default());
+}
+
+#[test]
+fn contextual_bounds_rejects_bound_logical_child_missing_mesh() {
+    let (mut app, parent_anchor, _, _, child_b) =
+        build_parent_with_two_children_app(true, false, true);
+    app.world_mut().entity_mut(child_b).remove::<Mesh3d>();
+    assert_eq!(eval_contextual_bounds(&mut app, vec![parent_anchor]), None);
+}
+
+#[test]
+fn contextual_bounds_accepts_structural_group_with_complete_mesh_children() {
+    let (mut app, parent_anchor, _, _, _) = build_parent_with_two_children_app(true, false, true);
+    let scope = app
+        .world()
+        .resource::<SceneAnchorIndex>()
+        .complete_logical_scope(&parent_anchor)
+        .expect("complete logical scope should be available");
+    let parent_entry = scope
+        .iter()
+        .find(|entry| entry.anchor == parent_anchor)
+        .expect("parent occurrence should be included");
+    assert!(parent_entry.has_logical_children);
+    assert!(!parent_entry.requires_geometry);
+    assert_eq!(
+        eval_contextual_bounds(&mut app, vec![parent_anchor]),
+        Some(bounds(
+            Vec3::new(0.0, -2.0, -3.0),
+            Vec3::new(12.0, 3.0, 5.0),
+        ))
+    );
+}
+
+#[test]
+fn contextual_bounds_rejects_unindexed_non_logical_child_parts() {
+    use crate::cache::scene::hierarchy::{
+        LogicalHierarchyCandidate, LogicalOccurrence, LogicalOccurrenceForest,
+    };
+    use std::collections::HashMap;
+
+    let mut app = App::new();
+    let mesh_anchor = SceneAnchor::active_session("/World/MultiPart");
+    let part_a = app
+        .world_mut()
+        .spawn((
+            Mesh3d::default(),
+            GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+            Aabb::from_min_max(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0)),
+        ))
+        .id();
+    let part_b = app
+        .world_mut()
+        .spawn((
+            Mesh3d::default(),
+            GlobalTransform::from_xyz(4.0, 0.0, 0.0),
+            Aabb::from_min_max(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 4.0, 3.0)),
+        ))
+        .id();
+    let occurrence_root = app
+        .world_mut()
+        .spawn(GlobalTransform::IDENTITY)
+        .add_children(&[part_a, part_b])
+        .id();
+
+    let records = vec![logical_record("/World/MultiPart", None, 0)];
+    let occurrences = HashMap::from([(
+        mesh_anchor.clone(),
+        LogicalOccurrence {
+            parent: None,
+            children_unknown: false,
+            authored_visible: true,
+        },
+    )]);
+    let mut index = SceneAnchorIndex::default();
+    index.install_logical_hierarchy(
+        LogicalHierarchyCandidate {
+            records,
+            forest: LogicalOccurrenceForest {
+                occurrences,
+                canonical: true,
+            },
+        },
+        1,
+    );
+    index.bind_authority_test_resident(occurrence_root, &mesh_anchor.prim_path);
+    app.insert_resource(index);
+
+    // Unindexed non-logical child parts cannot prove expected part completeness,
+    // so contextual_bounds fails closed whether all parts are present, one loses
+    // Mesh3d, or one is detached/despawned.
+    assert_eq!(
+        eval_contextual_bounds(&mut app, vec![mesh_anchor.clone()]),
+        None
+    );
+
+    app.world_mut().entity_mut(part_b).despawn();
+    assert_eq!(eval_contextual_bounds(&mut app, vec![mesh_anchor]), None);
+}
+
+#[test]
+fn active_contextual_section_clears_and_recovers_on_child_mesh_removal() {
+    let (mut app, parent_anchor, _, _, child_b) =
+        build_parent_with_two_children_app(true, false, true);
+    let mut settings = ViewerSettingsState::default();
+    settings.set_section_box_enabled(true);
+    let mut state = SectionBoxState::default();
+    state.set_context_targets(vec![parent_anchor], 0);
+    app.insert_resource(settings)
+        .insert_resource(SelectedTargets::default())
+        .insert_resource(state)
+        .add_systems(Update, sync_section_box_state);
+    app.update();
+
+    let expected_union = bounds(Vec3::new(0.0, -2.0, -3.0), Vec3::new(12.0, 3.0, 5.0));
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(state.visible);
+    assert_eq!(state.bounds, Some(expected_union));
+    let initial_binding_revision = app
+        .world()
+        .resource::<SceneAnchorIndex>()
+        .resident_binding_revision();
+
+    app.world_mut().entity_mut(child_b).remove::<Mesh3d>();
+    app.update();
+
+    assert_eq!(
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .resident_binding_revision(),
+        initial_binding_revision,
+        "mesh removal test must exercise invalidation without binding revision change"
+    );
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(!state.visible);
+    assert_eq!(state.bounds, None);
+    assert_eq!(state.transform, Transform::IDENTITY);
+    assert_eq!(state.clip_planes, SectionBoxClipPlanes::default());
+
+    app.world_mut()
+        .entity_mut(child_b)
+        .insert(Mesh3d::default());
+    app.update();
+
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(state.visible);
+    assert_eq!(state.bounds, Some(expected_union));
+}
+
+#[test]
+fn active_contextual_section_clears_on_unsupported_marker_insertion() {
+    use bevy::mesh::skinning::SkinnedMesh;
+
+    let (mut app, parent_anchor, _, _, child_b) =
+        build_parent_with_two_children_app(true, false, true);
+    let mut settings = ViewerSettingsState::default();
+    settings.set_section_box_enabled(true);
+    let mut state = SectionBoxState::default();
+    state.set_context_targets(vec![parent_anchor], 0);
+    app.insert_resource(settings)
+        .insert_resource(SelectedTargets::default())
+        .insert_resource(state)
+        .add_systems(Update, sync_section_box_state);
+    app.update();
+
+    assert!(app.world().resource::<SectionBoxState>().visible);
+    let initial_binding_revision = app
+        .world()
+        .resource::<SceneAnchorIndex>()
+        .resident_binding_revision();
+
+    app.world_mut()
+        .entity_mut(child_b)
+        .insert(SkinnedMesh::default());
+    app.update();
+
+    assert_eq!(
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .resident_binding_revision(),
+        initial_binding_revision,
+        "unsupported marker test must exercise invalidation without binding revision change"
+    );
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(!state.visible);
+    assert_eq!(state.bounds, None);
+    assert_eq!(state.transform, Transform::IDENTITY);
+    assert_eq!(state.clip_planes, SectionBoxClipPlanes::default());
+
+    // Removing the unsupported marker without changing binding revision must
+    // recover the complete contextual section union.
+    app.world_mut().entity_mut(child_b).remove::<SkinnedMesh>();
+    app.update();
+
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(state.visible);
+    assert_eq!(
+        state.bounds,
+        Some(bounds(
+            Vec3::new(0.0, -2.0, -3.0),
+            Vec3::new(12.0, 3.0, 5.0),
+        ))
+    );
+}

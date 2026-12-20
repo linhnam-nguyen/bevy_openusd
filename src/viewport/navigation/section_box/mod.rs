@@ -8,14 +8,18 @@ use std::collections::HashSet;
 
 use bevy::camera::primitives::Aabb;
 use bevy::ecs::hierarchy::Children;
+use bevy::ecs::system::SystemParam;
+use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy::prelude::*;
-use usd_bevy::UsdLocalExtent;
+use usd_bevy::route::{gpu_instancing::UsdInstancedDraw, instancer::UsdPrototypePart};
+use usd_bevy::{UsdLocalExtent, UsdPointOccurrence};
 use viewport_protocol::SceneAnchor;
 
 use crate::viewport::navigation::selection::{
     ProjectedWorldBounds, SelectedRenderableProjection, SelectedTargets,
 };
 use crate::viewport::presentation::ViewerSettingsState;
+use crate::viewport::rendering::residency::GeneratedLodSource;
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 
 mod bounds;
@@ -89,6 +93,7 @@ pub(crate) struct SectionBoxState {
     /// authoritative selection has no resolved renderable bounds.
     pub(crate) visible: bool,
     pub(crate) targets: Vec<SceneAnchor>,
+    context_targets: Option<(u64, Vec<SceneAnchor>)>,
     pub(crate) transform: Transform,
     pub(crate) bounds: Option<SectionBoxBounds>,
     pub(crate) clip_planes: SectionBoxClipPlanes,
@@ -102,6 +107,7 @@ pub(crate) struct SectionBoxState {
     resolved_targets: Vec<Option<Entity>>,
     selection_revision: Option<u64>,
     scene_revision: u64,
+    resident_binding_revision: u64,
     projection_bounds_generation: u64,
     pub(crate) idle_fast_path_count: u64,
     pub(crate) selection_resolution_count: u64,
@@ -113,6 +119,7 @@ impl Default for SectionBoxState {
             enabled: false,
             visible: false,
             targets: Vec::new(),
+            context_targets: None,
             transform: Transform::IDENTITY,
             bounds: None,
             clip_planes: SectionBoxClipPlanes::default(),
@@ -124,6 +131,7 @@ impl Default for SectionBoxState {
             resolved_targets: Vec::new(),
             selection_revision: None,
             scene_revision: 0,
+            resident_binding_revision: 0,
             projection_bounds_generation: 0,
             idle_fast_path_count: 0,
             selection_resolution_count: 0,
@@ -132,6 +140,14 @@ impl Default for SectionBoxState {
 }
 
 impl SectionBoxState {
+    pub(crate) fn set_context_targets(&mut self, targets: Vec<SceneAnchor>, stage: u64) {
+        self.context_targets = Some((stage, targets));
+    }
+
+    pub(crate) fn has_context_targets(&self) -> bool {
+        self.context_targets.is_some()
+    }
+
     /// Clears the derived box while preserving the authoritative enabled flag.
     /// The next selection or scene update will refit it from current bounds.
     pub(crate) fn reset_geometry(&mut self) {
@@ -144,6 +160,54 @@ impl SectionBoxState {
     }
 }
 
+/// Representation-change signals used to invalidate or recover an active
+/// contextual section even when resident binding revisions do not advance.
+#[derive(SystemParam)]
+pub(crate) struct ContextualRepresentationChanges<'w, 's> {
+    removed_meshes: RemovedComponents<'w, 's, Mesh3d>,
+    added_meshes: Query<'w, 's, Entity, Added<Mesh3d>>,
+    added_unsupported: Query<
+        'w,
+        's,
+        Entity,
+        Or<(
+            Added<GeneratedLodSource>,
+            Added<SkinnedMesh>,
+            Added<MeshMorphWeights>,
+            Added<UsdPointOccurrence>,
+            Added<UsdInstancedDraw>,
+            Added<UsdPrototypePart>,
+        )>,
+    >,
+    removed_lod: RemovedComponents<'w, 's, GeneratedLodSource>,
+    removed_skinned: RemovedComponents<'w, 's, SkinnedMesh>,
+    removed_morphed: RemovedComponents<'w, 's, MeshMorphWeights>,
+    removed_point_occurrence: RemovedComponents<'w, 's, UsdPointOccurrence>,
+    removed_instanced_draw: RemovedComponents<'w, 's, UsdInstancedDraw>,
+    removed_prototype_part: RemovedComponents<'w, 's, UsdPrototypePart>,
+}
+
+impl ContextualRepresentationChanges<'_, '_> {
+    fn drain_any_changed(&mut self) -> bool {
+        let removed_mesh = self.removed_meshes.read().count() > 0;
+        let removed_lod = self.removed_lod.read().count() > 0;
+        let removed_skinned = self.removed_skinned.read().count() > 0;
+        let removed_morphed = self.removed_morphed.read().count() > 0;
+        let removed_point = self.removed_point_occurrence.read().count() > 0;
+        let removed_instanced = self.removed_instanced_draw.read().count() > 0;
+        let removed_prototype = self.removed_prototype_part.read().count() > 0;
+        removed_mesh
+            || !self.added_meshes.is_empty()
+            || !self.added_unsupported.is_empty()
+            || removed_lod
+            || removed_skinned
+            || removed_morphed
+            || removed_point
+            || removed_instanced
+            || removed_prototype
+    }
+}
+
 /// Reconciles one aggregate box after authoritative selection, scene-index, or
 /// renderable-bound changes. No entity is spawned and no USD data is authored.
 #[allow(clippy::type_complexity)]
@@ -152,6 +216,7 @@ pub(crate) fn sync_section_box_state(
     selection: Res<SelectedTargets>,
     scene_index: Res<SceneAnchorIndex>,
     projection: Option<Res<SelectedRenderableProjection>>,
+    stage_info: Option<Res<crate::viewport::stage::StageInfo>>,
     mut state: ResMut<SectionBoxState>,
     changed_tracked_renderables: Query<
         Entity,
@@ -170,6 +235,7 @@ pub(crate) fn sync_section_box_state(
         ),
     >,
     mut removed_tracked_renderables: RemovedComponents<SectionBoxTrackedRenderable>,
+    mut contextual_changes: ContextualRepresentationChanges,
     tracked_entities: Query<Entity, With<SectionBoxTrackedRenderable>>,
     mut commands: Commands,
     renderables: Query<(
@@ -179,32 +245,61 @@ pub(crate) fn sync_section_box_state(
         Option<&Aabb>,
         Option<&UsdLocalExtent>,
     )>,
+    contextual_renderables: Query<bounds::ContextualRenderableItem<'_>>,
 ) {
+    let stage = stage_info
+        .as_ref()
+        .map_or(0, |stage| stage.activation_generation);
+    let enabled = settings.section_box_enabled();
+    if !enabled
+        || state
+            .context_targets
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation != stage)
+    {
+        state.context_targets = None;
+    }
+    let contextual = state
+        .context_targets
+        .as_ref()
+        .map(|(_, targets)| targets.clone());
+    let requested = contextual.as_ref().unwrap_or(&selection.0.targets);
+    // The existing selected projection is valid only for the confirmed selection.
+    let projection = if contextual.is_some() {
+        None
+    } else {
+        projection
+    };
     let scene_revision = scene_index.revision();
+    let resident_binding_revision = scene_index.resident_binding_revision();
     let selection_revision = selection.revision();
     let projection_bounds_generation = projection
         .as_ref()
         .map_or(state.projection_bounds_generation, |projection| {
             projection.bounds_generation()
         });
-    let enabled = settings.section_box_enabled();
-    let selection_changed = state
-        .selection_revision
-        .map_or(!selection.0.targets.is_empty(), |revision| {
-            revision != selection_revision
-        });
-    let scene_revision_changed = state.scene_revision != scene_revision;
+    let selection_changed = state.targets != *requested
+        || (contextual.is_none()
+            && state
+                .selection_revision
+                .map_or(!requested.is_empty(), |revision| {
+                    revision != selection_revision
+                }));
+    let scene_revision_changed = state.scene_revision != scene_revision
+        || state.resident_binding_revision != resident_binding_revision;
     let enabled_changed = state.enabled != enabled;
+    let contextual_representation_changed = contextual_changes.drain_any_changed();
     let relevant_bounds_changed = if projection.is_some() {
         state.projection_bounds_generation != projection_bounds_generation
     } else {
         !changed_tracked_renderables.is_empty()
             || removed_tracked_renderables.read().next().is_some()
+            || (contextual.is_some() && contextual_representation_changed)
     };
     let (targets, resolved_targets, actual_tracked_renderables, tracking_changed) =
         if selection_changed || scene_revision_changed || relevant_bounds_changed || enabled_changed
         {
-            let targets = selection.0.targets.clone();
+            let targets = requested.clone();
             if projection.is_some() {
                 (targets, Vec::new(), HashSet::new(), false)
             } else {
@@ -227,7 +322,7 @@ pub(crate) fn sync_section_box_state(
             state.idle_fast_path_count = state.idle_fast_path_count.saturating_add(1);
             return;
         } else {
-            let targets = selection.0.targets.clone();
+            let targets = requested.clone();
             state.selection_resolution_count = state.selection_resolution_count.saturating_add(1);
             let resolved_targets = targets
                 .iter()
@@ -265,10 +360,12 @@ pub(crate) fn sync_section_box_state(
         && !relevant_bounds_changed
         && !tracked_set_changed
         && !enabled_changed
+        && !(contextual.is_some() && scene_revision_changed)
     {
         state.resolved_targets = resolved_targets;
         state.selection_revision = Some(selection_revision);
         state.scene_revision = scene_revision;
+        state.resident_binding_revision = resident_binding_revision;
         state.projection_bounds_generation = projection_bounds_generation;
         reconcile_tracked_renderables(
             &mut commands,
@@ -281,7 +378,13 @@ pub(crate) fn sync_section_box_state(
     let next_bounds = enabled
         .then(|| {
             projection.as_ref().map_or_else(
-                || aggregate_selection_bounds(&targets, &scene_index, &renderables),
+                || {
+                    if contextual.is_some() {
+                        bounds::contextual_bounds(&targets, &scene_index, &contextual_renderables)
+                    } else {
+                        aggregate_selection_bounds(&targets, &scene_index, &renderables)
+                    }
+                },
                 |projection| projection.aggregate_bounds().map(projected_bounds),
             )
         })
@@ -328,6 +431,7 @@ pub(crate) fn sync_section_box_state(
     state.resolved_targets = resolved_targets;
     state.selection_revision = Some(selection_revision);
     state.scene_revision = scene_revision;
+    state.resident_binding_revision = resident_binding_revision;
     state.projection_bounds_generation = projection_bounds_generation;
     reconcile_tracked_renderables(
         &mut commands,

@@ -326,7 +326,11 @@ fn drive_pan_orbit_camera(
         Option<&Camera>,
     )>,
 ) {
-    if gate.locked() || !input.focused || ui_wants_pointer_input(capture) || !input.pick_admitted()
+    if gate.locked()
+        || !input.focused
+        || ui_wants_pointer_input(capture)
+        || !input.pick_admitted()
+        || input.surface_pick_active()
     {
         if prepared.origin.as_ref() == Some(input.command_origin())
             && prepared.mode != ActiveMotion::None

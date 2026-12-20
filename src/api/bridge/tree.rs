@@ -50,11 +50,12 @@ pub(super) fn apply_tree_commands(
     children: Query<&Children>,
     mut visibility: Query<(Entity, &mut Visibility)>,
     mut fly_to: ResMut<FlyTo>,
-    (gate, authority, stage_info, interaction): (
+    (gate, authority, stage_info, interaction, input): (
         crate::viewport::navigation::input::ViewerInteractionGate,
         ControllerAuthority,
         Option<Res<StageInfo>>,
         Option<Res<InteractionState>>,
+        Option<Res<crate::viewport::navigation::input::ViewportNavigationInput>>,
     ),
 ) {
     let locked = gate.locked();
@@ -458,6 +459,116 @@ pub(super) fn apply_tree_commands(
                     Some(request_id),
                     ViewportEvent::PrimVisibilityChanged { target, visible },
                 ));
+            }
+            ViewportTreeCommand::ScopedVisibility {
+                request_id,
+                mode,
+                targets,
+                selection_revision,
+                scene_revision,
+                stage_generation,
+                source_session,
+                stream_generation,
+                gesture_revision,
+            } => {
+                use crate::viewport::navigation::interaction::VisibilityAction;
+                if locked
+                    || !interaction.as_ref().is_some_and(|state| {
+                        state.has_subscriber()
+                            && state.subscriber_session() == source_session.as_ref()
+                            && !state.owns_pointer()
+                    })
+                    || !input.as_ref().is_some_and(|input| {
+                        input.generation == stream_generation
+                            && input.gesture_revision() == gesture_revision
+                    })
+                    || selection_revision != selection.revision()
+                    || scene_revision != scene_index.revision()
+                    || stage_info
+                        .as_ref()
+                        .map_or(0, |stage| stage.activation_generation)
+                        != stage_generation
+                {
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Visibility action expired before execution".into(),
+                    );
+                    continue;
+                }
+                if mode != VisibilityAction::ShowAll && targets.is_empty() {
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Visibility scope is empty".into(),
+                    );
+                    continue;
+                }
+                let mut scopes = Vec::new();
+                if mode != VisibilityAction::Hide {
+                    let Some(roots) = scene_index.presentation_roots() else {
+                        reject_for_origin(
+                            &mut outbox,
+                            &origin,
+                            request_id,
+                            "Logical visibility roots unavailable".into(),
+                        );
+                        continue;
+                    };
+                    scopes.extend(
+                        roots
+                            .into_iter()
+                            .map(|anchor| (anchor, mode == VisibilityAction::ShowAll)),
+                    );
+                }
+                if mode != VisibilityAction::ShowAll {
+                    scopes.extend(
+                        targets
+                            .into_iter()
+                            .map(|anchor| (anchor, mode == VisibilityAction::Isolate)),
+                    );
+                }
+                if !scene_index.apply_presentation_visibility(&scopes) {
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Visibility scope is unavailable or unsupported".into(),
+                    );
+                    continue;
+                }
+                for (target, visible) in scopes {
+                    if let Some(root) = scene_index.resolve(&target) {
+                        set_subtree_visibility(root, &children, &mut visibility, visible);
+                    }
+                    if current_projection.source() == viewport_protocol::HierarchySource::Prim {
+                        let node_id = viewport_protocol::HierarchyNodeId::for_scene_anchor(&target);
+                        let _ = current_projection.apply_visibility(&node_id, visible);
+                    }
+                    outbox.push(ViewportEventEnvelope::new(
+                        Some(request_id.clone()),
+                        ViewportEvent::PrimVisibilityChanged { target, visible },
+                    ));
+                }
+                for (entity, effective) in scene_index.resident_visibility_intents() {
+                    if let Ok((_, mut state)) = visibility.get_mut(entity) {
+                        *state = if effective {
+                            Visibility::Visible
+                        } else {
+                            Visibility::Hidden
+                        };
+                    }
+                }
+                current_projection.refresh_visibility(|target| match target {
+                    HierarchyVisibilityTarget::SceneAnchor(anchor) => {
+                        scene_index.visibility_for_anchor(anchor)
+                    }
+                    HierarchyVisibilityTarget::PrimPath(path) => {
+                        scene_index.visibility_for_prim_path(path)
+                    }
+                });
             }
             ViewportTreeCommand::SetHierarchyNodeVisibility {
                 request_id,

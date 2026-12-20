@@ -115,6 +115,7 @@ pub(crate) fn publish_interaction(
         )>,
     >,
     mut outbox: Option<ResMut<ViewportEventOutbox>>,
+    mut inbox: Option<ResMut<crate::viewport::presentation::ViewportCommandInbox>>,
 ) {
     if !state.has_subscriber() || !view.controller.is_current(state.subscriber_session()) {
         return;
@@ -157,11 +158,13 @@ pub(crate) fn publish_interaction(
         state.active(),
         state.dragging(),
     );
+    actions.alignment_active = state.alignment_active();
     actions.crop = crop
         .as_ref()
         .map_or_else(Default::default, |crop| crop.read_model());
     actions.crop_selection_ready =
         crop_fit.selection_ready(&selection.0.targets, &scene, selection.revision());
+    state.qualify_actions(stamp, &mut actions, &scene, &crop_fit, false);
     if let Some(clip) = view.section_clip.as_ref() {
         actions.crop.surface_clipping_active = clip.active_volumes();
         actions.crop.unsupported_surface_count = clip.crop_unsupported_count;
@@ -201,7 +204,7 @@ pub(crate) fn publish_interaction(
         *group_cache = None;
     }
     let group_coverage = group_cache.as_ref().map(|(_, coverage)| coverage);
-    if let Some(model) = state.refresh_with_logical_hover(
+    if let Some(mut model) = state.refresh_with_logical_hover(
         stamp,
         raw_hit,
         resolved,
@@ -209,6 +212,44 @@ pub(crate) fn publish_interaction(
         group_coverage,
         actions,
     ) {
+        let automatic = state.automatic_context_pending(&model);
+        if let Some(request) = state.take_automatic_invocation(&model) {
+            if let Some(inbox) = inbox.as_deref_mut() {
+                let mut envelope = viewport_protocol::ViewportCommandEnvelope::new(
+                    format!("surface-align-{}", model.token),
+                    viewport_protocol::ViewportCommand::Interaction { request },
+                );
+                envelope.source_session = model.session.clone();
+                envelope.stage_generation = Some(stamp.stage_generation);
+                let pushed = if envelope.source_session.is_some() {
+                    inbox.push_authenticated(envelope).is_ok()
+                } else {
+                    inbox.push_trusted_local(envelope).is_ok()
+                };
+                if !pushed {
+                    state.report_alignment_failure(
+                        model.token,
+                        "Surface alignment command route unavailable",
+                        outbox.as_deref_mut(),
+                    );
+                }
+            } else {
+                state.report_alignment_failure(
+                    model.token,
+                    "Surface alignment command route unavailable",
+                    outbox.as_deref_mut(),
+                );
+            }
+        } else if automatic {
+            state.report_alignment_failure(
+                model.token,
+                "Surface alignment is no longer available",
+                outbox.as_deref_mut(),
+            );
+        }
+        if automatic {
+            model.context = None;
+        }
         if let Some(outbox) = outbox.as_deref_mut() {
             outbox.push(ViewportEventEnvelope::new(
                 None,
@@ -243,5 +284,8 @@ pub(crate) fn action_context<'a>(
         tool_dragging,
         target: None,
         contextual: false,
+        surface_ready: false,
+        alignment_active: false,
+        eligibility: Default::default(),
     }
 }

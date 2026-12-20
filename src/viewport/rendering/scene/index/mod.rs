@@ -20,6 +20,7 @@ mod refresh;
 
 use occurrence::SceneOccurrenceIndex;
 
+pub(crate) use hierarchy::LogicalScopeOccurrence;
 pub(crate) use refresh::refresh_scene_anchor_index;
 pub(crate) use refresh::register_scene_index_observers;
 
@@ -45,6 +46,7 @@ pub(crate) struct SceneAnchorIndex {
     /// A failed candidate is unavailable, not a complete empty namespace.
     logical_available: bool,
     logical_occurrences: crate::cache::scene::hierarchy::LogicalOccurrenceForest,
+    logical_children_by_parent: HashMap<SceneAnchor, Vec<SceneAnchor>>,
     canonical_hierarchy_stamp: Option<hierarchy::CanonicalHierarchyStamp>,
     canonical_hierarchy_needs_reconciliation: bool,
     /// Scoped transient intents; the latest applicable ancestor command wins.

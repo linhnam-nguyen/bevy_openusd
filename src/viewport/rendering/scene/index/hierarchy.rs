@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::Entity;
 use viewport_protocol::{
@@ -10,6 +10,17 @@ use super::super::hierarchy::CurrentHierarchyProjection;
 use super::{DenseSceneIndex, SceneAnchorIndex};
 use crate::cache::scene::hierarchy::LogicalHierarchyCandidate;
 use crate::viewport::stage::StagePresentationContext;
+
+/// Logical occurrence entry in a complete subtree scope query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LogicalScopeOccurrence {
+    pub(crate) anchor: SceneAnchor,
+    pub(crate) has_logical_children: bool,
+    pub(crate) requires_geometry: bool,
+}
+
+/// Upper bound on logical occurrences inspected in a single subtree scope query.
+const MAX_COMPLETE_SCOPE_OCCURRENCES: usize = 500_000;
 
 pub(super) struct CanonicalHierarchyStamp {
     activation_generation: u64,
@@ -147,6 +158,7 @@ impl SceneAnchorIndex {
         self.logical_records.clear();
         self.logical_index_by_anchor.clear();
         self.logical_occurrences = Default::default();
+        self.logical_children_by_parent.clear();
         self.visibility_overrides.clear();
     }
 
@@ -230,7 +242,17 @@ impl SceneAnchorIndex {
         self.logical_index_by_anchor = logical_index_by_anchor;
         self.logical_authority = true;
         self.logical_available = true;
+        let mut logical_children_by_parent: HashMap<SceneAnchor, Vec<SceneAnchor>> = HashMap::new();
+        for (anchor, row) in &forest.occurrences {
+            if let Some(parent) = row.parent.as_ref() {
+                logical_children_by_parent
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(anchor.clone());
+            }
+        }
         self.logical_occurrences = forest;
+        self.logical_children_by_parent = logical_children_by_parent;
         self.recompute_visibility_overrides();
         self.nodes = self
             .logical_records
@@ -274,6 +296,153 @@ impl SceneAnchorIndex {
         } else {
             self.dense.by_anchor.contains_key(anchor) || self.by_anchor.contains_key(anchor)
         }
+    }
+
+    /// Returns the complete logical occurrence subtree rooted at `target`,
+    /// including collapsed transparent nodes, or `None` if completeness cannot
+    /// be proved (for example non-canonical hierarchy, unknown children, point
+    /// targets, or exceeded traversal budget).
+    pub(crate) fn complete_logical_scope(
+        &self,
+        target: &SceneAnchor,
+    ) -> Option<Vec<LogicalScopeOccurrence>> {
+        if self.is_point_target(target) || !self.contains_logical_anchor(target) {
+            return None;
+        }
+        if self.logical_authority {
+            if !self.logical_available || !self.logical_occurrences.canonical {
+                return None;
+            }
+            let occurrences = &self.logical_occurrences.occurrences;
+            if occurrences.get(target)?.children_unknown {
+                return None;
+            }
+            let mut scope = Vec::new();
+            let mut stack = vec![target];
+            let mut visited = HashSet::new();
+            while let Some(anchor) = stack.pop() {
+                if !visited.insert(anchor) {
+                    continue;
+                }
+                if visited.len() > MAX_COMPLETE_SCOPE_OCCURRENCES {
+                    return None;
+                }
+                if occurrences.get(anchor)?.children_unknown {
+                    return None;
+                }
+                let children = self
+                    .logical_children_by_parent
+                    .get(anchor)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let has_logical_children = !children.is_empty();
+                let has_geometry_ref = self
+                    .logical_index_by_anchor
+                    .get(anchor)
+                    .and_then(|&index| self.logical_records.get(index))
+                    .is_some_and(|record| record.geometry_ref.is_some());
+                let requires_geometry = !has_logical_children || has_geometry_ref;
+                scope.push(LogicalScopeOccurrence {
+                    anchor: anchor.clone(),
+                    has_logical_children,
+                    requires_geometry,
+                });
+                stack.extend(children.iter());
+            }
+            return Some(scope);
+        }
+        let &root_index = self.dense.by_anchor.get(target)?;
+        let mut scope = Vec::new();
+        let mut stack = vec![root_index];
+        while let Some(index) = stack.pop() {
+            if scope.len() >= MAX_COMPLETE_SCOPE_OCCURRENCES {
+                return None;
+            }
+            let node = self.dense.node(index)?;
+            let children = self.dense.children(Some(index));
+            let has_logical_children = !children.is_empty();
+            scope.push(LogicalScopeOccurrence {
+                anchor: node.anchor.clone(),
+                has_logical_children,
+                requires_geometry: !has_logical_children,
+            });
+            stack.extend_from_slice(children);
+        }
+        (!scope.is_empty()).then_some(scope)
+    }
+
+    /// Exact occurrence roots, independent of the displayed provider and residency.
+    pub(crate) fn presentation_roots(&self) -> Option<Vec<SceneAnchor>> {
+        if self.logical_authority {
+            if !self.logical_available {
+                return None;
+            }
+            Some(
+                self.logical_occurrences
+                    .occurrences
+                    .iter()
+                    .filter(|(_, occurrence)| occurrence.parent.is_none())
+                    .map(|(anchor, _)| anchor.clone())
+                    .collect(),
+            )
+        } else {
+            Some(
+                self.dense
+                    .nodes
+                    .iter()
+                    .filter(|node| node.parent.is_none())
+                    .map(|node| node.anchor.clone())
+                    .collect(),
+            )
+        }
+    }
+
+    pub(crate) fn presentation_visibility_roots_ready(&self) -> bool {
+        if self.logical_authority {
+            self.logical_available && !self.logical_occurrences.occurrences.is_empty()
+        } else {
+            !self.dense.nodes.is_empty()
+        }
+    }
+
+    /// Shared cheap scope predicate: publication and mutation cannot disagree
+    /// about unsupported packed point occurrences or missing logical targets.
+    pub(crate) fn presentation_visibility_scope_ready(&self, targets: &[SceneAnchor]) -> bool {
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|target| self.presentation_visibility_target_ready(target))
+    }
+
+    fn presentation_visibility_target_ready(&self, target: &SceneAnchor) -> bool {
+        self.contains_logical_anchor(target)
+            && !self.is_point_target(target)
+            && (!self.logical_authority
+                || (self.logical_available
+                    && self.logical_occurrences.occurrences.contains_key(target)))
+    }
+
+    /// Apply validated visibility scopes in order, preserving the existing
+    /// last-command-wins semantics for unloaded logical descendants.
+    pub(crate) fn apply_presentation_visibility(&mut self, scopes: &[(SceneAnchor, bool)]) -> bool {
+        if scopes.is_empty()
+            || scopes
+                .iter()
+                .any(|(target, _)| !self.presentation_visibility_target_ready(target))
+        {
+            return false;
+        }
+        if self.logical_authority {
+            for (target, visible) in scopes {
+                self.record_visibility_scope(target, *visible);
+            }
+            self.refresh_scoped_visibility();
+        } else {
+            for (target, visible) in scopes {
+                self.set_logical_subtree_visibility(target, *visible);
+            }
+        }
+        true
     }
 
     pub(crate) fn visibility_override(&self, anchor: &SceneAnchor) -> Option<bool> {

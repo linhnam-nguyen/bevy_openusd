@@ -72,6 +72,10 @@ pub(crate) struct RectangleCommandValidation<'w, 's> {
 }
 
 impl RectangleCommandValidation<'_, '_> {
+    pub(crate) fn current_surface_frame(&self) -> Option<FrameStamp> {
+        self.frame.snapshot(FrameRoute::Resident)
+    }
+
     pub(crate) fn validate_group(&self, proof: &GroupCommandProof) -> Result<(), &'static str> {
         if self.gate.locked()
             || self
@@ -221,6 +225,13 @@ impl RectangleWork {
             return None;
         }
         fence.snapshot()
+    }
+
+    pub(super) fn qualified_frame(
+        &self,
+        revision: Option<FrameRevision>,
+    ) -> Option<Arc<FrameStamp>> {
+        self.snapshot(revision?)
     }
 
     pub(super) fn matches(&self, revision: FrameRevision) -> bool {

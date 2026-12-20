@@ -106,7 +106,7 @@ fn sampling_intent_and_provider_are_separate_wire_values() {
 
 #[test]
 fn protocol_v11_hierarchy_visibility_and_bim_catalogue_are_explicit() {
-    assert_eq!(viewport_protocol::PROTOCOL_VERSION, 13);
+    assert_eq!(viewport_protocol::PROTOCOL_VERSION, 14);
     let decoded: SamplingProvider = serde_json::from_str("\"fsr\"").unwrap();
     assert_eq!(decoded, SamplingProvider::Fsr);
 }

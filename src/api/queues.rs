@@ -35,6 +35,17 @@ pub(crate) enum ViewportTreeCommand {
         node_id: HierarchyNodeId,
         visible: bool,
     },
+    ScopedVisibility {
+        request_id: RequestId,
+        mode: crate::viewport::navigation::interaction::VisibilityAction,
+        targets: Vec<SceneAnchor>,
+        selection_revision: u64,
+        scene_revision: u64,
+        stage_generation: u64,
+        source_session: Option<viewport_protocol::SessionId>,
+        stream_generation: u64,
+        gesture_revision: u64,
+    },
 }
 
 impl ViewportTreeCommand {
@@ -43,7 +54,8 @@ impl ViewportTreeCommand {
             Self::Focus { request_id, .. }
             | Self::FocusGroup { request_id, .. }
             | Self::SetSubtreeVisibility { request_id, .. }
-            | Self::SetHierarchyNodeVisibility { request_id, .. } => request_id,
+            | Self::SetHierarchyNodeVisibility { request_id, .. }
+            | Self::ScopedVisibility { request_id, .. } => request_id,
         }
     }
 }

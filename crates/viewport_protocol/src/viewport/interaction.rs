@@ -95,6 +95,9 @@ pub enum InteractionActionId {
     Uncrop,
     AlignToSurface,
     Isolate,
+    HideSelection,
+    ShowAll,
+    FitView,
     SelectContext,
     HideContext,
     FrameContext,
@@ -105,7 +108,7 @@ pub enum InteractionActionId {
 }
 
 impl InteractionActionId {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::ClearSelection,
         Self::FrameSelection,
         Self::FlyToSelection,
@@ -117,6 +120,9 @@ impl InteractionActionId {
         Self::Uncrop,
         Self::AlignToSurface,
         Self::Isolate,
+        Self::HideSelection,
+        Self::ShowAll,
+        Self::FitView,
         Self::SelectContext,
         Self::HideContext,
         Self::FrameContext,
@@ -140,6 +146,9 @@ impl InteractionActionId {
             Self::Uncrop => "crop.release",
             Self::AlignToSurface => "surface.align",
             Self::Isolate => "selection.isolate",
+            Self::HideSelection => "selection.hide",
+            Self::ShowAll => "visibility.show_all",
+            Self::FitView => "view.fit",
             Self::SelectContext => "context.select",
             Self::HideContext => "context.hide",
             Self::FrameContext => "context.frame",

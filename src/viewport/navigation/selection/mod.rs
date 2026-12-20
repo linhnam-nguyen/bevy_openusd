@@ -14,7 +14,7 @@ pub(crate) mod hover;
 mod outline;
 mod presentation;
 mod projection;
-mod rectangle_frame;
+pub(crate) mod rectangle_frame;
 mod rectangle_geometry;
 mod rectangle_selection;
 pub(crate) mod rectangle_transaction;

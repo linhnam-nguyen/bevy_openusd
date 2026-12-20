@@ -42,6 +42,8 @@ pub(crate) struct HoveredTarget {
     pub(crate) anchor: Option<SceneAnchor>,
     hierarchy_focus: HierarchyHoverFocus,
     pub(crate) raw_hit: Option<viewport_protocol::viewport::interaction::GeometricHit>,
+    surface_normal: Option<Vec3>,
+    surface_entity: Option<Entity>,
     pick_valid: bool,
     pick_ray: Option<Ray3d>,
     last_pointer_position: Option<Vec2>,
@@ -529,7 +531,11 @@ pub(crate) fn select_point_click(
             click
                 .pending
                 .iter()
-                .filter(|next| next.rectangle.is_some())
+                .filter(|next| {
+                    next.rectangle.is_some()
+                        || next.kind == PickGestureKind::Context
+                        || input.surface_pick_active()
+                })
                 .filter_map(|next| next.source_revision),
         );
     let canonical_active = active_revisions
@@ -540,12 +546,18 @@ pub(crate) fn select_point_click(
         .any(|proof| proof.route == FrameRoute::Resident);
     // Only new presses request a new proof; an old press keeps its route even
     // if modifiers change before release. Multiple FIFO gestures can coexist.
-    let new_through = edges
-        .iter()
-        .any(|edge| edge.phase == GesturePhase::Press && !edge.modifiers.alt);
-    let new_visible = edges
-        .iter()
-        .any(|edge| edge.phase == GesturePhase::Press && edge.modifiers.alt);
+    let new_through = edges.iter().any(|edge| {
+        edge.phase == GesturePhase::Press
+            && !edge.modifiers.alt
+            && edge.kind != PickGestureKind::Context
+            && !input.surface_pick_active()
+    });
+    let new_visible = edges.iter().any(|edge| {
+        edge.phase == GesturePhase::Press
+            && (edge.modifiers.alt
+                || edge.kind == PickGestureKind::Context
+                || input.surface_pick_active())
+    });
     click.rectangle_work.observe(
         &frame_sources,
         canonical_active,
@@ -578,6 +590,9 @@ pub(crate) fn select_point_click(
             continue;
         }
         if edge.phase == GesturePhase::Press {
+            let require_resident = edge.modifiers.alt
+                || edge.kind == PickGestureKind::Context
+                || input.surface_pick_active();
             click.press = edge.position.map(|_| StampedPress {
                 edge,
                 view_stamp: view,
@@ -586,7 +601,7 @@ pub(crate) fn select_point_click(
                 stamp: stamp_for(edge.gesture_revision),
                 source_revision: click
                     .rectangle_work
-                    .press_revision(frame_tick.this_run(), edge.modifiers.alt),
+                    .press_revision(frame_tick.this_run(), require_resident),
                 origin: input.command_origin().clone(),
             });
             continue;
@@ -623,7 +638,9 @@ pub(crate) fn select_point_click(
         let operation = SelectionOperation::from_modifiers(press.edge.modifiers);
         let moved = input.moved_beyond_threshold(start, end);
         let dragged = edge.dragged;
-        if edge.kind == PickGestureKind::Context && (moved || dragged) {
+        if (edge.kind == PickGestureKind::Context || input.surface_pick_active())
+            && (moved || dragged)
+        {
             continue;
         }
         if dragged && !moved {
@@ -743,7 +760,18 @@ pub(crate) fn select_point_click(
     let raw_hit = match hovered.pick_outcome() {
         PickOutcome::Hit(hit) => Some(hit),
         PickOutcome::Miss => None,
-        PickOutcome::Pending | PickOutcome::Unavailable => return,
+        PickOutcome::Pending | PickOutcome::Unavailable => {
+            if input.surface_pick_active() && next.kind == PickGestureKind::Selection {
+                if let Some(state) = interaction.as_deref_mut() {
+                    state.report_alignment_failure(
+                        next.sequence,
+                        "Surface pick is unavailable",
+                        outbox.as_deref_mut(),
+                    );
+                }
+            }
+            return;
+        }
     };
     let current_stamp = stamp_for(next.stamp.gesture_revision);
     if next.stamp.stage_generation != current_stamp.stage_generation
@@ -751,7 +779,7 @@ pub(crate) fn select_point_click(
     {
         return;
     }
-    if next.kind == PickGestureKind::Context {
+    if next.kind == PickGestureKind::Context || input.surface_pick_active() {
         if next.stamp.gesture_revision == input.gesture_revision() && next.stamp == current_stamp {
             if let Ok(_permit) = controller.acquire(&next.origin)
                 && let Some(state) = interaction.as_deref_mut()
@@ -760,13 +788,56 @@ pub(crate) fn select_point_click(
                     .session()
                     .is_none_or(|session| state.subscriber_session() == Some(session))
             {
-                state.accept_context(
-                    next.pointer,
-                    next.viewport_size,
-                    raw_hit.cloned(),
-                    hovered.anchor.clone(),
-                    next.stamp,
-                );
+                let automatic =
+                    input.surface_pick_active() && next.kind == PickGestureKind::Selection;
+                let frame = click.rectangle_work.qualified_frame(next.source_revision);
+                let surface = raw_hit
+                    .zip(hovered.surface_normal)
+                    .zip(hovered.surface_entity)
+                    .and_then(|((hit, normal), entity)| {
+                        Some(crate::viewport::navigation::interaction::QualifiedSurface {
+                            frame: frame
+                                .clone()
+                                .filter(|frame| frame.static_surface_alignment_ready_for(entity))?,
+                            point: Vec3::from_array(hit.world_point),
+                            normal,
+                        })
+                    });
+                if automatic && surface.is_none() {
+                    let reason = if raw_hit.is_none() {
+                        "No surface at the selected point"
+                    } else if hovered.surface_normal.is_none() || hovered.surface_entity.is_none() {
+                        "This surface has no qualified geometric face normal"
+                    } else {
+                        "Surface geometry is incomplete or changed during the pick"
+                    };
+                    state.report_alignment_failure(next.sequence, reason, outbox.as_deref_mut());
+                } else if input.surface_pick_active() {
+                    if state.accept_alignment_context(
+                        next.pointer,
+                        next.viewport_size,
+                        raw_hit.cloned(),
+                        hovered.anchor.clone(),
+                        next.stamp,
+                    ) {
+                        state.attach_surface(next.stamp, frame, surface, automatic);
+                    } else if automatic {
+                        state.report_alignment_failure(
+                            next.sequence,
+                            "Surface alignment lease expired",
+                            outbox.as_deref_mut(),
+                        );
+                    }
+                } else {
+                    state.accept_context(
+                        next.pointer,
+                        next.viewport_size,
+                        raw_hit.cloned(),
+                        hovered.anchor.clone(),
+                        next.stamp,
+                    );
+                    state.attach_surface(next.stamp, frame, surface, false);
+                }
             }
         }
         return;
@@ -909,6 +980,8 @@ pub(crate) fn update_hover_target(
     if gate.locked() {
         hovered.pick_valid = false;
         hovered.raw_hit = None;
+        hovered.surface_normal = None;
+        hovered.surface_entity = None;
         hovered.pick_ray = None;
         hovered.last_pick_view = None;
         hovered.pending_gpu_point_pick = None;
@@ -924,6 +997,8 @@ pub(crate) fn update_hover_target(
     else {
         hovered.pick_valid = false;
         hovered.raw_hit = None;
+        hovered.surface_normal = None;
+        hovered.surface_entity = None;
         hovered.last_pick_view = None;
         hovered.anchor = None;
         hovered.pending_gpu_point_pick = None;
@@ -937,6 +1012,8 @@ pub(crate) fn update_hover_target(
     let Some(camera_viewport_size) = camera.logical_viewport_size() else {
         hovered.pick_valid = false;
         hovered.raw_hit = None;
+        hovered.surface_normal = None;
+        hovered.surface_entity = None;
         hovered.anchor = None;
         hovered.pending_gpu_point_pick = None;
         hovered.last_pick_view = None;
@@ -976,6 +1053,8 @@ pub(crate) fn update_hover_target(
     {
         hovered.pick_valid = false;
         hovered.raw_hit = None;
+        hovered.surface_normal = None;
+        hovered.surface_entity = None;
         hovered.pick_ray = None;
         hovered.pending_gpu_point_pick = None;
         hovered.anchor = None;
@@ -1055,6 +1134,8 @@ pub(crate) fn update_hover_target(
                                     world_point: ray.get_point(hit.distance).to_array(),
                                 }
                             });
+                            hovered.surface_normal = None;
+                            hovered.surface_entity = None;
                             hovered.anchor = Some(anchor);
                         } else {
                             hovered.pick_valid = false;
@@ -1091,6 +1172,8 @@ pub(crate) fn update_hover_target(
     hovered.pending_gpu_point_pick = None;
     stats.raycasts = stats.raycasts.saturating_add(1);
     hovered.raw_hit = None;
+    hovered.surface_normal = None;
+    hovered.surface_entity = None;
     hovered.pick_ray = None;
     hovered.pick_valid = false;
 
@@ -1120,8 +1203,16 @@ pub(crate) fn update_hover_target(
                         .cast_ray(ray, &settings)
                         .iter()
                         .find_map(|(entity, hit)| {
-                            anchor_for_hit(*entity, &scene_index, &child_of)
-                                .map(|anchor| (anchor, hit.distance))
+                            anchor_for_hit(*entity, &scene_index, &child_of).map(|anchor| {
+                                (
+                                    anchor,
+                                    hit.distance,
+                                    hit.triangle.and_then(
+                                        crate::viewport::navigation::interaction::face_normal,
+                                    ),
+                                    Some(*entity),
+                                )
+                            })
                         });
                 let mut hit = ordinary;
                 for (entity, full, transform, visibility) in &generated_meshes {
@@ -1140,9 +1231,9 @@ pub(crate) fn update_hover_target(
                         transform,
                         Some(bevy::render::render_resource::Face::Back),
                         |point| section_clip.as_ref().is_none_or(|clip| clip.keeps_occurrence_point(entity, point)),
-                    ) && hit.as_ref().is_none_or(|(_, best)| distance < *best)
+                    ) && hit.as_ref().is_none_or(|(_, best, _, _)| distance < *best)
                     {
-                        hit = Some((anchor, distance));
+                        hit = Some((anchor, distance, None, None));
                     }
                 }
                 for (entity, mesh3d, transform, material_handle, visibility) in &clipped_meshes {
@@ -1171,9 +1262,9 @@ pub(crate) fn update_hover_target(
                         |point| material.extension.keeps_world_point(point),
                     ) {
                         Ok(Some(distance))
-                            if hit.as_ref().is_none_or(|(_, best)| distance < *best) =>
+                            if hit.as_ref().is_none_or(|(_, best, _, _)| distance < *best) =>
                         {
-                            hit = Some((anchor, distance));
+                            hit = Some((anchor, distance, None, None));
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -1184,10 +1275,12 @@ pub(crate) fn update_hover_target(
                     }
                 }
                 if let Some(picker) = gpu_picker.as_deref().filter(|_| section_clip.as_ref().is_none_or(|clip| !clip.active_volumes())) {
-                    let depth = hit.as_ref().map_or(f32::INFINITY, |(_, depth)| *depth);
+                    let depth = hit.as_ref().map_or(f32::INFINITY, |(_, depth, _, _)| *depth);
                     hovered.pending_gpu_point_pick = Some((picker.request(ray), depth));
                 }
-                hit.map(|(anchor, depth)| {
+                hit.map(|(anchor, depth, normal, entity)| {
+                    hovered.surface_normal = normal;
+                    hovered.surface_entity = normal.and(entity);
                     hovered.raw_hit = Some(viewport_protocol::viewport::interaction::GeometricHit {
                         anchor: anchor.clone(), world_point: ray.get_point(depth).to_array(),
                     });

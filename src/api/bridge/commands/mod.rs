@@ -161,6 +161,21 @@ pub(super) fn apply_viewport_commands(
             reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
             continue;
         }
+        let needs_source_frame = matches!(
+            &envelope.command,
+            ViewportCommand::Interaction {
+                request: viewport_protocol::viewport::interaction::InteractionRequest::Invoke {
+                    action_id,
+                    context_id: Some(_),
+                    ..
+                }
+            } if matches!(action_id.as_str(), "surface.align" | "context.frame" | "section.enable")
+        );
+        let source_frame = if needs_source_frame {
+            access.p1().current_surface_frame()
+        } else {
+            None
+        };
         let mut state = access.p0();
         if (qualification.is_some() || group.is_some())
             && (state.candidate.is_some()
@@ -217,7 +232,15 @@ pub(super) fn apply_viewport_commands(
                 );
                 continue;
             };
-            match interaction::resolve_request(request, &origin, &mut state, permit) {
+            match interaction::resolve_request(
+                request,
+                &origin,
+                &request_id,
+                source_frame.as_ref(),
+                &mut state,
+                &mut outbox,
+                permit,
+            ) {
                 Ok(Some(command)) => envelope.command = command,
                 Ok(None) => continue,
                 Err(reason) => {

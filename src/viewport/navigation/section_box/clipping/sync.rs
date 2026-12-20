@@ -43,6 +43,7 @@ pub(crate) type ClipSyncParams = (
     Res<'static, DisplayToggles>,
     Res<'static, HoveredTarget>,
     Res<'static, SceneAnchorIndex>,
+    Option<Res<'static, crate::viewport::navigation::selection::SelectedTargets>>,
     SectionClipSystemParam<'static, 'static>,
 );
 
@@ -59,8 +60,15 @@ pub(crate) fn sync_section_box_clipping(
         .map(|stage| stage.stage_identity());
     let preparation_started = std::time::Instant::now();
     let (intent, active_work) = {
-        let Ok((state, settings, toggles, hovered_target, scene_index, mut params)) =
-            system.get_mut(world)
+        let Ok((
+            state,
+            settings,
+            toggles,
+            hovered_target,
+            scene_index,
+            confirmed_selection,
+            mut params,
+        )) = system.get_mut(world)
         else {
             return;
         };
@@ -72,6 +80,7 @@ pub(crate) fn sync_section_box_clipping(
                 &settings,
                 &hovered_target,
                 &scene_index,
+                confirmed_selection.as_deref(),
                 &mut params,
                 intent,
             );
@@ -94,7 +103,7 @@ pub(crate) fn sync_section_box_clipping(
         membership_changed = candidates_changed;
         let audit_routes = capture_binding_snapshots(world, audit_entities.iter().copied());
         let work = {
-            let Ok((_, _, _, _, _, mut params)) = system.get_mut(world) else {
+            let Ok((_, _, _, _, _, _, mut params)) = system.get_mut(world) else {
                 return;
             };
             audit_material_routes(&mut params, intent.enabled, &audit_entities, &audit_routes);
@@ -106,7 +115,7 @@ pub(crate) fn sync_section_box_clipping(
         };
         let work_routes = capture_binding_snapshots(world, work.iter().map(|&(entity, _)| entity));
         super::geometry_commit::admit_binding_checks(world, work.iter().map(|&(entity, _)| entity));
-        let Ok((_, settings, _, _, _, mut params)) = system.get_mut(world) else {
+        let Ok((_, settings, _, _, _, _, mut params)) = system.get_mut(world) else {
             return;
         };
         let reconcile_started = std::time::Instant::now();
@@ -445,6 +454,10 @@ fn finish_idle_frame(
         projection.last_targets = None;
         projection.last_projection_generation = None;
         projection.selected_meshes.clear();
+        projection.section_meshes.clear();
+        projection.last_selection_targets = None;
+        projection.last_section_binding_revision = None;
+        projection.last_section_contextual = None;
         projection.hovered_meshes.clear();
         projection.hovered_root = None;
         projection.hovered_large = false;
@@ -470,6 +483,7 @@ fn prepare_presentation_work(
     settings: &ViewerSettingsState,
     hovered_target: &HoveredTarget,
     scene_index: &SceneAnchorIndex,
+    confirmed_selection: Option<&crate::viewport::navigation::selection::SelectedTargets>,
     params: &mut SectionClipSystemParam,
     intent: FrameIntent,
 ) -> (BTreeSet<Entity>, bool) {
@@ -531,9 +545,24 @@ fn prepare_presentation_work(
     let has_clip_geometry = clipping
         || !projection.section_candidates.is_empty()
         || !projection.section_outside.is_empty();
+    let binding_revision = scene_index.resident_binding_revision();
+    let contextual = state.has_context_targets();
+    let confirmed_targets = if contextual {
+        confirmed_selection.map_or(&[][..], |selection| selection.0.targets.as_slice())
+    } else {
+        state.targets.as_slice()
+    };
+    let section_scope_changed = projection.last_targets.as_ref() != Some(&state.targets)
+        || scene_changed
+        || projection.last_section_binding_revision != Some(binding_revision)
+        || projection.last_section_contextual != Some(contextual);
     let selection_changed = projection.last_projection_generation != selected_generation
         || (selected_projection.is_none()
-            && (projection.last_targets.as_ref() != Some(&state.targets)
+            && (projection
+                .last_selection_targets
+                .as_deref()
+                .or(projection.last_targets.as_deref())
+                != Some(confirmed_targets)
                 || scene_changed
                 || resident_changed))
         || stage_changed
@@ -610,7 +639,7 @@ fn prepare_presentation_work(
             // Legacy isolated callers without the production selection
             // projection require an explicit hierarchy rebuild. The normal
             // overlay plugin always supplies the incremental projection.
-            let next: BTreeSet<_> = selected_meshes(&state.targets, scene_index, mesh_hierarchy)
+            let next: BTreeSet<_> = selected_meshes(confirmed_targets, scene_index, mesh_hierarchy)
                 .into_iter()
                 .collect();
             diagnostics.work.selection_membership_examined +=
@@ -627,8 +656,22 @@ fn prepare_presentation_work(
                 );
             }
             projection.selected_meshes = next;
-            projection.last_targets = Some(state.targets.clone());
         }
+    }
+    if section_scope_changed || (!contextual && selection_changed) || clipping_changed {
+        let next: HashSet<Entity> = if !clipping {
+            HashSet::new()
+        } else if contextual {
+            selected_meshes(&state.targets, scene_index, mesh_hierarchy)
+        } else {
+            projection.selected_meshes.iter().copied().collect()
+        };
+        geometry.extend(
+            next.symmetric_difference(&projection.section_meshes)
+                .copied(),
+        );
+        projection.section_meshes = next;
+        projection.last_targets = Some(state.targets.clone());
     }
     if !has_clip_geometry && let Some(selected) = selected_projection.as_ref() {
         diagnostics.work.selection_membership_examined +=
@@ -687,7 +730,7 @@ fn prepare_presentation_work(
         crop_pose,
         clipping.then_some(state),
         crop_changed || stage_changed,
-        clipping_changed || transform_changed || stage_changed,
+        section_scope_changed || clipping_changed || transform_changed || stage_changed,
         &mut candidate_affected,
         commands,
     );
@@ -712,6 +755,11 @@ fn prepare_presentation_work(
     } else if enabled_changed || scene_changed || resident_changed || global_change {
         projection.refresh.request();
     }
+    if selection_changed {
+        projection.last_selection_targets = Some(confirmed_targets.to_vec());
+    }
+    projection.last_section_binding_revision = Some(binding_revision);
+    projection.last_section_contextual = Some(contextual);
     projection.last_hovered_anchor = hovered_target.anchor.clone();
     projection.last_hover_enabled = Some(selection.hover_color_change_enabled);
     projection.last_state_revision = Some(state.revision);
@@ -899,8 +947,13 @@ fn reconcile_surfaces(
             |selected| selected.renderables().contains(&entity),
         );
         let excluded = projection.is_outside(entity);
+        let in_section_scope = if projection.last_section_contextual == Some(true) {
+            projection.section_meshes.contains(&entity)
+        } else {
+            selected
+        };
         let section_clipped =
-            selected && !excluded && projection.section_candidates.contains(&entity);
+            !excluded && in_section_scope && projection.section_candidates.contains(&entity);
         let cropped = !excluded && projection.crop_candidates.contains(&entity);
         let entity_opacity = opacity.filter(|_| selected && !excluded);
         let desired = section_clipped || cropped || entity_opacity.is_some();

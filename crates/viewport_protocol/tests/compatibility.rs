@@ -13,7 +13,7 @@ fn viewport_command_fixture_uses_the_current_json_shape() {
 
     assert_eq!(
         line,
-        "{\"type\":\"command\",\"payload\":{\"protocol_version\":13,\"request_id\":\"fixture-command\",\"command\":{\"kind\":\"request_snapshot\"}}}\n"
+        "{\"type\":\"command\",\"payload\":{\"protocol_version\":14,\"request_id\":\"fixture-command\",\"command\":{\"kind\":\"request_snapshot\"}}}\n"
     );
     assert_eq!(decode_json_line(&line).unwrap(), message);
 }
@@ -30,7 +30,7 @@ fn viewport_event_fixture_uses_the_current_json_shape() {
 
     assert_eq!(
         line,
-        "{\"type\":\"event\",\"payload\":{\"protocol_version\":13,\"request_id\":null,\"event\":{\"kind\":\"ready\",\"payload\":{\"protocol_version\":13}}}}\n"
+        "{\"type\":\"event\",\"payload\":{\"protocol_version\":14,\"request_id\":null,\"event\":{\"kind\":\"ready\",\"payload\":{\"protocol_version\":14}}}}\n"
     );
     assert_eq!(decode_json_line(&line).unwrap(), message);
 }
@@ -179,7 +179,7 @@ fn a_version_two_command_envelope_is_rejected_by_the_current_contract() {
         Err(
             viewport_protocol::ProtocolValidationError::UnsupportedProtocolVersion {
                 received: 2,
-                expected: 13,
+                expected: 14,
             }
         )
     ));
@@ -194,7 +194,7 @@ fn previous_protocol_version_is_rejected_after_hierarchy_wire_bump() {
         Err(
             viewport_protocol::ProtocolValidationError::UnsupportedProtocolVersion {
                 received: 5,
-                expected: 13,
+                expected: 14,
             }
         )
     ));

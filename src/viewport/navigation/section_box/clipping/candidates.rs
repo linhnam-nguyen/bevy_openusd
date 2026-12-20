@@ -234,7 +234,7 @@ pub(super) fn reconcile(
     if section_changed {
         dirty.extend(projection.section_candidates.iter().copied());
         dirty.extend(projection.section_outside.iter().copied());
-        dirty.extend(projection.selected_meshes.iter().copied());
+        dirty.extend(projection.section_meshes.iter().copied());
     }
     // Update the derived asset-user index from current eligibility. On a
     // volume/stage change the genuine global lane visits current candidates.
@@ -243,7 +243,7 @@ pub(super) fn reconcile(
         let id = geometry.all.get(entity).ok().and_then(
             |(_, mesh, _, _, lod, prim, part, skin, morph)| {
                 let required = (crop.is_some() && (prim || part))
-                    || (section.is_some() && projection.selected_meshes.contains(&entity));
+                    || (section.is_some() && projection.section_meshes.contains(&entity));
                 (required && !lod && !skin && !morph).then_some(mesh.0.id())
             },
         );
@@ -270,7 +270,7 @@ pub(super) fn reconcile(
             geometry.all.get(entity)
         {
             let crop = crop.filter(|_| prim || part || lod);
-            let section = section.filter(|_| projection.selected_meshes.contains(&entity));
+            let section = section.filter(|_| projection.section_meshes.contains(&entity));
             // Neither reduced LOD bounds nor rest-pose bounds qualify the
             // original/deformed geometry. Keep these on the exact clip path.
             let unqualified = lod || skin || morph;

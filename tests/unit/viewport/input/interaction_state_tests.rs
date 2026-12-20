@@ -27,6 +27,13 @@ fn actions(selection: &SelectionReadModel) -> ActionContext<'_> {
         tool_dragging: false,
         target: None,
         contextual: false,
+        surface_ready: false,
+        alignment_active: false,
+        eligibility: super::super::actions::ScopeEligibility {
+            context_target: true,
+            context_visibility: true,
+            ..Default::default()
+        },
     }
 }
 
@@ -880,4 +887,430 @@ fn cancelled_tool_requires_cleanup_before_reacquisition() {
     assert!(!authority.begin_automatic_drag(&mut input, scope, &section, second));
     assert!(authority.take_gizmo_reset());
     assert!(authority.begin_automatic_drag(&mut input, scope, &section, second));
+}
+
+#[test]
+fn context_scope_preserves_confirmed_selection() {
+    use super::super::actions::{VisibilityAction, scoped_targets};
+    let a = anchor();
+    let b = SceneAnchor::active_session("/World/Other");
+    let c = SceneAnchor::active_session("/World/Unselected");
+    let selection = SelectionReadModel {
+        targets: vec![a.clone(), b.clone()],
+        primary: Some(a.clone()),
+    };
+    assert_eq!(
+        scoped_targets(&selection, Some(&a), true),
+        vec![a.clone(), b.clone()]
+    );
+    assert_eq!(scoped_targets(&selection, Some(&c), true), vec![c.clone()]);
+    assert!(scoped_targets(&selection, None, true).is_empty());
+    let ctx = ActionContext {
+        contextual: true,
+        target: Some(&c),
+        ..actions(&selection)
+    };
+    assert!(matches!(
+        ctx.resolve(InteractionActionId::HideContext),
+        Some(ActionResolution::Visibility {
+            mode: VisibilityAction::Hide,
+            targets
+        }) if targets == vec![c]
+    ));
+    assert_eq!(selection.targets, vec![a, b]);
+}
+
+#[test]
+fn active_box_context_is_bound_to_idle_current_lease() {
+    use viewport_protocol::viewport::interaction::InteractionToolKind;
+    for kind in [
+        InteractionToolKind::SectionManipulation,
+        InteractionToolKind::CropManipulation,
+    ] {
+        let mut state = InteractionState::default();
+        let owner = SessionId::new("controller");
+        state.subscribe(Some(owner.clone()));
+        let selection = SelectionReadModel::default();
+        let section = visible_section();
+        let input = ViewportNavigationInput::default();
+        let origin = CommandOrigin::Controller(owner.clone());
+        let scope = super::super::ToolScope {
+            stage: stamp().stage_generation,
+            scene: stamp().scene_revision,
+            selection: stamp().selection_revision,
+            stream: stamp().stream_generation,
+        };
+        assert!(state.begin_section(true, &input, &origin, scope, &section));
+        state.tool.as_mut().unwrap().identity.kind = kind;
+        state.accept_context(Vec2::ONE, Vec2::splat(100.0), None, Some(anchor()), stamp());
+        assert!(state.context_for(stamp()).is_none());
+        assert!(!state.accept_tool_context(
+            Vec2::ONE,
+            Vec2::splat(100.0),
+            InteractionStamp {
+                scene_revision: 99,
+                ..stamp()
+            }
+        ));
+        assert!(state.accept_tool_context(Vec2::ONE, Vec2::splat(100.0), stamp()));
+        let active = ActionContext {
+            tool_active: true,
+            ..actions(&selection)
+        };
+        let model = state.refresh(stamp(), None, None, active).unwrap();
+        let context = model.context.unwrap();
+        assert!(context.raw_hit.is_none() && context.resolved_target.is_none());
+        assert!(
+            context
+                .available_actions
+                .iter()
+                .any(|id| id == InteractionActionId::CancelTool.stable_id())
+        );
+        assert!(
+            context
+                .available_actions
+                .iter()
+                .any(|id| id == InteractionActionId::FinishTool.stable_id())
+        );
+        assert!(
+            !context
+                .available_actions
+                .iter()
+                .any(|id| id == InteractionActionId::SelectContext.stable_id())
+        );
+        let token = model.active_tool.unwrap().token;
+        let request = |tool_token| InteractionRequest::Invoke {
+            action_id: InteractionActionId::FinishTool.stable_id().into(),
+            token: model.token,
+            stamp: stamp(),
+            context_id: Some(context.id),
+            tool_token,
+        };
+        assert!(
+            state
+                .invoke(Some(&owner), &request(Some(token + 1)), stamp(), active)
+                .is_err()
+        );
+        assert!(matches!(
+            state.invoke(Some(&owner), &request(Some(token)), stamp(), active),
+            Ok(ActionResolution::FinishTool)
+        ));
+        assert!(
+            state
+                .invoke(Some(&owner), &request(Some(token)), stamp(), active)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn action_availability_fails_closed_for_unqualified_scopes() {
+    use super::super::actions::ScopeEligibility;
+    let target = anchor();
+    let selection = SelectionReadModel::from_legacy_target(Some(target.clone()));
+    let unavailable = ActionContext {
+        section_enabled: false,
+        crop_selection_ready: false,
+        eligibility: ScopeEligibility {
+            context_target: true,
+            ..Default::default()
+        },
+        ..actions(&selection)
+    };
+    for action in [
+        InteractionActionId::HideSelection,
+        InteractionActionId::Isolate,
+        InteractionActionId::ShowAll,
+        InteractionActionId::FitView,
+        InteractionActionId::EnableSection,
+    ] {
+        assert!(unavailable.resolve(action).is_none());
+    }
+    let context = ActionContext {
+        contextual: true,
+        target: Some(&target),
+        ..unavailable
+    };
+    for action in [
+        InteractionActionId::HideContext,
+        InteractionActionId::FrameContext,
+        InteractionActionId::Isolate,
+        InteractionActionId::EnableSection,
+    ] {
+        assert!(context.resolve(action).is_none());
+    }
+    let qualified = ActionContext {
+        eligibility: ScopeEligibility {
+            context_target: true,
+            context_visibility: true,
+            context_bounds: true,
+            visibility_roots: true,
+            ..Default::default()
+        },
+        ..context
+    };
+    for action in [
+        InteractionActionId::HideContext,
+        InteractionActionId::FrameContext,
+        InteractionActionId::Isolate,
+        InteractionActionId::EnableSection,
+    ] {
+        assert!(qualified.resolve(action).is_some());
+    }
+}
+
+#[test]
+fn failed_surface_pick_keeps_lease_and_retires_stale_context() {
+    let mut state = InteractionState::default();
+    let owner = SessionId::new("controller");
+    state.subscribe(Some(owner.clone()));
+    let selection = SelectionReadModel::default();
+    let mut input = ViewportNavigationInput::default();
+    let origin = CommandOrigin::Controller(owner.clone());
+    let scope = super::super::ToolScope {
+        stage: stamp().stage_generation,
+        scene: stamp().scene_revision,
+        selection: stamp().selection_revision,
+        stream: stamp().stream_generation,
+    };
+    assert!(state.begin_alignment(&input, &origin, scope));
+    assert!(state.accept_alignment_context(Vec2::ONE, Vec2::splat(100.0), None, None, stamp()));
+    state.report_alignment_failure(1, "No surface", None);
+    assert!(state.alignment_active() && state.context_for(stamp()).is_none());
+    let active = ActionContext {
+        tool_active: true,
+        alignment_active: true,
+        ..actions(&selection)
+    };
+    let model = state.refresh(stamp(), None, None, active).unwrap();
+    assert!(
+        model
+            .available_actions
+            .iter()
+            .any(|id| id == InteractionActionId::CancelTool.stable_id())
+    );
+    assert!(state.accept_alignment_context(Vec2::ONE, Vec2::splat(100.0), None, None, stamp()));
+    input.record_button_state(primary_button());
+    state.end_alignment(&input);
+    assert!(state.blocked() && state.context_for(stamp()).is_none());
+}
+
+#[test]
+fn contextual_frame_and_section_omitted_and_rejected_when_bounds_unavailable() {
+    let mut state = InteractionState::default();
+    let owner = SessionId::new("controller");
+    state.subscribe(Some(owner.clone()));
+    let target = anchor();
+    let selection = SelectionReadModel::default();
+    let current_stamp = stamp();
+    state.accept_context(
+        Vec2::new(10.0, 20.0),
+        Vec2::splat(100.0),
+        None,
+        Some(target.clone()),
+        current_stamp,
+    );
+    let unavailable = ActionContext {
+        eligibility: super::super::actions::ScopeEligibility {
+            context_target: true,
+            context_visibility: true,
+            context_bounds: false,
+            visibility_roots: true,
+            ..Default::default()
+        },
+        ..actions(&selection)
+    };
+    let model = state
+        .refresh(current_stamp, None, Some(&target), unavailable)
+        .unwrap();
+    let context = model.context.as_ref().unwrap();
+    assert!(
+        !context
+            .available_actions
+            .iter()
+            .any(|id| id == InteractionActionId::FrameContext.stable_id())
+    );
+    assert!(
+        !context
+            .available_actions
+            .iter()
+            .any(|id| id == InteractionActionId::EnableSection.stable_id())
+    );
+    for action in [
+        InteractionActionId::FrameContext,
+        InteractionActionId::EnableSection,
+    ] {
+        let request = InteractionRequest::Invoke {
+            action_id: action.stable_id().into(),
+            token: model.token,
+            stamp: current_stamp,
+            context_id: Some(context.id),
+            tool_token: None,
+        };
+        assert!(
+            state
+                .invoke(Some(&owner), &request, current_stamp, unavailable)
+                .is_err()
+        );
+    }
+    assert!(selection.targets.is_empty());
+}
+
+#[test]
+fn contextual_bounds_offer_rejected_when_revision_or_bounds_change_before_invoke() {
+    let mut state = InteractionState::default();
+    let owner = SessionId::new("controller");
+    state.subscribe(Some(owner.clone()));
+    let target = anchor();
+    let selection = SelectionReadModel::default();
+    let current_stamp = stamp();
+    state.accept_context(
+        Vec2::new(10.0, 20.0),
+        Vec2::splat(100.0),
+        None,
+        Some(target.clone()),
+        current_stamp,
+    );
+    let qualified = ActionContext {
+        eligibility: super::super::actions::ScopeEligibility {
+            context_target: true,
+            context_visibility: true,
+            context_bounds: true,
+            visibility_roots: true,
+            ..Default::default()
+        },
+        ..actions(&selection)
+    };
+    let model = state
+        .refresh(current_stamp, None, Some(&target), qualified)
+        .unwrap();
+    let context = model.context.as_ref().unwrap();
+    assert!(
+        context
+            .available_actions
+            .iter()
+            .any(|id| id == InteractionActionId::FrameContext.stable_id())
+    );
+    assert!(
+        context
+            .available_actions
+            .iter()
+            .any(|id| id == InteractionActionId::EnableSection.stable_id())
+    );
+
+    let unavailable = ActionContext {
+        eligibility: super::super::actions::ScopeEligibility {
+            context_bounds: false,
+            ..qualified.eligibility
+        },
+        ..qualified
+    };
+    for action in [
+        InteractionActionId::FrameContext,
+        InteractionActionId::EnableSection,
+    ] {
+        let request = InteractionRequest::Invoke {
+            action_id: action.stable_id().into(),
+            token: model.token,
+            stamp: current_stamp,
+            context_id: Some(context.id),
+            tool_token: None,
+        };
+        // Revalidated bounds disappearing before invoke must fail closed.
+        assert!(
+            state
+                .invoke(Some(&owner), &request, current_stamp, unavailable)
+                .is_err()
+        );
+        // Any scene, hierarchy, or binding-adjacent stamp revision change must reject.
+        for stale in [
+            InteractionStamp {
+                scene_revision: current_stamp.scene_revision + 1,
+                ..current_stamp
+            },
+            InteractionStamp {
+                hierarchy_revision: current_stamp.hierarchy_revision + 1,
+                ..current_stamp
+            },
+            InteractionStamp {
+                camera_revision: current_stamp.camera_revision + 1,
+                ..current_stamp
+            },
+            InteractionStamp {
+                stage_generation: current_stamp.stage_generation + 1,
+                ..current_stamp
+            },
+        ] {
+            assert!(
+                state
+                    .invoke(Some(&owner), &request, stale, qualified)
+                    .is_err()
+            );
+        }
+    }
+    assert!(selection.targets.is_empty());
+}
+
+#[test]
+fn contextual_frame_and_section_for_unselected_neighbor_preserve_selection() {
+    let mut state = InteractionState::default();
+    let owner = SessionId::new("controller");
+    state.subscribe(Some(owner.clone()));
+    let a = SceneAnchor::active_session("/World/A");
+    let b = SceneAnchor::active_session("/World/B");
+    let c = SceneAnchor::active_session("/World/C");
+    let selection = SelectionReadModel {
+        targets: vec![b.clone(), c.clone()],
+        primary: Some(b.clone()),
+    };
+    let current_stamp = stamp();
+    let qualified = ActionContext {
+        eligibility: super::super::actions::ScopeEligibility {
+            context_target: true,
+            context_visibility: true,
+            context_bounds: true,
+            visibility_roots: true,
+            ..Default::default()
+        },
+        ..actions(&selection)
+    };
+    for (action, expect_section) in [
+        (InteractionActionId::FrameContext, false),
+        (InteractionActionId::EnableSection, true),
+    ] {
+        state.accept_context(
+            Vec2::new(10.0, 20.0),
+            Vec2::splat(100.0),
+            None,
+            Some(a.clone()),
+            current_stamp,
+        );
+        let model = state
+            .refresh(current_stamp, None, Some(&a), qualified)
+            .unwrap();
+        let context = model.context.as_ref().unwrap();
+        let request = InteractionRequest::Invoke {
+            action_id: action.stable_id().into(),
+            token: model.token,
+            stamp: current_stamp,
+            context_id: Some(context.id),
+            tool_token: None,
+        };
+        let resolution = state
+            .invoke(Some(&owner), &request, current_stamp, qualified)
+            .unwrap();
+        if expect_section {
+            assert!(matches!(
+                resolution,
+                ActionResolution::SectionScope(targets) if targets == vec![a.clone()]
+            ));
+        } else {
+            assert!(matches!(
+                resolution,
+                ActionResolution::Frame { targets: Some(targets) } if targets == vec![a.clone()]
+            ));
+        }
+        assert_eq!(selection.targets, vec![b.clone(), c.clone()]);
+        assert_eq!(selection.primary.as_ref(), Some(&b));
+    }
 }

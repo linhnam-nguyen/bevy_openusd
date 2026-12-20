@@ -18,6 +18,12 @@
   ],
   "reviewed_path_only_attachments": [
     {
+      "owner_file": "src/viewport/navigation/interaction/surface.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/input/surface_alignment_tests.rs"
+    },
+    {
       "owner_file": "src/api/bridge/commands/selection_dispatch.rs",
       "module_path": "",
       "mod_name": "group_capacity_tests",

@@ -34,9 +34,34 @@ impl Subscription {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContextBoundsKey {
+    stage_generation: u64,
+    stamp_scene_revision: u64,
+    scene_revision: u64,
+    binding_revision: u64,
+    selection_revision: u64,
+    hierarchy_revision: u64,
+    camera_revision: u64,
+    frame_ptr: usize,
+}
+
 struct PendingContext {
     request: ContextRequest,
     stamp: InteractionStamp,
+    frame:
+        Option<std::sync::Arc<crate::viewport::navigation::selection::rectangle_frame::FrameStamp>>,
+    surface: Option<super::surface::QualifiedSurface>,
+    automatic: bool,
+    tool_token: Option<u64>,
+    bounds_ready: Option<(ContextBoundsKey, bool)>,
+}
+
+struct AlignmentTool {
+    identity: viewport_protocol::viewport::interaction::ActiveInteractionTool,
+    origin: CommandOrigin,
+    scope: super::ToolScope,
+    input_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +75,8 @@ struct AvailabilityKey {
     crop_selection_ready: bool,
     tool_active: bool,
     tool_dragging: bool,
+    alignment_active: bool,
+    eligibility: super::actions::ScopeEligibility,
     selection_revision: u64,
 }
 
@@ -60,6 +87,7 @@ pub(crate) struct InteractionState {
     published: Option<InteractionReadModel>,
     context: Option<PendingContext>,
     tool: Option<SectionTool>,
+    alignment: Option<AlignmentTool>,
     blocked_gesture: Option<u64>,
     retire_on_reconcile: bool,
     reset_gizmo: bool,
@@ -102,7 +130,7 @@ impl InteractionState {
     }
 
     pub(crate) fn owns_pointer(&self) -> bool {
-        self.tool.is_some() || self.blocked_gesture.is_some()
+        self.active() || self.blocked_gesture.is_some()
     }
 
     pub(crate) fn blocked(&self) -> bool {
@@ -162,11 +190,84 @@ impl InteractionState {
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.tool.is_some()
+        self.tool.is_some() || self.alignment.is_some()
+    }
+
+    pub(crate) fn alignment_active(&self) -> bool {
+        self.alignment.is_some()
+    }
+
+    fn active_identity(
+        &self,
+    ) -> Option<viewport_protocol::viewport::interaction::ActiveInteractionTool> {
+        self.alignment
+            .as_ref()
+            .map(|alignment| alignment.identity)
+            .or_else(|| self.tool.as_ref().map(|tool| tool.identity))
     }
 
     pub(crate) fn tool_origin(&self) -> Option<&CommandOrigin> {
-        self.tool.as_ref().map(|tool| &tool.origin)
+        self.alignment
+            .as_ref()
+            .map(|alignment| &alignment.origin)
+            .or_else(|| self.tool.as_ref().map(|tool| &tool.origin))
+    }
+
+    pub(crate) fn begin_alignment(
+        &mut self,
+        input: &ViewportNavigationInput,
+        origin: &CommandOrigin,
+        scope: super::ToolScope,
+    ) -> bool {
+        if self.owns_pointer() || self.retire_on_reconcile {
+            return false;
+        }
+        let token = self.next_token();
+        self.alignment = Some(AlignmentTool {
+            identity: viewport_protocol::viewport::interaction::ActiveInteractionTool {
+                token,
+                kind:
+                    viewport_protocol::viewport::interaction::InteractionToolKind::SurfaceAlignment,
+            },
+            origin: origin.clone(),
+            scope,
+            input_epoch: (origin == input.command_origin()).then(|| input.primary_epoch()),
+        });
+        self.invalidate();
+        true
+    }
+
+    pub(crate) fn end_alignment(&mut self, input: &ViewportNavigationInput) {
+        if self.alignment.take().is_some() {
+            self.blocked_gesture = input.held_gesture_id();
+            self.invalidate();
+        }
+    }
+
+    pub(crate) fn reconcile_alignment(
+        &mut self,
+        input: &ViewportNavigationInput,
+        locked: bool,
+        scope: super::ToolScope,
+    ) {
+        if self.blocked_gesture != input.held_gesture_id() {
+            self.blocked_gesture = None;
+        }
+        let cancel = self.alignment.as_mut().is_some_and(|alignment| {
+            if &alignment.origin != input.command_origin() {
+                return false;
+            }
+            if alignment.input_epoch.is_none() {
+                alignment.input_epoch = Some(input.primary_epoch());
+                alignment.scope.stream = scope.stream;
+            }
+            locked
+                || alignment.scope != scope
+                || alignment.input_epoch != Some(input.primary_epoch())
+        });
+        if cancel {
+            self.end_alignment(input);
+        }
     }
 
     pub(crate) fn begin_section(
@@ -207,6 +308,7 @@ impl InteractionState {
         section: &mut SectionBoxState,
         input: &ViewportNavigationInput,
     ) {
+        self.end_alignment(input);
         if self.active() {
             self.retire_on_reconcile = true;
             self.end_tool_with_held_gesture(cancel, section, input.held_gesture_id(), true);
@@ -220,6 +322,7 @@ impl InteractionState {
         section: &mut SectionBoxState,
         input: &ViewportNavigationInput,
     ) {
+        self.end_alignment(input);
         self.end_tool_with_held_gesture(cancel, section, input.held_gesture_id(), true);
     }
 
@@ -235,6 +338,10 @@ impl InteractionState {
             let held = (input.command_origin() == origin)
                 .then(|| input.held_gesture_id())
                 .flatten();
+            if self.alignment.take().is_some() {
+                self.blocked_gesture = held;
+                self.invalidate();
+            }
             self.end_tool_with_held_gesture(true, section, held, true);
         }
     }
@@ -369,17 +476,86 @@ impl InteractionState {
         resolved_target: Option<viewport_protocol::SceneAnchor>,
         stamp: InteractionStamp,
     ) {
-        if self.owns_pointer()
-            || !position.is_finite()
+        if self.owns_pointer() {
+            return;
+        }
+        self.install_context(position, viewport, raw_hit, resolved_target, stamp, None);
+    }
+
+    /// Only a live, idle box-tool lease can authorize a non-object tool menu.
+    /// A right click never hands ordinary selection ownership back to the picker.
+    pub(crate) fn accept_tool_context(
+        &mut self,
+        position: Vec2,
+        viewport: Vec2,
+        stamp: InteractionStamp,
+    ) -> bool {
+        let Some(tool) = self.tool.as_ref() else {
+            return false;
+        };
+        if self.blocked()
+            || self.dragging()
+            || self.alignment_active()
+            || !scope_matches_stamp(tool.scope, stamp)
+        {
+            return false;
+        }
+        let token = tool.identity.token;
+        self.install_context(position, viewport, None, None, stamp, Some(token))
+    }
+
+    /// Geometry clicks in the one-shot alignment lease are not ordinary menus.
+    pub(crate) fn accept_alignment_context(
+        &mut self,
+        position: Vec2,
+        viewport: Vec2,
+        raw_hit: Option<GeometricHit>,
+        resolved_target: Option<viewport_protocol::SceneAnchor>,
+        stamp: InteractionStamp,
+    ) -> bool {
+        let Some(alignment) = self.alignment.as_ref() else {
+            return false;
+        };
+        if self.blocked() || !scope_matches_stamp(alignment.scope, stamp) {
+            return false;
+        }
+        let token = alignment.identity.token;
+        self.install_context(
+            position,
+            viewport,
+            raw_hit,
+            resolved_target,
+            stamp,
+            Some(token),
+        )
+    }
+
+    fn install_context(
+        &mut self,
+        position: Vec2,
+        viewport: Vec2,
+        raw_hit: Option<GeometricHit>,
+        resolved_target: Option<viewport_protocol::SceneAnchor>,
+        stamp: InteractionStamp,
+        tool_token: Option<u64>,
+    ) -> bool {
+        if !position.is_finite()
             || !viewport.is_finite()
             || viewport.min_element() <= 0.0
+            || !position.cmpge(Vec2::ZERO).all()
+            || !position.cmple(viewport).all()
         {
-            return;
+            return false;
         }
         let id = self.next_token();
         // Preserve the geometric hit independently of the resolved target.
         self.context = Some(PendingContext {
             stamp,
+            frame: None,
+            surface: None,
+            automatic: false,
+            tool_token,
+            bounds_ready: None,
             request: ContextRequest {
                 id,
                 position: position.to_array(),
@@ -390,13 +566,179 @@ impl InteractionState {
             },
         });
         self.published = None;
+        true
     }
 
-    fn context_for(&self, stamp: InteractionStamp) -> Option<&ContextRequest> {
+    pub(crate) fn attach_surface(
+        &mut self,
+        stamp: InteractionStamp,
+        frame: Option<
+            std::sync::Arc<crate::viewport::navigation::selection::rectangle_frame::FrameStamp>,
+        >,
+        surface: Option<super::surface::QualifiedSurface>,
+        automatic: bool,
+    ) {
+        if let Some(context) = self
+            .context
+            .as_mut()
+            .filter(|context| context.stamp == stamp)
+        {
+            context.frame = frame;
+            context.surface = surface;
+            context.automatic = automatic;
+            context.bounds_ready = None;
+        }
+    }
+
+    /// Input-originated failures use the existing viewport rejection-event route. The
+    /// lease stays active for another pick or Cancel, without camera mutation.
+    pub(crate) fn report_alignment_failure(
+        &mut self,
+        sequence: u64,
+        reason: &str,
+        outbox: Option<&mut crate::viewport::presentation::ViewportEventOutbox>,
+    ) {
+        if !self.alignment_active() {
+            return;
+        }
+        self.invalidate();
+        let reason = format!("{reason}. Pick another surface or cancel alignment.");
+        bevy::log::warn!(target: "viewport::selection", "{reason}");
+        if let Some(outbox) = outbox {
+            outbox.push(viewport_protocol::ViewportEventEnvelope::new(
+                None,
+                viewport_protocol::ViewportEvent::CommandRejected {
+                    request_id: format!("surface-pick-{sequence}"),
+                    reason,
+                },
+            ));
+        }
+    }
+
+    /// The automatic action uses precisely the same offered token and registry
+    /// as a menu invocation. Consume the internal one-shot dispatch marker.
+    pub(crate) fn automatic_context_pending(&self, model: &InteractionReadModel) -> bool {
+        self.context.as_ref().is_some_and(|context| {
+            context.automatic
+                && context.stamp == model.stamp
+                && model
+                    .context
+                    .as_ref()
+                    .is_some_and(|offered| offered.id == context.request.id)
+        })
+    }
+
+    pub(crate) fn take_automatic_invocation(
+        &mut self,
+        model: &InteractionReadModel,
+    ) -> Option<InteractionRequest> {
+        let context = self
+            .context
+            .as_mut()
+            .filter(|context| context.automatic && context.stamp == model.stamp)?;
+        context.automatic = false;
+        let action_id = InteractionActionId::AlignToSurface.stable_id();
+        if !model.context.as_ref().is_some_and(|offered| {
+            offered.id == context.request.id
+                && offered.available_actions.iter().any(|id| id == action_id)
+        }) {
+            return None;
+        }
+        Some(InteractionRequest::Invoke {
+            action_id: action_id.into(),
+            token: model.token,
+            stamp: model.stamp,
+            context_id: Some(context.request.id),
+            tool_token: model.active_tool.map(|tool| tool.token),
+        })
+    }
+
+    pub(crate) fn context_frame_matches(
+        &self,
+        stamp: InteractionStamp,
+        current: Option<&crate::viewport::navigation::selection::rectangle_frame::FrameStamp>,
+    ) -> bool {
         self.context
             .as_ref()
             .filter(|context| context.stamp == stamp)
+            .and_then(|context| context.frame.as_deref())
+            .is_some_and(|frame| Some(frame) == current)
+    }
+
+    fn context_for(&self, stamp: InteractionStamp) -> Option<&ContextRequest> {
+        let lease = self.active_identity().map(|tool| tool.token);
+        self.context
+            .as_ref()
+            .filter(|context| context.stamp == stamp && context.tool_token == lease)
             .map(|context| &context.request)
+    }
+
+    /// Publication and invocation share the exact same scope capability checks.
+    /// No complete geometry traversal on hover: contextual bounds are cached
+    /// only on the short-lived immutable request, not in another scene index.
+    pub(crate) fn qualify_actions(
+        &mut self,
+        stamp: InteractionStamp,
+        actions: &mut ActionContext<'_>,
+        scene: &crate::viewport::rendering::scene::SceneAnchorIndex,
+        fit: &crate::viewport::navigation::section_box::crop::CropFitSources<'_, '_>,
+        revalidate_context_bounds: bool,
+    ) {
+        actions.eligibility.selection_visibility =
+            scene.presentation_visibility_scope_ready(&actions.selection.targets);
+        actions.eligibility.visibility_roots = scene.presentation_visibility_roots_ready();
+        actions.eligibility.scene_bounds = fit.scene_ready(scene, stamp.selection_revision);
+        let lease = self.active_identity().map(|tool| tool.token);
+        let Some(context) = self
+            .context
+            .as_mut()
+            .filter(|context| context.stamp == stamp && context.tool_token == lease)
+        else {
+            return;
+        };
+        if lease.is_some() {
+            return;
+        }
+        let target = context.request.resolved_target.as_ref();
+        actions.eligibility.context_target =
+            target.is_some_and(|target| scene.contains_logical_anchor(target));
+        if !actions.eligibility.context_target {
+            return;
+        }
+        let targets = super::actions::scoped_targets(actions.selection, target, true);
+        actions.eligibility.context_visibility =
+            scene.presentation_visibility_scope_ready(&targets);
+        let Some(frame) = context.frame.as_ref() else {
+            context.bounds_ready = None;
+            return;
+        };
+        if targets == actions.selection.targets {
+            context.bounds_ready = None;
+            actions.eligibility.context_bounds = actions.crop_selection_ready;
+            return;
+        }
+        let key = ContextBoundsKey {
+            stage_generation: stamp.stage_generation,
+            stamp_scene_revision: stamp.scene_revision,
+            scene_revision: scene.revision(),
+            binding_revision: scene.resident_binding_revision(),
+            selection_revision: stamp.selection_revision,
+            hierarchy_revision: stamp.hierarchy_revision,
+            camera_revision: stamp.camera_revision,
+            frame_ptr: std::sync::Arc::as_ptr(frame) as usize,
+        };
+        let qualified = if revalidate_context_bounds
+            || context
+                .bounds_ready
+                .is_none_or(|(cached_key, _)| cached_key != key)
+        {
+            let ready = fit.contextual_bounds(&targets, scene).is_some();
+            context.bounds_ready = Some((key, ready));
+            ready
+        } else {
+            context.bounds_ready.is_some_and(|(_, ready)| ready)
+        };
+        actions.eligibility.context_bounds = qualified;
     }
 
     pub(crate) fn refresh(
@@ -424,17 +766,13 @@ impl InteractionState {
         } else {
             resolved_hover
         };
-        if self
-            .context
-            .as_ref()
-            .is_some_and(|context| context.stamp != stamp || !actions.ready)
-        {
+        if self.context.is_some() && (self.context_for(stamp).is_none() || !actions.ready) {
             self.context = None;
         }
         if !self.subscription.active() {
             return None;
         }
-        let active_tool = self.tool.as_ref().map(|tool| tool.identity);
+        let active_tool = self.active_identity();
         // Stamp plus compact availability inputs cover all domain changes.
         // Hover-only updates do not rebuild command lists if nothing changed.
         let key = AvailabilityKey {
@@ -447,6 +785,8 @@ impl InteractionState {
             crop_selection_ready: actions.crop_selection_ready,
             tool_active: actions.tool_active,
             tool_dragging: actions.tool_dragging,
+            alignment_active: actions.alignment_active,
+            eligibility: actions.eligibility,
             selection_revision: stamp.selection_revision,
         };
         let unchanged = self.published.as_ref().is_some_and(|previous| {
@@ -480,6 +820,10 @@ impl InteractionState {
                         ActionContext {
                             target: context.resolved_target.as_ref(),
                             contextual: true,
+                            surface_ready: self
+                                .context
+                                .as_ref()
+                                .is_some_and(|pending| pending.surface.is_some()),
                             ..actions
                         }
                         .available()
@@ -600,7 +944,7 @@ impl InteractionState {
             return Err("Not an action invocation");
         };
         let published = self.validate_invocation(session, *token, *expected, stamp)?;
-        if self.tool.as_ref().map(|tool| tool.identity.token) != *tool_token
+        if self.active_identity().map(|tool| tool.token) != *tool_token
             || published.crop.pose != actions.crop.pose
         {
             return Err("Stale tool token");
@@ -628,17 +972,41 @@ impl InteractionState {
         let current = ActionContext {
             contextual: context.is_some(),
             target: context.and_then(|context| context.resolved_target.as_ref()),
+            surface_ready: context.is_some()
+                && self
+                    .context
+                    .as_ref()
+                    .is_some_and(|pending| pending.surface.is_some()),
             ..actions
         };
-        let resolution = current
-            .resolve(action)
-            .ok_or("Action is unavailable in current interaction context")?;
+        let resolution = if action == InteractionActionId::AlignToSurface && context.is_some() {
+            if !current.allows(action) {
+                return Err("Surface alignment is unavailable");
+            }
+            ActionResolution::AlignSurface(
+                self.context
+                    .as_ref()
+                    .and_then(|pending| pending.surface.clone())
+                    .ok_or("Surface proof expired")?,
+            )
+        } else {
+            current
+                .resolve(action)
+                .ok_or("Action is unavailable in current interaction context")?
+        };
         // Consume before executing. A retry/replay requires a new token even
         // for an action whose underlying command makes no state change.
         self.published = None;
         self.context = None;
         Ok(resolution)
     }
+}
+
+fn scope_matches_stamp(scope: super::ToolScope, stamp: InteractionStamp) -> bool {
+    scope.stage == stamp.stage_generation
+        && scope.scene == stamp.scene_revision
+        && scope.selection == stamp.selection_revision
+        && scope.stream == stamp.stream_generation
 }
 
 #[cfg(test)]
