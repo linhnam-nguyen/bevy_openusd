@@ -144,7 +144,7 @@ impl ActionContext<'_> {
             Action::FitView => self.camera_free && self.eligibility.scene_bounds,
             Action::AlignToSurface => self.camera_free,
             Action::FrameSelection | Action::FlyToSelection => {
-                self.camera_free && self.selection.primary.is_some() && self.crop_selection_ready
+                self.camera_free && self.selection.primary.is_some()
             }
             Action::CropView => self.eligibility.scene_bounds && self.crop.pose.is_none(),
             Action::CropSelection => {

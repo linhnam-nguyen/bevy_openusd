@@ -1172,6 +1172,7 @@ fn contextual_bounds_offer_rejected_when_revision_or_bounds_change_before_invoke
         current_stamp,
     );
     let qualified = ActionContext {
+        section_enabled: false,
         eligibility: super::super::actions::ScopeEligibility {
             context_target: true,
             context_visibility: true,
@@ -1265,6 +1266,7 @@ fn contextual_frame_and_section_for_unselected_neighbor_preserve_selection() {
     };
     let current_stamp = stamp();
     let qualified = ActionContext {
+        section_enabled: false,
         eligibility: super::super::actions::ScopeEligibility {
             context_target: true,
             context_visibility: true,
