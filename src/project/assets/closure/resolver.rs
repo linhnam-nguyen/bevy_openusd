@@ -112,12 +112,8 @@ pub(super) fn filesystem_identifier(identifier: &str, resolver: &dyn Resolver) -
         let resolved = resolver.resolve(identifier)?;
         return resolved_filesystem_path(&resolved).ok();
     }
-    if !Path::new(identifier).is_absolute()
-        && let Some(resolved) = resolver.resolve(identifier)
-    {
-        return resolved_filesystem_path(&resolved).ok();
-    }
-    Some(PathBuf::from(identifier))
+    let resolved = resolver.resolve(identifier)?;
+    resolved_filesystem_path(&resolved).ok()
 }
 
 fn regular_file(path: &Path) -> Result<PathBuf> {

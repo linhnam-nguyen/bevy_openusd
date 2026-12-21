@@ -43,6 +43,16 @@ pub enum ProjectWriteErrorCode {
     InvalidSceneName,
     InvalidModelName,
     InvalidPlacement,
+    // Preparation-only CAD errors; the existing publication protocol uses its
+    // established source-change, selection and filesystem failures.
+    CadImporterUnavailable,
+    CadUnsupportedFormat,
+    CadInvalidConfiguration,
+    CadConversionFailed,
+    CadConversionTimeout,
+    CadCancelled,
+    CadInvalidOutput,
+    ModelPublishedIncomplete,
     SelectionUnavailable,
     InvalidSelection,
     InvalidRootForComposition,

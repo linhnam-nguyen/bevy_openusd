@@ -116,17 +116,17 @@ mod runtime_authority_tests;
 mod scene_adoption_error_tests;
 use self::read::project_list_item;
 pub(crate) use self::read::{project_tree, repository_summary};
-pub use crate::project::exchange::progress::ProjectImportProgressStore;
-pub use crate::project::models::preparation::ProjectModelPreparationQueue;
 pub use crate::document::runtime::authority::{
     ProjectRuntimeAuthority, ProjectRuntimeAuthorityQueue, ProjectRuntimeSnapshot,
 };
-pub use crate::project::scene::inspection_queue::ProjectSceneInspectionQueue;
 pub use crate::document::stages::activation::{
     ActiveProjectStage, ProjectActivationAuthority, ProjectStageActivation,
     ProjectStageActivationTarget, ProjectStagePresentationContext,
 };
 pub use crate::document::stages::mutation::{ProjectStageMutation, ProjectStageMutationQueue};
+pub use crate::project::exchange::progress::ProjectImportProgressStore;
+pub use crate::project::models::preparation::ProjectModelPreparationQueue;
+pub use crate::project::scene::inspection_queue::ProjectSceneInspectionQueue;
 impl ProjectApplicationService {
     /// Check local cache work before a caller disposes the Project directory.
     pub(crate) fn wait_for_cache_idle(&self, project_root: &std::path::Path) -> bool {
@@ -231,11 +231,19 @@ impl ProjectApplicationService {
             match crate::cache::sync::cache_invalidation_barrier(root) {
                 Ok(true) => {
                     if let Err(error) = self.cache_warm.enqueue_project_targets_for_mutation(root) {
-                        log::warn!("Project cache reconciliation deferred for {}: {error:#}", root.display());
+                        log::warn!(
+                            "Project cache reconciliation deferred for {}: {error:#}",
+                            root.display()
+                        );
                     }
                 }
-                Ok(false) => { self.cache_warm.recover_pending_intents(root); }
-                Err(error) => log::warn!("Project cache recovery unavailable for {}: {error:#}", root.display()),
+                Ok(false) => {
+                    self.cache_warm.recover_pending_intents(root);
+                }
+                Err(error) => log::warn!(
+                    "Project cache recovery unavailable for {}: {error:#}",
+                    root.display()
+                ),
             }
             // Retry deferred maintenance on each registered Project at startup.
             self.cache_warm.schedule_cache_maintenance(root);
@@ -264,8 +272,18 @@ impl ProjectApplicationService {
 
     /// Execute one versioned read command and return a typed reply envelope.
     pub fn execute(&self, command: ProjectReadCommand) -> ProjectReadReply {
+        self.execute_read(command, false)
+    }
+
+    /// Inspection only: never migrate or recover storage implicitly. Used
+    /// under the native write permit while a Model publication receipt exists.
+    pub fn execute_canonical_read(&self, command: ProjectReadCommand) -> ProjectReadReply {
+        self.execute_read(command, true)
+    }
+
+    fn execute_read(&self, command: ProjectReadCommand, canonical_only: bool) -> ProjectReadReply {
         match command.validate() {
-            Ok(()) => match self.read(&command.request) {
+            Ok(()) => match self.read_with_manifest_policy(&command.request, canonical_only) {
                 Ok(response) => ProjectReadReply::success(response),
                 Err(error) => ProjectReadReply::failure(error),
             },
@@ -273,16 +291,25 @@ impl ProjectApplicationService {
         }
     }
 
-    fn read(&self, request: &ProjectReadRequest) -> Result<ProjectReadResponse, ProjectReadError> {
+    fn read_with_manifest_policy(
+        &self,
+        request: &ProjectReadRequest,
+        canonical_only: bool,
+    ) -> Result<ProjectReadResponse, ProjectReadError> {
         match request {
-            ProjectReadRequest::ListProjects => Ok(ProjectReadResponse::Projects(
-                list_projects(&self.registry)
-                    .into_iter()
-                    .map(project_list_item)
-                    .collect(),
-            )),
+            ProjectReadRequest::ListProjects => {
+                let items = if canonical_only {
+                    crate::project::catalog::catalogue::list_projects_canonical(&self.registry)
+                } else {
+                    list_projects(&self.registry)
+                };
+                Ok(ProjectReadResponse::Projects(
+                    items.into_iter().map(project_list_item).collect(),
+                ))
+            }
             ProjectReadRequest::GetProjectTree(project_id) => {
-                let (entry, manifest) = self.validated_project(*project_id)?;
+                let (entry, manifest) =
+                    self.validated_project_with_manifest_policy(*project_id, canonical_only)?;
                 let (nodes, counts) = project_tree(entry.repository_locator(), &manifest)?;
                 Ok(ProjectReadResponse::ProjectTree {
                     project_id: *project_id,
@@ -291,7 +318,8 @@ impl ProjectApplicationService {
                 })
             }
             ProjectReadRequest::GetProjectRepositorySummary(project_id) => {
-                let (entry, _) = self.validated_project(*project_id)?;
+                let (entry, _) =
+                    self.validated_project_with_manifest_policy(*project_id, canonical_only)?;
                 Ok(ProjectReadResponse::RepositorySummary {
                     project_id: *project_id,
                     repository: repository_summary(*project_id, entry.repository_locator())?,
@@ -310,15 +338,32 @@ impl ProjectApplicationService {
         ),
         ProjectReadError,
     > {
+        self.validated_project_with_manifest_policy(project_id, false)
+    }
+
+    fn validated_project_with_manifest_policy(
+        &self,
+        project_id: ProjectId,
+        canonical_only: bool,
+    ) -> Result<
+        (
+            &WorkspaceProjectEntry,
+            usd_project::ValidatedProjectManifest,
+        ),
+        ProjectReadError,
+    > {
         let entry = self
             .registry
             .get(project_id)
             .ok_or(ProjectReadError::NotFound { project_id })?;
-        let manifest = ManifestStore::read_validated(entry.repository_locator()).map_err(|_| {
-            ProjectReadError::Unavailable {
-                project_id,
-                code: project_read_error_code(unavailable_reason(entry)),
-            }
+        let manifest = if canonical_only {
+            ManifestStore::read_current_canonical(entry.repository_locator())
+        } else {
+            ManifestStore::read_validated(entry.repository_locator())
+        }
+        .map_err(|_| ProjectReadError::Unavailable {
+            project_id,
+            code: project_read_error_code(unavailable_reason(entry)),
         })?;
         if manifest.raw().project_id != entry.content_project_id() {
             return Err(ProjectReadError::Unavailable {

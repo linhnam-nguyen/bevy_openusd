@@ -83,19 +83,56 @@ impl ModelImporter for UsdModelImporter {
     }
 }
 
-/// Version-one importer registry. USD is the only capability implemented.
+/// Select the native USD importer or the optional installation-qualified CAD adapter per job.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ModelImporterRegistry {
     usd: UsdModelImporter,
 }
 
 impl ModelImporterRegistry {
-    pub(crate) const fn supported_extensions(&self) -> &'static [&'static str] {
-        &["usd", "usda", "usdc", "usdz"]
+    pub(super) fn capabilities(&self) -> project_protocol::ModelImporterCapabilities {
+        super::cad::capabilities()
     }
 
-    pub(crate) const fn has_non_usd_importer(&self) -> bool {
-        false
+    pub(super) fn prepare_source(
+        &self,
+        source: PathBuf,
+        native_binding: bool,
+        cancelled: &super::cad::Cancellation,
+        preparing: impl FnOnce(),
+        validating: impl FnOnce(),
+    ) -> Result<super::prepared::PreparedImport, project_protocol::ProjectWriteError> {
+        let extension = super::cad::extension(&source).unwrap_or_default();
+        if super::cad::is_usd_extension(&extension) {
+            let fingerprint = crate::project::assets::closure::source_closure_fingerprint(&source)
+                .map_err(|_| filesystem_error())?;
+            let inspection = self.usd.inspect(&source).map_err(|_| filesystem_error())?;
+            preparing();
+            let model = self
+                .usd
+                .prepare(ModelImportRequest { source, inspection })
+                .map_err(|_| filesystem_error())?;
+            if crate::project::assets::closure::source_closure_fingerprint(&model.source)
+                .map_err(|_| filesystem_error())?
+                != fingerprint
+            {
+                return Err(project_protocol::ProjectWriteError::ConcurrentChange);
+            }
+            let mut prepared = super::prepared::PreparedImport::usd(model);
+            prepared.set_usd_fingerprint(fingerprint);
+            Ok(prepared)
+        } else if native_binding {
+            preparing();
+            super::cad::prepare(&source, cancelled, validating)
+        } else {
+            Err(project_protocol::ProjectWriteError::Invalid {
+                code: project_protocol::ProjectWriteErrorCode::CadUnsupportedFormat,
+            })
+        }
+    }
+
+    pub(crate) const fn native_usd_extensions(&self) -> &'static [&'static str] {
+        project_protocol::NATIVE_USD_MODEL_EXTENSIONS
     }
 
     pub(crate) fn importer_for(&self, kind: &ModelSourceKind) -> Option<&dyn ModelImporter> {
@@ -103,6 +140,12 @@ impl ModelImporterRegistry {
             ModelSourceKind::Usd => Some(&self.usd),
             ModelSourceKind::External(_) => None,
         }
+    }
+}
+
+fn filesystem_error() -> project_protocol::ProjectWriteError {
+    project_protocol::ProjectWriteError::Failed {
+        code: project_protocol::ProjectWriteErrorCode::FilesystemFailure,
     }
 }
 

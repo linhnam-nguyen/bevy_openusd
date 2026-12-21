@@ -34,26 +34,68 @@ pub(crate) fn materialize_source_closure_with_resolver(
     destination: &Path,
     resolver: Arc<dyn Resolver>,
 ) -> Result<String> {
+    materialize(source, destination, resolver, false, &mut || Ok(()))
+}
+
+/// CAD output must be canonical ASCII per authored layer, not a flattened stage.
+/// Keep the same localization and native asset-path rewrite implementation.
+pub(crate) fn materialize_canonical_source_closure(
+    source: &Path,
+    destination: &Path,
+) -> Result<String> {
+    materialize_canonical_source_closure_checked(source, destination, &mut || Ok(()))
+}
+
+pub(crate) fn materialize_canonical_source_closure_checked(
+    source: &Path,
+    destination: &Path,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    let root = super::discovery::regular_file(source)?;
+    let resolver = super::ConfinedResolver::new(root.parent().context("CAD output parent")?)?;
+    materialize(source, destination, Arc::new(resolver), true, check)
+}
+
+fn materialize(
+    source: &Path,
+    destination: &Path,
+    resolver: Arc<dyn Resolver>,
+    canonical_layers: bool,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    check()?;
     let report = super::discovery::discover_with_resolver(source, resolver.clone())
         .context("discover USD source dependency closure")?;
+    check()?;
     ensure_resolved(&report)?;
+    if canonical_layers {
+        ensure!(
+            report.optional_unresolved.is_empty(),
+            "unresolved CAD assets"
+        );
+    }
     ensure!(
         !destination.exists(),
         "source-closure destination already exists"
     );
 
     let files = closure_files(&report);
-    let mapping = build_mapping(&report, destination)?;
     let layer_set = report
         .layers
         .iter()
         .chain(std::iter::once(&report.root_asset))
         .cloned()
         .collect::<BTreeSet<_>>();
+    let mapping = if canonical_layers {
+        canonical_mapping(&report, destination, &layer_set)?
+    } else {
+        build_mapping(&report, destination)?
+    };
     fs::create_dir_all(destination)
         .with_context(|| format!("create source closure {}", destination.display()))?;
 
     for original in files {
+        check()?;
         let target = mapping
             .get(&original)
             .with_context(|| format!("missing localization target for {}", original.display()))?;
@@ -67,26 +109,43 @@ pub(crate) fn materialize_source_closure_with_resolver(
             // asset identifiers without copying neighboring filesystem data.
             copy_file_synced(&original, target)?;
         } else if layer_set.contains(&original) {
-            localize_layer(&original, target, &mapping, resolver.clone())?;
+            localize_layer(
+                &original,
+                target,
+                &mapping,
+                resolver.clone(),
+                canonical_layers,
+            )?;
         } else {
             copy_file_synced(&original, target)?;
         }
     }
 
-    let source_name = report
-        .root_asset
+    let localized_root = mapping
+        .get(&report.root_asset)
+        .context("localized USD root is missing")?;
+    let source_name = localized_root
         .file_name()
         .and_then(|name| name.to_str())
         .context("USD source filename must be valid UTF-8")?
         .to_owned();
-    let localized_root = mapping
-        .get(&report.root_asset)
-        .context("localized USD root is missing")?;
     ensure!(
         localized_root.is_file(),
         "source closure did not materialize its root source"
     );
-    validation::validate_localized_root(localized_root, resolver)?;
+    check()?;
+    let (validation_root, validation_resolver) = if canonical_layers {
+        (
+            localized_root
+                .canonicalize()
+                .context("canonicalize localized USD root")?,
+            Arc::new(super::ConfinedResolver::new(destination)?) as Arc<dyn Resolver>,
+        )
+    } else {
+        (localized_root.to_path_buf(), resolver)
+    };
+    validation::validate_localized_root(&validation_root, validation_resolver)?;
+    check()?;
     Ok(source_name)
 }
 
@@ -144,6 +203,31 @@ fn closure_files(report: &LocalizedDependencyReport) -> Vec<PathBuf> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+fn canonical_mapping(
+    report: &LocalizedDependencyReport,
+    destination: &Path,
+    layers: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    let mut mapping = build_mapping(report, destination)?;
+    let mut targets = BTreeSet::new();
+    for (original, target) in &mut mapping {
+        if layers.contains(original) {
+            ensure!(
+                !is_usdz_root(original),
+                "CAD output cannot contain packaged USD layers"
+            );
+            target.set_extension("usda");
+        }
+        // Reject even case-only collisions, including a texture with a layer's
+        // new filename, rather than invent a different composition identity.
+        ensure!(
+            targets.insert(target.to_string_lossy().to_lowercase()),
+            "canonical CAD layer localization has colliding paths"
+        );
+    }
+    Ok(mapping)
 }
 
 fn build_mapping(
@@ -220,6 +304,7 @@ fn localize_layer(
     destination: &Path,
     mapping: &BTreeMap<PathBuf, PathBuf>,
     resolver: Arc<dyn Resolver>,
+    strict: bool,
 ) -> Result<()> {
     let stage = open_stage_with_resolver(original, resolver.clone(), InitialLoadSet::LoadNone)
         .with_context(|| format!("open USD layer {} for localization", original.display()))?;
@@ -293,7 +378,7 @@ fn localize_layer(
                 resolver.as_ref(),
             ) {
                 Ok(rewritten) => rewritten,
-                Err(error) if super::discovery::is_optional_render_asset(authored) => {
+                Err(error) if !strict && super::discovery::is_optional_render_asset(authored) => {
                     log::debug!(
                         "retaining missing optional renderer asset {authored} in {}: {error:#}",
                         original.display()

@@ -27,6 +27,8 @@ pub use location::{
     ProjectNameError, validate_project_name,
 };
 pub use model_preparation::{
+    ModelImporterCapabilities, ModelPreparationBinding, ModelPreparationCancellation,
+    ModelPublicationReconciliation, NATIVE_USD_MODEL_EXTENSIONS,
     PROJECT_MODEL_PREPARATION_PROTOCOL_VERSION, ProjectModelPreparationCommand,
     ProjectModelPreparationReply, ProjectModelPreparationRequest, ProjectModelPreparationResult,
 };

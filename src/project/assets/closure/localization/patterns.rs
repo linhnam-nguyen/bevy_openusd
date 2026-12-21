@@ -4,9 +4,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use openusd::vt;
 use openusd::ar::Resolver;
 use openusd::sdf;
+use openusd::vt;
 
 use super::super::discovery;
 
@@ -64,7 +64,20 @@ fn rewrite_pattern_asset(
     let file_name = Path::new(authored)
         .file_name()
         .context("pattern asset has no filename")?;
-    let localized_pattern = target_parent.join(file_name);
+    let mut localized_pattern = target_parent.join(file_name);
+    // Canonical localization changes layer extensions, never the numerical
+    // part of a clip filename or the UDIM tile placeholder.
+    let extension = first_target.extension();
+    for original in original_assets {
+        let target = &mapping[original];
+        ensure!(
+            target.extension() == extension && target.file_stem() == original.file_stem(),
+            "localized pattern filenames cannot share one template"
+        );
+    }
+    if let Some(extension) = extension {
+        localized_pattern.set_extension(extension);
+    }
     crate::project::storage::authored_relative_asset_path(localized_layer, &localized_pattern)
 }
 
@@ -119,6 +132,21 @@ pub(super) fn rewrite_clip_dictionary(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let rewritten = rewrite_pattern_asset(&template, localized_layer, mapping, &originals)?;
+            let localized = discovery::expand_template_asset_paths(set, &rewritten)?;
+            ensure!(
+                localized.len() == originals.len(),
+                "localized clip count changed"
+            );
+            for (asset, original) in localized.iter().zip(&originals) {
+                let expected = crate::project::storage::authored_relative_asset_path(
+                    localized_layer,
+                    &mapping[original],
+                )?;
+                ensure!(
+                    asset == &expected,
+                    "localized clip template does not resolve to mapped layer"
+                );
+            }
             match set.get_mut("templateAssetPath") {
                 Some(vt::Value::AssetPath(path)) => path.authored_path = rewritten,
                 Some(vt::Value::String(path)) => *path = rewritten,

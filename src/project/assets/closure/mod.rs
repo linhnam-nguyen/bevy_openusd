@@ -11,13 +11,18 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::cache::contract::ProjectCacheTarget;
 
+mod confined;
 mod discovery;
 mod io;
 mod localization;
 pub(crate) mod scene_service;
 
-pub(crate) use discovery::{LocalizedDependencyReport, discover, open_stage_with_resolver};
+pub(crate) use confined::ConfinedResolver;
+pub(crate) use discovery::{
+    LocalizedDependencyReport, discover, discover_with_resolver, open_stage_with_resolver,
+};
 pub(crate) use localization::{
+    materialize_canonical_source_closure, materialize_canonical_source_closure_checked,
     materialize_source_closure, materialize_source_closure_with_resolver, source_closure_files,
     source_closure_fingerprint,
 };

@@ -237,6 +237,42 @@ impl ProjectApplicationService {
         )
     }
 
+    pub fn prepare_bound_model(
+        &self,
+        preparation: &ProjectModelPreparationQueue,
+        binding: project_protocol::ModelPreparationBinding,
+        source: std::path::PathBuf,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+    ) -> Result<project_protocol::ProjectModelPreparationResult, ProjectWriteError> {
+        let context = crate::project::models::service::capture_context(self, &binding)?;
+        Ok(preparation.prepare_bound(binding, source, cancelled, deadline, context))
+    }
+
+    pub fn publish_bound_model(
+        &mut self,
+        preparation: &ProjectModelPreparationQueue,
+        binding: project_protocol::ModelPreparationBinding,
+        source: &std::path::Path,
+        placement: project_protocol::PlacementSpec,
+    ) -> Result<project_protocol::ProjectModelWriteResponse, ProjectWriteError> {
+        crate::project::models::service::publish_bound_model(
+            self,
+            preparation,
+            binding,
+            source,
+            placement,
+        )
+    }
+
+    pub fn reconcile_model_publication(
+        &self,
+        preparation: &ProjectModelPreparationQueue,
+        binding: &project_protocol::ModelPreparationBinding,
+    ) -> Result<project_protocol::ModelPublicationReconciliation, ProjectWriteError> {
+        crate::project::models::service::reconcile_model_publication(self, preparation, binding)
+    }
+
     pub fn publish_model(
         &mut self,
         preparation: &ProjectModelPreparationQueue,

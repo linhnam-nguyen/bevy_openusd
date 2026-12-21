@@ -16,7 +16,10 @@ use usd_project::{
 };
 use uuid::Uuid;
 
-use super::import::{ModelImporter, UsdModelImporter};
+use super::{
+    cad::CadProvenance,
+    import::{ModelImporter, UsdModelImporter},
+};
 use crate::project::{
     assets::closure::materialize_source_closure,
     catalog::manifest_store::ManifestStore,
@@ -82,9 +85,97 @@ pub(crate) struct PublishedModel {
 }
 
 /// Publish a stable wrapper and register its single Model identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TransactionFailure {
+    RejectedBeforeMutation,
+    RolledBack,
+    RollbackIncomplete,
+    Unknown,
+}
+
+#[derive(Debug)]
+pub(super) struct ModelPublicationFailure {
+    pub outcome: TransactionFailure,
+    pub error: anyhow::Error,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TransactionCleanup {
+    Complete,
+    Pending,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CanonicalPublicationOutcome {
+    pub published: PublishedModel,
+    pub cleanup: TransactionCleanup,
+}
+
 pub(crate) fn publish_model_wrapper_atomic(
     request: ModelWrapperRequest<'_>,
 ) -> Result<PublishedModel> {
+    let outcome =
+        publish_model_wrapper_with_provenance(request, None).map_err(|failure| failure.error)?;
+    if outcome.cleanup == TransactionCleanup::Pending {
+        return Err(anyhow::anyhow!(
+            "Model published but transaction cleanup failed"
+        ));
+    }
+    Ok(outcome.published)
+}
+
+pub(super) fn publish_model_wrapper_with_provenance(
+    request: ModelWrapperRequest<'_>,
+    provenance: Option<&CadProvenance>,
+) -> std::result::Result<CanonicalPublicationOutcome, ModelPublicationFailure> {
+    publish_model_wrapper_with_cleanup(request, provenance, remove_transaction_directory)
+}
+
+pub(super) fn publish_model_wrapper_with_cleanup(
+    request: ModelWrapperRequest<'_>,
+    provenance: Option<&CadProvenance>,
+    mut remove_tx: impl FnMut(&Path) -> Result<()>,
+) -> std::result::Result<CanonicalPublicationOutcome, ModelPublicationFailure> {
+    let mut outcome = TransactionFailure::RejectedBeforeMutation;
+    let mut scratch = None;
+    publish_model_wrapper_inner(
+        request,
+        provenance,
+        &mut outcome,
+        &mut scratch,
+        &mut remove_tx,
+    )
+    .map_err(|error| {
+        // Early validation or staging failures have not touched canonical files.
+        if outcome == TransactionFailure::RejectedBeforeMutation {
+            if let Some(path) = scratch.as_deref() {
+                if let Err(cleanup) = remove_tx(path) {
+                    return ModelPublicationFailure {
+                        outcome: TransactionFailure::RollbackIncomplete,
+                        error: error.context(format!("Model staging cleanup failed: {cleanup:#}")),
+                    };
+                }
+            }
+        }
+        ModelPublicationFailure { outcome, error }
+    })
+}
+
+fn remove_transaction_directory(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("remove Model transaction directory"),
+    }
+}
+
+fn publish_model_wrapper_inner(
+    request: ModelWrapperRequest<'_>,
+    provenance: Option<&CadProvenance>,
+    outcome: &mut TransactionFailure,
+    scratch: &mut Option<PathBuf>,
+    remove_tx: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<CanonicalPublicationOutcome> {
     request
         .base_manifest
         .validate()
@@ -93,8 +184,10 @@ pub(crate) fn publish_model_wrapper_atomic(
 
     let importer = UsdModelImporter;
     ensure!(
-        request.prepared.source_kind == importer.kind(),
-        "prepared Model uses an importer kind not supported by the USD wrapper"
+        (request.prepared.source_kind == importer.kind() && provenance.is_none())
+            || (matches!(&request.prepared.source_kind, usd_project::ModelSourceKind::External(kind) if kind.starts_with("cad:"))
+                && provenance.is_some()),
+        "prepared Model importer and provenance do not match"
     );
     ensure!(
         request.prepared.source.is_file(),
@@ -183,6 +276,7 @@ pub(crate) fn publish_model_wrapper_atomic(
         .join(PROJECT_METADATA_DIRECTORY)
         .join(TRANSACTIONS_DIRECTORY)
         .join(Uuid::new_v4().to_string());
+    *scratch = Some(transaction_directory.clone());
     let temporary_model_directory = transaction_directory
         .join("models")
         .join(request.prepared.id.to_string());
@@ -215,24 +309,54 @@ pub(crate) fn publish_model_wrapper_atomic(
             .context("create Model placement transaction directory")?;
     }
 
-    let manifest_path = crate::project::catalog::manifest_store::manifest_path(request.project_root);
+    let manifest_path =
+        crate::project::catalog::manifest_store::manifest_path(request.project_root);
     let manifest_backup = transaction_directory.join("manifest-preimage.json");
     fs::copy(&manifest_path, &manifest_backup).context("capture Project manifest preimage")?;
     crate::project::scene::timeline::sync_file_durable(&manifest_backup)?;
-    let seeds: Vec<_> = request.placement.as_ref().map(|placement| placement.parent_scene_id).into_iter().collect();
+    let seeds: Vec<_> = request
+        .placement
+        .as_ref()
+        .map(|placement| placement.parent_scene_id)
+        .into_iter()
+        .collect();
     let ancestor_preimages = crate::project::scene::timeline::capture_ancestor_preimages(
-        request.project_root, request.base_manifest, &seeds, &transaction_directory.join("timeline-preimages"),
+        request.project_root,
+        request.base_manifest,
+        &seeds,
+        &transaction_directory.join("timeline-preimages"),
     )?;
     let mut recovery_required = false;
+    *outcome = TransactionFailure::Unknown;
     let result = (|| {
-        let mut source_name =
-            materialize_source_closure(&request.prepared.source, &temporary_source_directory)?;
-        if request
-            .prepared
-            .inspection
-            .composition
-            .dependencies
-            .is_empty()
+        let (mut source_name, final_provenance) = if let Some(provenance) = provenance {
+            let (name, record) = provenance
+                .stage_canonical(&request.prepared.source, &temporary_source_directory)?;
+            (name, Some(record))
+        } else {
+            (
+                materialize_source_closure(&request.prepared.source, &temporary_source_directory)?,
+                None,
+            )
+        };
+        if let Some(provenance) = final_provenance.as_ref() {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(temporary_source_directory.join(".nemeton-cad-import.json"))
+                .context("create CAD provenance in publication transaction")?;
+            serde_json::to_writer_pretty(&mut file, provenance)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        if provenance.is_none()
+            && request
+                .prepared
+                .inspection
+                .composition
+                .dependencies
+                .is_empty()
             && source_name != "model.usda"
             && !Path::new(&source_name)
                 .extension()
@@ -292,13 +416,23 @@ pub(crate) fn publish_model_wrapper_atomic(
             )?;
         }
 
-        let mut timeline_overrides = crate::project::scene::timeline::TimelineStageOverrides::default();
-        if let (Some(placement), Some(path)) = (request.placement.as_ref(), temporary_parent_path.as_ref()) {
-            timeline_overrides.scenes.insert(placement.parent_scene_id, path.clone());
+        let mut timeline_overrides =
+            crate::project::scene::timeline::TimelineStageOverrides::default();
+        if let (Some(placement), Some(path)) =
+            (request.placement.as_ref(), temporary_parent_path.as_ref())
+        {
+            timeline_overrides
+                .scenes
+                .insert(placement.parent_scene_id, path.clone());
         }
-        timeline_overrides.models.insert(request.prepared.id, temporary_wrapper_path.clone());
+        timeline_overrides
+            .models
+            .insert(request.prepared.id, temporary_wrapper_path.clone());
         let prepared_timelines = crate::project::scene::timeline::prepare_ancestor_timelines(
-            request.project_root, &manifest_candidate, &seeds, timeline_overrides,
+            request.project_root,
+            &manifest_candidate,
+            &seeds,
+            timeline_overrides,
             &transaction_directory.join("staged-ancestor-timelines"),
         )?;
         if let Some(parent_path) = parent_scene_path.as_ref() {
@@ -338,7 +472,8 @@ pub(crate) fn publish_model_wrapper_atomic(
             ManifestStore::write_manifest_atomic(request.project_root, &manifest_candidate)
                 .context("publish Model Project manifest")?;
         }
-        let updated_ancestors = prepared_timelines.publish()
+        let updated_ancestors = prepared_timelines
+            .publish()
             .context("publish prepared Model ancestor timeline metadata")?;
         Ok(updated_ancestors)
     })();
@@ -354,33 +489,82 @@ pub(crate) fn publish_model_wrapper_atomic(
         Err(error) => {
             let mut rollback_errors = Vec::new();
             let mut record = |result: Result<()>| {
-                if let Err(error) = result { rollback_errors.push(format!("{error:#}")); }
+                if let Err(error) = result {
+                    rollback_errors.push(format!("{error:#}"));
+                }
             };
-            record(crate::project::scene::timeline::restore_ancestor_preimages(&ancestor_preimages));
-            record(crate::project::scene::timeline::restore_timeline_preimage(&manifest_path, &manifest_backup));
+            record(crate::project::scene::timeline::restore_ancestor_preimages(
+                &ancestor_preimages,
+            ));
+            record(crate::project::scene::timeline::restore_timeline_preimage(
+                &manifest_path,
+                &manifest_backup,
+            ));
             if parent_published {
                 if let Some(parent_path) = parent_scene_path.as_ref() {
                     if parent_backup_created {
-                        record(crate::project::scene::timeline::restore_timeline_preimage(parent_path, &parent_backup_path));
-                    } else { record(fs::remove_file(parent_path).context("remove newly published parent")); }
+                        record(crate::project::scene::timeline::restore_timeline_preimage(
+                            parent_path,
+                            &parent_backup_path,
+                        ));
+                    } else {
+                        record(
+                            fs::remove_file(parent_path).context("remove newly published parent"),
+                        );
+                    }
                 }
             }
             if model_published && model_directory.exists() {
-                record(fs::remove_dir_all(&model_directory).context("remove newly published Model"));
+                record(
+                    fs::remove_dir_all(&model_directory).context("remove newly published Model"),
+                );
             }
             if source_published && source_directory.exists() {
-                record(fs::remove_dir_all(&source_directory).context("remove newly published source"));
+                record(
+                    fs::remove_dir_all(&source_directory).context("remove newly published source"),
+                );
             }
             recovery_required = !rollback_errors.is_empty();
             if recovery_required {
-                Err(error.context(format!("Model publication recovery required at {}: {}", transaction_directory.display(), rollback_errors.join("; "))))
-            } else { Err(error) }
+                Err(error.context(format!(
+                    "Model publication recovery required at {}: {}",
+                    transaction_directory.display(),
+                    rollback_errors.join("; ")
+                )))
+            } else {
+                Err(error)
+            }
         }
     };
-    if !recovery_required {
-        let _ = fs::remove_dir_all(&transaction_directory);
+    match final_result {
+        Ok(published) => match remove_tx(&transaction_directory) {
+            Ok(()) => Ok(CanonicalPublicationOutcome {
+                published,
+                cleanup: TransactionCleanup::Complete,
+            }),
+            Err(error) => {
+                log::warn!("Published Model transaction cleanup deferred: {error:#}");
+                Ok(CanonicalPublicationOutcome {
+                    published,
+                    cleanup: TransactionCleanup::Pending,
+                })
+            }
+        },
+        Err(error) if recovery_required => {
+            *outcome = TransactionFailure::RollbackIncomplete;
+            Err(error)
+        }
+        Err(error) => match remove_tx(&transaction_directory) {
+            Ok(()) => {
+                *outcome = TransactionFailure::RolledBack;
+                Err(error)
+            }
+            Err(cleanup) => {
+                *outcome = TransactionFailure::RollbackIncomplete;
+                Err(error.context(format!("Model rollback cleanup failed: {cleanup:#}")))
+            }
+        },
     }
-    final_result
 }
 
 fn next_model_storage_key(manifest: &ProjectManifestV1, name: &str) -> Result<StorageKey> {
@@ -407,8 +591,8 @@ fn next_model_storage_key(manifest: &ProjectManifestV1, name: &str) -> Result<St
 }
 
 fn ensure_current_manifest(project_root: &Path, expected: &ProjectManifestV1) -> Result<()> {
-    let current = ManifestStore::read_validated(project_root)
-        .context("read current Project manifest before Model publication")?;
+    let current = ManifestStore::read_current_canonical(project_root)
+        .context("read current canonical Project manifest before Model publication")?;
     ensure!(
         current.raw() == &expected.canonicalized(),
         "Project manifest changed after Model preparation"
@@ -419,3 +603,7 @@ fn ensure_current_manifest(project_root: &Path, expected: &ProjectManifestV1) ->
 #[cfg(test)]
 #[path = "../../../../tests/unit/project/models/wrapper/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/project/models/wrapper/transaction_outcome_tests.rs"]
+mod transaction_outcome_tests;

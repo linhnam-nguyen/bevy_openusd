@@ -48,6 +48,48 @@
       "target": "crates/usd_bevy/tests/unit/live/canonical_selection_source_tests.rs"
     },
     {
+      "owner_file": "src/project/assets/closure/confined.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/assets/closure/confined_tests.rs"
+    },
+    {
+      "owner_file": "src/project/models/cad/artifact.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/models/cad_artifact_tests.rs"
+    },
+    {
+      "owner_file": "src/project/models/cad/config.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/models/cad_config_tests.rs"
+    },
+    {
+      "owner_file": "src/project/models/cad/process.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/models/cad_process_tests.rs"
+    },
+    {
+      "owner_file": "src/project/models/preparation.rs",
+      "module_path": "",
+      "mod_name": "binding_tests",
+      "target": "tests/unit/project/models/preparation_binding_tests.rs"
+    },
+    {
+      "owner_file": "src/project/models/service.rs",
+      "module_path": "",
+      "mod_name": "publication_recovery_tests",
+      "target": "tests/unit/project/models/publication_recovery_tests.rs"
+    },
+    {
+      "owner_file": "src/project/models/wrapper/mod.rs",
+      "module_path": "",
+      "mod_name": "transaction_outcome_tests",
+      "target": "tests/unit/project/models/wrapper/transaction_outcome_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/rendering/residency/spatial_selection.rs",
       "module_path": "",
       "mod_name": "tests",

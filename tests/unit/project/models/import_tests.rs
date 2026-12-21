@@ -38,14 +38,13 @@ fn usd_importer_reports_model_like_sources() -> Result<()> {
 }
 
 #[test]
-fn registry_exposes_only_current_backend_capability() {
+fn registry_exposes_native_usd_extensions() {
     let registry = ModelImporterRegistry::default();
 
     assert_eq!(
-        registry.supported_extensions(),
+        registry.native_usd_extensions(),
         &["usd", "usda", "usdc", "usdz"]
     );
-    assert!(!registry.has_non_usd_importer());
     assert!(
         registry
             .importer_for(&ModelSourceKind::External("glb".to_owned()))

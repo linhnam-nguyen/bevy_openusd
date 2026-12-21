@@ -31,16 +31,36 @@ pub(crate) enum ProjectCatalogueItem {
 
 /// List registered Projects from metadata manifests without opening USD stages.
 pub(crate) fn list_projects(registry: &WorkspaceRegistry) -> Vec<ProjectCatalogueItem> {
-    let mut items = Vec::with_capacity(registry.entries().len());
-    for entry in registry.entries() {
-        items.push(catalogue_item(entry));
-    }
+    list_projects_with(registry, catalogue_item)
+}
+
+pub(crate) fn list_projects_canonical(registry: &WorkspaceRegistry) -> Vec<ProjectCatalogueItem> {
+    list_projects_with(registry, |entry| catalogue_item_with(entry, true))
+}
+
+fn list_projects_with(
+    registry: &WorkspaceRegistry,
+    item: impl Fn(&WorkspaceProjectEntry) -> ProjectCatalogueItem,
+) -> Vec<ProjectCatalogueItem> {
+    let mut items: Vec<_> = registry.entries().iter().map(item).collect();
     items.sort_by(compare_items);
     items
 }
 
 fn catalogue_item(entry: &WorkspaceProjectEntry) -> ProjectCatalogueItem {
-    match ManifestStore::read_validated(entry.repository_locator()) {
+    catalogue_item_with(entry, false)
+}
+
+fn catalogue_item_with(
+    entry: &WorkspaceProjectEntry,
+    canonical_only: bool,
+) -> ProjectCatalogueItem {
+    let manifest = if canonical_only {
+        ManifestStore::read_current_canonical(entry.repository_locator())
+    } else {
+        ManifestStore::read_validated(entry.repository_locator())
+    };
+    match manifest {
         Ok(manifest) if manifest.raw().project_id != entry.content_project_id() => {
             ProjectCatalogueItem::Unavailable {
                 project_id: entry.project_id(),
