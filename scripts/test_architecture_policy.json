@@ -882,6 +882,12 @@
       "target": "tests/unit/project/service/tests.rs"
     },
     {
+      "owner_file": "src/project/service/mod.rs",
+      "module_path": "",
+      "mod_name": "canonical_cache_recovery_tests",
+      "target": "tests/unit/project/service/canonical_cache_recovery_tests.rs"
+    },
+    {
       "owner_file": "src/project/models/service.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -1492,6 +1498,12 @@
       "module_path": "",
       "mod_name": "test_harness",
       "target": "tests/unit/viewport/test_harness.rs"
+    },
+    {
+      "owner_file": "src/viewport/mod.rs",
+      "module_path": "",
+      "mod_name": "viewport_qualification_tests",
+      "target": "tests/unit/viewport/rendering/viewport_qualification_tests.rs"
     },
     {
       "owner_file": "src/viewport/rendering/sampling/dlss.rs",

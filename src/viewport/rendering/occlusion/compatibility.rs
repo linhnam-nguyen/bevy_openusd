@@ -1,7 +1,7 @@
 //! Restricted material/mesh compatibility, evaluated against actual current bindings.
 use crate::viewport::navigation::section_box::SectionClipMaterial;
 use bevy::camera::visibility::{NoCpuCulling, RenderLayers};
-use bevy::ecs::{system::SystemParam, world::EntityRef};
+use bevy::ecs::{resource::IsResource, system::SystemParam, world::EntityRef};
 use bevy::mesh::{PrimitiveTopology, skinning::SkinnedMesh};
 use bevy::pbr::{
     DefaultOpaqueRendererMethod, MaterialRouteRegistry, MeshMaterial3d, StandardMaterial,
@@ -36,6 +36,7 @@ pub(super) struct MeshCompatibility<'w, 's> {
             Has<MeshMaterial3d<SectionClipMaterial>>,
             Option<&'static RenderLayers>,
         ),
+        Without<IsResource>,
     >,
     assets: Option<Res<'w, Assets<Mesh>>>,
     materials: Option<Res<'w, Assets<StandardMaterial>>>,

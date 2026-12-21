@@ -1,0 +1,185 @@
+#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    upAxis = "Y"
+    metersPerUnit = 1.0
+    doc = "Deterministic composed integrated qualification scene referencing immutable domain fixtures."
+)
+
+def Xform "SceneRoot"
+{
+    # 1. Nested hierarchy & multi-prim selection targets (FIX-HIER)
+    def Xform "HierarchyGroup" (
+        prepend references = @../selection/grouped_outline.usda@</World>
+    )
+    {
+        double3 xformOp:translate = (-6, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # 2. Distinct native instances & nested instance occurrences (FIX-INST)
+    def Xform "InstancesGroup" (
+        prepend references = @../usd/instanceable.usda@</World>
+    )
+    {
+        double3 xformOp:translate = (6, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "NestedInstanceOccurrence" (
+        prepend references = @../usd/native_instance_nested.usda@</Outer_A>
+    )
+    {
+        double3 xformOp:translate = (6, 0, 4)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # 3. Closed hollow annulus, solid, open, nonmanifold, reflected & overlap targets (FIX-CAP)
+    #    FIX-CAP is authored Z-up; rotateX = -90 aligns its Z axis with SceneRoot's Y-up stage.
+    def Xform "SectionCapsGroup" (
+        prepend references = @../section_caps/solid_hollow_and_invalid.usda@</Caps>
+    )
+    {
+        double3 xformOp:translate = (0, 1, 0)
+        float xformOp:rotateX = -90
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    # 4. Authored lights & opaque/transparent materials (FIX-LIGHT)
+    def Xform "LightingGroup" (
+        prepend references = @../usd/light_linking.usda@</World>
+    )
+    {
+        double3 xformOp:translate = (0, 0, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "MaterialsGroup" (
+        prepend references = @../usd/materials.usda@</World>
+    )
+    {
+        double3 xformOp:translate = (-6, 0, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # 4a. Explicit opaque positive target for temporary transparent inspection & select-through
+    #     Aligned along the camera (0, 3.5, 10) -> SectionCapsGroup/Solid (-4, 1, 0) ray at z = 3.5.
+    def Xform "OpaqueInspectionTarget"
+    {
+        double3 xformOp:translate = (-2.6, 1.6, 3.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Material "OpaquePanelMaterial"
+        {
+            token outputs:surface.connect = </SceneRoot/OpaqueInspectionTarget/OpaquePanelMaterial/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.85, 0.45, 0.2)
+                float inputs:opacity = 1.0
+                float inputs:roughness = 0.4
+                token outputs:surface
+            }
+        }
+
+        def Cube "OpaqueInspectionPanel" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            double size = 1.2
+            rel material:binding = </SceneRoot/OpaqueInspectionTarget/OpaquePanelMaterial>
+        }
+    }
+
+    # 4b. Independent authored-translucent control (opacity = 0.35; must remain 0.35, never forced opaque)
+    def Xform "TransparentInspectionTarget"
+    {
+        double3 xformOp:translate = (2.2, 1.0, 3.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Material "TranslucentPanelMaterial"
+        {
+            token outputs:surface.connect = </SceneRoot/TransparentInspectionTarget/TranslucentPanelMaterial/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.2, 0.6, 0.9)
+                float inputs:opacity = 0.35
+                float inputs:roughness = 0.25
+                token outputs:surface
+            }
+        }
+
+        def Cube "InspectionPanel" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            double size = 1.2
+            rel material:binding = </SceneRoot/TransparentInspectionTarget/TranslucentPanelMaterial>
+        }
+    }
+
+    # 5. Native USD custom attributes & metadata target (FIX-META)
+    def Xform "MetadataGroup" (
+        prepend references = @../usd/custom_attrs_extensive.usda@</World>
+    )
+    {
+        double3 xformOp:translate = (6, 0, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # 6. Shared shadow stage: front-facing (+Y) opaque receiver + off-camera instanced shadow caster
+    #    Camera (0, 3.5, 10) -> (0, 1, 0), fov_y = 45 deg:
+    #    OffCameraShadowCaster at (0, 10, -4) is > 4 m above top frustum plane;
+    #    QualificationSunLight R_y(180) * R_x(-59.04) * (0,0,-1) = (0, -0.8575, +0.5144)
+    #    projects caster center directly onto unobstructed visible receiver patch (0, 0, +2.0).
+    def Xform "ShadowStage"
+    {
+        def Material "ReceiverMaterial"
+        {
+            token outputs:surface.connect = </SceneRoot/ShadowStage/ReceiverMaterial/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.75, 0.75, 0.75)
+                float inputs:opacity = 1.0
+                float inputs:roughness = 0.85
+                token outputs:surface
+            }
+        }
+
+        def Mesh "VisibleReceiver" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            point3f[] points = [(-12, 0, -12), (12, 0, -12), (12, 0, 12), (-12, 0, 12)]
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 3, 2, 1]
+            uniform token orientation = "rightHanded"
+            uniform bool doubleSided = false
+            uniform token subdivisionScheme = "none"
+            rel material:binding = </SceneRoot/ShadowStage/ReceiverMaterial>
+        }
+
+        def Xform "OffCameraShadowCaster" (
+            instanceable = true
+            prepend references = @../usd/instanceable.usda@</World/InstanceA>
+        )
+        {
+            double3 xformOp:translate = (0, 10, -4)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def DistantLight "QualificationSunLight"
+        {
+            float inputs:intensity = 4.0
+            color3f inputs:color = (1, 0.98, 0.94)
+            float xformOp:rotateY = 180
+            float xformOp:rotateX = -59.04
+            uniform token[] xformOpOrder = ["xformOp:rotateY", "xformOp:rotateX"]
+        }
+    }
+}

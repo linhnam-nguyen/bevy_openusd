@@ -22,3 +22,7 @@ pub(crate) mod navigation;
 pub(crate) mod presentation;
 pub(crate) mod rendering;
 pub(crate) mod stage;
+
+#[cfg(test)]
+#[path = "../../tests/unit/viewport/rendering/viewport_qualification_tests.rs"]
+mod viewport_qualification_tests;

@@ -409,3 +409,7 @@ mod end_to_end_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/project/service/projects_lifecycle_matrix/mod.rs"]
 mod projects_lifecycle_matrix;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/project/service/canonical_cache_recovery_tests.rs"]
+mod canonical_cache_recovery_tests;
