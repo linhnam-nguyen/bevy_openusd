@@ -12,8 +12,9 @@ mod ops;
 
 pub use history::{AttributeEdit, EditHistory};
 pub use ops::{
-    clear_attribute, define_prim, export_stage_string, move_prim, prim_exists, remove_prim,
-    rename_prim, reparent_prim, save_stage_as, set_attribute, set_variant,
+    UsdWriteFormat, classify_usd_write_destination, clear_attribute, define_prim,
+    export_stage_string, move_prim, prim_exists, remove_prim, rename_prim, reparent_prim,
+    save_stage_as, save_stage_as_usda, set_attribute, set_variant, write_layer_as_usda_atomic,
 };
 
 #[cfg(test)]

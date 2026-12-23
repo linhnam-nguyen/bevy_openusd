@@ -1,5 +1,5 @@
-use openusd::vt::Value;
 use openusd::usd::Stage;
+use openusd::vt::Value;
 
 use super::*;
 
@@ -257,7 +257,8 @@ fn variant_default_selection_binds_red() {
         .init_resource::<bevy::asset::Assets<bevy::mesh::Mesh>>()
         .init_resource::<bevy::asset::Assets<bevy::image::Image>>()
         .init_resource::<bevy::asset::Assets<bevy::pbr::StandardMaterial>>();
-    app.world_mut().insert_non_send(crate::LiveStage::new(stage));
+    app.world_mut()
+        .insert_non_send(crate::LiveStage::new(stage));
     app.update();
 
     let [r, g, b] = variant_box_color(&mut app);
@@ -273,7 +274,8 @@ fn variant_override_selection_binds_blue() {
         .init_resource::<bevy::asset::Assets<bevy::mesh::Mesh>>()
         .init_resource::<bevy::asset::Assets<bevy::image::Image>>()
         .init_resource::<bevy::asset::Assets<bevy::pbr::StandardMaterial>>();
-    app.world_mut().insert_non_send(crate::LiveStage::new(stage));
+    app.world_mut()
+        .insert_non_send(crate::LiveStage::new(stage));
     app.update();
 
     {
@@ -284,4 +286,116 @@ fn variant_override_selection_binds_blue() {
 
     let [r, g, b] = variant_box_color(&mut app);
     assert!((r - 0.1).abs() < 1e-4 && (g - 0.2).abs() < 1e-4 && (b - 0.9).abs() < 1e-4);
+}
+
+#[test]
+fn classify_usd_write_destination_handles_supported_and_unsupported_extensions() {
+    for path in ["scene.usda", "scene.USDA", "scene.usd", "scene.USD"] {
+        assert_eq!(
+            classify_usd_write_destination(std::path::Path::new(path)).unwrap(),
+            UsdWriteFormat::CanonicalUsda,
+            "expected canonical USDA format for {path}"
+        );
+    }
+    for path in ["scene.usdc", "scene.USDC", "scene.usdz", "scene.USDZ"] {
+        assert_eq!(
+            classify_usd_write_destination(std::path::Path::new(path)).unwrap(),
+            UsdWriteFormat::ExplicitBinary,
+            "expected explicit binary format for {path}"
+        );
+    }
+    for path in ["scene.txt", "scene.foo", "scene", "dir/no_extension"] {
+        assert!(
+            classify_usd_write_destination(std::path::Path::new(path)).is_err(),
+            "expected error for unsupported or extensionless path {path}"
+        );
+    }
+}
+
+#[test]
+fn exclusive_sibling_temp_collision_preserves_unowned_file_bytes() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let sentinel = b"unowned-sentinel";
+    let colliding_zero = dir.path().join("candidate-0.tmp");
+    let colliding_one = dir.path().join("candidate-1.tmp");
+    std::fs::write(&colliding_zero, sentinel).unwrap();
+
+    let (file, owned) = ops::create_exclusive_sibling_temp(dir.path(), 4, |attempt| {
+        format!("candidate-{attempt}.tmp")
+    })
+    .expect("attempt 1 should succeed when attempt 0 collides");
+    assert_eq!(owned.path(), colliding_one.as_path());
+    drop(file);
+    assert_eq!(std::fs::read(&colliding_zero).unwrap(), sentinel);
+    drop(owned);
+    assert!(
+        !colliding_one.exists(),
+        "dropping guard should remove the owned sibling temp"
+    );
+    assert_eq!(
+        std::fs::read(&colliding_zero).unwrap(),
+        sentinel,
+        "unowned colliding file must remain intact"
+    );
+
+    std::fs::write(&colliding_one, sentinel).unwrap();
+    let exhausted = ops::create_exclusive_sibling_temp(dir.path(), 2, |attempt| {
+        format!("candidate-{attempt}.tmp")
+    });
+    let err = exhausted.expect_err("all colliding attempts must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&colliding_zero).unwrap(), sentinel);
+    assert_eq!(std::fs::read(&colliding_one).unwrap(), sentinel);
+}
+
+#[test]
+fn owned_sibling_temp_cleans_only_owned_file_on_failure_and_keeps_destination_on_disarm() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let unrelated = dir.path().join("unrelated.usda");
+    let unrelated_bytes = b"#usda 1.0\ndef Xform \"Unrelated\" {}\n";
+    std::fs::write(&unrelated, unrelated_bytes).unwrap();
+
+    let existing_dir = dir.path().join("blocked.usda");
+    std::fs::create_dir(&existing_dir).unwrap();
+    assert!(
+        ops::replace_with_exclusive_sibling(dir.path(), &existing_dir, b"#usda 1.0\n").is_err(),
+        "renaming onto an existing directory must fail"
+    );
+    assert_eq!(std::fs::read(&unrelated).unwrap(), unrelated_bytes);
+    let stray_on_error: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".nemeton-usda-") && name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        stray_on_error.is_empty(),
+        "failed replace left stray sibling temp files: {stray_on_error:?}"
+    );
+
+    let destination = dir.path().join("fresh.usda");
+    let payload = b"#usda 1.0\ndef Xform \"Fresh\" {}\n";
+    ops::replace_with_exclusive_sibling(dir.path(), &destination, payload).unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), payload);
+    let stray_on_success: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".nemeton-usda-") && name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        stray_on_success.is_empty(),
+        "successful replace left stray sibling temp files: {stray_on_success:?}"
+    );
+
+    let (mut file, mut owned) = ops::create_exclusive_sibling_temp(dir.path(), 4, |attempt| {
+        format!("disarm-{attempt}.tmp")
+    })
+    .unwrap();
+    let disarmed_path = owned.path().to_path_buf();
+    std::io::Write::write_all(&mut file, b"kept").unwrap();
+    drop(file);
+    owned.disarm();
+    drop(owned);
+    assert_eq!(std::fs::read(&disarmed_path).unwrap(), b"kept");
 }

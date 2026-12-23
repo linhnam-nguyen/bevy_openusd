@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::Read;
 
+use openusd::vt::Value;
+
 use super::*;
 
 #[test]
@@ -53,6 +55,10 @@ def Xform "World" {
         source: visual.source.clone(),
         bindings: visual.bindings.clone(),
         revisions: HashMap::new(),
+        binary_backing: None,
+        binary_admission: None,
+        probe_active: Rc::new(Cell::new(false)),
+        pending_probes: Rc::new(RefCell::new(BTreeSet::new())),
         sealed: true,
     };
     let resolved = resolver.resolve(texture_path.to_str().unwrap()).unwrap();
@@ -368,11 +374,541 @@ fn prepared_source_crosses_thread_and_rejects_stale_bytes() -> Result<()> {
     fs::write(&root, b"#usda 1.0\ndef Xform \"World\" {}\n")?;
     let worker_path = root.clone();
     let prepared = std::thread::spawn(move || PreparedDocumentSource::capture(&worker_path))
-        .join().expect("source worker panicked")?;
-    let (canonical, _) = VisualStage::open_prepared_pair(&root, prepared, None)?;
+        .join()
+        .expect("source worker panicked")?;
+    let (canonical, _) = VisualStage::open_prepared_pair(&root, prepared, None, None)?;
     assert!(canonical.prim(openusd::sdf::path("/World")?).is_ok());
     let stale = PreparedDocumentSource::capture(&root)?;
     fs::write(&root, b"#usda 1.0\ndef Xform \"NewWorld\" {}\n")?;
-    assert!(VisualStage::open_prepared_pair(&root, stale, None).is_err());
+    assert!(VisualStage::open_prepared_pair(&root, stale, None, None).is_err());
+    Ok(())
+}
+
+fn encode_usda_to_usdc(usda_bytes: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(usda_bytes)?;
+    let data = openusd::usda::parse(text)?;
+    let mut out = Vec::new();
+    openusd::usdc::CrateWriter::write(&data, &mut Cursor::new(&mut out))?;
+    Ok(out)
+}
+
+#[test]
+fn qualify_candidate_layer_rejects_valid_usdc_with_different_authored_value() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+
+    let canonical = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "X"
+    double motion:offset.timeSamples = {
+        0: 0.0,
+        1: 1.0,
+    }
+    def Mesh "Child" {
+        point3f[] points = [(0, 0, 0), (1, 0, 0)]
+    }
+}
+"#;
+    let different_tag = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "Y"
+    double motion:offset.timeSamples = {
+        0: 0.0,
+        1: 1.0,
+    }
+    def Mesh "Child" {
+        point3f[] points = [(0, 0, 0), (1, 0, 0)]
+    }
+}
+"#;
+    let different_points = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "X"
+    double motion:offset.timeSamples = {
+        0: 0.0,
+        1: 1.0,
+    }
+    def Mesh "Child" {
+        point3f[] points = [(0, 0, 0), (2, 0, 0)]
+    }
+}
+"#;
+    let different_samples = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "X"
+    double motion:offset.timeSamples = {
+        0: 0.0,
+        1: 2.0,
+    }
+    def Mesh "Child" {
+        point3f[] points = [(0, 0, 0), (1, 0, 0)]
+    }
+}
+"#;
+    let missing_spec = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "X"
+    double motion:offset.timeSamples = {
+        0: 0.0,
+        1: 1.0,
+    }
+}
+"#;
+
+    let mut backing = QualifiedBinaryBacking::new();
+    for mismatched in [
+        different_tag.as_slice(),
+        different_points.as_slice(),
+        different_samples.as_slice(),
+        missing_spec.as_slice(),
+    ] {
+        let candidate = encode_usda_to_usdc(mismatched)?;
+        assert!(
+            backing
+                .qualify_candidate_layer(&root, canonical, SharedBuffer::new(candidate))
+                .is_err()
+        );
+        assert!(backing.is_empty());
+    }
+
+    let matching = encode_usda_to_usdc(canonical)?;
+    backing.qualify_candidate_layer(&root, canonical, SharedBuffer::new(matching.clone()))?;
+    assert_eq!(backing.len(), 1);
+    let layer = backing.layer(&root).context("qualified layer metadata")?;
+    assert_eq!(layer.recipe_id(), BINARY_BACKING_RECIPE_ID);
+    assert_eq!(
+        layer.canonical_blake3(),
+        *blake3::hash(canonical).as_bytes()
+    );
+    assert_eq!(layer.artifact_blake3(), *blake3::hash(&matching).as_bytes());
+    assert_eq!(layer.byte_len(), matching.len());
+    assert!(!layer.is_mapped());
+    Ok(())
+}
+
+#[test]
+fn qualify_candidate_layer_rejects_corrupt_or_non_usdc_candidate() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let canonical = b"#usda 1.0\ndef Xform \"World\" {}\n";
+    let mut backing = QualifiedBinaryBacking::new();
+
+    for candidate in [
+        b"PXR-USDC\x00\x00\x00\x00bad".as_slice(),
+        canonical.as_slice(),
+        b"".as_slice(),
+    ] {
+        assert!(
+            backing
+                .qualify_candidate_layer(&root, canonical, SharedBuffer::new(candidate.to_vec()))
+                .is_err()
+        );
+        assert!(backing.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn visual_stage_preserves_direct_typed_value_parity_and_per_registry_admission_after_edit()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let child = directory.path().join("child.usda");
+    let root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+    subLayers = [@./child.usda@]
+)
+def Xform "World" {
+    string bim:tag = "initial-tag"
+}
+"#;
+    let child_bytes = br#"#usda 1.0
+def Mesh "Mesh" {
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+}
+"#;
+    fs::write(&root, root_bytes)?;
+    fs::write(&child, child_bytes)?;
+
+    let root_key = normalize_binary_backing_key(&root);
+    let child_key = normalize_binary_backing_key(&child);
+
+    let mut backing = QualifiedBinaryBacking::new();
+    backing.encode_and_qualify_usda_layer(&root, root_bytes)?;
+    backing.encode_and_qualify_usda_layer(&child, child_bytes)?;
+
+    let (canonical, mut visual) = VisualStage::open_pair_with_binary_backing(&root, None, backing)?;
+
+    let initial = visual
+        .binary_backing_admission()
+        .context("binary admission active")?;
+    assert!(initial.canonical.admitted.contains(&root_key));
+    assert!(initial.canonical.admitted.contains(&child_key));
+    assert!(initial.canonical.fallback_reasons.is_empty());
+    assert!(initial.visual.admitted.contains(&root_key));
+    assert!(initial.visual.admitted.contains(&child_key));
+    assert!(initial.visual.fallback_reasons.is_empty());
+
+    let canonical_points_before = canonical
+        .prim("/Mesh")?
+        .attribute("points")
+        .get::<Value>()?
+        .context("canonical mesh points")?;
+
+    crate::authoring::set_attribute(
+        &canonical,
+        "/World",
+        "bim:tag",
+        "string",
+        Value::String("edited-tag".to_owned()),
+    )?;
+    visual.synchronize(&canonical, LiveRevision(1))?;
+
+    assert_eq!(
+        canonical
+            .prim("/World")?
+            .attribute("bim:tag")
+            .get::<String>()?
+            .as_deref(),
+        Some("edited-tag")
+    );
+    assert_eq!(
+        visual
+            .stage
+            .prim("/World")?
+            .attribute("bim:tag")
+            .get::<String>()?
+            .as_deref(),
+        Some("edited-tag")
+    );
+    assert_eq!(
+        canonical
+            .prim("/Mesh")?
+            .attribute("points")
+            .get::<Value>()?,
+        Some(canonical_points_before.clone())
+    );
+    assert_eq!(
+        visual
+            .stage
+            .prim("/Mesh")?
+            .attribute("points")
+            .get::<Value>()?,
+        Some(canonical_points_before)
+    );
+
+    let after = visual
+        .binary_backing_admission()
+        .context("binary admission retained after sync")?;
+    assert!(after.canonical.admitted.contains(&root_key));
+    assert!(after.canonical.admitted.contains(&child_key));
+    assert!(after.canonical.fallback_reasons.is_empty());
+    assert!(!after.visual.admitted.contains(&root_key));
+    assert_eq!(
+        after
+            .visual
+            .fallback_reasons
+            .get(&root_key)
+            .map(String::as_str),
+        Some("dirty_revision_override")
+    );
+    assert!(after.visual.admitted.contains(&child_key));
+
+    // Post-open reads through SnapshotTextures must never mutate admission.
+    let canonical_root = fs::canonicalize(&root)?;
+    let _ = visual
+        .texture_source((2, 0))
+        .read(canonical_root.to_str().context("root path UTF-8")?);
+    assert_eq!(visual.binary_backing_admission(), Some(after));
+    Ok(())
+}
+
+#[test]
+fn corrupt_layer_decode_fallback_demotes_independently_in_both_registries() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let texture = directory.path().join("albedo.bin");
+    let root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "fallback-ok"
+    asset userProperties:albedo = @./albedo.bin@
+}
+"#;
+    let texture_bytes = b"fallback-texture";
+    fs::write(&root, root_bytes)?;
+    fs::write(&texture, texture_bytes)?;
+
+    let root_key = normalize_binary_backing_key(&root);
+    let corrupt_usdc = SharedBuffer::new(b"PXR-USDC\x00\x00\x00\x00bad".to_vec());
+    let mut backing = QualifiedBinaryBacking::new();
+    backing.layers.insert(
+        root_key.clone(),
+        QualifiedBinaryLayer {
+            canonical_blake3: *blake3::hash(root_bytes).as_bytes(),
+            artifact_blake3: *blake3::hash(corrupt_usdc.as_ref()).as_bytes(),
+            recipe_id: BINARY_BACKING_RECIPE_ID,
+            usdc_bytes: corrupt_usdc,
+        },
+    );
+
+    let (canonical, visual) = VisualStage::open_pair_with_binary_backing(&root, None, backing)?;
+    assert_eq!(
+        canonical
+            .prim("/World")?
+            .attribute("bim:tag")
+            .get::<String>()?
+            .as_deref(),
+        Some("fallback-ok")
+    );
+    assert_eq!(
+        visual
+            .stage
+            .prim("/World")?
+            .attribute("bim:tag")
+            .get::<String>()?
+            .as_deref(),
+        Some("fallback-ok")
+    );
+
+    let admission = visual
+        .binary_backing_admission()
+        .context("binary admission active on fallback")?;
+    assert!(admission.canonical.admitted.is_empty());
+    assert_eq!(
+        admission
+            .canonical
+            .fallback_reasons
+            .get(&root_key)
+            .map(String::as_str),
+        Some("binary_decode_fallback_to_usda")
+    );
+    assert!(admission.visual.admitted.is_empty());
+    assert_eq!(
+        admission
+            .visual
+            .fallback_reasons
+            .get(&root_key)
+            .map(String::as_str),
+        Some("binary_decode_fallback_to_usda")
+    );
+
+    let texture_path = fs::canonicalize(&texture)?;
+    let root_path = fs::canonicalize(&root)?;
+    let reader = visual.texture_source((1, 0));
+    assert_eq!(
+        reader.read(texture_path.to_str().context("texture path UTF-8")?),
+        Some(texture_bytes.to_vec())
+    );
+    let _ = reader.read(root_path.to_str().context("root path UTF-8")?);
+    assert_eq!(visual.binary_backing_admission(), Some(admission));
+    Ok(())
+}
+
+#[test]
+fn verify_authored_layer_equivalence_rejects_reordered_children_and_field_sequences() -> Result<()>
+{
+    use openusd::sdf::{Data, Path as SdfPath, SpecType};
+    use openusd::tf::Token;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("ordered.usda");
+
+    // 1. Reversed `propertyChildren` token order (same set, distinct sequence).
+    let prop_ab = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:alpha = "a"
+    string bim:beta = "b"
+}
+"#;
+    let prop_ba = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:beta = "b"
+    string bim:alpha = "a"
+}
+"#;
+    let data_ab = openusd::usda::parse(std::str::from_utf8(prop_ab)?)?;
+    let data_ba = openusd::usda::parse(std::str::from_utf8(prop_ba)?)?;
+    let world_path = SdfPath::new("/World")?;
+    let ab_children = data_ab.try_field(&world_path, "propertyChildren")?;
+    let ba_children = data_ba.try_field(&world_path, "propertyChildren")?;
+    assert_ne!(
+        ab_children.as_deref(),
+        ba_children.as_deref(),
+        "precondition: canonical and reversed property declarations must differ in propertyChildren order"
+    );
+    let err = verify_authored_layer_equivalence(&data_ab, &data_ba)
+        .expect_err("reordered propertyChildren must fail authored equivalence");
+    assert!(
+        err.to_string().contains("propertyChildren"),
+        "expected error to identify propertyChildren, got: {err:#}"
+    );
+    let mut backing = QualifiedBinaryBacking::new();
+    assert!(
+        backing
+            .qualify_candidate_layer(
+                &root,
+                prop_ab,
+                SharedBuffer::new(encode_usda_to_usdc(prop_ba)?),
+            )
+            .is_err(),
+        "valid USDC with reversed propertyChildren must be rejected by qualify_candidate_layer"
+    );
+    assert!(backing.is_empty());
+
+    // Exact matching order still qualifies cleanly.
+    backing.encode_and_qualify_usda_layer(&root, prop_ab)?;
+    assert_eq!(backing.len(), 1);
+    assert_eq!(
+        backing
+            .layer(&root)
+            .context("qualified entry present")?
+            .recipe_id(),
+        BINARY_BACKING_RECIPE_ID
+    );
+
+    // 2. Reversed `variantChildren` token order (same variant specs, distinct sequence).
+    let var_lh = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" (
+    variants = {
+        string lod = "high"
+    }
+    prepend variantSets = "lod"
+) {
+    variantSet "lod" = {
+        "low" {
+            string bim:detail = "coarse"
+        }
+        "high" {
+            string bim:detail = "fine"
+        }
+    }
+}
+"#;
+    let var_hl = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" (
+    variants = {
+        string lod = "high"
+    }
+    prepend variantSets = "lod"
+) {
+    variantSet "lod" = {
+        "high" {
+            string bim:detail = "fine"
+        }
+        "low" {
+            string bim:detail = "coarse"
+        }
+    }
+}
+"#;
+    let data_lh = openusd::usda::parse(std::str::from_utf8(var_lh)?)?;
+    let data_hl = openusd::usda::parse(std::str::from_utf8(var_hl)?)?;
+    let vset_path = SdfPath::new("/World{lod=}")?;
+    let lh_variants = data_lh.try_field(&vset_path, "variantChildren")?;
+    let hl_variants = data_hl.try_field(&vset_path, "variantChildren")?;
+    assert_ne!(
+        lh_variants.as_deref(),
+        hl_variants.as_deref(),
+        "precondition: reversed variant declarations must differ in variantChildren order"
+    );
+    let err = verify_authored_layer_equivalence(&data_lh, &data_hl)
+        .expect_err("reordered variantChildren must fail authored equivalence");
+    assert!(
+        err.to_string().contains("variantChildren"),
+        "expected error to identify variantChildren, got: {err:#}"
+    );
+    let mut var_backing = QualifiedBinaryBacking::new();
+    assert!(
+        var_backing
+            .qualify_candidate_layer(
+                &root,
+                var_lh,
+                SharedBuffer::new(encode_usda_to_usdc(var_hl)?),
+            )
+            .is_err(),
+        "valid USDC with reversed variantChildren must be rejected by qualify_candidate_layer"
+    );
+    assert!(var_backing.is_empty());
+
+    // Exact matching variant order qualifies cleanly.
+    var_backing.encode_and_qualify_usda_layer(&root, var_lh)?;
+    assert_eq!(var_backing.len(), 1);
+
+    // 3. Reversed `list_fields` authored field sequence on identical spec/values.
+    let mut left_data = Data::default();
+    let mut right_data = Data::default();
+    let attr_path = SdfPath::new("/World.bim:alpha")?;
+    for data in [&mut left_data, &mut right_data] {
+        data.create_spec(SdfPath::abs_root(), SpecType::PseudoRoot);
+        data.create_spec(attr_path.clone(), SpecType::Attribute);
+    }
+    left_data.set_field(&attr_path, "typeName", Value::Token(Token::new("string")));
+    left_data.set_field(&attr_path, "custom", Value::Bool(true));
+    right_data.set_field(&attr_path, "custom", Value::Bool(true));
+    right_data.set_field(&attr_path, "typeName", Value::Token(Token::new("string")));
+    assert_ne!(
+        left_data.list_fields(&attr_path),
+        right_data.list_fields(&attr_path),
+        "precondition: authored field-name sequences must differ"
+    );
+    assert!(
+        verify_authored_layer_equivalence(&left_data, &right_data).is_err(),
+        "differing authored field-name sequence must fail strict equivalence"
+    );
+
+    // 4. Explicit `propertyOrder` control: differing order fails; identical passes.
+    let mut order_a = openusd::usda::parse(std::str::from_utf8(prop_ab)?)?;
+    let mut order_b = openusd::usda::parse(std::str::from_utf8(prop_ab)?)?;
+    order_a.set_field(
+        &world_path,
+        "propertyOrder",
+        Value::TokenVec(vec![Token::new("bim:alpha"), Token::new("bim:beta")]),
+    );
+    order_b.set_field(
+        &world_path,
+        "propertyOrder",
+        Value::TokenVec(vec![Token::new("bim:beta"), Token::new("bim:alpha")]),
+    );
+    assert!(
+        verify_authored_layer_equivalence(&order_a, &order_b).is_err(),
+        "differing explicit propertyOrder must fail equivalence"
+    );
+    order_b.set_field(
+        &world_path,
+        "propertyOrder",
+        Value::TokenVec(vec![Token::new("bim:alpha"), Token::new("bim:beta")]),
+    );
+    verify_authored_layer_equivalence(&order_a, &order_b)?;
     Ok(())
 }

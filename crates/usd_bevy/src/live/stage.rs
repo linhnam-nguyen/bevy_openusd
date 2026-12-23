@@ -232,7 +232,63 @@ impl LiveStage {
         source: super::PreparedDocumentSource,
         project_root: Option<&std::path::Path>,
     ) -> anyhow::Result<Self> {
-        Self::from_document_pair(VisualStage::open_prepared_pair(path, source, project_root)?)
+        Self::from_document_pair(VisualStage::open_prepared_pair(
+            path,
+            source,
+            project_root,
+            None,
+        )?)
+    }
+
+    /// Compose and validate a file-backed document using digest-verified
+    /// binary crate backing for eligible canonical `.usda` layers.
+    pub fn open_document_with_binary_backing(
+        path: &std::path::Path,
+        binary_backing: super::QualifiedBinaryBacking,
+    ) -> anyhow::Result<Self> {
+        Self::from_document_pair(VisualStage::open_pair_with_binary_backing(
+            path,
+            None,
+            binary_backing,
+        )?)
+    }
+
+    /// Open a Project using digest-verified binary crate backing for eligible
+    /// canonical `.usda` layers while keeping canonical source bytes for
+    /// identity, proofs, and saving.
+    pub fn open_project_document_with_binary_backing(
+        path: &std::path::Path,
+        project_root: &std::path::Path,
+        binary_backing: super::QualifiedBinaryBacking,
+    ) -> anyhow::Result<Self> {
+        Self::from_document_pair(VisualStage::open_pair_with_binary_backing(
+            path,
+            Some(project_root),
+            binary_backing,
+        )?)
+    }
+
+    /// Consume detached source buffers with digest-verified binary crate
+    /// backing for eligible canonical `.usda` layers.
+    pub fn open_prepared_document_with_binary_backing(
+        path: &std::path::Path,
+        source: super::PreparedDocumentSource,
+        project_root: Option<&std::path::Path>,
+        binary_backing: super::QualifiedBinaryBacking,
+    ) -> anyhow::Result<Self> {
+        Self::from_document_pair(VisualStage::open_prepared_pair(
+            path,
+            source,
+            project_root,
+            Some(binary_backing),
+        )?)
+    }
+
+    /// Snapshot of which canonical `.usda` layers were admitted through
+    /// binary crate backing versus fell back to canonical `.usda` text in
+    /// the canonical and visual registries.
+    pub fn binary_backing_admission(&self) -> Option<super::BinaryBackingAdmission> {
+        self.visual.borrow().as_ref()?.binary_backing_admission()
     }
 
     fn from_document_pair(

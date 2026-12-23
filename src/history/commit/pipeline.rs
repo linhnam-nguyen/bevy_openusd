@@ -84,10 +84,7 @@ async fn commit_live_stage_inner(
         })?;
     }
     let stage_path_string = stage_path.to_string_lossy().into_owned();
-    live_stage
-        .stage
-        .root_layer()
-        .export(&stage_path_string)
+    usd_bevy::authoring::save_stage_as(&live_stage.stage, &stage_path_string)
         .with_context(|| format!("exporting live USD stage to {}", stage_path.display()))?;
 
     let validated_stage = Stage::open(&stage_path_string)

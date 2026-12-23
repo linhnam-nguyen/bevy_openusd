@@ -16,13 +16,16 @@ members = [
     "tests/support/project",
     "tests/support/viewport",
 ]
-exclude = ["xtra", "vendor/bevy_pbr", "vendor/bevy_glacial", "vendor/mara_bevy"]
+exclude = ["xtra", "vendor/bevy_pbr", "vendor/bevy_glacial", "vendor/mara_bevy", "vendor/openusd"]
 
 [patch.crates-io]
 bevy_pbr = { path = "vendor/bevy_pbr" }
 
 [patch."https://github.com/dave-gray101/mara"]
 mara_bevy = { path = "vendor/mara_bevy" }
+
+[patch."https://github.com/mxpv/openusd"]
+openusd = { path = "vendor/openusd" }
 
 [workspace.dependencies]
 # Keep every USD layer on one exact upstream revision. Updating this single
@@ -140,6 +143,10 @@ path = "tests/contracts/architecture/test_architecture.rs"
 [[test]]
 name = "source_format_equivalence"
 path = "tests/integration/usd/source_format_equivalence.rs"
+
+[[test]]
+name = "format_aware_layer_binding"
+path = "tests/integration/usd/format_aware_layer_binding.rs"
 
 [[test]]
 name = "source_format_baseline"

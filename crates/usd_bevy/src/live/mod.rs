@@ -48,7 +48,10 @@ pub use projection::{
 pub use projection_plan::{ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry};
 pub use reconcile::{apply_change_batch, apply_changes};
 pub use stage::{AuthoredSuppressionGuard, LiveStage, VisualContextId};
-pub use visual_stage::{OpenedSourceProof, PreparedDocumentSource, SourceFingerprint};
+pub use visual_stage::{
+    BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission, OpenedSourceProof, PreparedDocumentSource,
+    QualifiedBinaryBacking, QualifiedBinaryLayer, RegistryBinaryAdmission, SourceFingerprint,
+};
 
 use bevy::app::{App, Plugin, Update};
 use bevy::prelude::*;

@@ -1,0 +1,47 @@
+[package]
+name = "openusd"
+description = "Rust native USD library (vendored with narrow format-aware layer cache seam)"
+keywords = ["usd", "usda", "usdc", "usdz", "pxr"]
+readme = "README.md"
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.96"
+repository = "https://github.com/mxpv/openusd"
+license = "MIT"
+categories = ["graphics", "rendering", "rendering::data-formats"]
+
+[features]
+# A file asset can be served from a read-only memory mapping of it, which
+# `ar::DefaultResolver::map_files` opts into; the feature compiles the
+# capability and nothing maps without the opt-in.
+mmap = ["dep:memmap2"]
+serde = ["dep:serde", "half/serde"]
+
+[dependencies]
+bitflags = "2.11.1"
+bytemuck = { version = "1.14.0", features = ["derive"] }
+derive_more = { version = "2.1.1", features = ["deref", "deref_mut", "add", "add_assign", "mul", "mul_assign", "not", "sum", "from", "into"] }
+half = { version = "2.3.1", features = ["bytemuck", "num-traits"] }
+logos = "0.16.0"
+lz4_flex = "0.14.0"
+memmap2 = { version = "0.9", optional = true }
+num-traits = "0.2.17"
+regex-lite = "0.1.9"
+rustc-hash = "2.1"
+serde = { version = "1", features = ["derive"], optional = true }
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2"
+zip = { version = "9.0.1", default-features = false, features = ["deflate"] }
+zmij = "1.0.23"
+
+# The access control a replaced file keeps on Windows, which only the Win32
+# security API reaches.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+
+[lints.rust]
+future_incompatible = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+trivial_numeric_casts = "deny"
+unsafe_code = "deny"

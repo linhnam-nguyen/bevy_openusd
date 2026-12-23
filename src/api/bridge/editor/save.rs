@@ -8,12 +8,11 @@ use viewport_protocol::EditorOperation;
 
 use super::super::helpers::{emit_editor_completed, reject};
 use super::super::state::EditorHistories;
+use crate::api::ViewportEventOutbox;
 use crate::cache::{
-    ProjectCacheTarget, hydration::ActiveProjectCacheContext,
-    warming::ProjectCacheWarmQueue,
+    ProjectCacheTarget, hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue,
 };
 use crate::project::{catalog::manifest_store::ManifestStore, storage::ProjectStorageLayout};
-use crate::api::ViewportEventOutbox;
 use crate::viewport::stage::SceneCacheOwnershipContext;
 
 pub(super) fn save_stage_as(
@@ -98,10 +97,16 @@ fn persist(
         return;
     }
     let written = persist_with_owned_timelines(
-        stage, filename, &operation, active_project_cache, scene_cache_owner, cache_warm,
+        stage,
+        filename,
+        &operation,
+        active_project_cache,
+        scene_cache_owner,
+        cache_warm,
     );
     stage.unfreeze_authoring();
     if let Err(error) = written {
+        // Leave `histories.is_dirty` and undo history intact on any write error.
         reject(outbox, request_id, error.to_string());
         return;
     }
@@ -109,15 +114,18 @@ fn persist(
     emit_editor_completed(outbox, request_id, operation, Vec::new(), histories);
 }
 
-
 /// Also consult the existing editor history: not every dirty change has a notice.
 pub(crate) fn owner_document_is_dirty(world: &bevy::prelude::World) -> bool {
-    world.get_resource::<EditorHistories>().is_some_and(|history| history.is_dirty)
+    world
+        .get_resource::<EditorHistories>()
+        .is_some_and(|history| history.is_dirty)
 }
 
 /// Independent editor-history revision qualifies document decision stamps.
 pub(crate) fn owner_document_revision(world: &bevy::prelude::World) -> u64 {
-    world.get_resource::<EditorHistories>().map_or(0, |history| history.decision_revision)
+    world
+        .get_resource::<EditorHistories>()
+        .map_or(0, |history| history.decision_revision)
 }
 
 /// Reuse the canonical save implementation on the original document owner.
@@ -127,18 +135,28 @@ pub(crate) fn save_owner_document(
     world: &mut bevy::prelude::World,
     cache_warm: &ProjectCacheWarmQueue,
 ) -> Result<()> {
-    let stage = world.get_non_send::<LiveStage>()
+    let stage = world
+        .get_non_send::<LiveStage>()
         .ok_or_else(|| anyhow::anyhow!("No active document"))?;
-    let handle = world.get_resource::<crate::viewport::stage::StageHandle>()
+    let handle = world
+        .get_resource::<crate::viewport::stage::StageHandle>()
         .filter(|handle| handle.error.is_none())
         .ok_or_else(|| anyhow::anyhow!("Active document has no verified save path"))?;
-    let filename = handle.path.to_str()
+    let filename = handle
+        .path
+        .to_str()
         .ok_or_else(|| anyhow::anyhow!("Active document path is not representable as UTF-8"))?;
-    anyhow::ensure!(stage.try_freeze_authoring(), "Document is already leased for publication");
+    anyhow::ensure!(
+        stage.try_freeze_authoring(),
+        "Document is already leased for publication"
+    );
     let result = persist_with_owned_timelines(
-        stage, filename, &EditorOperation::SaveStage,
+        stage,
+        filename,
+        &EditorOperation::SaveStage,
         world.get_resource::<ActiveProjectCacheContext>(),
-        world.get_resource::<SceneCacheOwnershipContext>(), cache_warm,
+        world.get_resource::<SceneCacheOwnershipContext>(),
+        cache_warm,
     );
     stage.unfreeze_authoring();
     result?;
@@ -168,7 +186,9 @@ fn persist_with_owned_timelines(
     } else if let Some(context) = active_project_cache {
         (context.project_root.clone(), None)
     } else {
-        return Ok(usd_bevy::authoring::save_stage_as(&stage.stage, filename)?);
+        // Any write error propagates so callers unfreeze authoring without
+        // calling `complete_persisted_save` or `history.mark_saved()`.
+        return write_standalone_stage(&stage.stage, filename);
     };
     let canonical_root = fs::canonicalize(&project_root)?;
     let lexical_destination = normalize_lexical_absolute(destination)?;
@@ -215,26 +235,42 @@ fn persist_with_owned_timelines(
             matches!(operation, EditorOperation::SaveStageAs) || expected_scene_id.is_none(),
             "managed Scene Save must target its canonical Project layer"
         );
-        return Ok(usd_bevy::authoring::save_stage_as(&stage.stage, filename)?);
+        return write_standalone_stage(&stage.stage, filename);
     }
     let manifest = ManifestStore::read_validated(&project_root)?;
     let layout = ProjectStorageLayout::new(&project_root);
-    let scene = manifest.scenes().iter().find(|scene| {
-        let path = layout.readable_scene_path(manifest.raw(), scene);
-        expected_scene_id.as_ref().is_none_or(|expected| expected == &scene.id)
-            && fs::canonicalize(path).is_ok_and(|path| path == canonical_destination)
-    }).ok_or_else(|| anyhow::anyhow!("unverified or missing managed Scene save destination: {}", destination.display()))?;
-    let delta_base = crate::cache::changes::capture_scene_delta_base(
-        &project_root, scene.id, stage,
-    );
+    let scene = manifest
+        .scenes()
+        .iter()
+        .find(|scene| {
+            let path = layout.readable_scene_path(manifest.raw(), scene);
+            expected_scene_id
+                .as_ref()
+                .is_none_or(|expected| expected == &scene.id)
+                && fs::canonicalize(path).is_ok_and(|path| path == canonical_destination)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "unverified or missing managed Scene save destination: {}",
+                destination.display()
+            )
+        })?;
+    let delta_base =
+        crate::cache::changes::capture_scene_delta_base(&project_root, scene.id, stage);
     let updated = crate::project::scene::timeline::save_scene_with_timelines_atomic(
-        &stage.stage, &project_root, manifest.raw(), scene.id,
+        &stage.stage,
+        &project_root,
+        manifest.raw(),
+        scene.id,
         &layout.readable_scene_path(manifest.raw(), scene),
     )?;
     // A failed canonical save returns above without clearing the notice chain.
     // Capture the actual persisted result, including generated timeline changes.
     let delta_hint = crate::cache::changes::complete_scene_delta_save(
-        &project_root, scene.id, stage, delta_base,
+        &project_root,
+        scene.id,
+        stage,
+        delta_base,
     );
     let mut initial_targets: Vec<ProjectCacheTarget> = updated
         .into_iter()
@@ -265,6 +301,10 @@ fn persist_with_owned_timelines(
         );
     }
     Ok(())
+}
+
+fn write_standalone_stage(stage: &openusd::usd::Stage, filename: &str) -> Result<()> {
+    usd_bevy::authoring::save_stage_as(stage, filename)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

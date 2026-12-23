@@ -172,6 +172,114 @@ fn semantic_cache_failure_does_not_invalidate_git_commit() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn commit_live_stage_writes_canonical_usda_text_for_usd_extension() -> Result<()> {
+    let repository_dir = tempfile::tempdir().expect("create repository directory");
+    run_git(repository_dir.path(), &["init", "-b", "main"]);
+    run_git(
+        repository_dir.path(),
+        &["config", "user.name", "USDHub Tests"],
+    );
+    run_git(
+        repository_dir.path(),
+        &["config", "user.email", "tests@usdhub.invalid"],
+    );
+    fs::write(
+        repository_dir.path().join("model.usd"),
+        b"#usda 1.0\ndef Xform \"World\" {}\n",
+    )?;
+    run_git(repository_dir.path(), &["add", "."]);
+    run_git(repository_dir.path(), &["commit", "-m", "initial"]);
+
+    let repository = Repository::open(repository_dir.path())?;
+    let before = repository.head()?.unwrap();
+    let live_stage = LiveStage::new(Stage::open(
+        repository_dir.path().join("model.usd").to_str().unwrap(),
+    )?);
+    usd_bevy::authoring::define_prim(&live_stage.stage, "/CommittedTextEdit", "Xform")?;
+    let batch = live_stage
+        .drain_change_batch()
+        .expect("live authoring should produce a change batch");
+    let mut state = CommitState::new(Some(before.id().clone()));
+    state.mark_dirty()?;
+    let mut store = runtime().block_on(TursoSemanticStore::open_memory())?;
+
+    let outcome = runtime().block_on(commit_live_stage(
+        &mut state,
+        &live_stage,
+        batch.revision,
+        repository_dir.path(),
+        Path::new("model.usd"),
+        "commit canonical usd text",
+        SemanticConfig::default(),
+        &mut store,
+    ))?;
+    assert_ne!(outcome.revision, *before.id());
+    assert!(!state.is_dirty());
+    assert_eq!(repository.head()?.unwrap().id(), &outcome.revision);
+
+    let materialized = tempfile::tempdir()?;
+    repository.materialize_revision(&outcome.revision, materialized.path())?;
+    let committed_path = materialized.path().join("model.usd");
+    let committed_bytes = fs::read(&committed_path)?;
+    assert!(
+        committed_bytes.starts_with(b"#usda 1.0"),
+        "expected canonical USDA text header for .usd commit"
+    );
+    assert!(
+        !committed_bytes.starts_with(b"PXR-USDC"),
+        ".usd commit must not write binary crate bytes"
+    );
+    openusd::usda::read_file(&committed_path)?;
+    let committed_text = String::from_utf8(committed_bytes)?;
+    assert!(committed_text.contains("CommittedTextEdit"));
+    Ok(())
+}
+
+#[test]
+fn commit_live_stage_write_failure_retains_dirty_head_and_existing_file_bytes() -> Result<()> {
+    let repository_dir = create_repository();
+    fs::create_dir(repository_dir.path().join("blocked.usda"))?;
+    fs::write(repository_dir.path().join("blocked.usda/.gitkeep"), b"")?;
+    run_git(repository_dir.path(), &["add", "."]);
+    run_git(
+        repository_dir.path(),
+        &["commit", "-m", "add blocked directory"],
+    );
+
+    let repository = Repository::open(repository_dir.path())?;
+    let before = repository.head()?.unwrap();
+    let canonical_path = repository_dir.path().join("model.usda");
+    let before_bytes = fs::read(&canonical_path)?;
+    let live_stage = LiveStage::new(Stage::open(canonical_path.to_str().unwrap())?);
+    let mut state = CommitState::new(Some(before.id().clone()));
+    state.mark_dirty()?;
+    let mut store = runtime().block_on(TursoSemanticStore::open_memory())?;
+
+    for failing_target in [Path::new("model.txt"), Path::new("blocked.usda")] {
+        let result = runtime().block_on(commit_live_stage(
+            &mut state,
+            &live_stage,
+            LiveRevision::default(),
+            repository_dir.path(),
+            failing_target,
+            "write failure must not advance head",
+            SemanticConfig::default(),
+            &mut store,
+        ));
+        assert!(
+            result.is_err(),
+            "expected commit error for {}",
+            failing_target.display()
+        );
+        assert!(state.is_dirty());
+        assert!(!state.is_committing());
+        assert_eq!(repository.head()?.unwrap(), before);
+        assert_eq!(fs::read(&canonical_path)?, before_bytes);
+    }
+    Ok(())
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
