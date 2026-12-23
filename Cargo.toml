@@ -137,6 +137,14 @@ path = "tests/performance/soak/persistent_runtime_soak.rs"
 name = "test_architecture"
 path = "tests/contracts/architecture/test_architecture.rs"
 
+[[test]]
+name = "source_format_equivalence"
+path = "tests/integration/usd/source_format_equivalence.rs"
+
+[[test]]
+name = "source_format_baseline"
+path = "tests/performance/cache/source_format_baseline.rs"
+
 [[example]]
 name = "pack_usdz"
 path = "examples/pack_usdz.rs"
