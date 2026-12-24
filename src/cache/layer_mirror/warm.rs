@@ -193,6 +193,9 @@ impl LayerMirrorStore {
         budget: LayerMirrorBudget,
         observer: &O,
     ) -> Result<PreparedSceneBinaryMirrors> {
+        let Some(profile) = self.qualification.active_profile() else {
+            return empty_prepared_mirrors(scene_id, generation, revision_identity);
+        };
         if live.opened_source_proof().is_err() {
             return empty_prepared_mirrors(scene_id, generation, revision_identity);
         }
@@ -225,7 +228,10 @@ impl LayerMirrorStore {
         let shared_store = self.shared_object_store()?;
 
         for (relative, (layer_path, bytes)) in eligible {
-            if layers.len() >= budget.max_layers || bytes.as_ref().len() > budget.max_source_bytes {
+            if !profile.admits_layer_size(bytes.as_ref().len())
+                || layers.len() >= budget.max_layers
+                || bytes.as_ref().len() > budget.max_source_bytes
+            {
                 stats.skipped_layers += 1;
                 continue;
             }

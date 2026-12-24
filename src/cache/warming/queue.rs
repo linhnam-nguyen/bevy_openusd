@@ -10,6 +10,8 @@ use std::{
 
 use viewport_protocol::RuntimeProfile;
 
+use crate::cache::layer_mirror::{BinaryBackingQualification, active_binary_backing_qualification};
+
 #[path = "enqueue.rs"]
 mod enqueue;
 
@@ -627,6 +629,15 @@ fn recover_managed_targets_locked(
 
 impl Default for ProjectCacheWarmQueue {
     fn default() -> Self {
+        Self::new(active_binary_backing_qualification())
+    }
+}
+
+// No custom Drop: releasing the last state owner drops the channel sender
+// and detaches the JoinHandle without locking or joining the worker.
+
+impl ProjectCacheWarmQueue {
+    pub(crate) fn new(mirror_qualification: BinaryBackingQualification) -> Self {
         let (sender, receiver) = mpsc::sync_channel(WARM_QUEUE_CAPACITY);
         let sender = Arc::new(Mutex::new(Some(sender)));
         let latest = Arc::new(LatestWarmState::new());
@@ -636,7 +647,9 @@ impl Default for ProjectCacheWarmQueue {
         let worker_sender = Arc::downgrade(&sender);
         let worker = std::thread::Builder::new()
             .name("usdhub-project-cache-warm".to_owned())
-            .spawn(move || worker_loop(receiver, worker_sender, worker_latest))
+            .spawn(move || {
+                worker_loop(receiver, worker_sender, worker_latest, mirror_qualification)
+            })
             .expect("Project cache warm worker must start");
         Self {
             state: Arc::new(WarmQueueState {
@@ -647,12 +660,7 @@ impl Default for ProjectCacheWarmQueue {
             }),
         }
     }
-}
 
-// No custom Drop: releasing the last state owner drops the channel sender
-// and detaches the JoinHandle without locking or joining the worker.
-
-impl ProjectCacheWarmQueue {
     pub(crate) fn shutdown_without_waiting(&self) {
         // Explicit lifecycle operation, not a destructor. Never join here.
         match self.state.sender.lock() {
@@ -862,8 +870,12 @@ impl ProjectCacheWarmQueue {
 
 // Record only the outcome of an actual published generation, after the
 // build has released its source, pin and Scene lifecycle guards.
-fn run_warm(root: &Path, target: &super::WarmTarget) -> anyhow::Result<()> {
-    if let Some(completion) = super::warm_target(root, target)? {
+fn run_warm(
+    root: &Path,
+    target: &super::WarmTarget,
+    mirror_qualification: &BinaryBackingQualification,
+) -> anyhow::Result<()> {
+    if let Some(completion) = super::warm_target(root, target, mirror_qualification)? {
         log::info!(
             "[project-cache] scene_warm_complete project={} scene={} generation={} incremental={} geometry_prims_rebuilt={} geometry_blobs_reused={}",
             root.display(),
@@ -881,6 +893,7 @@ fn worker_loop(
     receiver: mpsc::Receiver<super::WarmJob>,
     sender: Weak<Mutex<Option<mpsc::SyncSender<super::WarmJob>>>>,
     latest: Arc<LatestWarmState>,
+    mirror_qualification: BinaryBackingQualification,
 ) {
     while let Ok(job) = receiver.recv() {
         // A queued job may outlive its final owner. Durable pending work is
@@ -901,7 +914,7 @@ fn worker_loop(
             }) {
                 Ok(targets) => {
                     for target in targets {
-                        if let Err(error) = run_warm(&job.key.0, &target) {
+                        if let Err(error) = run_warm(&job.key.0, &target, &mirror_qualification) {
                             super::mark_warm_failure_terminal(&job.key.0, &target);
                             latest.record_failure(
                                 &(job.key.0.clone(), target.target.key()),
@@ -918,7 +931,7 @@ fn worker_loop(
                 }
             }
         } else if let Some(target) = latest.take_latest(&job.key) {
-            if let Err(error) = run_warm(&job.key.0, &target) {
+            if let Err(error) = run_warm(&job.key.0, &target, &mirror_qualification) {
                 let message = format!("{error:#}");
                 latest.record_failure(&job.key, message.clone());
                 super::mark_warm_failure_terminal(&job.key.0, &target);

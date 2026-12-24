@@ -442,7 +442,10 @@ pub(super) fn continue_deferred_stage_activation(world: &mut World) {
 
     let scene_owner_id = scene_owner_id(&pending.target);
     let activation = match ProjectStageActivation::open_with_prepared_source(
-        &command, pending.target.clone(), prepared_source,
+        &command,
+        pending.target.clone(),
+        prepared_source,
+        &crate::cache::layer_mirror::active_binary_backing_qualification(),
     ) {
         Ok(activation) => activation,
         Err(error) => {

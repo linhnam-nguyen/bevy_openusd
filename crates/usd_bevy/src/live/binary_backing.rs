@@ -206,6 +206,7 @@ pub struct QualifiedBinaryBacking {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegistryBinaryAdmission {
     pub admitted: BTreeSet<PathBuf>,
+    pub mapped: BTreeSet<PathBuf>,
     pub fallback_reasons: BTreeMap<PathBuf, String>,
 }
 

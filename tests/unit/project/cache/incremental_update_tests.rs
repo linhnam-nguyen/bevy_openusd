@@ -80,9 +80,13 @@ fn build_and_publish(
     let generation = store.advance_generation(scene_id, config)?;
     let mut descriptor = SceneCacheDescriptorV3::invalidated(scene_id, generation, config);
     descriptor.state = SceneCacheState::Ready;
-    let (index, stats) =
-        build_and_publish_managed_scene_cache_generation_with_delta(project_root, &descriptor, delta_hint)?
-            .expect("managed Scene cache generation must commit");
+    let (index, stats) = build_and_publish_managed_scene_cache_generation_with_delta(
+        project_root,
+        &descriptor,
+        delta_hint,
+        &crate::cache::layer_mirror::active_binary_backing_qualification(),
+    )?
+    .expect("managed Scene cache generation must commit");
     let committed = store
         .load_descriptor(scene_id)?
         .expect("committed descriptor must exist");

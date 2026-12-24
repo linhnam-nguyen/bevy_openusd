@@ -17,6 +17,7 @@ use usd_model::HashDigest;
 use usd_project::SceneId;
 use uuid::Uuid;
 
+use super::policy::BinaryBackingProfile;
 use super::records::eligible_relative_usda_path;
 use super::{
     DEFAULT_LAYER_MIRROR_BUDGET, LayerMirrorBudget, LayerMirrorRecord, LayerMirrorStore,
@@ -240,6 +241,12 @@ impl LayerMirrorStore {
         materialized_root: &Path,
         stage_path: &Path,
     ) -> Result<Stage> {
+        let Some(profile) = self.qualification.active_profile() else {
+            return LiveStage::open_authoritative(stage_path);
+        };
+        if !profile.allows_historical_materialized() {
+            return LiveStage::open_authoritative(stage_path);
+        }
         if !matches!(
             qualified_cache_root(self.layout().root(), false),
             Ok(Some(_))
@@ -328,6 +335,13 @@ impl LayerMirrorStore {
         observer: &O,
     ) -> Result<LayerMirrorLookupResult> {
         let mut report = LayerMirrorLookupReport::default();
+        let Some(profile) = self.qualification.active_profile() else {
+            return Ok(LayerMirrorLookupResult {
+                backing: QualifiedBinaryBacking::new(),
+                lease: None,
+                report,
+            });
+        };
         if qualified_cache_root(self.layout().root(), false)?.is_none() {
             return Ok(LayerMirrorLookupResult {
                 backing: QualifiedBinaryBacking::new(),
@@ -359,6 +373,7 @@ impl LayerMirrorStore {
         let prepared_entries = prepare_lookup_entries(
             eligible,
             source_proof.file_digests(),
+            profile,
             budget.max_source_bytes,
         );
 
@@ -537,10 +552,18 @@ impl LayerMirrorStore {
 fn prepare_lookup_entries(
     eligible: BTreeMap<String, (PathBuf, PathBuf, SharedBuffer)>,
     proof_files: &BTreeMap<PathBuf, String>,
+    profile: &BinaryBackingProfile,
     max_source_bytes: usize,
 ) -> Vec<PreparedLookupEntry> {
     let mut prepared = Vec::with_capacity(eligible.len());
     for (_relative, (path, canonical_path, bytes)) in eligible {
+        if !profile.admits_layer_size(bytes.as_ref().len()) {
+            prepared.push(PreparedLookupEntry::Fallback {
+                path,
+                reason: "layer_below_min_source_bytes",
+            });
+            continue;
+        }
         if bytes.as_ref().len() > max_source_bytes {
             prepared.push(PreparedLookupEntry::Fallback {
                 path,

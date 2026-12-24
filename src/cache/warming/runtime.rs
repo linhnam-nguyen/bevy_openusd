@@ -14,6 +14,9 @@ use super::super::contract::{
     CacheObjectRef, PROJECT_CACHE_INDEX_SCHEMA_VERSION, ProjectCacheLookup, SceneCacheAddress,
     SceneCacheIndex, SceneCacheState,
 };
+use super::super::layer_mirror::{
+    BinaryBackingQualification, LayerMirrorStore, active_binary_backing_qualification,
+};
 pub(crate) use super::super::scene::build::{
     assign_parent_indexes, build_scene_cache_index, build_spatial_index,
 };
@@ -49,11 +52,13 @@ pub(crate) fn build_and_publish_scene_cache_generation(
     project_root: &Path,
     descriptor: &SceneCacheDescriptorV3,
 ) -> Result<SceneCacheIndex> {
+    let qualification = active_binary_backing_qualification();
     Ok(build_and_publish_scene_cache_generation_inner(
         project_root,
         descriptor,
         false,
         None,
+        &qualification,
         &NoopPublishObserver,
     )?
     .map(|(index, _)| index)
@@ -73,6 +78,7 @@ pub(crate) fn build_and_publish_managed_scene_cache_generation_with_delta(
     project_root: &Path,
     descriptor: &SceneCacheDescriptorV3,
     delta_hint: Option<&super::super::changes::SceneDeltaHint>,
+    mirror_qualification: &BinaryBackingQualification,
 ) -> Result<
     Option<(
         SceneCacheIndex,
@@ -84,6 +90,7 @@ pub(crate) fn build_and_publish_managed_scene_cache_generation_with_delta(
         descriptor,
         true,
         delta_hint,
+        mirror_qualification,
         &NoopPublishObserver,
     )
 }
@@ -92,11 +99,13 @@ fn build_and_publish_managed_scene_cache_generation_with_observer<O: GenerationP
     descriptor: &SceneCacheDescriptorV3,
     observer: &O,
 ) -> Result<Option<SceneCacheIndex>> {
+    let qualification = active_binary_backing_qualification();
     Ok(build_and_publish_scene_cache_generation_inner(
         project_root,
         descriptor,
         true,
         None,
+        &qualification,
         observer,
     )?
     .map(|(index, _)| index))
@@ -106,6 +115,7 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
     descriptor: &SceneCacheDescriptorV3,
     managed: bool,
     delta_hint: Option<&super::super::changes::SceneDeltaHint>,
+    mirror_qualification: &BinaryBackingQualification,
     observer: &O,
 ) -> Result<
     Option<(
@@ -336,15 +346,21 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         )
         .map_err(|error| log::warn!("[project-cache] BIM component unavailable: {error:#}"))
         .ok();
-    let prepared_mirrors = super::super::layer_mirror::LayerMirrorStore::new(project_root)
-        .warm_mirrors_for_sealed_stage(
-            descriptor.scene_id,
-            descriptor.generation,
-            &revision_identity,
-            &live,
-        )
-        .map_err(|error| log::warn!("[project-cache] layer binary mirrors unavailable: {error:#}"))
-        .ok();
+    let prepared_mirrors = if mirror_qualification.active_profile().is_some() {
+        LayerMirrorStore::with_qualification(project_root, mirror_qualification.clone())
+            .warm_mirrors_for_sealed_stage(
+                descriptor.scene_id,
+                descriptor.generation,
+                &revision_identity,
+                &live,
+            )
+            .map_err(|error| {
+                log::warn!("[project-cache] layer binary mirrors unavailable: {error:#}")
+            })
+            .ok()
+    } else {
+        None
+    };
     if let Some(mirrors) = prepared_mirrors.as_ref() {
         log::debug!(
             "[project-cache] warmed layer binary mirrors for scene {}: eligible={} generated={} reused={} skipped={} bytes={}",
@@ -416,7 +432,8 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         } else {
             store.publish_generation(&descriptor, &index, &spatial)?
         };
-        let mirror_store = super::super::layer_mirror::LayerMirrorStore::new(project_root);
+        let mirror_store =
+            LayerMirrorStore::with_qualification(project_root, mirror_qualification.clone());
         let mirror_roots_ready = matches!(
             mirror_roots,
             super::super::retention::OptionalMirrorRootAttachment::Attached

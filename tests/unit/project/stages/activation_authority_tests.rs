@@ -26,6 +26,7 @@ use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
 use crate::cache::SceneCacheStore;
 use crate::cache::contract::{SceneCacheDescriptorV3, SceneCacheState};
 use crate::cache::layer_mirror::LayerMirrorStore;
+use crate::cache::layer_mirror::tests::eligible_all_layers_qualification;
 use crate::cache::warming::ProjectCacheWarmQueue;
 use crate::project::storage::ProjectStorageLayout;
 use crate::viewport::stage::{SceneCacheOwnershipContext, StageHandle};
@@ -83,8 +84,11 @@ impl ManagedSceneFixture {
         let directory = tempfile::tempdir().context("create temporary workspace")?;
         let parent = directory.path().join("projects");
         fs::create_dir(&parent).context("create projects directory")?;
-        let mut service = ProjectApplicationService::open(directory.path().join("workspace.json"))
-            .map_err(|error| anyhow::anyhow!("open project service: {error:?}"))?;
+        let mut service = ProjectApplicationService::open_with_cache_warm(
+            directory.path().join("workspace.json"),
+            ProjectCacheWarmQueue::new(eligible_all_layers_qualification()),
+        )
+        .map_err(|error| anyhow::anyhow!("open project service: {error:?}"))?;
         let project = service
             .create_project(&parent, name)
             .map_err(|error| anyhow::anyhow!("create project: {error:?}"))?;
@@ -171,9 +175,11 @@ impl ManagedSceneFixture {
 
     fn publish_scene_cache(&self, descriptor: &SceneCacheDescriptorV3) -> Result<Option<()>> {
         let published =
-            crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation(
+            crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation_with_delta(
                 &self.project_root,
                 descriptor,
+                None,
+                &eligible_all_layers_qualification(),
             )?;
         Ok(published.map(|_| ()))
     }
@@ -194,12 +200,12 @@ impl ManagedSceneFixture {
             .resolve_stage_activation(self.project_id, ProjectStageTarget::Scene(self.scene_id))
             .map_err(|error| anyhow::anyhow!("resolve stage activation: {error:?}"))?
             .context("scene activation target was unexpectedly empty")?;
-        let activation = match source {
-            Some(source) => {
-                ProjectStageActivation::open_with_prepared_source(&command, target, Some(source))
-            }
-            None => ProjectStageActivation::open(&command, target),
-        }
+        let activation = ProjectStageActivation::open_with_prepared_source(
+            &command,
+            target,
+            source,
+            &eligible_all_layers_qualification(),
+        )
         .map_err(|error| anyhow::anyhow!("ProjectStageActivation open failed: {error}"))?;
         Ok(activation.into_live_stage())
     }
@@ -592,7 +598,7 @@ fn save_uncommitted_scene_reopens_with_owned_binary_mirror_and_clean_gix_cache_e
     assert!(session.is_dirty());
     assert!(!session.persisted_changes_empty());
 
-    let cache_warm = ProjectCacheWarmQueue::default();
+    let cache_warm = ProjectCacheWarmQueue::new(eligible_all_layers_qualification());
     session.save(&cache_warm)?;
 
     let saved_text = fs::read_to_string(&fixture.scene_path)?;
@@ -651,8 +657,11 @@ fn save_uncommitted_scene_reopens_with_owned_binary_mirror_and_clean_gix_cache_e
         "dirty worktree open must never memory-map original project files"
     );
     let proof = reopened.opened_source_proof()?.fingerprint();
-    let lookup = LayerMirrorStore::new(&fixture.project_root)
-        .lookup_binary_backing_for_source(&source_files, &proof)?;
+    let lookup = LayerMirrorStore::with_qualification(
+        &fixture.project_root,
+        eligible_all_layers_qualification(),
+    )
+    .lookup_binary_backing_for_source(&source_files, &proof)?;
     let layer = lookup
         .backing
         .layer(&canonical_scene)
@@ -862,8 +871,11 @@ fn external_modification_and_branch_switch_reject_stale_mirrors_and_reuse_exact_
 
         let prepared_a = PreparedDocumentSource::capture(&fixture.scene_path)?;
         let proof_a = prepared_a.source_fingerprint()?;
-        let lookup_a = LayerMirrorStore::new(&fixture.project_root)
-            .lookup_binary_backing_for_source(prepared_a.source_files(), &proof_a)?;
+        let lookup_a = LayerMirrorStore::with_qualification(
+            &fixture.project_root,
+            eligible_all_layers_qualification(),
+        )
+        .lookup_binary_backing_for_source(prepared_a.source_files(), &proof_a)?;
         assert!(
             registry_contains_layer(&lookup_a.report.matched_layers, &canonical_scene),
             "returning to branch A should reuse its retained per-layer mirror by exact content key"
@@ -905,7 +917,10 @@ fn historical_materialization_uses_read_only_mirror_and_falls_back_on_deleted_or
     let materialized = Repository::open(&fixture.project_root)?
         .materialize_revision(&v1_rev, materialized_dir.path())?;
     let materialized_scene_path = materialized.root.join(&scene_relative);
-    let mirror_store = LayerMirrorStore::new(&fixture.project_root);
+    let mirror_store = LayerMirrorStore::with_qualification(
+        &fixture.project_root,
+        eligible_all_layers_qualification(),
+    );
 
     let materialized_stage =
         mirror_store.open_materialized_stage(&materialized.root, &materialized_scene_path)?;

@@ -20,7 +20,9 @@ use uuid::Uuid;
 use super::{
     GenerationPublishObserver, SceneCacheDescriptorV3, SceneCacheStore,
     build_and_publish_managed_scene_cache_generation,
+    build_and_publish_managed_scene_cache_generation_with_delta,
     build_and_publish_managed_scene_cache_generation_with_observer,
+    build_and_publish_scene_cache_generation_inner,
 };
 use crate::cache::ProjectCacheTarget;
 use crate::cache::blobs::{BlobStore, FilesystemBlobStore};
@@ -28,6 +30,7 @@ use crate::cache::contract::{SceneCacheIndex, SceneCacheState, SceneSpatialIndex
 use crate::cache::gc::{GcPolicy, collect_garbage};
 use crate::cache::hydration::default_project_cache_config_hash;
 use crate::cache::identity::scene_revision_identity_from_snapshot;
+use crate::cache::layer_mirror::tests::eligible_all_layers_qualification;
 use crate::cache::retention::{
     CachePinGuard, ImmutableRevisionStore, OptionalMirrorRootAttachment, RetainedRevisionRecord,
 };
@@ -494,8 +497,13 @@ fn warm_scene_ready(
         .load_descriptor(fixture.scene_id)?
         .context("pending descriptor missing after advance_generation")?;
     descriptor.state = SceneCacheState::Ready;
-    build_and_publish_managed_scene_cache_generation(&fixture.root, &descriptor)?
-        .context("managed scene cache build returned None")?;
+    build_and_publish_managed_scene_cache_generation_with_delta(
+        &fixture.root,
+        &descriptor,
+        None,
+        &eligible_all_layers_qualification(),
+    )?
+    .context("managed scene cache build returned None")?;
 
     let published = store
         .load_descriptor(fixture.scene_id)?
@@ -542,9 +550,12 @@ fn rapid_saves_rev1_late_worker_cannot_overwrite_rev2_pointer_and_preserves_leas
     let worker_root = fixture.root.clone();
     let worker_descriptor = rev1_descriptor.clone();
     let worker = std::thread::spawn(move || {
-        build_and_publish_managed_scene_cache_generation_with_observer(
+        build_and_publish_scene_cache_generation_inner(
             &worker_root,
             &worker_descriptor,
+            true,
+            None,
+            &eligible_all_layers_qualification(),
             &observer,
         )
     });
@@ -737,8 +748,13 @@ fn missing_or_corrupt_optional_retained_mirror_preserves_valid_base_revision_and
         .load_descriptor(fixture.scene_id)?
         .context("pending descriptor missing for rev1 re-warm")?;
     rewarm_descriptor.state = SceneCacheState::Ready;
-    build_and_publish_managed_scene_cache_generation(&fixture.root, &rewarm_descriptor)?
-        .context("re-warming rev1 base revision must succeed with unrelated active pin")?;
+    build_and_publish_managed_scene_cache_generation_with_delta(
+        &fixture.root,
+        &rewarm_descriptor,
+        None,
+        &eligible_all_layers_qualification(),
+    )?
+    .context("re-warming rev1 base revision must succeed with unrelated active pin")?;
 
     let rewarmed = store
         .load_descriptor(fixture.scene_id)?
@@ -1131,7 +1147,12 @@ fn optional_mirror_root_attachment_failure_still_publishes_valid_base_and_recove
         .load_descriptor(fixture.scene_id)?
         .context("missing pending descriptor for blocked mirror run")?;
     gen1_desc.state = SceneCacheState::Ready;
-    let built = build_and_publish_managed_scene_cache_generation(&fixture.root, &gen1_desc)?;
+    let built = build_and_publish_managed_scene_cache_generation_with_delta(
+        &fixture.root,
+        &gen1_desc,
+        None,
+        &eligible_all_layers_qualification(),
+    )?;
     assert!(
         built.is_some(),
         "optional mirror attachment failure must not prevent valid base publication"

@@ -356,13 +356,19 @@ impl ProjectStageActivation {
         command: &ProjectActivationCommand,
         target: ProjectStageActivationTarget,
     ) -> Result<Self, String> {
-        Self::open_with_prepared_source(command, target, None)
+        Self::open_with_prepared_source(
+            command,
+            target,
+            None,
+            &crate::cache::layer_mirror::active_binary_backing_qualification(),
+        )
     }
 
     pub(crate) fn open_with_prepared_source(
         command: &ProjectActivationCommand,
         target: ProjectStageActivationTarget,
         source: Option<usd_bevy::live::PreparedDocumentSource>,
+        qualification: &crate::cache::layer_mirror::BinaryBackingQualification,
     ) -> Result<Self, String> {
         if target.project_id != command.project_id || target.target != command.target {
             return Err("activation target does not match its command".to_owned());
@@ -374,13 +380,35 @@ impl ProjectStageActivation {
             .and_then(|repository| repository.working_tree_status().ok())
             .is_some_and(|status| !status.dirty);
         let mapping_root = mapping_eligible.then_some(target.project_root.as_path());
+        let worktree_state = if mapping_eligible {
+            crate::cache::layer_mirror::WorktreeState::Clean
+        } else {
+            crate::cache::layer_mirror::WorktreeState::Dirty
+        };
+        let active_profile = qualification.active_profile();
+        let mirror_profile =
+            active_profile.filter(|profile| profile.allows_worktree_state(worktree_state));
+        if mirror_profile.is_none() {
+            let reason = if let Some(disable_reason) = qualification.disable_reason() {
+                format!("{disable_reason:?}")
+            } else if active_profile.is_some() {
+                "dirty_worktree_disallowed".to_owned()
+            } else {
+                "environment_mismatch".to_owned()
+            };
+            log::debug!(
+                "[project-loading] layer_mirror_disabled target={} reason={reason}",
+                target.path.display(),
+            );
+        }
         // Original-file memory mapping requires a clean Git working tree,
         // whereas derived binary mirrors are verified against exact saved
         // canonical bytes and use immutable owned buffers in dirty worktrees.
-        let cache_present = matches!(
-            crate::cache::sync::qualified_cache_root(&target.project_root, false),
-            Ok(Some(_))
-        );
+        let cache_present = mirror_profile.is_some()
+            && matches!(
+                crate::cache::sync::qualified_cache_root(&target.project_root, false),
+                Ok(Some(_))
+            );
         let effective_source = source.or_else(|| {
             cache_present
                 .then(|| usd_bevy::live::PreparedDocumentSource::capture(&target.path).ok())
@@ -391,8 +419,11 @@ impl ProjectStageActivation {
                 source
                     .source_fingerprint()
                     .and_then(|fingerprint| {
-                        crate::cache::layer_mirror::LayerMirrorStore::new(&target.project_root)
-                            .lookup_binary_backing_for_source(source.source_files(), &fingerprint)
+                        crate::cache::layer_mirror::LayerMirrorStore::with_qualification(
+                            &target.project_root,
+                            qualification.clone(),
+                        )
+                        .lookup_binary_backing_for_source(source.source_files(), &fingerprint)
                     })
                     .map_err(|error| {
                         log::debug!(
@@ -415,9 +446,12 @@ impl ProjectStageActivation {
                         mapping_root,
                         lookup.backing,
                     );
-                    if result.is_ok() {
+                    if let Ok(document) = &result {
+                        let mapped_canonical = document
+                            .binary_backing_admission()
+                            .map_or(0, |admission| admission.canonical.mapped.len());
                         log::debug!(
-                            "[project-loading] layer_mirror_backing_applied target={} matched={matched} fallbacks={fallbacks}",
+                            "[project-loading] layer_mirror_backing_applied target={} matched={matched} mapped_canonical={mapped_canonical} fallbacks={fallbacks}",
                             target.path.display()
                         );
                     }

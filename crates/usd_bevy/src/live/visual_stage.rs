@@ -308,10 +308,15 @@ struct SnapshotResolver {
 }
 
 impl SnapshotResolver {
-    fn record_binary_admitted(&self, key: PathBuf) {
+    fn record_binary_admitted(&self, key: PathBuf, mapped: bool) {
         if let Some(admission) = &self.binary_admission {
             let mut admission = admission.borrow_mut();
             admission.fallback_reasons.remove(&key);
+            if mapped {
+                admission.mapped.insert(key.clone());
+            } else {
+                admission.mapped.remove(&key);
+            }
             admission.admitted.insert(key);
         }
     }
@@ -320,6 +325,7 @@ impl SnapshotResolver {
         if let Some(admission) = &self.binary_admission {
             let mut admission = admission.borrow_mut();
             admission.admitted.remove(&key);
+            admission.mapped.remove(&key);
             admission.fallback_reasons.insert(key, reason.to_owned());
         }
     }
@@ -518,8 +524,9 @@ impl Resolver for SnapshotResolver {
         })?;
         match QualifiedBinaryBacking::verify_entry(entry, canonical_bytes.as_ref()) {
             Ok(usdc_bytes) => {
+                let is_mapped = usdc_bytes.is_mapping();
                 self.pending_probes.borrow_mut().insert(key.clone());
-                self.record_binary_admitted(key);
+                self.record_binary_admitted(key, is_mapped);
                 Some(AssetBuffer::Shared(usdc_bytes))
             }
             Err(reason) => {
@@ -543,6 +550,7 @@ impl Resolver for SnapshotResolver {
                 if self.pending_probes.borrow_mut().remove(&normalized) {
                     let mut admission = admission.borrow_mut();
                     admission.admitted.remove(&normalized);
+                    admission.mapped.remove(&normalized);
                     admission
                         .fallback_reasons
                         .insert(normalized, "binary_decode_fallback_to_usda".to_owned());

@@ -121,7 +121,9 @@ impl ProjectStageActivationRuntime {
         let requests = Arc::new(LatestActivationQueue::new());
         let (prepared, receiver) = sync_channel(2);
         let cancellation = Arc::new(ActivationCancellation::default());
-        let cache_warm = ProjectCacheWarmQueue::default();
+        let cache_warm = ProjectCacheWarmQueue::new(
+            crate::cache::layer_mirror::active_binary_backing_qualification(),
+        );
         let worker_requests = Arc::clone(&requests);
         let worker_cancellation = Arc::clone(&cancellation);
         let worker_cache_warm = cache_warm.clone();

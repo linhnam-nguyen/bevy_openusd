@@ -22,6 +22,7 @@ use uuid::Uuid;
 use viewport_protocol::RuntimeProfile;
 
 use super::lookup::LayerMirrorLookupResult;
+pub(crate) use super::policy::tests::eligible_all_layers_qualification;
 use super::{
     DEFAULT_LAYER_MIRROR_BUDGET, LayerMirrorBudget, LayerMirrorRecord, LayerMirrorStore,
     LookupPhaseObserver, MAX_LAYER_MIRROR_ARTIFACT_BYTES, SceneBinaryMirrorsRecord,
@@ -40,7 +41,7 @@ use crate::cache::scene::store::SceneCacheStore;
 use crate::cache::sync::{
     clear_cache_invalidation_barrier, set_cache_invalidation_barrier, with_cache_lock,
 };
-use crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation;
+use crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation_with_delta;
 use crate::project::catalog::manifest_store::ManifestStore;
 use crate::project::scene::authoring::author_scene_atomic;
 use crate::project::storage::{ProjectStorageLayout, install_managed_ignore};
@@ -134,7 +135,7 @@ def Xform "Assembly" (
     }
 
     fn mirror_store(&self) -> LayerMirrorStore {
-        LayerMirrorStore::new(&self.root)
+        LayerMirrorStore::with_qualification(&self.root, eligible_all_layers_qualification())
     }
 
     fn cache_store(&self) -> SceneCacheStore {
@@ -246,8 +247,13 @@ fn warm_scene_ready(
         .load_descriptor(fixture.scene_id)?
         .context("pending descriptor missing after advance_generation")?;
     descriptor.state = SceneCacheState::Ready;
-    build_and_publish_managed_scene_cache_generation(&fixture.root, &descriptor)?
-        .context("managed scene cache build returned None")?;
+    build_and_publish_managed_scene_cache_generation_with_delta(
+        &fixture.root,
+        &descriptor,
+        None,
+        &eligible_all_layers_qualification(),
+    )?
+    .context("managed scene cache build returned None")?;
 
     let published = store
         .load_descriptor(fixture.scene_id)?
@@ -453,8 +459,13 @@ fn three_layer_scene_partial_edit_reuses_unchanged_mirrors_and_requalifies_descr
         .load_descriptor(fixture.scene_id)?
         .context("missing rev2 pending descriptor")?;
     rev2_pending.state = SceneCacheState::Ready;
-    build_and_publish_managed_scene_cache_generation(&fixture.root, &rev2_pending)?
-        .context("rev2 managed cache build returned None")?;
+    build_and_publish_managed_scene_cache_generation_with_delta(
+        &fixture.root,
+        &rev2_pending,
+        None,
+        &eligible_all_layers_qualification(),
+    )?
+    .context("rev2 managed cache build returned None")?;
 
     let rev2_desc = fixture
         .cache_store()
@@ -1161,14 +1172,15 @@ fn worker_per_layer_reservation_protects_new_and_reused_blobs_from_concurrent_ze
             config_hash,
             &live,
         )?;
-        LayerMirrorStore::new(&worker_root).warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            scene_id,
-            1,
-            &identity,
-            &live,
-            DEFAULT_LAYER_MIRROR_BUDGET,
-            &observer_gen,
-        )
+        LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
+            .warm_mirrors_for_sealed_stage_with_budget_and_observer(
+                scene_id,
+                1,
+                &identity,
+                &live,
+                DEFAULT_LAYER_MIRROR_BUDGET,
+                &observer_gen,
+            )
     });
 
     let first_gen_rel = reserved_rx_gen
@@ -1231,14 +1243,15 @@ fn worker_per_layer_reservation_protects_new_and_reused_blobs_from_concurrent_ze
             config_hash,
             &live,
         )?;
-        LayerMirrorStore::new(&worker_root).warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            scene_id,
-            2,
-            &identity,
-            &live,
-            DEFAULT_LAYER_MIRROR_BUDGET,
-            &observer_reuse,
-        )
+        LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
+            .warm_mirrors_for_sealed_stage_with_budget_and_observer(
+                scene_id,
+                2,
+                &identity,
+                &live,
+                DEFAULT_LAYER_MIRROR_BUDGET,
+                &observer_reuse,
+            )
     });
 
     let first_reuse_rel = reserved_rx_reuse
@@ -1391,7 +1404,7 @@ fn invalidation_barrier_committed_before_lock_or_between_lookup_phases_blocks_ad
         set_cache_invalidation_barrier(&fixture.root)?;
         let handle = std::thread::spawn(move || -> Result<LayerMirrorLookupResult> {
             ready_tx.send(()).expect("lookup worker started");
-            LayerMirrorStore::new(&worker_root)
+            LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
                 .lookup_binary_backing_for_source(&worker_sources, &worker_proof)
         });
         ready_rx.recv().expect("wait for lookup worker launch");
@@ -1594,14 +1607,15 @@ fn concurrent_same_key_worker_reuses_committed_winner_without_overwriting_record
             config_hash,
             &live,
         )?;
-        LayerMirrorStore::new(&worker_root).warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            scene_id,
-            1,
-            &identity,
-            &live,
-            DEFAULT_LAYER_MIRROR_BUDGET,
-            &observer,
-        )
+        LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
+            .warm_mirrors_for_sealed_stage_with_budget_and_observer(
+                scene_id,
+                1,
+                &identity,
+                &live,
+                DEFAULT_LAYER_MIRROR_BUDGET,
+                &observer,
+            )
     });
 
     let paused_layer = paused_rx
@@ -1702,14 +1716,15 @@ fn concurrent_repair_worker_reuses_winner_without_overwriting_record() -> Result
             config_hash,
             &live,
         )?;
-        LayerMirrorStore::new(&worker_root).warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            scene_id,
-            2,
-            &identity,
-            &live,
-            DEFAULT_LAYER_MIRROR_BUDGET,
-            &observer,
-        )
+        LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
+            .warm_mirrors_for_sealed_stage_with_budget_and_observer(
+                scene_id,
+                2,
+                &identity,
+                &live,
+                DEFAULT_LAYER_MIRROR_BUDGET,
+                &observer,
+            )
     });
 
     let paused_layer = paused_rx
@@ -2100,14 +2115,15 @@ fn run_restoration_under_unchanged_record_scenario(
             config_hash,
             &live,
         )?;
-        LayerMirrorStore::new(&worker_root).warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            scene_id,
-            2,
-            &identity,
-            &live,
-            DEFAULT_LAYER_MIRROR_BUDGET,
-            &observer,
-        )
+        LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
+            .warm_mirrors_for_sealed_stage_with_budget_and_observer(
+                scene_id,
+                2,
+                &identity,
+                &live,
+                DEFAULT_LAYER_MIRROR_BUDGET,
+                &observer,
+            )
     });
 
     let paused_layer = paused_rx

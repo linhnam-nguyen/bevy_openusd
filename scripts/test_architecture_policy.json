@@ -204,6 +204,12 @@
       "target": "tests/unit/project/cache/layer_mirror_tests.rs"
     },
     {
+      "owner_file": "src/cache/layer_mirror/policy.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/cache/binary_backing_qualification_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/rendering/residency/visual_policy.rs",
       "module_path": "",
       "mod_name": "tests",

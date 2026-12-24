@@ -181,7 +181,9 @@ impl ProjectApplicationService {
             publication_coordinator,
             stage_mutations,
             progress,
-            ProjectCacheWarmQueue::default(),
+            ProjectCacheWarmQueue::new(
+                crate::cache::layer_mirror::active_binary_backing_qualification(),
+            ),
         )
     }
 

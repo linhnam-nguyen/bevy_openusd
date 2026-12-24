@@ -18,11 +18,15 @@ use crate::project::storage::ProjectStorageLayout;
 
 mod gc;
 mod lookup;
+mod policy;
 mod records;
 mod warm;
 
 pub(crate) use gc::{
     collect_layer_mirror_gc_plan, collect_scene_binary_mirror_blobs, sweep_orphaned_mirror_temps,
+};
+pub(crate) use policy::{
+    BinaryBackingQualification, WorktreeState, active_binary_backing_qualification,
 };
 
 use records::{LayerMirrorRecord, SceneBinaryMirrorsRecord, SceneBinaryMirrorsState};
@@ -76,12 +80,21 @@ impl LookupPhaseObserver for NoopLookupObserver {
 #[derive(Clone, Debug)]
 pub(crate) struct LayerMirrorStore {
     layout: ProjectStorageLayout,
+    qualification: BinaryBackingQualification,
 }
 
 impl LayerMirrorStore {
     pub(crate) fn new(project_root: &Path) -> Self {
+        Self::with_qualification(project_root, active_binary_backing_qualification())
+    }
+
+    pub(crate) fn with_qualification(
+        project_root: &Path,
+        qualification: BinaryBackingQualification,
+    ) -> Self {
         Self {
             layout: ProjectStorageLayout::new(project_root),
+            qualification,
         }
     }
 
@@ -102,4 +115,4 @@ impl LayerMirrorStore {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/project/cache/layer_mirror_tests.rs"]
-mod tests;
+pub(crate) mod tests;

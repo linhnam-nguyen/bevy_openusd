@@ -185,7 +185,11 @@ pub(super) fn project_cache_targets(
     targets
 }
 
-fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<Option<SceneWarmCompletion>> {
+fn warm_target(
+    project_root: &Path,
+    target: &WarmTarget,
+    mirror_qualification: &super::layer_mirror::BinaryBackingQualification,
+) -> Result<Option<SceneWarmCompletion>> {
     if let ProjectCacheTarget::Scene { id } = &target.target {
         let generation = target
             .scene_generation
@@ -229,6 +233,7 @@ fn warm_target(project_root: &Path, target: &WarmTarget) -> Result<Option<SceneW
             generation,
             &identity,
             target.delta_hint.as_ref(),
+            mirror_qualification,
         );
     }
 
@@ -353,6 +358,7 @@ fn warm_scene_target(
     generation: u64,
     identity: &ProjectCacheIdentity,
     delta_hint: Option<&super::changes::SceneDeltaHint>,
+    mirror_qualification: &super::layer_mirror::BinaryBackingQualification,
 ) -> Result<Option<SceneWarmCompletion>> {
     let scene_id = SceneId::parse(id).context("parse Scene cache target id")?;
     let mut descriptor =
@@ -363,6 +369,7 @@ fn warm_scene_target(
         project_root,
         &descriptor,
         delta_hint,
+        mirror_qualification,
     )?;
     Ok(completed.map(|(index, stats)| SceneWarmCompletion {
         scene_id: index.scene_id,

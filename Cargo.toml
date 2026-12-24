@@ -152,6 +152,10 @@ path = "tests/integration/usd/format_aware_layer_binding.rs"
 name = "source_format_baseline"
 path = "tests/performance/cache/source_format_baseline.rs"
 
+[[test]]
+name = "binary_backing_qualification"
+path = "tests/performance/cache/binary_backing_qualification.rs"
+
 [[example]]
 name = "pack_usdz"
 path = "examples/pack_usdz.rs"

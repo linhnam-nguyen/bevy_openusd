@@ -1770,8 +1770,12 @@ def Xform "Clip" {
     descriptor.state = SceneCacheState::Ready;
     let (promoted, stats) =
         crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation_with_delta(
-            &root, &descriptor, None,
-        )?.expect("promote imported Scene revision");
+            &root,
+            &descriptor,
+            None,
+            &crate::cache::layer_mirror::active_binary_backing_qualification(),
+        )?
+        .expect("promote imported Scene revision");
     assert!(stats.used_incremental);
     assert_eq!(stats.geometry_prims_rebuilt, 0);
     assert_eq!(stats.geometry_blobs_reused, original_geometry.len());

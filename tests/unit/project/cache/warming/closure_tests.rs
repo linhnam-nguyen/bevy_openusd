@@ -252,7 +252,11 @@ fn stale_scene_generation_is_rejected_before_strong_identity_or_stage_open() -> 
         build_generation: 1,
         delta_hint: None,
     };
-    warm_target(directory.path(), &target)?;
+    warm_target(
+        directory.path(),
+        &target,
+        &crate::cache::layer_mirror::active_binary_backing_qualification(),
+    )?;
     assert!(!crate::project::scene::authoring::scene_path(directory.path(), scene_id).exists());
     assert_eq!(
         store.load_descriptor(scene_id)?.unwrap().generation,
