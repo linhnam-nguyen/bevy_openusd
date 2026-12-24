@@ -9,9 +9,61 @@ use crate::VideoFrame;
 use crate::config::StreamingConfig;
 
 use super::caps::{
-    CodecCapabilities, VideoCodec, raw_video_caps, rgba_byte_count, rtp_video_caps,
-    sync_frame_event,
+    CodecCapabilities, EncoderTier, VideoCodec, classify_encoder, raw_video_caps, rgba_byte_count,
+    rtp_video_caps, sync_frame_event,
 };
+
+/// Truthful classification of the active WebRTC GStreamer encode route.
+///
+/// The verified pipeline ingests raw RGBA frames from async GPU-to-CPU
+/// readback into `appsrc -> videoconvert` before hardware or software
+/// encoding; zero-copy GPU surface handoff is never claimed when absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WebRtcEncodeRoute {
+    AsyncReadbackHardwareEncode {
+        encoder_factory: String,
+        tier: EncoderTier,
+    },
+    AsyncReadbackSoftwareEncode {
+        encoder_factory: String,
+    },
+}
+
+impl WebRtcEncodeRoute {
+    #[must_use]
+    pub(super) fn classify(encoder_factory: &str) -> Self {
+        match classify_encoder(encoder_factory) {
+            EncoderTier::Software => Self::AsyncReadbackSoftwareEncode {
+                encoder_factory: encoder_factory.to_owned(),
+            },
+            tier => Self::AsyncReadbackHardwareEncode {
+                encoder_factory: encoder_factory.to_owned(),
+                tier,
+            },
+        }
+    }
+
+    #[must_use]
+    pub(super) fn uses_cpu_readback(&self) -> bool {
+        matches!(
+            self,
+            Self::AsyncReadbackHardwareEncode { .. } | Self::AsyncReadbackSoftwareEncode { .. }
+        )
+    }
+
+    #[must_use]
+    pub(super) fn uses_hardware_encoder(&self) -> bool {
+        matches!(self, Self::AsyncReadbackHardwareEncode { .. })
+    }
+
+    #[must_use]
+    pub(super) fn diagnostic_label(&self) -> &'static str {
+        match self {
+            Self::AsyncReadbackHardwareEncode { .. } => "async_readback_hardware_encode",
+            Self::AsyncReadbackSoftwareEncode { .. } => "async_readback_software_encode",
+        }
+    }
+}
 
 /// Managed GStreamer encoding pipeline instance.
 pub struct EncodePipeline {
@@ -21,6 +73,7 @@ pub struct EncodePipeline {
     rtp_src_pad: gstreamer::Pad,
     appsrc: AppSrc,
     selected_codec: VideoCodec,
+    encode_route: WebRtcEncodeRoute,
     active_caps: Mutex<(u32, u32, u32)>,
 }
 
@@ -48,9 +101,14 @@ impl EncodePipeline {
     ) -> Result<Self> {
         gstreamer::init().context("Failed to initialize GStreamer")?;
 
+        let encode_route = WebRtcEncodeRoute::classify(&encoder_name);
         info!(
-            "[viewport-encode] Creating pipeline with codec {:?} using encoder `{}`",
-            codec, encoder_name
+            "[viewport-encode] Creating pipeline with codec {:?} using encoder `{}` (route={}, detail={encode_route:?}, cpu_readback={}, hw_encoder={})",
+            codec,
+            encoder_name,
+            encode_route.diagnostic_label(),
+            encode_route.uses_cpu_readback(),
+            encode_route.uses_hardware_encoder(),
         );
 
         let pipeline = gstreamer::Pipeline::with_name("viewport-encode-pipeline");
@@ -211,6 +269,7 @@ impl EncodePipeline {
             rtp_src_pad,
             appsrc,
             selected_codec: codec,
+            encode_route,
             active_caps: Mutex::new((config.width, config.height, config.fps)),
         })
     }
@@ -368,6 +427,11 @@ impl EncodePipeline {
 
     /// Stops the pipeline before its owning streaming session is dropped.
     pub fn shutdown(&self) {
+        info!(
+            "[viewport-encode] Shutting down {:?} pipeline (route={})",
+            self.selected_codec,
+            self.encode_route.diagnostic_label(),
+        );
         let _ = self._pipeline.set_state(gstreamer::State::Null);
     }
 }

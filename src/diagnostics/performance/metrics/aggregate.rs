@@ -143,8 +143,8 @@ pub struct PhaseMetrics {
     pub material_resolve_ms: Option<f64>,
 }
 
-/// Snapshot of asset and geometry caches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Snapshot of asset, geometry, draw, and open-milestone caches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CacheSnapshot {
     pub live_stage_prims: u64,
     pub live_stage_animated_prims: u64,
@@ -154,6 +154,26 @@ pub struct CacheSnapshot {
     pub material_misses: u64,
     pub texture_hits: u64,
     pub texture_misses: u64,
+    #[serde(default)]
+    pub draw_calls: u64,
+    #[serde(default)]
+    pub rendered_entities: u64,
+    #[serde(default)]
+    pub rendered_triangles: u64,
+    #[serde(default)]
+    pub edge_segments: u64,
+    #[serde(default)]
+    pub feature_edge_boundary_segments: u64,
+    #[serde(default)]
+    pub feature_edge_non_manifold_segments: u64,
+    #[serde(default)]
+    pub feature_edge_crease_segments: u64,
+    #[serde(default)]
+    pub first_visible_ms: Option<f64>,
+    #[serde(default)]
+    pub canonical_ready_ms: Option<f64>,
+    #[serde(default)]
+    pub presented_ack_ms: Option<f64>,
 }
 
 /// Top-level standardized performance report JSON root.
@@ -176,6 +196,8 @@ pub struct PerformanceReport {
     pub phase_metrics: PhaseMetrics,
     pub geometry_profile: Option<usd_bevy::GeometryProfile>,
     pub geometry_render_preparation: Option<super::render_profile::GeometryRenderPreparation>,
+    #[serde(default)]
+    pub gpu_timing: Option<super::gpu_timestamps::GpuTimingSnapshot>,
     pub cache_snapshot: CacheSnapshot,
     pub raw_samples: Vec<FrameSample>,
 }
@@ -230,6 +252,21 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
         .collect();
     wall_intervals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
+    let mut gpu_times: Vec<f64> = measured_samples
+        .iter()
+        .filter_map(|s| s.gpu_duration_ms)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .collect();
+    gpu_times.sort_by(f64::total_cmp);
+    let (gpu_median_frame_ms, gpu_p95_frame_ms) = if gpu_times.is_empty() {
+        (None, None)
+    } else {
+        (
+            Some(calculate_percentile(&gpu_times, 0.50)),
+            Some(calculate_percentile(&gpu_times, 0.95)),
+        )
+    };
+
     let min_frame_ms = *cpu_times.first().unwrap_or(&0.0);
     let max_frame_ms = *cpu_times.last().unwrap_or(&0.0);
     let median_frame_ms = calculate_percentile(&cpu_times, 0.50);
@@ -269,8 +306,8 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
         p95_fps_equivalent,
         wall_median_ms,
         wall_p95_ms,
-        gpu_median_frame_ms: None,
-        gpu_p95_frame_ms: None,
+        gpu_median_frame_ms,
+        gpu_p95_frame_ms,
     }
 }
 

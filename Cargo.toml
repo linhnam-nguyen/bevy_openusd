@@ -156,6 +156,14 @@ path = "tests/performance/cache/source_format_baseline.rs"
 name = "binary_backing_qualification"
 path = "tests/performance/cache/binary_backing_qualification.rs"
 
+[[test]]
+name = "render_optimization_baseline"
+path = "tests/performance/render_optimization_baseline.rs"
+
+[[test]]
+name = "render_optimization_qualification"
+path = "tests/integration/render_optimization_qualification.rs"
+
 [[example]]
 name = "pack_usdz"
 path = "examples/pack_usdz.rs"

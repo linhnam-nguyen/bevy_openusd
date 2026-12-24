@@ -9,7 +9,9 @@ pub struct BenchmarkRunnerPlugin {
 
 impl Plugin for BenchmarkRunnerPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(self.config.clone());
+        app.insert_resource(self.config.clone())
+            .init_resource::<crate::viewport::rendering::governor::ViewQualityGovernor>();
+        super::gpu_timestamps::install(app);
         if self.config.mesh_profile {
             super::render_profile::install(app);
         }

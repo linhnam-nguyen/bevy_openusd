@@ -428,6 +428,7 @@ pub(crate) fn configure_product_services(
 
     // Performance and incident diagnostics
     app.init_resource::<crate::diagnostics::performance::RendererCounters>()
+        .init_resource::<crate::viewport::rendering::governor::ViewQualityGovernor>()
         .add_systems(
             First,
             crate::diagnostics::performance::start_frame_timing_system,
@@ -436,6 +437,7 @@ pub(crate) fn configure_product_services(
             Last,
             crate::diagnostics::performance::collect_renderer_counters_system,
         );
+    crate::diagnostics::performance::gpu_timestamps::install(app);
 
     let benchmark_scenario = launch_options
         .benchmark_scenario

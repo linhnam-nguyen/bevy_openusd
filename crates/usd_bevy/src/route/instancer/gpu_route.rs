@@ -83,7 +83,7 @@ impl DrawPlan {
             .collect();
         sorted.sort_unstable_by_key(|(index, _)| *index);
         for (_, group) in &mut sorted {
-            group.rows.sort_unstable_by_key(|row| row.logical_id);
+            gpu_instancing::order_rows_spatially(&mut group.rows);
         }
         (!sorted.is_empty()).then_some(Self {
             groups: sorted,

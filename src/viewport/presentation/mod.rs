@@ -255,6 +255,7 @@ pub(crate) fn sync_point_instancing_policy(
     let renderer = &world.resource::<DisplayToggles>().renderer;
     let compatible = renderer.render_mode == viewport_protocol::RenderMode::Shaded
         && !renderer.edges
+        && !renderer.feature_edges
         && world
             .get_resource::<PresentationVisualCompatibility>()
             .is_none_or(|compat| !compat.block_gpu_instancing)

@@ -9,7 +9,10 @@ use super::aggregate::{
     IncidentGridSummary, IncidentSemanticSummary, IsolationReportSummary, PerformanceReport,
     RendererCadenceSummary, WebRtcReportSummary, aggregate_frames,
 };
-use super::collector::{collect_cache_snapshot_from_world, collect_phase_metrics_from_world};
+use super::collector::{
+    collect_cache_snapshot_from_world, collect_gpu_timing_snapshot_from_world,
+    collect_phase_metrics_from_world,
+};
 use super::counters::RendererCounters;
 use super::runner::{BenchmarkLaunchConfig, BenchmarkRunState};
 use super::sample::{BenchmarkIdentity, RenderConfiguration, RenderMode};
@@ -179,6 +182,7 @@ pub(super) fn finalize_benchmark_report(world: &mut World) {
         })
         .flatten();
     let geometry_render_preparation = super::render_profile::snapshot(world, config.mesh_profile);
+    let gpu_timing = collect_gpu_timing_snapshot_from_world(world);
     let cache_snapshot = collect_cache_snapshot_from_world(world);
     let (gpu_adapter, backend) = world
         .get_resource::<bevy::render::renderer::RenderAdapterInfo>()
@@ -217,6 +221,7 @@ pub(super) fn finalize_benchmark_report(world: &mut World) {
         phase_metrics,
         geometry_profile,
         geometry_render_preparation,
+        gpu_timing,
         cache_snapshot,
         raw_samples: run_state.samples,
     };

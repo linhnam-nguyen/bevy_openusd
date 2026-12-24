@@ -1125,7 +1125,9 @@ struct EmbeddedViewportCopiers(Vec<EmbeddedViewportImageCopier>);
 
 #[derive(Clone, Component)]
 struct EmbeddedViewportImageCopier {
-    buffer: Buffer,
+    /// Lazily allocated only when CPU readback is explicitly enabled; remains
+    /// `None` while direct GPU `TextureView` sharing is active.
+    readback_buffer: Arc<std::sync::Mutex<Option<Buffer>>>,
     size: Extent3d,
     egui_texture: Texture,
     egui_texture_view: TextureView,
@@ -1137,14 +1139,6 @@ struct EmbeddedViewportImageCopier {
 
 impl EmbeddedViewportImageCopier {
     fn new(size: Extent3d, device: &wgpu::Device) -> Self {
-        let row_bytes = size.width as usize * 4;
-        let padded_bytes_per_row = RenderDevice::align_copy_bytes_per_row(row_bytes);
-        let buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("mara_embedded_bevy_viewport_readback"),
-            size: padded_bytes_per_row as u64 * size.height as u64,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let egui_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("mara_embedded_bevy_viewport_egui_texture"),
             size,
@@ -1168,13 +1162,13 @@ impl EmbeddedViewportImageCopier {
         });
 
         Self {
-            buffer: buffer.into(),
+            readback_buffer: Arc::new(std::sync::Mutex::new(None)),
             size,
             egui_texture: egui_texture.into(),
             egui_texture_view: egui_texture_view.into(),
             bevy_texture_view: bevy_texture_view.into(),
             copied_frame: Arc::new(AtomicU64::new(0)),
-            enabled: Arc::new(AtomicBool::new(true)),
+            enabled: Arc::new(AtomicBool::new(false)),
             pending_map: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1185,6 +1179,33 @@ impl EmbeddedViewportImageCopier {
 
     fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled && !self.pending_map.load(Ordering::Acquire) {
+            if let Ok(mut slot) = self.readback_buffer.lock() {
+                *slot = None;
+            }
+        }
+    }
+
+    fn ensure_readback_buffer(&self, device: &wgpu::Device) -> Option<Buffer> {
+        if !self.enabled() {
+            return None;
+        }
+        let mut slot = self.readback_buffer.lock().ok()?;
+        if let Some(buffer) = slot.as_ref() {
+            return Some(buffer.clone());
+        }
+        let row_bytes = self.size.width as usize * 4;
+        let padded_bytes_per_row = RenderDevice::align_copy_bytes_per_row(row_bytes);
+        let buffer: Buffer = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("mara_embedded_bevy_viewport_readback"),
+                size: padded_bytes_per_row as u64 * self.size.height as u64,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .into();
+        *slot = Some(buffer.clone());
+        Some(buffer)
     }
 
     fn ready_for_copy(&self) -> bool {
@@ -1229,6 +1250,12 @@ fn copy_embedded_viewport_textures_system(
         image_copier.copied_frame.fetch_add(1, Ordering::Release);
 
         if image_copier.ready_for_copy() && image_copier.mark_pending_map() {
+            let Some(readback_buffer) =
+                image_copier.ensure_readback_buffer(render_device.wgpu_device())
+            else {
+                image_copier.pending_map.store(false, Ordering::Release);
+                continue;
+            };
             let width = image_copier.size.width;
             let height = image_copier.size.height;
             let row_bytes = width as usize * 4;
@@ -1237,7 +1264,7 @@ fn copy_embedded_viewport_textures_system(
             encoder.copy_texture_to_buffer(
                 image_copier.egui_texture.as_image_copy(),
                 TexelCopyBufferInfo {
-                    buffer: &image_copier.buffer,
+                    buffer: &readback_buffer,
                     layout: TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(
@@ -1251,10 +1278,10 @@ fn copy_embedded_viewport_textures_system(
                 image_copier.size,
             );
 
-            let buffer_for_callback = image_copier.buffer.clone();
+            let buffer_for_callback = readback_buffer.clone();
             let pending_map = image_copier.pending_map.clone();
             let mapped_sender = mapped_sender.0.clone();
-            encoder.map_buffer_on_submit(&image_copier.buffer, MapMode::Read, .., move |result| {
+            encoder.map_buffer_on_submit(&readback_buffer, MapMode::Read, .., move |result| {
                 if result.is_ok() {
                     let mapped_frame = MappedBevyFrame {
                         buffer: buffer_for_callback.clone(),

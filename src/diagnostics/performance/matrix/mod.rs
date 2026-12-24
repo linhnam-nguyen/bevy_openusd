@@ -312,6 +312,7 @@ fn queue_configuration(world: &mut World, requested: RenderConfiguration) {
                     RenderMode::Wireframe | RenderMode::Flat => ProtocolRenderMode::Wireframe,
                 },
                 preferred_fps,
+                ..Default::default()
             },
         });
 }

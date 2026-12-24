@@ -801,3 +801,138 @@ fn rich_materialx_network_resolves_textures_and_constants() {
         m.normal_texture
     );
 }
+
+#[test]
+fn mip_preallocation_handles_odd_1x9_exact_bytes_and_preserves_base_pixels() {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension};
+
+    let mut base = Vec::with_capacity(9 * 4);
+    for row in 0..9 {
+        let value = if row == 8 { 255u8 } else { 0u8 };
+        base.extend_from_slice(&[value, value, value, 255]);
+    }
+    let expected_base = base.clone();
+
+    let mut image = Image::new(
+        Extent3d {
+            width: 1,
+            height: 9,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        base,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+
+    super::sampling::finalize(&mut image, false, false);
+
+    // 1x9 (36B) + 1x4 (16B) + 1x2 (8B) + 1x1 (4B) = 64 bytes across 4 mip levels.
+    assert_eq!(image.texture_descriptor.mip_level_count, 4);
+    let data = image.data.as_ref().expect("mip data present");
+    assert_eq!(data.len(), 64);
+    assert!(data.capacity() >= 64);
+    assert_eq!(&data[..36], expected_base.as_slice());
+    // Mip 1 (1x4): rows 0..3 are 0, row 3 folds the 9th row (1.0 / 2.25 * 255 = 113.33 -> 113).
+    assert_eq!(
+        &data[36..52],
+        &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 113, 113, 113, 255]
+    );
+    // Mip 2 (1x2): row 0 = 0, row 1 = round(113 / 2) = 57.
+    assert_eq!(&data[52..60], &[0, 0, 0, 255, 57, 57, 57, 255]);
+    // Mip 3 (1x1): round(57 / 2) = 29.
+    assert_eq!(&data[60..64], &[29, 29, 29, 255]);
+}
+
+#[test]
+fn mip_preallocation_handles_large_non_power_of_two_and_preserves_base_level() {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension};
+
+    let width = 257u32;
+    let height = 19u32;
+    let base_len = (width * height * 4) as usize;
+    let mut base = Vec::with_capacity(base_len);
+    for _ in 0..(width * height) {
+        base.extend_from_slice(&[64, 128, 192, 255]);
+    }
+    let expected_base = base.clone();
+
+    let mut image = Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        base,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+
+    super::sampling::finalize(&mut image, true, false);
+
+    let (mut tw, mut th) = (width as usize, height as usize);
+    let mut expected_total = base_len;
+    let mut expected_levels = 1u32;
+    while tw > 1 || th > 1 {
+        tw = (tw / 2).max(1);
+        th = (th / 2).max(1);
+        expected_total += tw * th * 4;
+        expected_levels += 1;
+    }
+
+    assert_eq!(image.texture_descriptor.mip_level_count, expected_levels);
+    let data = image.data.as_ref().expect("mip data present");
+    assert_eq!(data.len(), expected_total);
+    assert_eq!(&data[..base_len], expected_base.as_slice());
+    assert_eq!(&data[expected_total - 4..], &[64, 128, 192, 255]);
+}
+
+#[test]
+fn mip_preallocation_rejects_overflow_and_over_budget_dimensions_without_mutation() {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension};
+
+    // Case 1: extreme u32 dimensions with mismatched byte buffer fail cleanly without panic.
+    let mut overflow_image = Image::new(
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        vec![10, 20, 30, 255],
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    overflow_image.texture_descriptor.size.width = u32::MAX;
+    overflow_image.texture_descriptor.size.height = u32::MAX;
+    super::sampling::finalize(&mut overflow_image, false, false);
+    assert_eq!(overflow_image.texture_descriptor.mip_level_count, 1);
+    assert_eq!(
+        overflow_image.data.as_deref(),
+        Some([10, 20, 30, 255].as_slice())
+    );
+
+    // Case 2: 8192x8192 base occupies exactly 256 MiB, so mip 1 exceeds MAX_BYTES and is rejected.
+    let base_bytes = 8192usize * 8192usize * 4usize;
+    let mut over_budget = Image::new(
+        Extent3d {
+            width: 8192,
+            height: 8192,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        vec![7u8; base_bytes],
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    super::sampling::finalize(&mut over_budget, false, false);
+    assert_eq!(over_budget.texture_descriptor.mip_level_count, 1);
+    let data = over_budget.data.as_ref().expect("base data retained");
+    assert_eq!(data.len(), base_bytes);
+    assert_eq!(data[0], 7);
+    assert_eq!(data[base_bytes - 1], 7);
+}

@@ -318,6 +318,15 @@ impl ResidencyAuthority {
     pub(crate) fn queue_len(&self) -> usize {
         self.loader.len()
     }
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.loader.len() > 0
+            || !self.pending_loads.is_empty()
+            || !self.ready_for_upload.is_empty()
+            || self
+                .records
+                .values()
+                .any(|record| !record.in_flight_mask.is_empty())
+    }
     pub(crate) fn warm_len(&self) -> usize {
         self.warm.len()
     }

@@ -165,6 +165,7 @@ fn full_renderer_configuration_matrix_preserves_each_independent_option() {
                             edges,
                             render_mode,
                             preferred_fps: Some(60),
+                            ..Default::default()
                         };
                     app.update();
 
@@ -316,4 +317,395 @@ fn edge_mesh_deduplicates_shared_triangle_edges_and_rejects_points() {
 
     let points = Mesh::new(PrimitiveTopology::PointList, RenderAssetUsages::MAIN_WORLD);
     assert!(edge_mesh::build_edge_mesh(&points).is_none());
+}
+
+#[test]
+fn feature_edges_overlay_suppresses_quad_diagonal_and_keeps_wireframe_off() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                render_mode: RenderMode::UniformColor,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .insert_resource(bevy::pbr::wireframe::WireframeConfig::default())
+        .add_systems(Update, (apply_wireframe_toggle, sync_edge_overlays).chain());
+
+    let material = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    app.insert_resource(EdgeOverlayMaterial(material));
+
+    let mut quad = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    quad.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+    );
+    quad.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+    let source_mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(quad);
+    let source = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/Quad"), Mesh3d(source_mesh)))
+        .id();
+
+    app.update();
+
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(stats.enabled);
+    assert!(stats.feature_edges_active);
+    assert_eq!(stats.total_segments, 4);
+    assert!(
+        !app.world()
+            .resource::<bevy::pbr::wireframe::WireframeConfig>()
+            .global
+    );
+
+    let child = edge_child(app.world(), source).expect("feature edges must spawn overlay child");
+    let edge_mesh = app
+        .world()
+        .resource::<Assets<Mesh>>()
+        .get(app.world().get::<Mesh3d>(child).unwrap().0.id())
+        .expect("feature edge child must reference line-list mesh");
+    assert_eq!(edge_mesh.primitive_topology(), PrimitiveTopology::LineList);
+    // 4 boundary edges = 8 indices (diagonal suppressed vs wireframe's 10).
+    assert_eq!(edge_mesh.indices().unwrap().len(), 8);
+    assert_eq!(stats.boundary_segments, 4);
+    assert_eq!(stats.crease_segments, 0);
+}
+
+fn edge_cache_with_budget(max_segments: usize) -> EdgeOverlayCache {
+    let mut cache = EdgeOverlayCache::default();
+    cache.budget = edge::EdgeSegmentBudget::new(max_segments, 0.75, 0.05);
+    cache
+}
+
+fn is_edge_visible(world: &World, source: Entity) -> bool {
+    edge_child(world, source).is_some_and(|child| {
+        world
+            .get::<Visibility>(child)
+            .is_some_and(|vis| *vis != Visibility::Hidden)
+    })
+}
+
+#[test]
+fn wireframe_edges_bypass_segment_budget_and_dimming_under_fixed_policy() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: true,
+                feature_edges: false,
+                quality_policy: viewport_protocol::QualityPolicy::Fixed,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        // Tight budget (3 segments) strictly smaller than the 6 wireframe
+        // segments emitted by two triangles: deleting the Fixed bypass must fail.
+        .insert_resource(edge_cache_with_budget(3))
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays);
+
+    let mat_handle = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgba(0.12, 0.80, 1.0, 0.9),
+            ..default()
+        });
+    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
+
+    let tri_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let first = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/A"), Mesh3d(tri_handle.clone())))
+        .id();
+    let second = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/B"), Mesh3d(tri_handle)))
+        .id();
+
+    app.update();
+
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(stats.enabled);
+    assert!(!stats.grouped_outline_fallback);
+    assert_eq!(stats.total_segments, 6);
+    assert!(is_edge_visible(app.world(), first));
+    assert!(is_edge_visible(app.world(), second));
+    let alpha = app
+        .world()
+        .resource::<Assets<StandardMaterial>>()
+        .get(&mat_handle)
+        .unwrap()
+        .base_color
+        .to_srgba()
+        .alpha;
+    assert!((alpha - 0.9).abs() < 1e-3);
+
+    // Flipping policy to Adaptive without touching Mesh3d must immediately
+    // engage the tight budget and dim the overlay material.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .quality_policy = viewport_protocol::QualityPolicy::Adaptive;
+    app.update();
+
+    let adaptive_stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(adaptive_stats.grouped_outline_fallback);
+    assert!(adaptive_stats.total_segments <= 3);
+    let adaptive_alpha = app
+        .world()
+        .resource::<Assets<StandardMaterial>>()
+        .get(&mat_handle)
+        .unwrap()
+        .base_color
+        .to_srgba()
+        .alpha;
+    assert!(adaptive_alpha < 0.9 - 1e-3);
+}
+
+#[test]
+fn feature_edges_react_dynamically_to_hover_and_selection_without_mesh_changes() {
+    use crate::viewport::navigation::selection::SelectionBaseMaterial;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        // 3 triangles = 9 segments > 6-segment cap: unpinned meshes enter
+        // grouped fallback (0 admitted) until hovered or selected.
+        .insert_resource(edge_cache_with_budget(6))
+        .init_resource::<EdgeOverlayStats>()
+        .init_resource::<HoveredTarget>()
+        .add_systems(Update, sync_edge_overlays);
+
+    let mat_handle = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
+
+    let tri_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let first = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/A"), Mesh3d(tri_handle.clone())))
+        .id();
+    let second = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/B"), Mesh3d(tri_handle.clone())))
+        .id();
+    let third = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/C"), Mesh3d(tri_handle)))
+        .id();
+
+    // Frame 1: unpinned under tight cap -> all three evicted.
+    app.update();
+    let frame1 = *app.world().resource::<EdgeOverlayStats>();
+    assert!(frame1.grouped_outline_fallback);
+    assert_eq!(frame1.total_segments, 0);
+    assert!(!is_edge_visible(app.world(), first));
+    assert!(!is_edge_visible(app.world(), second));
+    assert!(!is_edge_visible(app.world(), third));
+
+    // Frame 2: hover /C without touching Mesh3d -> /C promoted solely via hovered_changed.
+    app.world_mut().resource_mut::<HoveredTarget>().anchor =
+        Some(viewport_protocol::SceneAnchor::active_session("/C"));
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 3);
+    assert!(is_edge_visible(app.world(), third));
+    assert!(!is_edge_visible(app.world(), first));
+
+    // Frame 3: keep HoveredTarget unchanged and select /A -> promoted solely via added_selection.
+    app.world_mut()
+        .entity_mut(first)
+        .insert(SelectionBaseMaterial(mat_handle.clone()));
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
+    assert!(is_edge_visible(app.world(), first));
+    assert!(is_edge_visible(app.world(), third));
+    assert!(!is_edge_visible(app.world(), second));
+
+    // Frame 4: clear hover and select /B so both /A and /B are selected.
+    app.world_mut().resource_mut::<HoveredTarget>().anchor = None;
+    app.world_mut()
+        .entity_mut(second)
+        .insert(SelectionBaseMaterial(mat_handle));
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
+    assert!(is_edge_visible(app.world(), first));
+    assert!(is_edge_visible(app.world(), second));
+    assert!(!is_edge_visible(app.world(), third));
+
+    // Frame 5: batch-deselect both /A and /B in the same frame -> both demoted via removed_selection.
+    app.world_mut()
+        .entity_mut(first)
+        .remove::<SelectionBaseMaterial>();
+    app.world_mut()
+        .entity_mut(second)
+        .remove::<SelectionBaseMaterial>();
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 0);
+    assert!(!is_edge_visible(app.world(), first));
+    assert!(!is_edge_visible(app.world(), second));
+
+    // Frame 6: sentinel check proving RemovedComponents drained every deselection
+    // event in Frame 5 instead of leaving the second removal unread for Frame 6.
+    app.world_mut()
+        .resource_mut::<EdgeOverlayStats>()
+        .total_segments = 999;
+    app.update();
+    assert_eq!(
+        app.world().resource::<EdgeOverlayStats>().total_segments,
+        999
+    );
+}
+
+#[test]
+fn feature_edges_react_to_governor_budget_scale_without_mesh_changes() {
+    use std::time::{Duration, Instant};
+
+    use crate::viewport::rendering::governor::{
+        FrameSampleCondition, GovernorFrameSample, ViewQualityGovernor,
+    };
+
+    let mut governor = ViewQualityGovernor::default();
+    governor.sync_configuration(
+        viewport_protocol::QualityPolicy::Adaptive,
+        viewport_protocol::QualityFloor::Low,
+    );
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                quality_policy: viewport_protocol::QualityPolicy::Adaptive,
+                quality_floor: viewport_protocol::QualityFloor::Low,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        // Cap = 6 admits both 3-segment triangles at scale 1.0, but drops to
+        // round(6 * 0.85) = 5 < 6 once the governor steps down to High.
+        .insert_resource(edge_cache_with_budget(6))
+        .insert_resource(governor)
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays);
+
+    let mat_handle = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgba(0.12, 0.80, 1.0, 0.9),
+            ..default()
+        });
+    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
+
+    let tri_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let first = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/A"), Mesh3d(tri_handle.clone())))
+        .id();
+    let second = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/B"), Mesh3d(tri_handle)))
+        .id();
+
+    // Frame 1: scale 1.0 admits both triangles (6 segments).
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
+    assert!(
+        !app.world()
+            .resource::<EdgeOverlayStats>()
+            .grouped_outline_fallback
+    );
+    assert!(is_edge_visible(app.world(), first));
+    assert!(is_edge_visible(app.world(), second));
+
+    // Drive sustained slow samples to step the governor down without touching Mesh3d.
+    let start = Instant::now();
+    {
+        let mut gov = app.world_mut().resource_mut::<ViewQualityGovernor>();
+        for step in 0..6u64 {
+            let _ = gov.observe(
+                GovernorFrameSample {
+                    epoch: 0,
+                    target_frame_ms: 16.666,
+                    cpu_duration_ms: 35.0,
+                    gpu_duration_ms: None,
+                    upload_duration_ms: None,
+                    rendered_triangles: 100_000,
+                    draw_calls: 200,
+                    condition: FrameSampleCondition::SteadyState,
+                },
+                start + Duration::from_millis(step * 20),
+            );
+        }
+        assert!(gov.edge_budget_scale() < 1.0);
+    }
+
+    // Frame 2: budget_scale_changed must shrink admitted overlays without mesh changes.
+    app.update();
+    let degraded = *app.world().resource::<EdgeOverlayStats>();
+    assert!(degraded.grouped_outline_fallback);
+    assert_eq!(degraded.total_segments, 0);
+    assert!(!is_edge_visible(app.world(), first));
+    assert!(!is_edge_visible(app.world(), second));
+    let alpha = app
+        .world()
+        .resource::<Assets<StandardMaterial>>()
+        .get(&mat_handle)
+        .unwrap()
+        .base_color
+        .to_srgba()
+        .alpha;
+    assert!(alpha < 0.9 - 1e-3);
 }

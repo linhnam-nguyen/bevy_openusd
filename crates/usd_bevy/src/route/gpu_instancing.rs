@@ -58,9 +58,11 @@ use bytemuck::{Pod, Zeroable};
 
 mod picking;
 mod shadows;
+mod spatial_chunks;
 pub(in crate::route) use picking::MAX_TRIANGLE_WORK;
 pub use picking::{GpuPointHit, GpuPointPickResult, GpuPointPicker};
 use shadows::{DrawShadowIndirect, ShadowBuffers, cull_shadow_instances, prepare_shadow_draws};
+pub(in crate::route) use spatial_chunks::order_rows_spatially;
 
 /// Instances per chunk: one buffer, one culling dispatch, one bounding box.
 pub(crate) const CHUNK: usize = 1 << 20;
@@ -244,13 +246,6 @@ impl GpuInstance {
             Vec3::from_array(self.translation),
         )
     }
-
-    fn sphere(&self, sphere: Vec4) -> (Vec3, f32) {
-        let rotation = self.decoded_rotation();
-        let scale = Vec3::from_array(self.scale);
-        let center = rotation * (sphere.truncate() * scale) + Vec3::from_array(self.translation);
-        (center, sphere.w * scale.abs().max_element())
-    }
 }
 
 /// Instances of one prototype, uploaded to the GPU once and shared by every
@@ -271,20 +266,7 @@ impl InstanceChunk {
         let logical_ids: Vec<_> = rows.iter().map(|row| row.logical_id).collect();
         let instances: Vec<_> = rows.iter().map(|row| row.transform).collect();
         let enabled: Vec<_> = rows.iter().map(|row| row.enabled).collect();
-        let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for (instance, active) in instances.iter().zip(&enabled) {
-            if *active == 0 {
-                continue;
-            }
-            let (center, radius) = instance.sphere(sphere);
-            min = min.min(center - radius);
-            max = max.max(center + radius);
-        }
-        let bounds = if min.is_finite() {
-            Aabb::from_min_max(min, max)
-        } else {
-            Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO)
-        };
+        let bounds = spatial_chunks::conservative_chunk_bounds(&instances, &enabled, sphere);
         let compatible = previous.filter(|previous| previous.logical_ids == logical_ids);
         if let Some(previous) = compatible
             && previous.instances == instances
@@ -783,23 +765,32 @@ fn prepare_chunks(
     chunks.chunks.retain(|_, chunk| chunk.seen + 2 >= frame);
 }
 
+const DIRTY_UPLOAD_GAP_BYTES: usize = 256;
+
 fn upload_dirty<T: Pod + PartialEq>(
     queue: &RenderQueue,
     buffer: &Buffer,
     old: &[T],
     new: &[T],
 ) -> usize {
-    debug_assert_eq!(old.len(), new.len());
-    let mut start = None;
+    let elem_size = size_of::<T>();
+    if elem_size == 0 || new.is_empty() {
+        return 0;
+    }
+    let max_gap_elements = DIRTY_UPLOAD_GAP_BYTES / elem_size;
+    let ranges = spatial_chunks::coalesced_dirty_ranges(old, new, max_gap_elements);
     let mut bytes = 0;
-    for index in 0..=new.len() {
-        if index < new.len() && old[index] != new[index] {
-            start.get_or_insert(index);
-        } else if let Some(start) = start.take() {
-            let data = bytemuck::cast_slice(&new[start..index]);
-            queue.write_buffer(buffer, (start * size_of::<T>()) as u64, data);
-            bytes += data.len();
-        }
+    for range in ranges {
+        let Some(byte_offset) = range
+            .start
+            .checked_mul(elem_size)
+            .and_then(|offset| u64::try_from(offset).ok())
+        else {
+            continue;
+        };
+        let data = bytemuck::cast_slice(&new[range]);
+        queue.write_buffer(buffer, byte_offset, data);
+        bytes += data.len();
     }
     bytes
 }
@@ -862,6 +853,7 @@ struct InstancingBindResources<'w> {
     meshes: Res<'w, RenderAssets<RenderMesh>>,
     allocator: Res<'w, MeshAllocator>,
     device: Res<'w, RenderDevice>,
+    adapter: Res<'w, RenderAdapter>,
     queue: Res<'w, RenderQueue>,
 }
 
@@ -878,8 +870,16 @@ fn prepare_bind_groups(
         meshes,
         allocator,
         device,
+        adapter,
         queue,
     } = resources;
+    if !adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(DownlevelFlags::INDIRECT_EXECUTION)
+    {
+        return;
+    }
     let (Some(pipeline), Some(views)) = (pipeline, cull_views.buffer.as_ref()) else {
         return;
     };
@@ -921,6 +921,16 @@ fn prepare_bind_groups(
         let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
             continue;
         };
+        let Some(indirect_args) = spatial_chunks::checked_indirect_args(
+            count,
+            0,
+            indices.range.start,
+            vertices.range.start,
+            0,
+            device.features(),
+        ) else {
+            continue;
+        };
         let gpu = match existing {
             Some(gpu)
                 if gpu.chunk == draw.chunk.id && gpu.source_allocation == chunk.allocation_id =>
@@ -930,7 +940,7 @@ fn prepare_bind_groups(
             _ => {
                 let args = device.create_buffer(&BufferDescriptor {
                     label: Some("usd_instanced_args"),
-                    size: 20,
+                    size: size_of::<spatial_chunks::IndexedDrawArgs>() as u64,
                     usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -960,8 +970,7 @@ fn prepare_bind_groups(
             }
         };
         let target = gpu.as_ref().or(existing).unwrap();
-        let args: [u32; 5] = [count, 0, indices.range.start, vertices.range.start, 0];
-        queue.write_buffer(&target.args, 0, bytemuck::cast_slice(&args));
+        queue.write_buffer(&target.args, 0, bytemuck::bytes_of(&indirect_args));
         let uniform = DrawUniform {
             world_from_instancer: draw.world.to_cols_array_2d(),
             part: draw.part.to_cols_array_2d(),

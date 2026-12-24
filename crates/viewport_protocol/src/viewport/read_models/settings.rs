@@ -177,6 +177,33 @@ pub struct ViewerSettingsReadModel {
     pub capabilities: ViewerSettingsCapabilities,
 }
 
+/// Minimum, default, and maximum dihedral crease angle (in degrees) for
+/// engineering feature-edge extraction.
+pub const MIN_FEATURE_EDGE_CREASE_ANGLE_DEG: u8 = 1;
+pub const DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG: u8 = 30;
+pub const MAX_FEATURE_EDGE_CREASE_ANGLE_DEG: u8 = 179;
+
+/// Per-view frame-budget quality policy. `Fixed` preserves explicit user
+/// settings without adaptive downgrades.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPolicy {
+    #[default]
+    Fixed,
+    Adaptive,
+}
+
+/// Minimum visual quality floor permitted when [`QualityPolicy::Adaptive`] is
+/// active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityFloor {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
 /// Transport-neutral renderer options shared by commands and future
 /// authoritative presentation events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +214,10 @@ pub struct RendererConfiguration {
     pub edges: bool,
     pub render_mode: RenderMode,
     pub preferred_fps: Option<u32>,
+    pub feature_edges: bool,
+    pub feature_edge_crease_angle_deg: u8,
+    pub quality_policy: QualityPolicy,
+    pub quality_floor: QualityFloor,
 }
 
 impl Default for RendererConfiguration {
@@ -197,6 +228,10 @@ impl Default for RendererConfiguration {
             edges: false,
             render_mode: RenderMode::Shaded,
             preferred_fps: Some(60),
+            feature_edges: false,
+            feature_edge_crease_angle_deg: DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG,
+            quality_policy: QualityPolicy::Fixed,
+            quality_floor: QualityFloor::Medium,
         }
     }
 }
@@ -207,6 +242,13 @@ impl RendererConfiguration {
             && !(MIN_FPS..=MAX_FPS).contains(&fps)
         {
             return Err(ProtocolValidationError::InvalidFrameRate { value: fps });
+        }
+        if !(MIN_FEATURE_EDGE_CREASE_ANGLE_DEG..=MAX_FEATURE_EDGE_CREASE_ANGLE_DEG)
+            .contains(&self.feature_edge_crease_angle_deg)
+        {
+            return Err(ProtocolValidationError::InvalidInput {
+                field: "renderer.feature_edge_crease_angle_deg",
+            });
         }
         Ok(())
     }

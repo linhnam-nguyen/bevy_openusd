@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use bevy::app::{App, AppExit, PluginsState};
 
+use crate::viewport::rendering::governor::{DemandRenderScheduler, DirtyReason};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingCadence {
     fps: Option<u32>,
@@ -28,6 +30,8 @@ pub(crate) struct RendererCadence {
     effective_encoded_fps: Option<u32>,
     pending_stream: Option<PendingCadence>,
     pending_local: Option<PendingCadence>,
+    demand_scheduler: DemandRenderScheduler,
+    last_target_generation: Option<u64>,
 }
 
 /// Result of applying a pending cadence request.
@@ -44,6 +48,7 @@ impl RendererCadence {
         Self {
             requested_fps: initial_fps,
             effective_renderer_target_fps: initial_fps,
+            demand_scheduler: DemandRenderScheduler::from_env(),
             ..Self::default()
         }
     }
@@ -80,6 +85,8 @@ impl RendererCadence {
             request_id: Some(request_id),
             encoded: false,
         });
+        self.demand_scheduler
+            .mark_dirty(DirtyReason::SettingsOrSelection);
         true
     }
 
@@ -104,6 +111,11 @@ impl RendererCadence {
             generation,
             request_id: None,
             encoded,
+        });
+        self.demand_scheduler.mark_dirty(if encoded {
+            DirtyReason::RemoteSubscriber
+        } else {
+            DirtyReason::HostRedraw
         });
         true
     }
@@ -138,6 +150,97 @@ impl RendererCadence {
     pub(crate) fn wait_duration(&self) -> Option<Duration> {
         self.effective_renderer_target_fps
             .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
+    }
+
+    /// Evaluates active runtime dirty signals from `world` and marks the
+    /// demand-driven scheduler accordingly. Returns `true` when an activated
+    /// stage is still awaiting its initial GPU projection receipt.
+    pub(crate) fn sync_demand_dirty_reasons(world: &mut bevy::prelude::World) -> bool {
+        let awaiting_initial_receipt = world
+            .get_resource::<crate::viewport::stage::StageInfo>()
+            .is_some_and(|info| {
+                matches!(
+                    info.initial_gpu_projection.as_ref(),
+                    Some(viewport_protocol::InitialGpuProjection::Pending)
+                )
+            })
+            && world
+                .get_resource::<usd_bevy::ProgressiveProjectionState>()
+                .is_some_and(|state| state.readiness() == usd_bevy::ProjectionReadiness::Ready);
+        let projection_pending = world
+            .get_resource::<usd_bevy::ProgressiveProjectionState>()
+            .is_some_and(|state| state.readiness() != usd_bevy::ProjectionReadiness::Ready);
+        let timeline_playing = world
+            .get_resource::<crate::animation::UsdStageTime>()
+            .is_some_and(|time| time.playing);
+        let fly_to_active = world
+            .get_resource::<crate::viewport::navigation::camera::FlyTo>()
+            .is_some_and(|fly_to| fly_to.remaining > 0.0);
+        let residency_pending = world
+            .get_resource::<crate::viewport::rendering::residency::ResidencyAuthority>()
+            .is_some_and(
+                crate::viewport::rendering::residency::ResidencyAuthority::has_pending_work,
+            );
+        let remote_transport_active =
+            world.contains_resource::<crate::transport::FrameTransportResource>();
+        let input_pending = world
+            .get_resource::<crate::api::ViewportCommandInbox>()
+            .is_some_and(|inbox| !inbox.is_empty());
+        let temporal_accumulating = world
+            .get_resource::<crate::viewport::presentation::DisplayToggles>()
+            .is_some_and(|toggles| {
+                toggles.renderer.render_mode == viewport_protocol::RenderMode::RayTraced
+            });
+        let current_target_gen = world
+            .get_resource::<crate::app::headless::OffscreenTarget>()
+            .map(|target| target.generation);
+
+        if let Some(mut cadence) = world.get_resource_mut::<Self>() {
+            let resized = current_target_gen.is_some()
+                && current_target_gen != cadence.last_target_generation;
+            cadence.last_target_generation = current_target_gen;
+            if awaiting_initial_receipt || residency_pending {
+                cadence
+                    .demand_scheduler
+                    .mark_dirty(DirtyReason::PendingResourceOrAck);
+            }
+            if projection_pending {
+                cadence
+                    .demand_scheduler
+                    .mark_dirty(DirtyReason::StageOrProjection);
+            }
+            if timeline_playing || fly_to_active {
+                cadence
+                    .demand_scheduler
+                    .mark_dirty(DirtyReason::TimelineOrAnimation);
+            }
+            if cadence.effective_encoded_fps.is_some() || remote_transport_active {
+                cadence
+                    .demand_scheduler
+                    .mark_dirty(DirtyReason::RemoteSubscriber);
+            }
+            if input_pending {
+                cadence
+                    .demand_scheduler
+                    .mark_dirty(DirtyReason::CameraOrInput);
+            }
+            if resized {
+                cadence.demand_scheduler.mark_dirty(DirtyReason::Resize);
+            }
+            if temporal_accumulating {
+                cadence
+                    .demand_scheduler
+                    .mark_dirty(DirtyReason::TemporalAccumulation);
+            }
+        }
+        awaiting_initial_receipt
+    }
+
+    pub(crate) fn record_frame_and_wait(&mut self, now: Instant) -> Option<Duration> {
+        let configured = self.wait_duration();
+        let wait = self.demand_scheduler.next_wait(configured, now);
+        let _ = self.demand_scheduler.record_rendered(now);
+        wait
     }
 }
 
@@ -213,17 +316,12 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
         let elapsed = start.elapsed();
         // Keep the configured renderer/encoder FPS unchanged. Only bypass the
         // runner's sleep while a projected activation awaits its GPU receipt.
-        let awaiting_initial_receipt = app.world()
-            .get_resource::<crate::viewport::stage::StageInfo>()
-            .is_some_and(|info| matches!(info.initial_gpu_projection.as_ref(),
-                Some(viewport_protocol::InitialGpuProjection::Pending)))
-            && app.world().get_resource::<usd_bevy::ProgressiveProjectionState>()
-                .is_some_and(|state| state.readiness() == usd_bevy::ProjectionReadiness::Ready);
+        let awaiting_initial_receipt = RendererCadence::sync_demand_dirty_reasons(app.world_mut());
         if !awaiting_initial_receipt
             && let Some(wait) = app
-            .world()
-            .get_resource::<RendererCadence>()
-            .and_then(RendererCadence::wait_duration)
+                .world_mut()
+                .get_resource_mut::<RendererCadence>()
+                .and_then(|mut cadence| cadence.record_frame_and_wait(Instant::now()))
             && elapsed < wait
         {
             std::thread::sleep(wait - elapsed);

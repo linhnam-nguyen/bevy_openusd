@@ -1,6 +1,7 @@
 //! Renderer-facing presentation, offscreen rendering, and sampling owners.
 
 pub(crate) mod debug;
+pub(crate) mod governor;
 pub(crate) mod gpu_limits;
 pub(crate) mod occlusion;
 pub(crate) mod offscreen;

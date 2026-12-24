@@ -94,3 +94,130 @@ fn effective_state_is_not_published_until_pending_request_is_applied() {
     assert_eq!(applied.request_id.as_deref(), Some("uncapped"));
     assert_eq!(cadence.effective_renderer_target_fps(), None);
 }
+
+#[test]
+fn demand_scheduler_stays_dirty_while_webrtc_or_fly_to_is_active() {
+    use crate::viewport::navigation::camera::FlyTo;
+
+    let mut world = bevy::prelude::World::new();
+    world.insert_resource(RendererCadence {
+        effective_renderer_target_fps: Some(30),
+        effective_encoded_fps: Some(30),
+        ..RendererCadence::default()
+    });
+
+    let now = Instant::now();
+    // Active WebRTC encoded stream marks RemoteSubscriber on every consecutive tick.
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    let first_mask = world
+        .resource_mut::<RendererCadence>()
+        .demand_scheduler
+        .record_rendered(now);
+    assert_ne!(first_mask & (DirtyReason::RemoteSubscriber as u16), 0);
+
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    let second_mask = world
+        .resource_mut::<RendererCadence>()
+        .demand_scheduler
+        .record_rendered(now + Duration::from_millis(33));
+    assert_ne!(second_mask & (DirtyReason::RemoteSubscriber as u16), 0);
+
+    // Clearing stream and activating FlyTo marks TimelineOrAnimation cleanly.
+    world
+        .resource_mut::<RendererCadence>()
+        .effective_encoded_fps = None;
+    world.insert_resource(FlyTo {
+        remaining: 0.5,
+        duration: 1.0,
+        ..Default::default()
+    });
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    let fly_mask = world
+        .resource_mut::<RendererCadence>()
+        .demand_scheduler
+        .record_rendered(now + Duration::from_millis(66));
+    assert_eq!(fly_mask & (DirtyReason::RemoteSubscriber as u16), 0);
+    assert_ne!(fly_mask & (DirtyReason::TimelineOrAnimation as u16), 0);
+
+    // Once FlyTo completes, no stale dirty bits remain.
+    world.resource_mut::<FlyTo>().remaining = 0.0;
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    let idle_mask = world
+        .resource_mut::<RendererCadence>()
+        .demand_scheduler
+        .record_rendered(now + Duration::from_millis(100));
+    assert_eq!(idle_mask, 0);
+}
+
+#[test]
+fn demand_scheduler_stays_dirty_while_residency_load_is_in_flight_after_dequeue() {
+    use crate::viewport::rendering::residency::{
+        ResidencyAuthority, ResidencyBudgets, ResidencyReason, ScenePayloadKey,
+    };
+    use bevy::asset::Assets;
+    use bevy::mesh::Mesh;
+    use usd_model::HashDigest;
+    use usd_project::SceneId;
+
+    let scene = SceneId::new_v4();
+    let payload_key = ScenePayloadKey {
+        scene_id: scene,
+        blob_hash: HashDigest::new([7u8; HashDigest::BYTE_LEN]),
+    };
+
+    let mut authority = ResidencyAuthority::with_budgets(ResidencyBudgets {
+        cpu_bytes: 64,
+        gpu_bytes: 64,
+        upload_bytes_per_frame: 64,
+    });
+    authority.install_scene(scene, 1, Vec::new());
+    assert!(authority.request_reason(payload_key, ResidencyReason::CameraNear, 1, 8, 8));
+    // Dequeue onto worker: queue_len() drops to 0 while the payload is in flight.
+    let job = authority
+        .begin_next_load()
+        .expect("queued residency load must start");
+    assert_eq!(authority.queue_len(), 0);
+    assert!(authority.has_pending_work());
+
+    let mut world = bevy::prelude::World::new();
+    world.insert_resource(RendererCadence::new(Some(60)));
+    world.insert_resource(authority);
+
+    let now = Instant::now();
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    let in_flight_mask = world
+        .resource_mut::<RendererCadence>()
+        .demand_scheduler
+        .record_rendered(now);
+    assert_ne!(
+        in_flight_mask & (DirtyReason::PendingResourceOrAck as u16),
+        0
+    );
+
+    // Complete CPU load (now awaiting GPU upload): still dirty.
+    assert!(
+        world
+            .resource_mut::<ResidencyAuthority>()
+            .complete_cpu(job.key, 1, 8, 8)
+    );
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    let upload_mask = world
+        .resource_mut::<RendererCadence>()
+        .demand_scheduler
+        .record_rendered(now + Duration::from_millis(16));
+    assert_ne!(upload_mask & (DirtyReason::PendingResourceOrAck as u16), 0);
+
+    // Upload completes: pending work clears cleanly.
+    let mut assets = Assets::<Mesh>::default();
+    let uploaded = world
+        .resource_mut::<ResidencyAuthority>()
+        .pump_uploads(&mut assets, Some(64));
+    assert_eq!(uploaded, vec![payload_key]);
+    assert!(!world.resource::<ResidencyAuthority>().has_pending_work());
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    let clean_mask = world
+        .resource_mut::<RendererCadence>()
+        .demand_scheduler
+        .record_rendered(now + Duration::from_millis(32));
+    assert_eq!(clean_mask & (DirtyReason::PendingResourceOrAck as u16), 0);
+}

@@ -235,6 +235,7 @@ mod tests {
             edges: true,
             render_mode: RenderMode::Wireframe,
             preferred_fps: Some(120),
+            ..Default::default()
         };
 
         let first_request = app

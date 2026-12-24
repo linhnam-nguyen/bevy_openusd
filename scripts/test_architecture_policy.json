@@ -2008,6 +2008,36 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/rendering/presentation/material_variant_tests.rs"
+    },
+    {
+      "owner_file": "src/diagnostics/performance/gpu_timestamps.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/diagnostics/performance/gpu_timestamps_tests.rs"
+    },
+    {
+      "owner_file": "src/cache/render_derivative.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/cache/render_derivative_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/presentation/edge/feature_edges.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/rendering/presentation/feature_edges_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/rendering/governor.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/rendering/governor_tests.rs"
+    },
+    {
+      "owner_file": "src/app/hosts/native/delivery_metrics.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/app/native_delivery_metrics_tests.rs"
     }
   ],
   "generated_sources": [

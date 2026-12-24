@@ -18,7 +18,8 @@ pub(super) fn build_runtime_cache(
     path: &Path,
     identity: &ProjectCacheIdentity,
 ) -> Result<RuntimeManifest> {
-    let live = usd_bevy::LiveStage::open_document(path).context("capture Project stage for cache warm")?;
+    let live = usd_bevy::LiveStage::open_document(path)
+        .context("capture Project stage for cache warm")?;
     let manifest = build_runtime_cache_from_snapshot(project_root, &live, identity)?;
     prepare_document_assembly(project_root, path);
     Ok(manifest)
@@ -88,14 +89,18 @@ pub(super) fn build_runtime_cache_from_snapshot(
             "runtime cache digest mismatch for {blob_id}"
         );
     }
-    live.opened_resolver_bindings()?.context("runtime extraction has no sealed resolver bindings")?;
+    live.opened_resolver_bindings()?
+        .context("runtime extraction has no sealed resolver bindings")?;
     Ok(bundle.manifest)
 }
 
 pub(super) fn prepare_document_assembly(project_root: &Path, source: &Path) {
     let cache_root = crate::project::storage::ProjectStorageLayout::new(project_root).cache_dir();
     if let Err(error) = super::assembly::prepare_and_publish(source, &cache_root) {
-        log::warn!("derived assembly preparation failed for {}: {error:#}", source.display());
+        log::warn!(
+            "derived assembly preparation failed for {}: {error:#}",
+            source.display()
+        );
     }
 }
 

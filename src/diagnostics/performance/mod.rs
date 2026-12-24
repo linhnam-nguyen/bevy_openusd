@@ -9,13 +9,14 @@ pub mod collector;
 #[path = "metrics/counters.rs"]
 pub mod counters;
 pub mod decision;
+pub(crate) mod gpu_timestamps;
 pub mod matrix;
 #[path = "matrix/probe.rs"]
 mod matrix_probe;
 #[path = "matrix/report.rs"]
 mod matrix_report;
-mod render_profile;
 pub(crate) mod native_profile;
+mod render_profile;
 pub mod runner;
 #[path = "runner/finalize.rs"]
 mod runner_finalize;
@@ -42,6 +43,8 @@ pub use collector::{
 };
 pub use counters::{RendererCounters, collect_renderer_counters_system, start_frame_timing_system};
 pub use decision::{GroundGridDecisionHelper, SemanticDecisionHelper, SemanticSyncWorkAction};
+pub(crate) use gpu_timestamps::GpuTimestampCollector;
+pub use gpu_timestamps::GpuTimingSnapshot;
 pub use matrix::RendererMatrixRun;
 pub use matrix_report::{
     RendererMatrixCadenceReport, RendererMatrixCaseReport, RendererMatrixReport,

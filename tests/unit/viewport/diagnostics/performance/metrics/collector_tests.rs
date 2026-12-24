@@ -29,3 +29,42 @@ fn phase_metrics_conversion_and_fallback() {
     assert_eq!(metrics.stage_traversal_ms, Some(8.2));
     assert_eq!(metrics.mesh_generation_ms, Some(2.1));
 }
+
+#[test]
+fn cache_snapshot_reads_material_texture_counters_and_draw_milestones() {
+    let mut world = World::new();
+    world.init_resource::<UsdMaterialCache>();
+    world.init_resource::<UsdTextureCache>();
+    let mut counters = RendererCounters::default();
+    counters.draw_calls = 42;
+    counters.rendered_entities = 40;
+    counters.rendered_triangles = 120_000;
+    counters.edge_segments = 950;
+    counters.first_visible_ms = Some(14.0);
+    counters.canonical_ready_ms = Some(32.5);
+    counters.presented_ack_ms = Some(41.2);
+    world.insert_resource(counters);
+    world.insert_resource(EdgeOverlayStats {
+        enabled: true,
+        feature_edges_active: true,
+        total_segments: 950,
+        boundary_segments: 600,
+        non_manifold_segments: 50,
+        crease_segments: 300,
+        ..Default::default()
+    });
+
+    let snapshot = collect_cache_snapshot_from_world(&world);
+    assert_eq!(snapshot.draw_calls, 42);
+    assert_eq!(snapshot.rendered_entities, 40);
+    assert_eq!(snapshot.rendered_triangles, 120_000);
+    assert_eq!(snapshot.edge_segments, 950);
+    assert_eq!(snapshot.feature_edge_boundary_segments, 600);
+    assert_eq!(snapshot.feature_edge_non_manifold_segments, 50);
+    assert_eq!(snapshot.feature_edge_crease_segments, 300);
+    assert_eq!(snapshot.first_visible_ms, Some(14.0));
+    assert_eq!(snapshot.canonical_ready_ms, Some(32.5));
+    assert_eq!(snapshot.presented_ack_ms, Some(41.2));
+    assert_eq!(snapshot.material_hits, 0);
+    assert_eq!(snapshot.texture_hits, 0);
+}

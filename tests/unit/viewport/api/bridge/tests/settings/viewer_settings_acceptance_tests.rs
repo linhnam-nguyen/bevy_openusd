@@ -17,6 +17,7 @@ fn supported_viewer_settings_round_trip_through_bridge_and_snapshot() {
         edges: true,
         render_mode: RenderMode::Wireframe,
         preferred_fps: Some(120),
+        ..Default::default()
     };
     let environment = ViewerEnvironmentSettings {
         grid_color: ColorRgb8::new(0x10, 0x20, 0x30),

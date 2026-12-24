@@ -2,8 +2,8 @@
 
 use super::{
     BindGroup, BindGroupEntries, Buffer, BufferDescriptor, BufferUsages, ComputePassDescriptor,
-    CullView, ExtractedDraw, ExtractedView, GpuChunk, GpuChunks, GpuDraw, HashMap, HashSet,
-    InstanceChunk, InstancingBindResources, InstancingPipeline, MainEntity, MeshAllocator,
+    CullView, DownlevelFlags, ExtractedDraw, ExtractedView, GpuChunk, GpuChunks, GpuDraw, HashMap,
+    HashSet, InstanceChunk, InstancingBindResources, InstancingPipeline, MainEntity, MeshAllocator,
     PipelineCache, QueuedShadows, ROQueryItem, Read, RenderAssets, RenderCommand,
     RenderCommandResult, RenderContext, RenderDevice, RenderMesh, RenderMeshBufferInfo,
     RetainedViewEntity, SRes, Shadow, SystemParamItem, TrackedRenderPass, UsdGpuInstancing,
@@ -214,6 +214,16 @@ pub(super) fn prepare_shadow_draws(
         shadow.draws.clear();
         return;
     };
+    if !resources
+        .adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(DownlevelFlags::INDIRECT_EXECUTION)
+    {
+        shadow.chunks.clear();
+        shadow.draws.clear();
+        return;
+    }
     shadow.frame = shadow.frame.wrapping_add(1).max(1);
     let frame = shadow.frame;
     let compute_ready = resources
@@ -340,13 +350,24 @@ pub(super) fn prepare_shadow_draws(
                     )),
                 )
             };
+            // Always reset the indirect count, including zero and fallback.
+            let Some(indirect) = super::spatial_chunks::checked_indirect_args(
+                count,
+                list.fallback_count,
+                indices.range.start,
+                vertices.range.start,
+                0,
+                resources.device.features(),
+            ) else {
+                continue;
+            };
             let prepared = shadow_draws.entry(draw_key).or_insert_with(|| ShadowDraw {
                 binding_identity: identity,
                 chunk: key,
                 args: allocate(
                     &resources.device,
                     "usd_shadow_args",
-                    20,
+                    size_of::<super::spatial_chunks::IndexedDrawArgs>() as u64,
                     BufferUsages::INDIRECT | BufferUsages::COPY_DST,
                 ),
                 bind_group: create_binding(),
@@ -358,17 +379,9 @@ pub(super) fn prepare_shadow_draws(
             }
             prepared.chunk = key;
             prepared.seen = frame;
-            // Always reset the indirect count, including zero and fallback.
-            let indirect = [
-                count,
-                list.fallback_count,
-                indices.range.start,
-                vertices.range.start,
-                0,
-            ];
             resources
                 .queue
-                .write_buffer(&prepared.args, 0, bytemuck::cast_slice(&indirect));
+                .write_buffer(&prepared.args, 0, bytemuck::bytes_of(&indirect));
         }
     }
     shadow_draws.retain(|_, draw| draw.seen == frame);

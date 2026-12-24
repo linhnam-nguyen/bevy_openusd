@@ -4,7 +4,19 @@ use bevy::prelude::*;
 use std::time::Instant;
 
 use crate::app::cadence::RendererCadence;
+use crate::app::headless::OffscreenTarget;
+use crate::app::hosts::native::delivery_metrics::NativeDeliveryMetrics;
+use crate::diagnostics::performance::gpu_timestamps::GpuTimestampCollector;
+use crate::diagnostics::performance::render_profile::GeometryRenderPreparation;
 use crate::transport::FrameReadbackCorrelation;
+use crate::viewport::presentation::{DisplayToggles, EdgeOverlayStats};
+use crate::viewport::rendering::governor::{
+    FrameSampleCondition, GovernorFrameSample, GovernorStepOutcome, ViewQualityGovernor,
+};
+use crate::viewport::stage::StageInfo;
+
+const MAX_BOUNDED_ENTITY_SCAN: usize = 16_384;
+const COUNTER_SCAN_STRIDE_FRAMES: u64 = 30;
 
 /// Runtime counters for renderer frame pacing, incident diagnostics, WebRTC, and ECS health.
 #[derive(Resource, Debug, Clone)]
@@ -105,6 +117,20 @@ pub struct RendererCounters {
     pub auth_validations: u64,
     pub auth_failures: u64,
     pub auth_high_water: u64,
+
+    // Bounded draw, geometry, edge, GPU timing, and open-milestone counters
+    pub draw_calls: u64,
+    pub rendered_entities: u64,
+    pub rendered_triangles: u64,
+    pub edge_segments: u64,
+    pub first_visible_ms: Option<f64>,
+    pub canonical_ready_ms: Option<f64>,
+    pub presented_ack_ms: Option<f64>,
+    pub gpu_frame_duration_ms: Option<f64>,
+    session_start_instant: Option<Instant>,
+    last_recorded_gpu_submission_id: Option<u64>,
+    last_observed_target_generation: Option<u64>,
+    last_observed_render_mode: Option<viewport_protocol::RenderMode>,
 }
 
 impl Default for RendererCounters {
@@ -201,6 +227,19 @@ impl Default for RendererCounters {
             auth_validations: 0,
             auth_failures: 0,
             auth_high_water: 0,
+
+            draw_calls: 0,
+            rendered_entities: 0,
+            rendered_triangles: 0,
+            edge_segments: 0,
+            first_visible_ms: None,
+            canonical_ready_ms: None,
+            presented_ack_ms: None,
+            gpu_frame_duration_ms: None,
+            session_start_instant: None,
+            last_recorded_gpu_submission_id: None,
+            last_observed_target_generation: None,
+            last_observed_render_mode: None,
         }
     }
 }
@@ -284,6 +323,19 @@ impl RendererCounters {
         self.auth_validations = 0;
         self.auth_failures = 0;
         self.auth_high_water = 0;
+
+        self.draw_calls = 0;
+        self.rendered_entities = 0;
+        self.rendered_triangles = 0;
+        self.edge_segments = 0;
+        self.first_visible_ms = None;
+        self.canonical_ready_ms = None;
+        self.presented_ack_ms = None;
+        self.gpu_frame_duration_ms = None;
+        self.session_start_instant = None;
+        self.last_recorded_gpu_submission_id = None;
+        self.last_observed_target_generation = None;
+        self.last_observed_render_mode = None;
     }
 
     pub fn record_query_latency_ms(&mut self, latency_ms: f64) {
@@ -329,12 +381,39 @@ pub fn start_frame_timing_system(
 }
 
 /// Collects frame CPU duration and inter-frame wall-clock delta in the `Last` schedule.
+#[allow(clippy::too_many_arguments)]
 pub fn collect_renderer_counters_system(
     mut counters: ResMut<RendererCounters>,
     cadence: Option<Res<RendererCadence>>,
     frame_transport: Option<Res<crate::transport::FrameTransportResource>>,
+    telemetry: (
+        Option<Res<GpuTimestampCollector>>,
+        Option<Res<EdgeOverlayStats>>,
+        Option<Res<usd_bevy::ProjectionStats>>,
+        Option<Res<NativeDeliveryMetrics>>,
+        Option<Res<GeometryRenderPreparation>>,
+    ),
+    view_state: (
+        Option<Res<DisplayToggles>>,
+        Option<Res<StageInfo>>,
+        Option<Res<OffscreenTarget>>,
+        Query<&bevy::window::Window>,
+    ),
+    mut governor: Option<ResMut<ViewQualityGovernor>>,
+    meshes: Option<Res<Assets<Mesh>>>,
+    rendered_meshes: Query<
+        (&Mesh3d, Option<&InheritedVisibility>),
+        Without<crate::viewport::presentation::EdgeOverlay>,
+    >,
+    edge_overlays: Query<
+        Option<&InheritedVisibility>,
+        With<crate::viewport::presentation::EdgeOverlay>,
+    >,
 ) {
+    let (gpu_timestamps, edge_stats, proj_stats, native_delivery, render_prep) = telemetry;
+    let (toggles, stage_info, offscreen_target, windows) = view_state;
     let now = Instant::now();
+    let session_start = *counters.session_start_instant.get_or_insert(now);
     counters.frame_count += 1;
 
     let cpu_duration = if let Some(start) = counters.frame_start_instant {
@@ -362,6 +441,205 @@ pub fn collect_renderer_counters_system(
         let snapshot = frame_transport.0.snapshot();
         counters.actual_readback_fps = snapshot.readback_fps;
         counters.actual_encoder_push_fps = snapshot.encoder_push_fps;
+        if counters.presented_ack_ms.is_none() && snapshot.encoder_pushed > 0 {
+            counters.presented_ack_ms =
+                Some(now.duration_since(session_start).as_secs_f64() * 1000.0);
+        }
+    }
+    if let Some(native_delivery) = native_delivery {
+        let snapshot = native_delivery.snapshot();
+        if let Some(ack_ms) = snapshot.first_presented_ack_ms {
+            counters.presented_ack_ms = Some(ack_ms);
+        }
+    }
+    if let Some(edge_stats) = edge_stats {
+        counters.edge_segments = edge_stats.total_segments;
+    }
+    if let Some(proj_stats) = proj_stats
+        && counters.canonical_ready_ms.is_none()
+    {
+        counters.canonical_ready_ms = proj_stats.initial_projection_ms;
+    }
+
+    if counters.frame_count == 1
+        || counters
+            .frame_count
+            .is_multiple_of(COUNTER_SCAN_STRIDE_FRAMES)
+    {
+        let mut visible_entities = 0u64;
+        let mut triangles = 0u64;
+        for (mesh_3d, visibility) in rendered_meshes.iter().take(MAX_BOUNDED_ENTITY_SCAN) {
+            if visibility.is_some_and(|vis| !vis.get()) {
+                continue;
+            }
+            visible_entities = visible_entities.saturating_add(1);
+            if let Some(mesh_assets) = meshes.as_deref()
+                && let Some(mesh) = mesh_assets.get(&mesh_3d.0)
+            {
+                let count = mesh_triangle_count(mesh);
+                triangles = triangles.saturating_add(count);
+            }
+        }
+        let visible_edge_overlays = edge_overlays
+            .iter()
+            .take(MAX_BOUNDED_ENTITY_SCAN)
+            .filter(|visibility| visibility.is_none_or(|vis| vis.get()))
+            .count() as u64;
+        counters.rendered_entities = visible_entities;
+        counters.rendered_triangles = triangles;
+        counters.draw_calls = visible_entities.saturating_add(visible_edge_overlays);
+        if counters.first_visible_ms.is_none() && visible_entities > 0 {
+            counters.first_visible_ms =
+                Some(now.duration_since(session_start).as_secs_f64() * 1000.0);
+        }
+    }
+
+    if let Some(gpu_timestamps) = gpu_timestamps.as_deref() {
+        counters.gpu_frame_duration_ms = advance_gpu_duration_sample(
+            &mut counters.last_recorded_gpu_submission_id,
+            gpu_timestamps.latest_gpu_sample(),
+        );
+    }
+
+    if let Some(ref mut governor) = governor {
+        let mut render_mode_changed = false;
+        if let Some(toggles) = toggles.as_deref() {
+            governor.sync_configuration(
+                toggles.renderer.quality_policy,
+                toggles.renderer.quality_floor,
+            );
+            let current_mode = toggles.renderer.render_mode;
+            render_mode_changed = counters
+                .last_observed_render_mode
+                .is_some_and(|previous| previous != current_mode);
+            counters.last_observed_render_mode = Some(current_mode);
+        }
+        let epoch = stage_info
+            .as_deref()
+            .map(|info| info.activation_generation)
+            .or_else(|| {
+                gpu_timestamps
+                    .as_deref()
+                    .map(|ts| ts.current_epoch().scene_epoch)
+            })
+            .unwrap_or_else(|| governor.epoch());
+        governor.reset_for_epoch(epoch);
+        if render_mode_changed {
+            governor.reset_window();
+        }
+
+        let target_fps = counters.effective_renderer_target_fps.unwrap_or(60).max(1);
+        let target_frame_ms = 1000.0 / f64::from(target_fps);
+        let current_target_gen = offscreen_target.as_deref().map(|target| target.generation);
+        let target_resized = current_target_gen.is_some()
+            && counters.last_observed_target_generation.is_some()
+            && current_target_gen != counters.last_observed_target_generation;
+        counters.last_observed_target_generation = current_target_gen;
+
+        let surface_vsync = if offscreen_target.is_none()
+            && windows.iter().any(|window| {
+                matches!(
+                    window.present_mode,
+                    bevy::window::PresentMode::Fifo | bevy::window::PresentMode::AutoVsync
+                )
+            }) {
+            SurfaceVsyncMode::Active
+        } else {
+            SurfaceVsyncMode::Inactive
+        };
+        let vsync_clamped = is_vsync_clamped_sample(
+            surface_vsync,
+            counters.gpu_frame_duration_ms,
+            counters.frame_wall_interval_ms,
+            counters.frame_cpu_duration_ms,
+            target_frame_ms,
+        );
+        let condition = if counters.frame_count <= 2 {
+            FrameSampleCondition::Warmup
+        } else if target_resized {
+            FrameSampleCondition::ResizeTransition
+        } else if vsync_clamped {
+            FrameSampleCondition::VsyncClamped
+        } else {
+            FrameSampleCondition::SteadyState
+        };
+        let sample = GovernorFrameSample {
+            epoch,
+            target_frame_ms,
+            cpu_duration_ms: counters.frame_cpu_duration_ms,
+            gpu_duration_ms: counters.gpu_frame_duration_ms,
+            upload_duration_ms: render_prep
+                .as_deref()
+                .map(|prep| prep.render_mesh_prepare_upload_ms),
+            rendered_triangles: counters.rendered_triangles,
+            draw_calls: counters.draw_calls,
+            condition,
+        };
+        match governor.observe(sample, now) {
+            GovernorStepOutcome::Downgraded(level) | GovernorStepOutcome::Upgraded(level) => {
+                bevy::log::debug!(
+                    "view quality governor transitioned to {level:?} (bottleneck={:?}, ignored={})",
+                    governor.bottleneck(),
+                    governor.ignored_samples()
+                );
+            }
+            GovernorStepOutcome::Ignored
+            | GovernorStepOutcome::FixedUnchanged
+            | GovernorStepOutcome::Steady => {}
+        }
+    }
+}
+
+fn advance_gpu_duration_sample(
+    last_recorded_submission_id: &mut Option<u64>,
+    latest_sample: Option<(u64, f64)>,
+) -> Option<f64> {
+    match latest_sample {
+        Some((submission_id, duration_ms)) => {
+            if *last_recorded_submission_id == Some(submission_id) {
+                None
+            } else {
+                *last_recorded_submission_id = Some(submission_id);
+                Some(duration_ms)
+            }
+        }
+        None => {
+            *last_recorded_submission_id = None;
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceVsyncMode {
+    Active,
+    Inactive,
+}
+
+fn is_vsync_clamped_sample(
+    surface_vsync: SurfaceVsyncMode,
+    gpu_duration_ms: Option<f64>,
+    wall_interval_ms: Option<f64>,
+    cpu_duration_ms: f64,
+    target_frame_ms: f64,
+) -> bool {
+    surface_vsync == SurfaceVsyncMode::Active
+        && gpu_duration_ms.is_none()
+        && wall_interval_ms.is_some_and(|wall_ms| {
+            (wall_ms - target_frame_ms).abs() <= target_frame_ms * 0.05
+                && cpu_duration_ms < target_frame_ms * 0.85
+        })
+}
+
+fn mesh_triangle_count(mesh: &Mesh) -> u64 {
+    let elem_count = match mesh.indices() {
+        Some(indices) => indices.len(),
+        None => mesh.count_vertices(),
+    };
+    match mesh.primitive_topology() {
+        bevy::mesh::PrimitiveTopology::TriangleList => (elem_count / 3) as u64,
+        bevy::mesh::PrimitiveTopology::TriangleStrip => elem_count.saturating_sub(2) as u64,
+        _ => 0,
     }
 }
 

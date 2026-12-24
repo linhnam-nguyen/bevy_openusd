@@ -22,6 +22,10 @@ use super::blobs::{
     BlobStore, FilesystemBlobStore, OBJECTS_DIRECTORY, decode_mesh_payload, mesh_payload_version,
     read_mesh_payload,
 };
+use super::render_derivative::{
+    IndexWidth, MAX_IN_MEMORY_DERIVATIVE_BYTES, OverdrawMode, RENDER_DERIVATIVE_RECIPE,
+    RenderDerivativePolicy, prepare_render_derivative,
+};
 use super::{ProjectCacheIdentity, ProjectCacheState, ProjectCacheStore};
 use crate::document::runtime::delivery::{RUNTIME_HIERARCHY_VERSION, RuntimeHierarchyBlob};
 use crate::document::runtime::payload::{
@@ -186,6 +190,35 @@ pub(crate) fn hydrate_project_cache(
             cache.remember_authored_black_border(handle, texture_black_axes[id]);
         }
     });
+    let derivative_policy = RenderDerivativePolicy::from_env();
+    let opaque_meshes: HashSet<&str> = if matches!(
+        derivative_policy,
+        RenderDerivativePolicy::Enabled {
+            overdraw: OverdrawMode::OpaqueQualified
+        }
+    ) {
+        let mut eligible = HashSet::new();
+        let mut disqualified = HashSet::new();
+        for entity in &hierarchy.entities {
+            let Some(geometry) = &entity.geometry else {
+                continue;
+            };
+            let is_opaque = entity
+                .material_blob_id
+                .as_ref()
+                .and_then(|mat_id| material_payloads.get(mat_id))
+                .is_some_and(|material| matches!(material.alpha_mode, RuntimeAlphaMode::Opaque));
+            if is_opaque {
+                eligible.insert(geometry.blob_id.as_str());
+            } else {
+                disqualified.insert(geometry.blob_id.as_str());
+            }
+        }
+        eligible.retain(|id| !disqualified.contains(id));
+        eligible
+    } else {
+        HashSet::new()
+    };
     let material_handles = {
         let mut assets = world.resource_mut::<Assets<StandardMaterial>>();
         material_payloads
@@ -196,11 +229,55 @@ pub(crate) fn hydrate_project_cache(
             })
             .collect::<Result<HashMap<_, _>>>()?
     };
+
+    let mut derivative_budget_remaining = MAX_IN_MEMORY_DERIVATIVE_BYTES;
     let mesh_handles = {
         let mut assets = world.resource_mut::<Assets<Mesh>>();
         meshes
             .into_iter()
-            .map(|(id, mesh, _byte_size)| (id, assets.add(mesh)))
+            .map(|(id, mesh, byte_size)| {
+                let render_mesh = match derivative_policy {
+                    RenderDerivativePolicy::Disabled => mesh,
+                    RenderDerivativePolicy::Enabled { overdraw } => {
+                        if byte_size <= derivative_budget_remaining {
+                            let effective_overdraw = match overdraw {
+                                OverdrawMode::Disabled => OverdrawMode::Disabled,
+                                OverdrawMode::OpaqueQualified => {
+                                    if opaque_meshes.contains(id.as_str()) {
+                                        OverdrawMode::OpaqueQualified
+                                    } else {
+                                        OverdrawMode::Disabled
+                                    }
+                                }
+                            };
+                            if let Some(derived) =
+                                prepare_render_derivative(&mesh, effective_overdraw)
+                            {
+                                debug_assert_eq!(derived.recipe, RENDER_DERIVATIVE_RECIPE);
+                                derivative_budget_remaining =
+                                    derivative_budget_remaining.saturating_sub(byte_size);
+                                let width_label = match derived.index_width {
+                                    IndexWidth::U16 => "u16",
+                                    IndexWidth::U32 => "u32",
+                                };
+                                log::debug!(
+                                    "hydrated in-memory render derivative for {id}: recipe={}, index_width={width_label}, overdraw={:?}, triangles={}",
+                                    derived.recipe,
+                                    derived.overdraw_mode,
+                                    derived.triangle_count,
+                                );
+                                derived.mesh
+                            } else {
+                                mesh
+                            }
+                        } else {
+                            mesh
+                        }
+                    }
+                };
+                let handle = assets.add(render_mesh);
+                (id, handle)
+            })
             .collect::<HashMap<_, _>>()
     };
 

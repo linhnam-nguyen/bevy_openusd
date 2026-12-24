@@ -195,7 +195,7 @@ fn first_factory(candidates: &[EncoderCandidate], codec: CodecId) -> Option<Stri
         .map(|candidate| candidate.factory_name.clone())
 }
 
-fn classify_encoder(factory_name: &str) -> EncoderTier {
+pub(super) fn classify_encoder(factory_name: &str) -> EncoderTier {
     if factory_name.starts_with("nv") {
         EncoderTier::KnownDiscreteGpu
     } else if matches!(factory_name, "x264enc" | "x265enc" | "svtav1enc") {

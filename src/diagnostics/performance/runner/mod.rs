@@ -110,7 +110,7 @@ pub fn benchmark_stepper_system(world: &mut World) {
                 frame_index: counters.frame_count,
                 cpu_duration_ms: counters.frame_cpu_duration_ms,
                 wall_interval_ms: counters.frame_wall_interval_ms,
-                gpu_duration_ms: None,
+                gpu_duration_ms: counters.gpu_frame_duration_ms,
             });
             if run_state.warmup_frames_remaining == 0 {
                 run_state.measurement_started = true;
@@ -141,7 +141,7 @@ pub fn benchmark_stepper_system(world: &mut World) {
                 frame_index: counters.frame_count,
                 cpu_duration_ms: counters.frame_cpu_duration_ms,
                 wall_interval_ms: counters.frame_wall_interval_ms,
-                gpu_duration_ms: None,
+                gpu_duration_ms: counters.gpu_frame_duration_ms,
             });
             if run_state.target_frames_remaining == 0 {
                 run_state.is_completed = true;

@@ -17,10 +17,11 @@ pub use scene::{
 };
 pub use selection::SelectionReadModel;
 pub use settings::{
-    DEFAULT_GIZMO_SIZE_LEVEL, GizmoSizePreset, MAX_GIZMO_SIZE_LEVEL, MIN_GIZMO_SIZE_LEVEL,
-    RendererConfiguration, SamplingPreference, SamplingProvider, SamplingReadModel,
-    SectionBoxReadModel, SelectionPresentationSettings, ViewerEnvironmentSettings,
-    ViewerSettingsCapabilities, ViewerSettingsReadModel,
+    DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG, DEFAULT_GIZMO_SIZE_LEVEL, GizmoSizePreset,
+    MAX_FEATURE_EDGE_CREASE_ANGLE_DEG, MAX_GIZMO_SIZE_LEVEL, MIN_FEATURE_EDGE_CREASE_ANGLE_DEG,
+    MIN_GIZMO_SIZE_LEVEL, QualityFloor, QualityPolicy, RendererConfiguration, SamplingPreference,
+    SamplingProvider, SamplingReadModel, SectionBoxReadModel, SelectionPresentationSettings,
+    ViewerEnvironmentSettings, ViewerSettingsCapabilities, ViewerSettingsReadModel,
 };
 pub use viewport::{
     PresentationReadModel, TimelinePlaybackReadiness, TimelineReadModel, ViewportReadModel,

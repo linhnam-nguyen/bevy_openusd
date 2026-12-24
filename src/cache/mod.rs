@@ -33,6 +33,7 @@ mod lookup;
 mod mesh_codec;
 mod mesh_v3;
 mod preparation;
+pub(crate) mod render_derivative;
 pub(crate) mod retention;
 pub(crate) mod scene;
 pub(crate) mod sync;

@@ -1,6 +1,7 @@
 //! In-process Bevy owner. The UI/IPC endpoint never receives the World or Stage.
 
 mod control;
+pub(crate) mod delivery_metrics;
 mod error;
 pub use error::{NativeError, NativeErrorKind};
 mod document_recovery;
@@ -154,6 +155,10 @@ impl RendererState {
         });
         app.add_plugins(plugins);
         app.insert_resource(NativePresentation)
+            .insert_resource(delivery_metrics::NativeDeliveryMetrics::new(
+                delivery_metrics::NativeDeliveryRoute::SharedGpuTexture,
+            ))
+            .init_resource::<crate::viewport::rendering::governor::ViewQualityGovernor>()
             .insert_resource(HostProjectRegistry(options.registry_path))
             .init_resource::<HostUiInputCapture>()
             .add_plugins(HeadlessRenderPlugin {
@@ -201,6 +206,7 @@ impl RendererState {
         // Keep the exact device/queue handles before that transfer. Never ask
         // the main app to retrieve RenderApp again after cleanup.
         let context = gpu::context(&mut app)?;
+        crate::diagnostics::performance::gpu_timestamps::install(&mut app);
         app.cleanup();
         // Fail closed on the actual product composition path, not only on
         // the isolated application-bus test fixture.
@@ -787,6 +793,29 @@ impl RendererState {
                 Ok(NativePresentOutcome::Submitted) if self.control.presented(&config) => {
                     self.last_presented_activation = Some(activation);
                     self.profile.count("accepted_present_submissions", 1);
+                    if let Some(mut delivery) =
+                        self.app
+                            .world_mut()
+                            .get_resource_mut::<delivery_metrics::NativeDeliveryMetrics>()
+                    {
+                        delivery.record_submitted(config.metrics.generation, activation);
+                        if self.profile.enabled() {
+                            let snapshot = delivery.snapshot();
+                            self.profile
+                                .count("delivery_cpu_copy_bytes", snapshot.cpu_copy_bytes);
+                            if snapshot.submitted_frames == 1 {
+                                eprintln!(
+                                    "[native-profile] delivery_route={:?} ack_gen={:?} ack_activation={:?} deferred={} first_ack_ms={:?} cpu_copy_bytes={}",
+                                    snapshot.route,
+                                    snapshot.displayed_ack_generation,
+                                    snapshot.displayed_ack_activation,
+                                    snapshot.deferred_frames,
+                                    snapshot.first_presented_ack_ms,
+                                    snapshot.cpu_copy_bytes,
+                                );
+                            }
+                        }
+                    }
                 }
                 Ok(NativePresentOutcome::Submitted) => {
                     retirement::hide_checked(self)?;
@@ -794,6 +823,13 @@ impl RendererState {
                 }
                 Ok(NativePresentOutcome::Deferred) => {
                     self.profile.count("deferred_presentation", 1);
+                    if let Some(mut delivery) =
+                        self.app
+                            .world_mut()
+                            .get_resource_mut::<delivery_metrics::NativeDeliveryMetrics>()
+                    {
+                        delivery.record_deferred();
+                    }
                     if self.diagnostic_mode != NativeDiagnosticMode::Full {
                         self.control.unavailable_for(
                             &config,
@@ -849,11 +885,12 @@ impl RendererState {
         self.profile
             .elapsed("presentation_cpu", presentation_started);
         self.profile.duration("owner_step_cpu", started.elapsed());
+        let _ = RendererCadence::sync_demand_dirty_reasons(self.app.world_mut());
         let interval = self
             .app
-            .world()
-            .get_resource::<RendererCadence>()
-            .and_then(RendererCadence::wait_duration);
+            .world_mut()
+            .get_resource_mut::<RendererCadence>()
+            .and_then(|mut cadence| cadence.record_frame_and_wait(Instant::now()));
         let wait = interval.map(|wait| wait.saturating_sub(started.elapsed()));
         if let Some(wait) = wait {
             self.profile.duration("requested_owner_wait", wait);

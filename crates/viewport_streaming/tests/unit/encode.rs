@@ -1,4 +1,28 @@
-use super::caps::{raw_video_caps, rgba_byte_count, sync_frame_event};
+use super::caps::{EncoderTier, raw_video_caps, rgba_byte_count, sync_frame_event};
+use super::pipeline::WebRtcEncodeRoute;
+
+#[test]
+fn encode_route_classifies_hardware_and_software_encoders_truthfully() {
+    let nvenc = WebRtcEncodeRoute::classify("nvh265enc");
+    assert!(nvenc.uses_cpu_readback());
+    assert!(nvenc.uses_hardware_encoder());
+    assert_eq!(nvenc.diagnostic_label(), "async_readback_hardware_encode");
+    assert_eq!(
+        nvenc,
+        WebRtcEncodeRoute::AsyncReadbackHardwareEncode {
+            encoder_factory: "nvh265enc".to_owned(),
+            tier: EncoderTier::KnownDiscreteGpu,
+        }
+    );
+
+    let software = WebRtcEncodeRoute::classify("x264enc");
+    assert!(software.uses_cpu_readback());
+    assert!(!software.uses_hardware_encoder());
+    assert_eq!(
+        software.diagnostic_label(),
+        "async_readback_software_encode"
+    );
+}
 
 #[test]
 fn rgba_byte_count_matches_active_caps_shape() {

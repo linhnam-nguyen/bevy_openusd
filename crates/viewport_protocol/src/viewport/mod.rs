@@ -38,12 +38,13 @@ pub use editor::{
 pub use events::{ViewportEvent, ViewportEventEnvelope, ViewportWireMessage};
 pub use read_models::{
     CameraOrientationReadModel, CameraProjectionMode, CameraSource, ColorRgb8, CurveTuning,
-    DEFAULT_GIZMO_SIZE_LEVEL, FocusMode, GizmoSizePreset, GroundGridOrigin, InitialGpuProjection,
-    MAX_GIZMO_SIZE_LEVEL, MIN_GIZMO_SIZE_LEVEL, OverlayKind, PresentationReadModel,
-    PrimNodeReadModel, RenderMode, RendererConfiguration, SamplingPreference, SamplingProvider,
-    SamplingReadModel, SceneAnchor, SceneChildrenPage, ScenePageReference, SceneReadModel,
-    SceneSearchMatch, SectionBoxReadModel, SelectionPresentationSettings, SelectionReadModel,
-    StageLoadState, StageReadModel, StandardView, TimelinePlaybackReadiness, TimelineReadModel,
-    ViewerEnvironmentSettings, ViewerSettingsCapabilities, ViewerSettingsReadModel,
-    ViewportReadModel,
+    DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG, DEFAULT_GIZMO_SIZE_LEVEL, FocusMode, GizmoSizePreset,
+    GroundGridOrigin, InitialGpuProjection, MAX_FEATURE_EDGE_CREASE_ANGLE_DEG,
+    MAX_GIZMO_SIZE_LEVEL, MIN_FEATURE_EDGE_CREASE_ANGLE_DEG, MIN_GIZMO_SIZE_LEVEL, OverlayKind,
+    PresentationReadModel, PrimNodeReadModel, QualityFloor, QualityPolicy, RenderMode,
+    RendererConfiguration, SamplingPreference, SamplingProvider, SamplingReadModel, SceneAnchor,
+    SceneChildrenPage, ScenePageReference, SceneReadModel, SceneSearchMatch, SectionBoxReadModel,
+    SelectionPresentationSettings, SelectionReadModel, StageLoadState, StageReadModel,
+    StandardView, TimelinePlaybackReadiness, TimelineReadModel, ViewerEnvironmentSettings,
+    ViewerSettingsCapabilities, ViewerSettingsReadModel, ViewportReadModel,
 };
