@@ -30,10 +30,33 @@ pub(super) struct BlobDigestMismatch {
 
 impl std::fmt::Display for BlobDigestMismatch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "blob digest mismatch for {}: stored bytes hash to {}", self.expected, self.actual)
+        write!(
+            formatter,
+            "blob digest mismatch for {}: stored bytes hash to {}",
+            self.expected, self.actual
+        )
     }
 }
 impl std::error::Error for BlobDigestMismatch {}
+
+#[derive(Debug)]
+pub(super) struct BlobSizeLimitExceeded {
+    blob_id: String,
+    max_bytes: usize,
+    observed_bytes: u64,
+}
+
+impl std::fmt::Display for BlobSizeLimitExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "blob {} exceeds its encoded byte limit ({} > {})",
+            self.blob_id, self.observed_bytes, self.max_bytes
+        )
+    }
+}
+
+impl std::error::Error for BlobSizeLimitExceeded {}
 
 /// Storage interface for content-addressed derived payloads.
 pub(crate) trait BlobStore {
@@ -50,6 +73,15 @@ pub(crate) trait BlobStore {
         );
         Ok(bytes)
     }
+}
+
+/// Outcome of verifying an existing CAS blob under an explicit byte ceiling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BoundedBlobVerifyOutcome {
+    Valid,
+    Missing,
+    DigestMismatch,
+    SizeLimitExceeded { observed_bytes: u64 },
 }
 
 /// Immutable mesh payload prepared on the Bevy owner thread and persisted by
@@ -79,7 +111,7 @@ impl FilesystemBlobStore {
         Ok(Self { root })
     }
 
-    fn object_path(&self, id: &BlobId) -> Result<PathBuf> {
+    pub(super) fn object_path(&self, id: &BlobId) -> Result<PathBuf> {
         validate_blob_id(id)?;
         Ok(self.root.join(&id.0[..2]).join(format!("{}.blob", id.0)))
     }
@@ -108,8 +140,8 @@ impl BlobStore for FilesystemBlobStore {
             // errors and aliases must never be treated as corrupt content.
             match self.get(&id) {
                 Ok(Some(_)) => return Ok(id),
-                Ok(None) => {},
-                Err(error) if error.downcast_ref::<BlobDigestMismatch>().is_some() => {},
+                Ok(None) => {}
+                Err(error) if error.downcast_ref::<BlobDigestMismatch>().is_some() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -137,9 +169,59 @@ impl BlobStore for FilesystemBlobStore {
 }
 
 impl FilesystemBlobStore {
+    pub(crate) fn verify_bounded(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+    ) -> Result<BoundedBlobVerifyOutcome> {
+        match self.read_object(id, Some(max_bytes)) {
+            Ok(Some(_)) => Ok(BoundedBlobVerifyOutcome::Valid),
+            Ok(None) => Ok(BoundedBlobVerifyOutcome::Missing),
+            Err(error) if error.downcast_ref::<BlobDigestMismatch>().is_some() => {
+                Ok(BoundedBlobVerifyOutcome::DigestMismatch)
+            }
+            Err(error) => {
+                if let Some(limit) = error.downcast_ref::<BlobSizeLimitExceeded>() {
+                    Ok(BoundedBlobVerifyOutcome::SizeLimitExceeded {
+                        observed_bytes: limit.observed_bytes,
+                    })
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn put_bounded(&self, bytes: &[u8], max_bytes: usize) -> Result<Option<BlobId>> {
+        let id = BlobId(blake3::hash(bytes).to_hex().to_string());
+        if bytes.len() > max_bytes {
+            return Err(BlobSizeLimitExceeded {
+                blob_id: id.0,
+                max_bytes,
+                observed_bytes: bytes.len() as u64,
+            }
+            .into());
+        }
+        let destination = self.object_path(&id)?;
+        if super::sync::qualify_cache_file(&destination, false)? {
+            match self.verify_bounded(&id, max_bytes)? {
+                BoundedBlobVerifyOutcome::Valid => return Ok(Some(id)),
+                BoundedBlobVerifyOutcome::Missing | BoundedBlobVerifyOutcome::DigestMismatch => {}
+                BoundedBlobVerifyOutcome::SizeLimitExceeded { .. } => return Ok(None),
+            }
+        }
+        super::sync::qualify_cache_file(&destination, true)?;
+        let temporary = self.temporary_path(&id)?;
+        super::sync::write_bytes_atomic_durable(&temporary, &destination, bytes)
+            .with_context(|| format!("publish blob {}", id.0))?;
+        Ok(Some(id))
+    }
+
     fn read_object(&self, id: &BlobId, max_bytes: Option<usize>) -> Result<Option<Vec<u8>>> {
         let path = self.object_path(id)?;
-        if !super::sync::qualify_cache_file(&path, false)? { return Ok(None); }
+        if !super::sync::qualify_cache_file(&path, false)? {
+            return Ok(None);
+        }
         let mut file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -149,36 +231,42 @@ impl FilesystemBlobStore {
         };
         let mut bytes = Vec::new();
         if let Some(max_bytes) = max_bytes {
-            anyhow::ensure!(
-                file.metadata()?.len() <= max_bytes as u64,
-                "blob {} exceeds its encoded byte limit",
-                id.0
-            );
+            let file_len = file.metadata()?.len();
+            if file_len > max_bytes as u64 {
+                return Err(BlobSizeLimitExceeded {
+                    blob_id: id.0.clone(),
+                    max_bytes,
+                    observed_bytes: file_len,
+                }
+                .into());
+            }
             file.take((max_bytes as u64).saturating_add(1))
                 .read_to_end(&mut bytes)?;
-            anyhow::ensure!(
-                bytes.len() <= max_bytes,
-                "blob {} exceeds its encoded byte limit",
-                id.0
-            );
+            if bytes.len() > max_bytes {
+                return Err(BlobSizeLimitExceeded {
+                    blob_id: id.0.clone(),
+                    max_bytes,
+                    observed_bytes: bytes.len() as u64,
+                }
+                .into());
+            }
         } else {
             file.read_to_end(&mut bytes)?;
         }
         let actual = blake3::hash(&bytes).to_hex().to_string();
         if actual != id.0 {
-            return Err(BlobDigestMismatch { expected: id.0.clone(), actual }.into());
+            return Err(BlobDigestMismatch {
+                expected: id.0.clone(),
+                actual,
+            }
+            .into());
         }
         Ok(Some(bytes))
     }
 }
 
 fn validate_blob_id(id: &BlobId) -> Result<()> {
-    if id.0.len() != 64
-        || !id
-            .0
-            .chars()
-            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
-    {
+    if !super::is_valid_lower_hex_64(&id.0) {
         bail!(
             "invalid blob id {:?}: expected 64 lowercase hexadecimal characters",
             id.0

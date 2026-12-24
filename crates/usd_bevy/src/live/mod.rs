@@ -2,6 +2,7 @@
 
 mod animation;
 mod author;
+mod binary_backing;
 mod change;
 mod deformed_sort;
 mod index;
@@ -25,6 +26,11 @@ pub(crate) mod visual_stage;
 
 pub use animation::AnimatedPrims;
 pub use author::{TransformHistory, author_transform, current_transform};
+pub use binary_backing::{
+    BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission, DEFAULT_MAX_BINARY_LAYER_BYTES,
+    LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, QualifiedBinaryLayer, RegistryBinaryAdmission,
+    layer_mirror_key,
+};
 pub use change::{
     LiveRevision, PendingStageChanges, PersistedChangeSnapshot, StageChange, StageChangeBatch,
 };
@@ -48,10 +54,7 @@ pub use projection::{
 pub use projection_plan::{ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry};
 pub use reconcile::{apply_change_batch, apply_changes};
 pub use stage::{AuthoredSuppressionGuard, LiveStage, VisualContextId};
-pub use visual_stage::{
-    BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission, OpenedSourceProof, PreparedDocumentSource,
-    QualifiedBinaryBacking, QualifiedBinaryLayer, RegistryBinaryAdmission, SourceFingerprint,
-};
+pub use visual_stage::{OpenedSourceProof, PreparedDocumentSource, SourceFingerprint};
 
 use bevy::app::{App, Plugin, Update};
 use bevy::prelude::*;

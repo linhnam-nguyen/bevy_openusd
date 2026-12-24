@@ -137,16 +137,23 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
     } else {
         None
     };
-    let scene_path = crate::project::scene::authoring::scene_path(project_root, descriptor.scene_id);
+    let scene_path =
+        crate::project::scene::authoring::scene_path(project_root, descriptor.scene_id);
     let live = usd_bevy::LiveStage::open_document(&scene_path)
         .context("capture Scene source before extraction")?;
     let revision_identity = super::super::identity::scene_revision_identity_from_snapshot(
-        project_root, descriptor.scene_id, viewport_protocol::RuntimeProfile::NativeMedium,
-        descriptor.config_hash, &live,
-    ).context("qualify captured Scene cache revision")?;
+        project_root,
+        descriptor.scene_id,
+        viewport_protocol::RuntimeProfile::NativeMedium,
+        descriptor.config_hash,
+        &live,
+    )
+    .context("qualify captured Scene cache revision")?;
     if let Some(expected_hash) = caller_source_content_hash {
-        ensure!(expected_hash == revision_identity.source_closure_digest,
-            "Scene source changed before cache build");
+        ensure!(
+            expected_hash == revision_identity.source_closure_digest,
+            "Scene source changed before cache build"
+        );
     }
     if managed && super::super::sync::qualified_cache_root(project_root, false)?.is_none() {
         return Ok(None);
@@ -230,12 +237,13 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
                 vec![revision_identity.storage_key()],
                 Vec::new(),
             )?;
-            let (index, spatial) = super::super::scene::build::build_scene_cache_index_from_snapshot(
-                project_root,
-                descriptor.scene_id,
-                descriptor.generation,
-                &live,
-            )?;
+            let (index, spatial) =
+                super::super::scene::build::build_scene_cache_index_from_snapshot(
+                    project_root,
+                    descriptor.scene_id,
+                    descriptor.generation,
+                    &live,
+                )?;
             let stats = super::super::scene::update::IncrementalBuildStats::full_fallback(
                 super::super::changes::FullRebuildReason::MissingBaseRevision,
                 &index,
@@ -261,7 +269,8 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         } else {
             super::super::changes::FullRebuildReason::MissingBaseRevision
         };
-        let stats = super::super::scene::update::IncrementalBuildStats::full_fallback(reason, &index);
+        let stats =
+            super::super::scene::update::IncrementalBuildStats::full_fallback(reason, &index);
         (index, spatial, pin, stats)
     };
     let payload_bytes = index
@@ -294,7 +303,8 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             id: descriptor.scene_id.to_string(),
         };
         ensure!(
-            crate::project::assets::closure::target_content_hash(project_root, &target)? == expected,
+            crate::project::assets::closure::target_content_hash(project_root, &target)?
+                == expected,
             "Scene source changed during cache build"
         );
     }
@@ -326,6 +336,26 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         )
         .map_err(|error| log::warn!("[project-cache] BIM component unavailable: {error:#}"))
         .ok();
+    let prepared_mirrors = super::super::layer_mirror::LayerMirrorStore::new(project_root)
+        .warm_mirrors_for_sealed_stage(
+            descriptor.scene_id,
+            descriptor.generation,
+            &revision_identity,
+            &live,
+        )
+        .map_err(|error| log::warn!("[project-cache] layer binary mirrors unavailable: {error:#}"))
+        .ok();
+    if let Some(mirrors) = prepared_mirrors.as_ref() {
+        log::debug!(
+            "[project-cache] warmed layer binary mirrors for scene {}: eligible={} generated={} reused={} skipped={} bytes={}",
+            descriptor.scene_id,
+            mirrors.stats.eligible_layers,
+            mirrors.stats.generated_layers,
+            mirrors.stats.reused_layers,
+            mirrors.stats.skipped_layers,
+            mirrors.stats.total_artifact_bytes,
+        );
+    }
     // The test/production observer runs outside every cache transaction.
     observer.before_publish(project_root);
     let committed = super::super::sync::with_cache_lock(project_root, "publish", || {
@@ -337,7 +367,9 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         {
             return Ok(false);
         }
-        if managed && store.load_descriptor(descriptor.scene_id)?.as_ref() != expected_descriptor.as_ref() {
+        if managed
+            && store.load_descriptor(descriptor.scene_id)?.as_ref() != expected_descriptor.as_ref()
+        {
             return Ok(false);
         }
         let pending = super::super::sync::PendingIntentStore::new(project_root);
@@ -358,22 +390,70 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             "Scene source or composition changed during cache build"
         );
         let scene_objects = store.object_store(descriptor.scene_id)?;
-        revision_store.store_verified_revision_for_build(
+        let mut own_pins = vec![build_pin.pin_id()];
+        if let Some(mirrors) = prepared_mirrors.as_ref() {
+            own_pins.extend(mirrors.pin_ids());
+        }
+        let mirror_blobs: &[usd_model::BlobId] = prepared_mirrors
+            .as_ref()
+            .map_or(&[], |mirrors| mirrors.blob_ids.as_slice());
+        let mirror_roots = revision_store.store_verified_revision_for_build_with_mirrors(
             &revision_identity,
             &descriptor,
             &index,
             &spatial,
             &scene_objects,
-            &build_pin,
+            &own_pins,
+            mirror_blobs,
         )?;
         let published = if let Some(expected) = expected_descriptor.as_ref() {
-            let Some(published) = store.publish_generation_if_current(expected, &descriptor, &index, &spatial)? else {
+            let Some(published) =
+                store.publish_generation_if_current(expected, &descriptor, &index, &spatial)?
+            else {
                 return Ok(false);
             };
             published
         } else {
             store.publish_generation(&descriptor, &index, &spatial)?
         };
+        let mirror_store = super::super::layer_mirror::LayerMirrorStore::new(project_root);
+        let mirror_roots_ready = matches!(
+            mirror_roots,
+            super::super::retention::OptionalMirrorRootAttachment::Attached
+                | super::super::retention::OptionalMirrorRootAttachment::AlreadyRooted
+        );
+        if let Some(mirrors) = prepared_mirrors.as_ref().filter(|_| mirror_roots_ready) {
+            match mirror_store.publish_scene_mirrors_if_current(&published, &mirrors.record) {
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!(
+                        "[project-cache] binary mirror binding publication failed: {error:#}"
+                    );
+                    if let Err(clear_error) =
+                        mirror_store.clear_obsolete_scene_mirrors_if_current(&published)
+                    {
+                        log::warn!(
+                            "[project-cache] obsolete binary mirror sidecar cleanup failed: {clear_error:#}"
+                        );
+                    }
+                }
+            }
+        } else {
+            if let super::super::retention::OptionalMirrorRootAttachment::Unavailable(ref reason) =
+                mirror_roots
+            {
+                log::warn!(
+                    "[project-cache] skipping scene binary mirror publication because retained mirror roots are unavailable: {reason}"
+                );
+            }
+            if let Err(clear_error) =
+                mirror_store.clear_obsolete_scene_mirrors_if_current(&published)
+            {
+                log::warn!(
+                    "[project-cache] obsolete binary mirror sidecar cleanup failed: {clear_error:#}"
+                );
+            }
+        }
         if let Some(domain) = timeline.as_ref() {
             if let Err(error) = store.publish_timeline_domain(&published, domain) {
                 log::warn!("[project-cache] timeline component publication failed: {error:#}");
@@ -390,7 +470,10 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             }
         }
         if let Err(error) = super::super::identity::remember_scene_source_qualification(
-            project_root, descriptor.scene_id, &revision_identity, &live,
+            project_root,
+            descriptor.scene_id,
+            &revision_identity,
+            &live,
         ) {
             // Source fallback is always available. Registry failure must not
             // roll back a successfully published, independently verified cache.
@@ -403,11 +486,15 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         )?;
         Ok(true)
     })?;
+    drop(prepared_mirrors);
     drop(build_pin);
-    if !committed { return Ok(None); }
+    if !committed {
+        return Ok(None);
+    }
     publish_current_project_cache_lookup(project_root)?;
     if managed {
-        let source = crate::project::scene::authoring::scene_path(project_root, descriptor.scene_id);
+        let source =
+            crate::project::scene::authoring::scene_path(project_root, descriptor.scene_id);
         super::super::preparation::prepare_document_assembly(project_root, &source);
     }
     Ok(Some((index, build_stats)))
@@ -428,7 +515,8 @@ pub(crate) fn publish_project_cache_lookup(
     let layout = crate::project::storage::ProjectStorageLayout::new(project_root);
     let path = layout.project_cache_index_path();
     if super::super::sync::qualify_cache_file(&path, false)?
-        && fs::read(&path).is_ok_and(|current| current == bytes) {
+        && fs::read(&path).is_ok_and(|current| current == bytes)
+    {
         return Ok(bytes);
     }
     let parent = path
@@ -448,7 +536,8 @@ pub(crate) fn publish_current_project_cache_lookup(project_root: &Path) -> Resul
 }
 
 fn qualified_project_lookup(project_root: &Path) -> Result<ProjectCacheLookup> {
-    let manifest = crate::project::catalog::manifest_store::ManifestStore::read_validated(project_root)?;
+    let manifest =
+        crate::project::catalog::manifest_store::ManifestStore::read_validated(project_root)?;
     let store = SceneCacheStore::new(project_root);
     let mut indexes = Vec::new();
     for scene in manifest.scenes() {
@@ -464,10 +553,14 @@ fn qualified_project_lookup(project_root: &Path) -> Result<ProjectCacheLookup> {
 pub(crate) fn load_published_project_cache_lookup(
     project_root: &Path,
 ) -> Result<Option<ProjectCacheLookup>> {
-    if super::super::sync::cache_invalidation_barrier(project_root)? { return Ok(None); }
+    if super::super::sync::cache_invalidation_barrier(project_root)? {
+        return Ok(None);
+    }
     let path =
         crate::project::storage::ProjectStorageLayout::new(project_root).project_cache_index_path();
-    if !super::super::sync::qualify_cache_file(&path, false)? { return Ok(None); }
+    if !super::super::sync::qualify_cache_file(&path, false)? {
+        return Ok(None);
+    }
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -482,7 +575,8 @@ pub(crate) fn load_published_project_cache_lookup(
     );
     let expected = qualified_project_lookup(project_root)?;
     if persisted.generations != expected.persistent_generations()
-        || persisted.rows != expected.persistent_rows() {
+        || persisted.rows != expected.persistent_rows()
+    {
         return Ok(None);
     }
     Ok(Some(ProjectCacheLookup::from_persistent_rows(

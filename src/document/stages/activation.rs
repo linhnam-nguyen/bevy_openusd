@@ -1,22 +1,17 @@
-use std::{
-    collections::HashMap,
-    fs,
-    path::PathBuf,
-    time::Instant,
-};
+use std::{collections::HashMap, fs, path::PathBuf, time::Instant};
 
 use project_protocol::{
     ProjectActivationCommand, ProjectReadError, ProjectReadErrorCode, ProjectStageTarget,
 };
 use usd_project::ProjectId;
 
-use crate::project::service::ProjectApplicationService;
 use crate::cache::{
     ProjectCacheIdentity, ProjectCacheTarget,
     contract::SceneCacheActivation,
     warming::{ProjectCachePreparation, ProjectCacheWarmQueue},
 };
 use crate::project::scene::authoring::scene_path;
+use crate::project::service::ProjectApplicationService;
 
 /// Result of the compile-time OpenUSD Stage thread-safety probe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,16 +246,17 @@ impl ProjectApplicationService {
         };
         if let Some(scene_id) = scene_id {
             let store = crate::cache::SceneCacheStore::new(&target.project_root);
-            let activation = match store.load_activation_pinned_with_source(scene_id, qualified_source) {
-                Ok(activation) => activation,
-                Err(error) => {
-                    log::warn!(
-                        "Scene cache metadata probe failed for {scene_id} in {}: {error:#}",
-                        target.project_root.display()
-                    );
-                    None
-                }
-            };
+            let activation =
+                match store.load_activation_pinned_with_source(scene_id, qualified_source) {
+                    Ok(activation) => activation,
+                    Err(error) => {
+                        log::warn!(
+                            "Scene cache metadata probe failed for {scene_id} in {}: {error:#}",
+                            target.project_root.display()
+                        );
+                        None
+                    }
+                };
             let state = activation
                 .as_ref()
                 .map_or(ProjectCachePreparation::FallbackRequired, |_| {
@@ -386,11 +382,61 @@ impl ProjectStageActivation {
         let stage_started = Instant::now();
         use usd_git::GitRepository;
         let mapping_eligible = usd_git::Repository::open(&target.project_root)
-            .ok().and_then(|repository| repository.working_tree_status().ok())
+            .ok()
+            .and_then(|repository| repository.working_tree_status().ok())
             .is_some_and(|status| !status.dirty);
         let mapping_root = mapping_eligible.then_some(target.project_root.as_path());
         let prepared = source.and_then(|source| {
-            match usd_bevy::LiveStage::open_prepared_document(&target.path, source, mapping_root) {
+            let mirror_lookup = if mapping_eligible {
+                source
+                    .source_fingerprint()
+                    .and_then(|fingerprint| {
+                        crate::cache::layer_mirror::LayerMirrorStore::new(&target.project_root)
+                            .lookup_binary_backing_for_source(source.source_files(), &fingerprint)
+                    })
+                    .map_err(|error| {
+                        log::debug!(
+                            "[project-loading] layer_mirror_lookup_fallback target={} error={error:#}",
+                            target.path.display()
+                        );
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let open_result = match mirror_lookup {
+                Some(lookup) if !lookup.backing.is_empty() => {
+                    let matched = lookup.report.matched_layers.len();
+                    let fallbacks = lookup.report.fallback_reasons.len();
+                    let _mirror_lease = lookup.lease;
+                    let result = usd_bevy::LiveStage::open_prepared_document_with_binary_backing(
+                        &target.path,
+                        source,
+                        mapping_root,
+                        lookup.backing,
+                    );
+                    if result.is_ok() {
+                        log::debug!(
+                            "[project-loading] layer_mirror_backing_applied target={} matched={matched} fallbacks={fallbacks}",
+                            target.path.display()
+                        );
+                    }
+                    result
+                }
+                Some(lookup) => {
+                    if lookup.report.invalidation_barrier_active {
+                        log::debug!(
+                            "[project-loading] layer_mirror_skipped_invalidation_barrier target={}",
+                            target.path.display()
+                        );
+                    }
+                    usd_bevy::LiveStage::open_prepared_document(&target.path, source, mapping_root)
+                }
+                None => {
+                    usd_bevy::LiveStage::open_prepared_document(&target.path, source, mapping_root)
+                }
+            };
+            match open_result {
                 Ok(document) => {
                     log::info!("[project-loading] prepared_source_reused target={}", target.path.display());
                     Some(document)
@@ -402,7 +448,10 @@ impl ProjectStageActivation {
             }
         });
         if prepared.is_none() {
-            log::info!("[project-loading] prepared_source_fallback target={}", target.path.display());
+            log::info!(
+                "[project-loading] prepared_source_fallback target={}",
+                target.path.display()
+            );
         }
         let document = match prepared {
             Some(document) => Ok(document),

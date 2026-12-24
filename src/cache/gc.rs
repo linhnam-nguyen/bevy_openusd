@@ -22,7 +22,9 @@ use super::contract::SceneCacheState;
 use super::descriptor::ProjectCacheDescriptor;
 use super::retention::{ImmutableRevisionStore, load_active_pins};
 use super::scene::store::SceneCacheStore;
-use super::sync::{TombstoneStore, is_path_alias, qualify_cache_entry, qualified_cache_root, with_cache_lock};
+use super::sync::{
+    TombstoneStore, is_path_alias, qualified_cache_root, qualify_cache_entry, with_cache_lock,
+};
 use crate::project::storage::ProjectStorageLayout;
 
 /// Retention policy governing how many historical revisions per target are
@@ -75,9 +77,12 @@ fn collect_garbage_locked(
     cache_dir: &Path,
     policy: GcPolicy,
 ) -> Result<GcReport> {
-    let canonical_cache_root = qualified_cache_root(project_root, false)?
-        .context("missing qualified cache root")?;
-    ensure!(canonical_cache_root == cache_dir, "cache root changed before GC");
+    let canonical_cache_root =
+        qualified_cache_root(project_root, false)?.context("missing qualified cache root")?;
+    ensure!(
+        canonical_cache_root == cache_dir,
+        "cache root changed before GC"
+    );
 
     let mut report = GcReport::default();
 
@@ -137,6 +142,14 @@ fn collect_garbage_locked(
                 .or_insert(0) += 1;
             retained_revision_keys.insert(revision.revision_key.clone());
             reachable_blobs.extend(revision.referenced_blobs.iter().cloned());
+            match revision_store.load_revision_binary_mirror_roots(revision) {
+                Ok(mirror_roots) => reachable_blobs.extend(mirror_roots),
+                Err(error) => {
+                    report.aborted_reason =
+                        Some(format!("uncertain retained binary mirror roots: {error:#}"));
+                    return Ok(report);
+                }
+            }
         } else {
             unpinned_candidates.push(revision);
         }
@@ -152,10 +165,31 @@ fn collect_garbage_locked(
             *kept_count += 1;
             retained_revision_keys.insert(revision.revision_key.clone());
             reachable_blobs.extend(revision.referenced_blobs.iter().cloned());
+            match revision_store.load_revision_binary_mirror_roots(revision) {
+                Ok(mirror_roots) => reachable_blobs.extend(mirror_roots),
+                Err(error) => {
+                    report.aborted_reason =
+                        Some(format!("uncertain retained binary mirror roots: {error:#}"));
+                    return Ok(report);
+                }
+            }
         } else {
             removable_revisions.push(revision.revision_key.clone());
         }
     }
+
+    let max_extra_layer_mirrors = policy.max_retained_revisions_per_target.saturating_mul(64);
+    let removable_mirror_records = match super::layer_mirror::collect_layer_mirror_gc_plan(
+        layout,
+        &mut reachable_blobs,
+        max_extra_layer_mirrors,
+    ) {
+        Ok(paths) => paths,
+        Err(error) => {
+            report.aborted_reason = Some(format!("uncertain layer mirror reachability: {error:#}"));
+            return Ok(report);
+        }
+    };
 
     // Pin admission and all shared CAS publication use the same transaction;
     // no new roots can become visible until this sweep completes.
@@ -165,6 +199,9 @@ fn collect_garbage_locked(
         let dir = revision_store.revision_dir(&revision_key);
         safe_remove_cache_dir(&canonical_cache_root, &dir)?;
         report.removed_revisions += 1;
+    }
+    for path in removable_mirror_records {
+        safe_remove_cache_file(&canonical_cache_root, &path)?;
     }
     report.retained_revisions = retained_revision_keys.len();
 
@@ -181,6 +218,8 @@ fn collect_garbage_locked(
     // Do not recursively sweep arbitrary temporary names used by other owners.
     if policy.collect_orphaned_temps && pins.is_empty() {
         sweep_orphaned_temps(&canonical_cache_root, &cache_dir, &mut report)?;
+        report.removed_temps +=
+            super::layer_mirror::sweep_orphaned_mirror_temps(&canonical_cache_root, layout)?;
     }
 
     Ok(report)
@@ -193,7 +232,9 @@ fn collect_current_scene_roots(
     reachable_blobs: &mut BTreeSet<BlobId>,
 ) -> Result<()> {
     let scenes_dir = layout.cache_dir().join("scenes");
-    if !super::sync::qualify_cache_directory(&scenes_dir, false)? { return Ok(()); }
+    if !super::sync::qualify_cache_directory(&scenes_dir, false)? {
+        return Ok(());
+    }
     let entries = match fs::read_dir(&scenes_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -254,7 +295,10 @@ fn collect_current_scene_roots(
                         .get(&material.blob_id)?
                         .or(shared_objects.get(&material.blob_id)?)
                         .with_context(|| {
-                            format!("missing material blob {} for Scene {scene_id}", material.blob_id.0)
+                            format!(
+                                "missing material blob {} for Scene {scene_id}",
+                                material.blob_id.0
+                            )
                         })?;
                     let parsed: crate::document::runtime::payload::RuntimeMaterialBlob =
                         serde_json::from_slice(&material_bytes)?;
@@ -273,9 +317,11 @@ fn collect_current_scene_roots(
                     }
                 }
             }
-            if let Some(lods) =
-                super::derived_lod::read_scene_lods_checked(project_root, scene_id, descriptor.generation)?
-            {
+            if let Some(lods) = super::derived_lod::read_scene_lods_checked(
+                project_root,
+                scene_id,
+                descriptor.generation,
+            )? {
                 for (path, manifest) in &lods.candidates {
                     ensure!(index.entries.iter().any(|entry| {
                         matches!(&entry.kind, super::contract::SceneCacheEntryKind::OwnedPrim { prim_path } if prim_path == path)
@@ -285,11 +331,22 @@ fn collect_current_scene_roots(
                     // not the swept shared pool. Mark their digests conservatively
                     // nevertheless, and refuse uncertain references.
                     for id in [&manifest.source_blob, &manifest.visual_blob] {
-                        ensure!(scene_objects.contains(id)?, "missing generated LOD resource {}", id.0);
+                        ensure!(
+                            scene_objects.contains(id)?,
+                            "missing generated LOD resource {}",
+                            id.0
+                        );
                         reachable_blobs.insert(id.clone());
                     }
                 }
             }
+            super::layer_mirror::collect_scene_binary_mirror_blobs(
+                project_root,
+                scene_id,
+                descriptor.generation,
+                descriptor.revision_identity,
+                reachable_blobs,
+            )?;
         }
     }
     Ok(())
@@ -300,7 +357,9 @@ fn collect_project_descriptor_roots(
     reachable_blobs: &mut BTreeSet<BlobId>,
 ) -> Result<()> {
     let descriptors_dir = layout.cache_dir().join("descriptors");
-    if !super::sync::qualify_cache_directory(&descriptors_dir, false)? { return Ok(()); }
+    if !super::sync::qualify_cache_directory(&descriptors_dir, false)? {
+        return Ok(());
+    }
     let entries = match fs::read_dir(&descriptors_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -341,7 +400,9 @@ fn sweep_blob_pool(
     reachable_blobs: &BTreeSet<BlobId>,
     report: &mut GcReport,
 ) -> Result<()> {
-    if fs::symlink_metadata(pool_root).is_ok() { qualify_cache_entry(canonical_cache_root, pool_root)?; }
+    if fs::symlink_metadata(pool_root).is_ok() {
+        qualify_cache_entry(canonical_cache_root, pool_root)?;
+    }
     let entries = match fs::read_dir(pool_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -387,7 +448,11 @@ fn sweep_shard_dir(
         let Some(stem) = file_name.strip_suffix(".blob") else {
             continue;
         };
-        if stem.len() != 64 || !stem.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+        if stem.len() != 64
+            || !stem
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
             continue;
         }
         let blob_id = BlobId(stem.to_owned());
@@ -412,14 +477,35 @@ fn sweep_orphaned_temps(
             qualify_cache_entry(canonical_cache_root, &revisions)?;
             for entry in entries {
                 let path = entry?.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue; };
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
                 if name.starts_with(".revision.") && name.ends_with(".tmp") {
                     safe_remove_cache_dir(canonical_cache_root, &path)?;
                     report.removed_temps += 1;
+                    continue;
+                }
+                if name.starts_with(".quarantine.") {
+                    continue;
+                }
+                let metadata = fs::symlink_metadata(&path)?;
+                if is_path_alias(&metadata) || !metadata.is_dir() {
+                    continue;
+                }
+                qualify_cache_entry(canonical_cache_root, &path)?;
+                for child_entry in fs::read_dir(&path)? {
+                    let child = child_entry?.path();
+                    let Some(child_name) = child.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if child_name.starts_with(".binary-mirrors.") && child_name.ends_with(".tmp") {
+                        safe_remove_cache_file(canonical_cache_root, &child)?;
+                        report.removed_temps += 1;
+                    }
                 }
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("read revision staging directory"),
     }
     Ok(())
@@ -436,8 +522,11 @@ fn is_hex_shard_name(name: &str) -> bool {
 /// is not a symlink and its canonical parent resides strictly inside
 /// `canonical_cache_root`.
 pub(crate) fn safe_remove_cache_file(canonical_cache_root: &Path, path: &Path) -> Result<()> {
-    ensure!(qualify_cache_entry(canonical_cache_root, path)?.is_file(),
-        "refusing to delete non-regular cache file {}", path.display());
+    ensure!(
+        qualify_cache_entry(canonical_cache_root, path)?.is_file(),
+        "refusing to delete non-regular cache file {}",
+        path.display()
+    );
     fs::remove_file(path).with_context(|| format!("remove cache file {}", path.display()))?;
     Ok(())
 }
@@ -445,7 +534,10 @@ pub(crate) fn safe_remove_cache_file(canonical_cache_root: &Path, path: &Path) -
 /// Preflight an owned subtree before deleting anything. Never follow links or
 /// junctions. The caller holds the Project cache transaction throughout.
 pub(crate) fn safe_remove_cache_dir(canonical_cache_root: &Path, dir: &Path) -> Result<()> {
-    ensure!(qualify_cache_entry(canonical_cache_root, dir)?.is_dir(), "invalid cache directory");
+    ensure!(
+        qualify_cache_entry(canonical_cache_root, dir)?.is_dir(),
+        "invalid cache directory"
+    );
     let mut stack = vec![dir.to_path_buf()];
     let mut files = Vec::new();
     let mut dirs = Vec::new();
@@ -454,16 +546,26 @@ pub(crate) fn safe_remove_cache_dir(canonical_cache_root: &Path, dir: &Path) -> 
         for entry in fs::read_dir(&current)? {
             let child = entry?.path();
             let metadata = qualify_cache_entry(canonical_cache_root, &child)?;
-            if metadata.is_dir() { stack.push(child); }
-            else if metadata.is_file() { files.push(child); }
-            else { anyhow::bail!("unknown cache entry type {}", child.display()); }
+            if metadata.is_dir() {
+                stack.push(child);
+            } else if metadata.is_file() {
+                files.push(child);
+            } else {
+                anyhow::bail!("unknown cache entry type {}", child.display());
+            }
         }
         dirs.push(current);
     }
-    for path in files { safe_remove_cache_file(canonical_cache_root, &path)?; }
+    for path in files {
+        safe_remove_cache_file(canonical_cache_root, &path)?;
+    }
     for path in dirs.into_iter().rev() {
-        ensure!(qualify_cache_entry(canonical_cache_root, &path)?.is_dir(), "cache directory changed");
-        fs::remove_dir(&path).with_context(|| format!("remove cache directory {}", path.display()))?;
+        ensure!(
+            qualify_cache_entry(canonical_cache_root, &path)?.is_dir(),
+            "cache directory changed"
+        );
+        fs::remove_dir(&path)
+            .with_context(|| format!("remove cache directory {}", path.display()))?;
     }
     Ok(())
 }

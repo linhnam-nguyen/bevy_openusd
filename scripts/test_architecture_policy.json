@@ -198,6 +198,12 @@
       "target": "tests/unit/project/cache/derived_lod_tests.rs"
     },
     {
+      "owner_file": "src/cache/layer_mirror/mod.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/cache/layer_mirror_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/rendering/residency/visual_policy.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -214,6 +220,12 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "crates/usd_bevy/tests/unit/live/mod.rs"
+    },
+    {
+      "owner_file": "crates/usd_bevy/src/live/binary_backing.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_bevy/tests/unit/live/binary_backing_tests.rs"
     },
     {
       "owner_file": "crates/usd_bevy/src/live/deformed_sort.rs",

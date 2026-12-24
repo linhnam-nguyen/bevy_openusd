@@ -25,14 +25,15 @@ pub use extended_skin::{
 };
 pub use live::{
     AnimatedPrims, AuthoredSuppressionGuard, BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission,
-    LiveRevision, LiveStage, LiveStagePlugin, LiveStageSet, NativeInstanceDependencyIndex, PathId,
-    PathStore, PendingStageChanges, PerformanceCounters, PersistedChangeSnapshot, PrimEntities,
+    DEFAULT_MAX_BINARY_LAYER_BYTES, LAYER_MIRROR_CONTEXT_ID, LiveRevision, LiveStage,
+    LiveStagePlugin, LiveStageSet, NativeInstanceDependencyIndex, PathId, PathStore,
+    PendingStageChanges, PerformanceCounters, PersistedChangeSnapshot, PrimEntities,
     ProgressiveProjectionState, ProjectOpenReadiness, ProjectOpenReadinessState, ProjectionBudget,
     ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry, ProjectionReadiness,
     ProjectionStats, QualifiedBinaryBacking, QualifiedBinaryLayer, RegistryBinaryAdmission,
     StageChange, StageChangeBatch, TargetedRenderPayload, TransformHistory, VisualContextId,
     apply_change_batch, apply_changes, author_transform, collect_stage_subtree_paths,
-    current_transform, extract_render_payloads_for_paths, is_descendant_or_self,
+    current_transform, extract_render_payloads_for_paths, is_descendant_or_self, layer_mirror_key,
     minimize_resync_roots, normalize_prim_path, prim_of, project_paths, project_stage, property_of,
     validate_prim_path,
 };

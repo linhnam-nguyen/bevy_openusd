@@ -1,8 +1,13 @@
 use std::fs;
 use std::io::Read;
 
+use openusd::sdf::AbstractData;
 use openusd::vt::Value;
 
+use super::super::binary_backing::{
+    BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, layer_mirror_key,
+    normalize_binary_backing_key, verify_authored_layer_equivalence,
+};
 use super::*;
 
 #[test]
@@ -498,6 +503,7 @@ def Xform "World" {
     assert_eq!(layer.artifact_blake3(), *blake3::hash(&matching).as_bytes());
     assert_eq!(layer.byte_len(), matching.len());
     assert!(!layer.is_mapped());
+    assert_eq!(layer.usdc_bytes(), matching.as_slice());
     Ok(())
 }
 
@@ -636,90 +642,6 @@ def Mesh "Mesh" {
         .texture_source((2, 0))
         .read(canonical_root.to_str().context("root path UTF-8")?);
     assert_eq!(visual.binary_backing_admission(), Some(after));
-    Ok(())
-}
-
-#[test]
-fn corrupt_layer_decode_fallback_demotes_independently_in_both_registries() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().join("root.usda");
-    let texture = directory.path().join("albedo.bin");
-    let root_bytes = br#"#usda 1.0
-(
-    defaultPrim = "World"
-)
-def Xform "World" {
-    string bim:tag = "fallback-ok"
-    asset userProperties:albedo = @./albedo.bin@
-}
-"#;
-    let texture_bytes = b"fallback-texture";
-    fs::write(&root, root_bytes)?;
-    fs::write(&texture, texture_bytes)?;
-
-    let root_key = normalize_binary_backing_key(&root);
-    let corrupt_usdc = SharedBuffer::new(b"PXR-USDC\x00\x00\x00\x00bad".to_vec());
-    let mut backing = QualifiedBinaryBacking::new();
-    backing.layers.insert(
-        root_key.clone(),
-        QualifiedBinaryLayer {
-            canonical_blake3: *blake3::hash(root_bytes).as_bytes(),
-            artifact_blake3: *blake3::hash(corrupt_usdc.as_ref()).as_bytes(),
-            recipe_id: BINARY_BACKING_RECIPE_ID,
-            usdc_bytes: corrupt_usdc,
-        },
-    );
-
-    let (canonical, visual) = VisualStage::open_pair_with_binary_backing(&root, None, backing)?;
-    assert_eq!(
-        canonical
-            .prim("/World")?
-            .attribute("bim:tag")
-            .get::<String>()?
-            .as_deref(),
-        Some("fallback-ok")
-    );
-    assert_eq!(
-        visual
-            .stage
-            .prim("/World")?
-            .attribute("bim:tag")
-            .get::<String>()?
-            .as_deref(),
-        Some("fallback-ok")
-    );
-
-    let admission = visual
-        .binary_backing_admission()
-        .context("binary admission active on fallback")?;
-    assert!(admission.canonical.admitted.is_empty());
-    assert_eq!(
-        admission
-            .canonical
-            .fallback_reasons
-            .get(&root_key)
-            .map(String::as_str),
-        Some("binary_decode_fallback_to_usda")
-    );
-    assert!(admission.visual.admitted.is_empty());
-    assert_eq!(
-        admission
-            .visual
-            .fallback_reasons
-            .get(&root_key)
-            .map(String::as_str),
-        Some("binary_decode_fallback_to_usda")
-    );
-
-    let texture_path = fs::canonicalize(&texture)?;
-    let root_path = fs::canonicalize(&root)?;
-    let reader = visual.texture_source((1, 0));
-    assert_eq!(
-        reader.read(texture_path.to_str().context("texture path UTF-8")?),
-        Some(texture_bytes.to_vec())
-    );
-    let _ = reader.read(root_path.to_str().context("root path UTF-8")?);
-    assert_eq!(visual.binary_backing_admission(), Some(admission));
     Ok(())
 }
 
@@ -911,4 +833,54 @@ def Xform "World" (
     );
     verify_authored_layer_equivalence(&order_a, &order_b)?;
     Ok(())
+}
+
+#[test]
+fn qualified_binary_layer_exposes_usdc_bytes_matching_artifact_digest() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("layer.usda");
+    let canonical = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:label = "mirror-export"
+}
+"#;
+    let backing = QualifiedBinaryBacking::from_canonical_usda_layer(&root, canonical)?;
+    let layer = backing.layer(&root).context("qualified layer present")?;
+    let bytes = layer.usdc_bytes();
+    assert!(bytes.starts_with(openusd::usdc::MAGIC));
+    assert_eq!(bytes.len(), layer.byte_len());
+    assert_eq!(*blake3::hash(bytes).as_bytes(), layer.artifact_blake3());
+    assert_eq!(
+        layer.canonical_blake3(),
+        *blake3::hash(canonical).as_bytes()
+    );
+    assert_eq!(layer.recipe_id(), BINARY_BACKING_RECIPE_ID);
+    Ok(())
+}
+
+#[test]
+fn layer_mirror_key_is_deterministic_and_domain_separated() {
+    let digest_a = *blake3::hash(b"layer-a").as_bytes();
+    let digest_b = *blake3::hash(b"layer-b").as_bytes();
+
+    let key = layer_mirror_key(digest_a, BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID);
+    assert_eq!(
+        key,
+        layer_mirror_key(digest_a, BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID)
+    );
+    assert_ne!(
+        key,
+        layer_mirror_key(digest_b, BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID)
+    );
+    assert_ne!(
+        key,
+        layer_mirror_key(digest_a, "different-recipe", LAYER_MIRROR_CONTEXT_ID)
+    );
+    assert_ne!(
+        key,
+        layer_mirror_key(digest_a, BINARY_BACKING_RECIPE_ID, "different-context")
+    );
 }

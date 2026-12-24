@@ -5,9 +5,11 @@
 //! remain available for diagnostics, while disposable cache and recovery
 //! files are excluded from the broader working-tree fingerprint.
 
-use std::{fs, path::Path};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use usd_git::GitRepository;
 
@@ -26,6 +28,7 @@ pub(crate) mod generic;
 pub(crate) mod historical_geometry;
 pub(crate) mod hydration;
 pub(crate) mod identity;
+pub(crate) mod layer_mirror;
 mod lookup;
 mod mesh_codec;
 mod mesh_v3;
@@ -175,6 +178,40 @@ fn is_disposable_path(relative: &Path) -> bool {
         ) if first == PROJECT_METADATA_DIRECTORY
             && (child == CACHE_DIRECTORY || child == RECOVERY_DIRECTORY)
     )
+}
+
+fn is_valid_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    ensure!(
+        file_len <= max_bytes,
+        "file {} exceeds byte limit ({} > {})",
+        path.display(),
+        file_len,
+        max_bytes
+    );
+    let mut bytes = Vec::with_capacity(file_len.min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= max_bytes,
+        "file {} exceeds byte limit ({} > {})",
+        path.display(),
+        bytes.len(),
+        max_bytes
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]
