@@ -689,4 +689,89 @@ mod tests {
             assert!(!app.world().resource::<EditorHistories>().is_dirty);
         }
     }
+
+    #[test]
+    fn standalone_save_stage_clears_persisted_changes_while_external_save_as_preserves_them() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory creates");
+        let working_path = temp_dir.path().join("working.usda");
+        let export_path = temp_dir.path().join("external_export.usda");
+
+        let live = usd_bevy::LiveStage::new(stage_with_saved_prim());
+        live.stage
+            .define_prim("/World/Edited")
+            .expect("prim defines")
+            .set_type_name("Xform")
+            .expect("prim type authors");
+        assert!(
+            !live.snapshot_persisted_changes().is_empty(),
+            "authored edit must record persisted stage changes"
+        );
+
+        let mut app = command_test_app();
+        app.world_mut().insert_non_send(live);
+        app.world_mut().insert_resource(StageHandle {
+            path: working_path.clone(),
+            error: None,
+        });
+        app.world_mut()
+            .resource_mut::<EditorHistories>()
+            .record(EditorHistoryDomain::Authoring);
+
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStageAs {
+                filename: export_path.to_string_lossy().into_owned(),
+            });
+        app.update();
+
+        let export_event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("external SaveStageAs publishes completion event");
+        assert!(matches!(
+            export_event.event,
+            ViewportEvent::EditorCommandCompleted {
+                operation: EditorOperation::SaveStageAs,
+                ..
+            }
+        ));
+        assert!(export_path.is_file());
+        assert!(
+            !app.world()
+                .get_non_send::<usd_bevy::LiveStage>()
+                .unwrap()
+                .snapshot_persisted_changes()
+                .is_empty(),
+            "external SaveStageAs must leave canonical working-file persisted changes intact"
+        );
+
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStage);
+        app.update();
+
+        let save_event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("standalone SaveStage publishes completion event");
+        assert!(matches!(
+            save_event.event,
+            ViewportEvent::EditorCommandCompleted {
+                operation: EditorOperation::SaveStage,
+                ..
+            }
+        ));
+        assert!(working_path.is_file());
+        let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
+        assert!(
+            live.snapshot_persisted_changes().is_empty(),
+            "standalone SaveStage must clear persisted changes after successful write"
+        );
+        assert!(
+            live.persisted_source_root_bytes().is_none(),
+            "standalone SaveStage must invalidate incremental baseline instead of inventing one"
+        );
+    }
 }

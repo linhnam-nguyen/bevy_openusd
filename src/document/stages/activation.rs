@@ -214,18 +214,6 @@ impl ProjectApplicationService {
     }
 
     /// Probe the resolved target's derived cache without delaying Stage activation.
-    pub(crate) fn prepare_cache_for_activation(
-        &self,
-        target: &ProjectStageActivationTarget,
-    ) -> (
-        ProjectCachePreparation,
-        Option<ProjectCacheIdentity>,
-        Option<SceneCacheActivation>,
-        Option<crate::cache::retention::CachePinGuard>,
-    ) {
-        self.prepare_cache_for_activation_with_source(target, &mut None)
-    }
-
     pub(crate) fn prepare_cache_for_activation_with_source(
         &self,
         target: &ProjectStageActivationTarget,
@@ -386,8 +374,20 @@ impl ProjectStageActivation {
             .and_then(|repository| repository.working_tree_status().ok())
             .is_some_and(|status| !status.dirty);
         let mapping_root = mapping_eligible.then_some(target.project_root.as_path());
-        let prepared = source.and_then(|source| {
-            let mirror_lookup = if mapping_eligible {
+        // Original-file memory mapping requires a clean Git working tree,
+        // whereas derived binary mirrors are verified against exact saved
+        // canonical bytes and use immutable owned buffers in dirty worktrees.
+        let cache_present = matches!(
+            crate::cache::sync::qualified_cache_root(&target.project_root, false),
+            Ok(Some(_))
+        );
+        let effective_source = source.or_else(|| {
+            cache_present
+                .then(|| usd_bevy::live::PreparedDocumentSource::capture(&target.path).ok())
+                .flatten()
+        });
+        let prepared = effective_source.and_then(|source| {
+            let mirror_lookup = if cache_present {
                 source
                     .source_fingerprint()
                     .and_then(|fingerprint| {

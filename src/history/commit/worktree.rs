@@ -75,9 +75,10 @@ impl LiveWorktreePublication {
         Ok(())
     }
 
-    pub(super) fn publish(&self, snapshot: &[u8]) -> Result<(), ProjectWriteError> {
+    pub(super) fn publish(&self, snapshot: &[u8]) -> Result<bool, ProjectWriteError> {
         if self.original == snapshot {
-            return self.verify_original();
+            self.verify_original()?;
+            return Ok(false);
         }
         let parent = self.path.parent().ok_or_else(conflict)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| conflict())?;
@@ -98,7 +99,7 @@ impl LiveWorktreePublication {
         if read_scene(&self.root, &self.path)? != snapshot {
             return Err(conflict());
         }
-        Ok(())
+        Ok(true)
     }
 }
 

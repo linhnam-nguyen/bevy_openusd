@@ -841,6 +841,32 @@ pub(super) fn open_read_only(path: &Path) -> Result<Stage> {
     Ok(stage)
 }
 
+pub(super) fn open_prepared_read_only(
+    path: &Path,
+    prepared: PreparedDocumentSource,
+    binary_backing: Option<QualifiedBinaryBacking>,
+) -> Result<Stage> {
+    prepared.validate_current(path)?;
+    let PreparedDocumentSource {
+        entry,
+        source,
+        bindings,
+    } = prepared;
+    let source = Rc::new(RefCell::new(source));
+    let bindings = Rc::new(RefCell::new(bindings));
+    let (stage, _probe_guard) = open(
+        &entry,
+        &source,
+        &bindings,
+        HashMap::new(),
+        binary_backing.map(Rc::new),
+        None,
+        true,
+    )?;
+    validate_composition(&stage)?;
+    Ok(stage)
+}
+
 pub(super) fn open_retained(
     path: &Path,
     source: impl IntoIterator<Item = (PathBuf, Vec<u8>)>,

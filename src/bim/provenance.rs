@@ -217,6 +217,7 @@ where
             }
             let value = property_value_for_commit(
                 &repository,
+                &repository_root,
                 revision,
                 &stage_relative_path,
                 &job.entity_key,
@@ -272,6 +273,7 @@ enum HistoryLookupError {
 
 fn property_value_for_commit(
     repository: &Repository,
+    repository_root: &Path,
     revision: &RevisionId,
     stage_relative_path: &Path,
     entity_key: &EntityKey,
@@ -288,7 +290,8 @@ fn property_value_for_commit(
         .materialize_revision(revision, materialized.path())
         .map_err(|error| format!("materializing BIM provenance commit {revision}: {error}"))?;
     let stage_path = materialized.path().join(stage_relative_path);
-    let stage = usd_bevy::LiveStage::open_authoritative(&stage_path)
+    let stage = crate::cache::layer_mirror::LayerMirrorStore::new(repository_root)
+        .open_materialized_stage(materialized.path(), &stage_path)
         .map_err(|error| format!("opening BIM provenance commit stage: {error}"))?;
     let snapshot = SemanticExtractor::new(SemanticConfig::default())
         .extract(

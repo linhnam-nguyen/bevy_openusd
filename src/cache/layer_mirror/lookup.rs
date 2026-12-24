@@ -3,13 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use openusd::ar::SharedBuffer;
+use openusd::usd::Stage;
+use usd_bevy::LiveStage;
 use usd_bevy::live::{
-    BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, SourceFingerprint,
-    layer_mirror_key,
+    BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, PreparedDocumentSource,
+    QualifiedBinaryBacking, SourceFingerprint, layer_mirror_key,
 };
 use usd_model::HashDigest;
 use usd_project::SceneId;
@@ -199,7 +201,28 @@ impl LayerMirrorStore {
         source_files: &HashMap<PathBuf, SharedBuffer>,
         source_proof: &SourceFingerprint,
     ) -> Result<LayerMirrorLookupResult> {
+        self.lookup_binary_backing_for_source_in_root(
+            self.layout().root(),
+            source_files,
+            source_proof,
+        )
+    }
+
+    /// Three-phase linearized read-side lookup for an isolated source tree
+    /// (such as a materialized historical Git commit) reusing persisted
+    /// content-addressed mirrors from this Project's `.usdhub/cache/`.
+    ///
+    /// Canonicalizes `source_root` and restricts eligibility to `.usda` layers
+    /// strictly inside `source_root`, rejecting path escapes, symlink escapes,
+    /// package-relative paths, and `.git`/`.usdhub` entries.
+    pub(super) fn lookup_binary_backing_for_source_in_root(
+        &self,
+        source_root: &Path,
+        source_files: &HashMap<PathBuf, SharedBuffer>,
+        source_proof: &SourceFingerprint,
+    ) -> Result<LayerMirrorLookupResult> {
         self.lookup_binary_backing_for_source_with_budget_and_observer(
+            source_root,
             source_files,
             source_proof,
             DEFAULT_LAYER_MIRROR_BUDGET,
@@ -207,10 +230,98 @@ impl LayerMirrorStore {
         )
     }
 
+    /// Open an authoritative read-only stage for an isolated materialized tree
+    /// (such as a historical Git revision), reusing verified binary mirrors
+    /// from this Project's `.usdhub/cache/` when available and falling back
+    /// cleanly to canonical `.usda` opening on any capture, lookup, or open
+    /// failure.
+    pub(crate) fn open_materialized_stage(
+        &self,
+        materialized_root: &Path,
+        stage_path: &Path,
+    ) -> Result<Stage> {
+        if !matches!(
+            qualified_cache_root(self.layout().root(), false),
+            Ok(Some(_))
+        ) {
+            return LiveStage::open_authoritative(stage_path);
+        }
+        let prepared_stage = PreparedDocumentSource::capture(stage_path)
+            .map_err(|error| {
+                log::debug!(
+                    "[project-loading] materialized_prepared_source_capture_fallback target={} error={error:#}",
+                    stage_path.display()
+                );
+            })
+            .ok()
+            .and_then(|source| {
+                let mirror_lookup = source
+                    .source_fingerprint()
+                    .and_then(|fingerprint| {
+                        self.lookup_binary_backing_for_source_in_root(
+                            materialized_root,
+                            source.source_files(),
+                            &fingerprint,
+                        )
+                    })
+                    .map_err(|error| {
+                        log::debug!(
+                            "[project-loading] materialized_layer_mirror_lookup_fallback target={} error={error:#}",
+                            stage_path.display()
+                        );
+                    })
+                    .ok();
+                let open_result = match mirror_lookup {
+                    Some(lookup) if !lookup.backing.is_empty() => {
+                        let matched = lookup.report.matched_layers.len();
+                        let fallbacks = lookup.report.fallback_reasons.len();
+                        let _mirror_lease = lookup.lease;
+                        let result = LiveStage::open_prepared_authoritative(
+                            stage_path,
+                            source,
+                            Some(lookup.backing),
+                        );
+                        if result.is_ok() {
+                            log::debug!(
+                                "[project-loading] materialized_layer_mirror_backing_applied target={} matched={matched} fallbacks={fallbacks}",
+                                stage_path.display()
+                            );
+                        }
+                        result
+                    }
+                    Some(lookup) => {
+                        if lookup.report.invalidation_barrier_active {
+                            log::debug!(
+                                "[project-loading] materialized_layer_mirror_skipped_invalidation_barrier target={}",
+                                stage_path.display()
+                            );
+                        }
+                        LiveStage::open_prepared_authoritative(stage_path, source, None)
+                    }
+                    None => LiveStage::open_prepared_authoritative(stage_path, source, None),
+                };
+                match open_result {
+                    Ok(stage) => Some(stage),
+                    Err(error) => {
+                        log::debug!(
+                            "[project-loading] materialized_prepared_stage_fallback target={} error={error:#}",
+                            stage_path.display()
+                        );
+                        None
+                    }
+                }
+            });
+        match prepared_stage {
+            Some(stage) => Ok(stage),
+            None => LiveStage::open_authoritative(stage_path),
+        }
+    }
+
     pub(super) fn lookup_binary_backing_for_source_with_budget_and_observer<
         O: LookupPhaseObserver,
     >(
         &self,
+        source_root: &Path,
         source_files: &HashMap<PathBuf, SharedBuffer>,
         source_proof: &SourceFingerprint,
         budget: LayerMirrorBudget,
@@ -224,17 +335,13 @@ impl LayerMirrorStore {
                 report,
             });
         }
-        let canonical_root = fs::canonicalize(self.layout().root()).with_context(|| {
-            format!(
-                "canonicalize Project root {}",
-                self.layout().root().display()
-            )
-        })?;
+        let canonical_source_root = fs::canonicalize(source_root)
+            .with_context(|| format!("canonicalize source root {}", source_root.display()))?;
 
         let mut eligible = BTreeMap::<String, (PathBuf, PathBuf, SharedBuffer)>::new();
         for (path, bytes) in source_files {
             if let Some((canonical_path, relative)) =
-                eligible_relative_usda_path(&canonical_root, path)
+                eligible_relative_usda_path(&canonical_source_root, path)
             {
                 eligible
                     .entry(relative)

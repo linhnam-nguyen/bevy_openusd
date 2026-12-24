@@ -11,6 +11,7 @@ use usd_project::{ProjectManifestV1, SceneId};
 
 use super::runtime::{RuntimeLeaseGuard, overlay_runtime_snapshot, persist_semantic_snapshot};
 use super::worktree::LiveWorktreePublication;
+use crate::cache::ProjectCacheTarget;
 use crate::project::service::{
     ProjectApplicationService, inspection, project_tree, repository_summary,
 };
@@ -140,6 +141,7 @@ pub(crate) fn commit(
         }
     };
     let mut live_completion_error = None;
+    let mut persisted_live_edits = false;
     if let Some((snapshot, publication)) = runtime_snapshot.as_ref().zip(live_publication.as_ref())
     {
         if let Err(error) = persist_semantic_snapshot(
@@ -166,7 +168,10 @@ pub(crate) fn commit(
                 &snapshot.lease_id,
                 snapshot.live_revision,
             )?;
-            publication.publish(&snapshot.root_layer)?;
+            let wrote = publication.publish(&snapshot.root_layer)?;
+            if wrote {
+                persisted_live_edits = true;
+            }
             runtime_authority.finish_commit(
                 &project_root,
                 project_id,
@@ -209,40 +214,40 @@ pub(crate) fn commit(
         .map_err(|_| commit_error())?;
     project.counts = counts;
     project.repository = repository_summary.clone();
-    let cache_invalidation = match request.target {
-        ProjectCommitTarget::Project => match changed_paths {
-            Some(paths) => {
-                let mut targets = vec![crate::cache::ProjectCacheTarget::ProjectRoot];
-                targets.extend(
-                    crate::cache::warming::cache_targets_for_changed_paths(
+    let cache_invalidation = match (&request.target, changed_paths.as_deref()) {
+        (ProjectCommitTarget::Project, None) => service
+            .cache_warm
+            .enqueue_project_targets_for_mutation(&project_root),
+        _ => {
+            let initial_targets = match &request.target {
+                ProjectCommitTarget::Project => {
+                    let paths = changed_paths.as_deref().unwrap_or(&[]);
+                    let mut targets = vec![ProjectCacheTarget::ProjectRoot];
+                    targets.extend(crate::cache::warming::cache_targets_for_changed_paths(
                         &project_root,
                         &committed_manifest,
-                        &paths,
-                    ),
-                );
-                let targets =
-                    crate::cache::warming::expand_affected_targets(&project_root, targets);
+                        paths,
+                    ));
+                    targets
+                }
+                ProjectCommitTarget::Scene(scene_id) => vec![
+                    ProjectCacheTarget::Scene {
+                        id: scene_id.to_string(),
+                    },
+                    ProjectCacheTarget::ProjectRoot,
+                ],
+            };
+            let targets =
+                crate::cache::warming::expand_affected_targets(&project_root, initial_targets);
+            if !persisted_live_edits && changed_paths.is_some() {
+                service
+                    .cache_warm
+                    .enqueue_targets_for_mutation_if_uncovered(&project_root, targets)
+            } else {
                 service
                     .cache_warm
                     .enqueue_targets_for_mutation(&project_root, targets)
             }
-            None => service
-                .cache_warm
-                .enqueue_project_targets_for_mutation(&project_root),
-        },
-        ProjectCommitTarget::Scene(scene_id) => {
-            let targets = crate::cache::warming::expand_affected_targets(
-                &project_root,
-                vec![
-                    crate::cache::ProjectCacheTarget::Scene {
-                        id: scene_id.to_string(),
-                    },
-                    crate::cache::ProjectCacheTarget::ProjectRoot,
-                ],
-            );
-            service
-                .cache_warm
-                .enqueue_targets_for_mutation(&project_root, targets)
         }
     };
     if let Err(error) = cache_invalidation {

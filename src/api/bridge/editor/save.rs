@@ -110,6 +110,15 @@ fn persist(
         reject(outbox, request_id, error.to_string());
         return;
     }
+    // Managed saves may already have installed a qualified notice baseline.
+    // Standalone saves invalidate the prior incremental interval rather than
+    // invent a qualified baseline. External SaveStageAs leaves canonical
+    // working-file changes intact.
+    if matches!(operation, EditorOperation::SaveStage)
+        && !stage.snapshot_persisted_changes().is_empty()
+    {
+        stage.complete_persisted_save(None);
+    }
     histories.mark_saved();
     emit_editor_completed(outbox, request_id, operation, Vec::new(), histories);
 }

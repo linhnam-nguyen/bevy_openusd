@@ -354,6 +354,21 @@ impl LiveStage {
         super::visual_stage::open_read_only(path)
     }
 
+    /// Open an isolated read-only authoritative snapshot (such as a
+    /// materialized Git revision) from prepared source buffers with optional
+    /// digest-verified owned binary crate backing.
+    ///
+    /// Revalidates current disk files and resolver bindings before opening,
+    /// preserves the snapshot's own relative resolver anchors, and never maps
+    /// mutable files.
+    pub fn open_prepared_authoritative(
+        path: &std::path::Path,
+        source: super::PreparedDocumentSource,
+        binary_backing: Option<super::QualifiedBinaryBacking>,
+    ) -> anyhow::Result<Stage> {
+        super::visual_stage::open_prepared_read_only(path, source, binary_backing)
+    }
+
     /// Compose retained source bytes while preserving their resolved USD
     /// locations for relative paths. Composition cannot read other file bytes.
     pub fn open_authoritative_from_source_closure(

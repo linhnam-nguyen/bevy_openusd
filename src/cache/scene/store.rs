@@ -680,6 +680,27 @@ impl SceneCacheStore {
         Ok(Some(activation))
     }
 
+    /// Verify published Scene activation artifacts (`index.json`,
+    /// `spatial.json`, and every referenced blob) against an already-verified
+    /// descriptor under the caller's held cache lock without recomputing Scene
+    /// revision identity.
+    pub(in crate::cache) fn verify_published_activation_locked(
+        &self,
+        scene_id: SceneId,
+        expected_descriptor: &SceneCacheDescriptorV3,
+    ) -> Result<bool> {
+        let Some(inputs) = self.load_read_metadata_inputs(scene_id)? else {
+            return Ok(false);
+        };
+        if inputs.descriptor != *expected_descriptor {
+            return Ok(false);
+        }
+        if self.load_spatial(scene_id)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.verify_index_blobs(scene_id, &inputs.index).is_ok())
+    }
+
     /// Qualified metadata remains available to the exact-path repair owner
     /// when a payload is missing; this is not a Ready resource lease.
     pub(crate) fn load_activation_for_repair(

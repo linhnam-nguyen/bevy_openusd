@@ -96,7 +96,9 @@ pub(crate) fn regenerate_git_snapshot(
             stage_path.display()
         );
     }
-    let stage = usd_bevy::LiveStage::open_authoritative(&stage_path)
+    let project_root = repository.work_dir().unwrap_or(repository_path);
+    let stage = crate::cache::layer_mirror::LayerMirrorStore::new(project_root)
+        .open_materialized_stage(&materialized.root, &stage_path)
         .with_context(|| format!("opening materialized USD stage {}", stage_path.display()))?;
     SemanticExtractor::new(config)
         .extract(

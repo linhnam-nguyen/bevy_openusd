@@ -56,6 +56,12 @@ struct LatestWarmInner {
     failures: HashMap<WarmKey, String>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RecordMode {
+    Replace,
+    IfAbsent,
+}
+
 impl LatestWarmState {
     pub(super) fn new() -> Self {
         Self {
@@ -70,18 +76,46 @@ impl LatestWarmState {
         target: super::WarmTarget,
         sender: &mpsc::SyncSender<super::WarmJob>,
     ) -> bool {
+        self.record_with_mode(key, target, sender, RecordMode::Replace)
+    }
+
+    /// Re-admit a durable pending generation only when `key` is neither queued
+    /// nor actively scheduled, leaving in-flight work and its `delta_hint`
+    /// untouched.
+    pub(super) fn record_if_absent(
+        &self,
+        key: WarmKey,
+        target: super::WarmTarget,
+        sender: &mpsc::SyncSender<super::WarmJob>,
+    ) -> bool {
+        self.record_with_mode(key, target, sender, RecordMode::IfAbsent)
+    }
+
+    fn record_with_mode(
+        &self,
+        key: WarmKey,
+        target: super::WarmTarget,
+        sender: &mpsc::SyncSender<super::WarmJob>,
+        mode: RecordMode,
+    ) -> bool {
         let mut inner = self
             .inner
             .lock()
             .expect("Project cache warm state is not poisoned");
         loop {
-            if inner.latest.get(&key).is_some_and(|current|
-                current.scene_generation.zip(target.scene_generation)
-                    .is_some_and(|(current, incoming)| current > incoming)) {
+            let known = inner.latest.contains_key(&key) || inner.scheduled.contains(&key);
+            if mode == RecordMode::IfAbsent && known {
+                return true;
+            }
+            if inner.latest.get(&key).is_some_and(|current| {
+                current
+                    .scene_generation
+                    .zip(target.scene_generation)
+                    .is_some_and(|(current, incoming)| current > incoming)
+            }) {
                 return true;
             }
             inner.failures.remove(&key);
-            let known = inner.latest.contains_key(&key) || inner.scheduled.contains(&key);
             if !known && inner.latest.len() >= WARM_LATEST_CAPACITY {
                 if target.scene_generation.is_none() {
                     return false;
@@ -144,12 +178,20 @@ impl LatestWarmState {
     /// for warm jobs. Saturation defers to the next lifecycle or startup trigger.
     fn request_maintenance(&self, root: &Path, sender: &mpsc::SyncSender<super::WarmJob>) -> bool {
         let key = (root.to_path_buf(), CACHE_MAINTENANCE_KEY.to_owned());
-        let Ok(mut inner) = self.inner.lock() else { return false; };
-        if inner.maintenance_projects.contains(root) { return true; }
-        if inner.maintenance_projects.len() >= WARM_MAINTENANCE_CAPACITY { return false; }
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if inner.maintenance_projects.contains(root) {
+            return true;
+        }
+        if inner.maintenance_projects.len() >= WARM_MAINTENANCE_CAPACITY {
+            return false;
+        }
         inner.maintenance_projects.insert(root.to_path_buf());
         self.idle.notify_all();
-        if !inner.scheduled.insert(key.clone()) { return true; }
+        if !inner.scheduled.insert(key.clone()) {
+            return true;
+        }
         // try_send cannot wait for the worker. Holding the state mutex across
         // this nonblocking admission prevents a lost retry when the queue drains.
         match sender.try_send(super::WarmJob { key: key.clone() }) {
@@ -168,7 +210,9 @@ impl LatestWarmState {
     }
 
     fn take_maintenance(&self, root: &Path) -> bool {
-        self.inner.lock().is_ok_and(|mut inner| inner.maintenance_projects.remove(root))
+        self.inner
+            .lock()
+            .is_ok_and(|mut inner| inner.maintenance_projects.remove(root))
     }
 
     pub(super) fn take_latest(&self, key: &WarmKey) -> Option<super::WarmTarget> {
@@ -241,9 +285,13 @@ impl LatestWarmState {
                     .filter(|key| !inner.scheduled.contains(*key))
                     .min()
                     .cloned()
-                    .or_else(|| inner.maintenance_projects.iter()
-                        .map(|root| (root.clone(), CACHE_MAINTENANCE_KEY.to_owned()))
-                        .find(|key| !inner.scheduled.contains(key)));
+                    .or_else(|| {
+                        inner
+                            .maintenance_projects
+                            .iter()
+                            .map(|root| (root.clone(), CACHE_MAINTENANCE_KEY.to_owned()))
+                            .find(|key| !inner.scheduled.contains(key))
+                    });
                 if let Some(key) = &next {
                     inner.scheduled.insert(key.clone());
                 }
@@ -317,7 +365,12 @@ impl LatestWarmState {
         }
     }
 
-    fn wait_for_project_idle(&self, project_root: &Path, timeout: Duration, require_success: bool) -> bool {
+    fn wait_for_project_idle(
+        &self,
+        project_root: &Path,
+        timeout: Duration,
+        require_success: bool,
+    ) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = self
             .inner
@@ -329,7 +382,8 @@ impl LatestWarmState {
                 || inner.dirty_projects.contains(project_root)
                 || inner.maintenance_projects.contains(project_root);
             if !busy {
-                return !require_success || !inner.failures.keys().any(|(root, _)| root == project_root);
+                return !require_success
+                    || !inner.failures.keys().any(|(root, _)| root == project_root);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -354,13 +408,20 @@ impl LatestWarmState {
 fn recover_building_scene_targets(project_root: &Path) -> Vec<super::WarmTarget> {
     use super::super::sync;
     let recovered = (|| -> anyhow::Result<Vec<super::WarmTarget>> {
-        if sync::qualified_cache_root(project_root, false)?.is_none() { return Ok(Vec::new()); }
-        sync::with_cache_lock(project_root, "recovery", || recover_managed_targets_locked(project_root, None))
+        if sync::qualified_cache_root(project_root, false)?.is_none() {
+            return Ok(Vec::new());
+        }
+        sync::with_cache_lock(project_root, "recovery", || {
+            recover_managed_targets_locked(project_root, None)
+        })
     })();
     match recovered {
         Ok(targets) => targets,
         Err(error) => {
-            log::warn!("cache recovery remains incomplete for {}: {error:#}", project_root.display());
+            log::warn!(
+                "cache recovery remains incomplete for {}: {error:#}",
+                project_root.display()
+            );
             if let Err(barrier_error) = sync::set_cache_invalidation_barrier(project_root) {
                 log::error!("could not preserve cache recovery barrier: {barrier_error:#}");
             }
@@ -373,8 +434,8 @@ fn recover_managed_targets_locked(
     project_root: &Path,
     activated: Option<&super::ProjectCacheTarget>,
 ) -> anyhow::Result<Vec<super::WarmTarget>> {
-    use super::super::sync::{self, PendingIntentStore, TombstoneStore};
     use super::super::identity::compute_scene_revision_identity;
+    use super::super::sync::{self, PendingIntentStore, TombstoneStore};
     use anyhow::Context;
     let manifest = super::ManifestStore::read_validated(project_root)?;
     let scene_store = super::SceneCacheStore::new(project_root);
@@ -388,11 +449,16 @@ fn recover_managed_targets_locked(
     if reconcile && activated.is_some() {
         return Ok(Vec::new());
     }
-    let default_config = super::super::compatibility::project_runtime_cache_config_hash(usd_semantic::SemanticConfig::default().hash());
+    let default_config = super::super::compatibility::project_runtime_cache_config_hash(
+        usd_semantic::SemanticConfig::default().hash(),
+    );
     let mut targets = Vec::new();
     let mut registered = super::project_cache_targets(&manifest);
-    if pending.load_record(&super::ProjectCacheTarget::ProjectRoot)?.is_some()
-        && !registered.contains(&super::ProjectCacheTarget::ProjectRoot) {
+    if pending
+        .load_record(&super::ProjectCacheTarget::ProjectRoot)?
+        .is_some()
+        && !registered.contains(&super::ProjectCacheTarget::ProjectRoot)
+    {
         registered.push(super::ProjectCacheTarget::ProjectRoot);
     }
     for target in registered {
@@ -410,10 +476,29 @@ fn recover_managed_targets_locked(
                     Err(_) if record.is_some() => None,
                     Err(error) => return Err(error),
                 };
-                (compute_scene_revision_identity(project_root, scene_id, RuntimeProfile::NativeMedium, config).map(|id| id.digest()), descriptor, Some(scene_id))
+                (
+                    compute_scene_revision_identity(
+                        project_root,
+                        scene_id,
+                        RuntimeProfile::NativeMedium,
+                        config,
+                    )
+                    .map(|id| id.digest()),
+                    descriptor,
+                    Some(scene_id),
+                )
             }
-            _ => (super::ProjectCacheIdentity::for_project(project_root, target.clone(), RuntimeProfile::NativeMedium, config)
-                .and_then(|id| id.revision_digest(project_root)), None, None),
+            _ => (
+                super::ProjectCacheIdentity::for_project(
+                    project_root,
+                    target.clone(),
+                    RuntimeProfile::NativeMedium,
+                    config,
+                )
+                .and_then(|id| id.revision_digest(project_root)),
+                None,
+                None,
+            ),
         };
         // Existing Building/Ready pointers without a durable record require
         // a fresh authorized generation. Do not warm unrelated missing targets.
@@ -432,13 +517,24 @@ fn recover_managed_targets_locked(
         let actual = match actual {
             Ok(digest) => Some(digest),
             Err(error) => {
-                log::warn!("cannot qualify recovered target {}: {error:#}", target.key());
+                log::warn!(
+                    "cannot qualify recovered target {}: {error:#}",
+                    target.key()
+                );
                 None
             }
         };
-        let needs_new = reconcile || record.as_ref().is_none_or(|record|
-            record.generation <= floor || record.config_hash != config || record.desired_revision_identity != actual)
-            || current.as_ref().is_some_and(|descriptor| record.as_ref().is_some_and(|record| descriptor.generation > record.generation));
+        let needs_new = reconcile
+            || record.as_ref().is_none_or(|record| {
+                record.generation <= floor
+                    || record.config_hash != config
+                    || record.desired_revision_identity != actual
+            })
+            || current.as_ref().is_some_and(|descriptor| {
+                record
+                    .as_ref()
+                    .is_some_and(|record| descriptor.generation > record.generation)
+            });
         let generation = if needs_new {
             // Recompute and persist the desired state from today's canonical
             // identity. Never replay a stale identity with its old generation.
@@ -447,7 +543,9 @@ fn recover_managed_targets_locked(
                 None => project_store.advance_generation(&target, config)?,
             }
         } else {
-            let record = record.as_ref().context("missing durable desired generation")?;
+            let record = record
+                .as_ref()
+                .context("missing durable desired generation")?;
             if !record.pending {
                 // Acknowledged Scene descriptors may have become corrupt or
                 // disappeared. Rebuild under a new generation in that case.
@@ -456,25 +554,51 @@ fn recover_managed_targets_locked(
                         // Activation requires a persisted source proof. A
                         // compatible legacy index alone cannot satisfy it.
                         super::super::identity::load_scene_source_qualification(
-                            project_root, id, RuntimeProfile::NativeMedium, config,
+                            project_root,
+                            id,
+                            RuntimeProfile::NativeMedium,
+                            config,
                         )
                         .is_ok_and(|proof| {
                             proof.is_some_and(|(identity, _)| Some(identity.digest()) == actual)
                         }) && matches!(scene_store.load_activation(id), Ok(Some(_)))
                     }
-                    None => super::ProjectCacheIdentity::for_project(project_root, target.clone(), RuntimeProfile::NativeMedium, config)
-                        .and_then(|identity| project_store.load(&identity))
-                        .is_ok_and(|descriptor| descriptor.is_some_and(|d| matches!(d.state, super::ProjectCacheState::Ready | super::ProjectCacheState::Empty))),
+                    None => super::ProjectCacheIdentity::for_project(
+                        project_root,
+                        target.clone(),
+                        RuntimeProfile::NativeMedium,
+                        config,
+                    )
+                    .and_then(|identity| project_store.load(&identity))
+                    .is_ok_and(|descriptor| {
+                        descriptor.is_some_and(|d| {
+                            matches!(
+                                d.state,
+                                super::ProjectCacheState::Ready | super::ProjectCacheState::Empty
+                            )
+                        })
+                    }),
                 };
-                if valid { continue; }
+                if valid {
+                    continue;
+                }
                 match scene_id {
                     Some(id) => scene_store.advance_generation(id, config)?,
                     None => project_store.advance_generation(&target, config)?,
                 }
             } else {
                 if let Some(id) = scene_id {
-                    if current.as_ref().is_none_or(|d| d.generation != record.generation || d.state != super::SceneCacheState::Building) {
-                        scene_store.publish_descriptor(&super::super::contract::SceneCacheDescriptorV3::invalidated(id, record.generation, record.config_hash))?;
+                    if current.as_ref().is_none_or(|d| {
+                        d.generation != record.generation
+                            || d.state != super::SceneCacheState::Building
+                    }) {
+                        scene_store.publish_descriptor(
+                            &super::super::contract::SceneCacheDescriptorV3::invalidated(
+                                id,
+                                record.generation,
+                                record.config_hash,
+                            ),
+                        )?;
                     }
                 }
                 record.generation
@@ -482,7 +606,10 @@ fn recover_managed_targets_locked(
         };
         // An unknown identity remains a durable pending obligation. Do not
         // hot-loop extraction while the source cannot be qualified.
-        if pending.load_record(&target)?.is_some_and(|record| record.desired_revision_identity.is_some()) {
+        if pending
+            .load_record(&target)?
+            .is_some_and(|record| record.desired_revision_identity.is_some())
+        {
             targets.push(super::WarmTarget {
                 target,
                 scene_generation: Some(generation),
@@ -491,7 +618,9 @@ fn recover_managed_targets_locked(
             });
         }
     }
-    if reconcile { sync::clear_cache_invalidation_barrier(project_root)?; }
+    if reconcile {
+        sync::clear_cache_invalidation_barrier(project_root)?;
+    }
     targets.sort_by_key(|target| target.target.key());
     Ok(targets)
 }
@@ -538,9 +667,9 @@ impl ProjectCacheWarmQueue {
             Ok(mut worker) => {
                 worker.take();
             }
-            Err(_) => log::warn!(
-                "cache warm worker handle poisoned; final owner release will detach it"
-            ),
+            Err(_) => {
+                log::warn!("cache warm worker handle poisoned; final owner release will detach it")
+            }
         }
     }
 
@@ -554,16 +683,30 @@ impl ProjectCacheWarmQueue {
     /// released its locks. Never make canonical success depend on queue admission.
     pub(crate) fn schedule_cache_maintenance(&self, project_root: &Path) {
         match super::super::sync::qualified_cache_root(project_root, false) {
-            Ok(Some(_)) => {},
+            Ok(Some(_)) => {}
             Ok(None) => return,
             Err(error) => {
-                log::warn!("cache maintenance refused for {}: {error:#}", project_root.display());
+                log::warn!(
+                    "cache maintenance refused for {}: {error:#}",
+                    project_root.display()
+                );
                 return;
             }
         }
-        let sender = self.state.sender.lock().ok().and_then(|sender| sender.clone());
-        if !sender.as_ref().is_some_and(|sender| self.state.latest.request_maintenance(project_root, sender)) {
-            log::debug!("cache maintenance deferred until later lifecycle/startup for {}", project_root.display());
+        let sender = self
+            .state
+            .sender
+            .lock()
+            .ok()
+            .and_then(|sender| sender.clone());
+        if !sender
+            .as_ref()
+            .is_some_and(|sender| self.state.latest.request_maintenance(project_root, sender))
+        {
+            log::debug!(
+                "cache maintenance deferred until later lifecycle/startup for {}",
+                project_root.display()
+            );
         }
     }
 
@@ -573,8 +716,14 @@ impl ProjectCacheWarmQueue {
             .wait_for_project_idle(project_root, timeout, true)
     }
 
-    pub(crate) fn wait_for_project_quiescence(&self, project_root: &Path, timeout: Duration) -> bool {
-        self.state.latest.wait_for_project_idle(project_root, timeout, false)
+    pub(crate) fn wait_for_project_quiescence(
+        &self,
+        project_root: &Path,
+        timeout: Duration,
+    ) -> bool {
+        self.state
+            .latest
+            .wait_for_project_idle(project_root, timeout, false)
     }
 
     pub(crate) fn last_warm_failure(&self, project_root: &Path) -> Option<String> {
@@ -590,23 +739,47 @@ impl ProjectCacheWarmQueue {
 
     /// Advisory bounded admission: no source composition, disk lock, or
     /// queue-capacity wait on the activation preparation worker.
-    pub(crate) fn recover_activated_scene(&self, project_root: &Path, scene_id: usd_project::SceneId) {
-        let key = (project_root.to_path_buf(), format!("{SCENE_RECOVERY_PREFIX}{scene_id}"));
-        let Some(sender) = self.state.sender.lock().ok().and_then(|sender| sender.clone()) else {
+    pub(crate) fn recover_activated_scene(
+        &self,
+        project_root: &Path,
+        scene_id: usd_project::SceneId,
+    ) {
+        let key = (
+            project_root.to_path_buf(),
+            format!("{SCENE_RECOVERY_PREFIX}{scene_id}"),
+        );
+        let Some(sender) = self
+            .state
+            .sender
+            .lock()
+            .ok()
+            .and_then(|sender| sender.clone())
+        else {
             return;
         };
-        let Ok(mut inner) = self.state.latest.inner.lock() else { return; };
-        if !inner.scheduled.insert(key.clone()) { return; }
+        let Ok(mut inner) = self.state.latest.inner.lock() else {
+            return;
+        };
+        if !inner.scheduled.insert(key.clone()) {
+            return;
+        }
         // On saturation, retry on the next activation/startup; existing
         // durable intents remain untouched. No unbounded thread is created.
-        if sender.try_send(super::WarmJob { key: key.clone() }).is_err() {
+        if sender
+            .try_send(super::WarmJob { key: key.clone() })
+            .is_err()
+        {
             inner.scheduled.remove(&key);
             self.state.latest.idle.notify_all();
             log::debug!("activated Scene cache recovery admission deferred for {scene_id}");
         }
     }
 
-    fn admit_recovered_targets(&self, project_root: &Path, recovered: Vec<super::WarmTarget>) -> usize {
+    fn admit_recovered_targets(
+        &self,
+        project_root: &Path,
+        recovered: Vec<super::WarmTarget>,
+    ) -> usize {
         let sender = match self.state.sender.lock() {
             Ok(guard) => guard.clone(),
             Err(_) => {
@@ -731,7 +904,8 @@ fn worker_loop(
                         if let Err(error) = run_warm(&job.key.0, &target) {
                             super::mark_warm_failure_terminal(&job.key.0, &target);
                             latest.record_failure(
-                                &(job.key.0.clone(), target.target.key()), format!("{error:#}"),
+                                &(job.key.0.clone(), target.target.key()),
+                                format!("{error:#}"),
                             );
                             log::warn!("activated Scene cache recovery failed for {id}: {error:#}");
                         } else {
@@ -739,7 +913,9 @@ fn worker_loop(
                         }
                     }
                 }
-                Err(error) => log::warn!("activated Scene cache recovery deferred for {id}: {error:#}"),
+                Err(error) => {
+                    log::warn!("activated Scene cache recovery deferred for {id}: {error:#}")
+                }
             }
         } else if let Some(target) = latest.take_latest(&job.key) {
             if let Err(error) = run_warm(&job.key.0, &target) {
@@ -788,16 +964,34 @@ fn run_cache_maintenance(project_root: &Path) {
     // The GC owns its Project transaction. No queue or Scene lifecycle mutex
     // is held here, and a missing/invalid Project never enables collection.
     if let Err(error) = super::ManifestStore::read_validated(project_root) {
-        log::warn!("cache maintenance deferred for {}: {error:#}", project_root.display());
+        log::warn!(
+            "cache maintenance deferred for {}: {error:#}",
+            project_root.display()
+        );
         return;
     }
     match super::super::gc::collect_garbage(project_root, super::super::gc::GcPolicy::default()) {
         Ok(report) if report.aborted_reason.is_some() => {
-            log::warn!("cache maintenance deferred for {}: {}", project_root.display(), report.aborted_reason.as_deref().unwrap_or("uncertain reachability"));
+            log::warn!(
+                "cache maintenance deferred for {}: {}",
+                project_root.display(),
+                report
+                    .aborted_reason
+                    .as_deref()
+                    .unwrap_or("uncertain reachability")
+            );
         }
-        Ok(report) => log::debug!("cache maintenance {}: {} revisions, {} blobs, {} staging dirs removed",
-            project_root.display(), report.removed_revisions, report.removed_blobs, report.removed_temps),
-        Err(error) => log::warn!("cache maintenance failed for {}: {error:#}", project_root.display()),
+        Ok(report) => log::debug!(
+            "cache maintenance {}: {} revisions, {} blobs, {} staging dirs removed",
+            project_root.display(),
+            report.removed_revisions,
+            report.removed_blobs,
+            report.removed_temps
+        ),
+        Err(error) => log::warn!(
+            "cache maintenance failed for {}: {error:#}",
+            project_root.display()
+        ),
     }
 }
 

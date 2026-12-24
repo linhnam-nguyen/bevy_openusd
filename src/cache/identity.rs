@@ -109,36 +109,71 @@ struct QualificationEnvelope {
 /// Consumers must still check their descriptor and the publication boundary.
 pub(crate) type QualifiedSceneSource = (CacheRevisionIdentity, usd_bevy::live::SourceFingerprint);
 
+fn decode_scene_source_qualification(
+    project_root: &Path,
+    scene_id: SceneId,
+    profile: RuntimeProfile,
+    config_hash: HashDigest,
+) -> Result<Option<SceneSourceQualification>> {
+    let store = super::SceneCacheStore::new(project_root);
+    let Some(bytes) = store.read_source_qualification(scene_id)? else {
+        return Ok(None);
+    };
+    let envelope: QualificationEnvelope = serde_json::from_slice(&bytes)?;
+    ensure!(
+        envelope.digest == HashDigest::new(*blake3::hash(envelope.payload.as_bytes()).as_bytes()),
+        "source qualification checksum mismatch"
+    );
+    let record: SceneSourceQualification = serde_json::from_str(&envelope.payload)?;
+    let target = ProjectCacheTarget::Scene {
+        id: scene_id.to_string(),
+    };
+    if record.schema != 1
+        || record.identity.target != target
+        || record.identity.schema_digest != current_cache_schema_digest()
+        || record.identity.projection_recipe_digest
+            != projection_recipe_digest(profile, config_hash)
+    {
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
 pub(crate) fn load_scene_source_qualification(
     project_root: &Path,
     scene_id: SceneId,
     profile: RuntimeProfile,
     config_hash: HashDigest,
 ) -> Result<Option<(CacheRevisionIdentity, usd_bevy::live::SourceFingerprint)>> {
-    let store = super::SceneCacheStore::new(project_root);
-    let Some(bytes) = store.read_source_qualification(scene_id)? else { return Ok(None); };
-    let envelope: QualificationEnvelope = serde_json::from_slice(&bytes)?;
-    ensure!(envelope.digest == HashDigest::new(*blake3::hash(envelope.payload.as_bytes()).as_bytes()),
-        "source qualification checksum mismatch");
-    let record: SceneSourceQualification = serde_json::from_str(&envelope.payload)?;
-    let target = ProjectCacheTarget::Scene { id: scene_id.to_string() };
-    if record.schema != 1
-        || record.identity.target != target
-        || record.identity.schema_digest != current_cache_schema_digest()
-        || record.identity.projection_recipe_digest != projection_recipe_digest(profile, config_hash)
-    {
+    let Some(record) =
+        decode_scene_source_qualification(project_root, scene_id, profile, config_hash)?
+    else {
         return Ok(None);
-    }
+    };
     let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
-    let current = target_content_hash(project_root, &target)?;
+    let current = target_content_hash(project_root, &record.identity.target)?;
     if current != record.identity.source_closure_digest {
         return Ok(None);
     }
     record.proof.validate_current(&scene)?;
-    if target_content_hash(project_root, &target)? != current {
+    if target_content_hash(project_root, &record.identity.target)? != current {
         return Ok(None);
     }
     Ok(Some((record.identity, record.proof)))
+}
+
+/// Verify the persisted `source-qualification.json` envelope and recipe
+/// metadata without re-hashing the on-disk USD dependency closure.
+pub(in crate::cache) fn read_scene_source_qualification_identity(
+    project_root: &Path,
+    scene_id: SceneId,
+    profile: RuntimeProfile,
+    config_hash: HashDigest,
+) -> Result<Option<CacheRevisionIdentity>> {
+    Ok(
+        decode_scene_source_qualification(project_root, scene_id, profile, config_hash)?
+            .map(|record| record.identity),
+    )
 }
 
 // Called only after successful generation publication using the exact sealed,
@@ -152,8 +187,10 @@ pub(crate) fn remember_scene_source_qualification(
     let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
     let proof = live.opened_source_proof()?.fingerprint();
     proof.validate_current(&scene)?;
-    ensure!(target_content_hash(project_root, &identity.target)? == identity.source_closure_digest,
-        "managed source changed before fingerprint publication");
+    ensure!(
+        target_content_hash(project_root, &identity.target)? == identity.source_closure_digest,
+        "managed source changed before fingerprint publication"
+    );
     let payload = serde_json::to_string(&SceneSourceQualification {
         schema: 1,
         identity: identity.clone(),
@@ -168,6 +205,29 @@ pub(crate) fn remember_scene_source_qualification(
 }
 
 /// Compute a strong, deterministic [`CacheRevisionIdentity`] for a managed
+/// Project Scene and report whether it was satisfied by a validated persisted
+/// source-qualification proof (`true`) or computed from a fresh stage open
+/// (`false`).
+pub(in crate::cache) fn compute_scene_revision_identity_with_qualification(
+    project_root: &Path,
+    scene_id: SceneId,
+    profile: RuntimeProfile,
+    config_hash: HashDigest,
+) -> Result<(CacheRevisionIdentity, bool)> {
+    if let Ok(Some((identity, _))) =
+        load_scene_source_qualification(project_root, scene_id, profile, config_hash)
+    {
+        return Ok((identity, true));
+    }
+    let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
+    let live = usd_bevy::LiveStage::open_document(&scene)
+        .context("capture composed Scene dependency closure")?;
+    let identity =
+        scene_revision_identity_from_snapshot(project_root, scene_id, profile, config_hash, &live)?;
+    Ok((identity, false))
+}
+
+/// Compute a strong, deterministic [`CacheRevisionIdentity`] for a managed
 /// Project Scene.
 ///
 /// Fails closed if the canonical Scene layer, its imported closure, or its
@@ -178,15 +238,8 @@ pub(crate) fn compute_scene_revision_identity(
     profile: RuntimeProfile,
     config_hash: HashDigest,
 ) -> Result<CacheRevisionIdentity> {
-    if let Ok(Some((identity, _))) =
-        load_scene_source_qualification(project_root, scene_id, profile, config_hash)
-    {
-        return Ok(identity);
-    }
-    let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
-    let live = usd_bevy::LiveStage::open_document(&scene)
-        .context("capture composed Scene dependency closure")?;
-    scene_revision_identity_from_snapshot(project_root, scene_id, profile, config_hash, &live)
+    compute_scene_revision_identity_with_qualification(project_root, scene_id, profile, config_hash)
+        .map(|(identity, _)| identity)
 }
 
 /// Derive the full revision from the sealed source actually consumed by the builder.
@@ -197,11 +250,16 @@ pub(crate) fn scene_revision_identity_from_snapshot(
     config_hash: HashDigest,
     live: &usd_bevy::LiveStage,
 ) -> Result<CacheRevisionIdentity> {
-    let target = ProjectCacheTarget::Scene { id: scene_id.to_string() };
+    let target = ProjectCacheTarget::Scene {
+        id: scene_id.to_string(),
+    };
     let source_closure_digest = target_content_hash(project_root, &target)?;
     let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
     let complete = super::generic::source_identity_from_opened_stage(live)?;
-    anyhow::ensure!(complete.entry_path == std::fs::canonicalize(scene)?, "sealed Scene source is not the selected canonical entry");
+    anyhow::ensure!(
+        complete.entry_path == std::fs::canonicalize(scene)?,
+        "sealed Scene source is not the selected canonical entry"
+    );
     let authored_context = compute_scene_composition_context(&live.stage, scene_id)?;
     let mut context = blake3::Hasher::new();
     context.update(b"nemeton.qualified-composition.v2\0");
@@ -224,8 +282,11 @@ pub(crate) fn scene_revision_identity_from_snapshot(
 /// - stage metrics (`metersPerUnit`, `upAxis`, `startTimeCode`, `endTimeCode`,
 ///   `timeCodesPerSecond`).
 fn compute_scene_composition_context(stage: &Stage, scene_id: SceneId) -> Result<HashDigest> {
-    let mut members = crate::project::scene::authoring::read_scene_members_from_stage(stage, scene_id)
-        .with_context(|| format!("read sealed Scene members for composition identity {scene_id}"))?;
+    let mut members =
+        crate::project::scene::authoring::read_scene_members_from_stage(stage, scene_id)
+            .with_context(|| {
+                format!("read sealed Scene members for composition identity {scene_id}")
+            })?;
     members.sort_by_key(|member| member.id);
     let mut hasher = blake3::Hasher::new();
     hasher.update(COMPOSITION_CONTEXT_DOMAIN);

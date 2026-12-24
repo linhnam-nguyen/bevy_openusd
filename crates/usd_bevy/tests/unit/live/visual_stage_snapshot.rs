@@ -4,6 +4,7 @@ use std::io::Read;
 use openusd::sdf::AbstractData;
 use openusd::vt::Value;
 
+use super::super::LiveStage;
 use super::super::binary_backing::{
     BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, layer_mirror_key,
     normalize_binary_backing_key, verify_authored_layer_equivalence,
@@ -883,4 +884,345 @@ fn layer_mirror_key_is_deterministic_and_domain_separated() {
         key,
         layer_mirror_key(digest_a, BINARY_BACKING_RECIPE_ID, "different-context")
     );
+}
+
+fn resolved_layer_keys(stage: &Stage) -> Result<BTreeSet<PathBuf>> {
+    let mut keys = BTreeSet::new();
+    for identifier in stage.layer_identifiers() {
+        let Some(layer) = stage.layer(&identifier)? else {
+            continue;
+        };
+        if let Some(resolved) = layer.resolved_path() {
+            keys.insert(binding_key(&PathBuf::from(resolved)));
+        }
+    }
+    Ok(keys)
+}
+
+#[test]
+fn prepared_authoritative_opens_multi_layer_snapshot_with_owned_binary_backing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let child = directory.path().join("child.usda");
+    let root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    custom string bim:rootTag = "root-snapshot"
+    def Xform "Part" (
+        prepend references = @./child.usda@
+    ) {
+    }
+}
+"#;
+    let child_bytes = br#"#usda 1.0
+(
+    defaultPrim = "Child"
+)
+def Xform "Child" {
+    custom string bim:childTag = "child-snapshot"
+    def Mesh "Quad" {
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+}
+"#;
+    fs::write(&root, root_bytes)?;
+    fs::write(&child, child_bytes)?;
+
+    let canonical_root = fs::canonicalize(&root)?;
+    let canonical_child = fs::canonicalize(&child)?;
+    let prepared = PreparedDocumentSource::capture(&root)?;
+    assert!(
+        prepared.source_files().contains_key(&canonical_root),
+        "prepared capture must retain root layer bytes"
+    );
+    assert!(
+        prepared.source_files().contains_key(&canonical_child),
+        "prepared capture must retain referenced sibling child layer bytes"
+    );
+    for bytes in prepared.source_files().values() {
+        assert!(
+            !bytes.is_mapping(),
+            "prepared authoritative source buffers must stay owned"
+        );
+    }
+
+    let mut backing = QualifiedBinaryBacking::new();
+    backing.encode_and_qualify_usda_layer(&root, root_bytes)?;
+    backing.encode_and_qualify_usda_layer(&child, child_bytes)?;
+    for layer_path in [&root, &child] {
+        let layer = backing
+            .layer(layer_path)
+            .context("qualified binary layer present")?;
+        assert!(
+            !layer.is_mapped(),
+            "binary backing layer must stay owned for isolated read-only snapshot"
+        );
+    }
+
+    let canonical = LiveStage::open_authoritative(&root)?;
+    let backed = LiveStage::open_prepared_authoritative(&root, prepared, Some(backing))?;
+    assert!(
+        backed.composition_errors().is_empty(),
+        "prepared authoritative open must compose without errors"
+    );
+
+    let resolved_layers = resolved_layer_keys(&backed)?;
+    assert!(
+        resolved_layers.contains(&binding_key(&canonical_root)),
+        "root layer must resolve to the isolated directory"
+    );
+    assert!(
+        resolved_layers.contains(&binding_key(&canonical_child)),
+        "referenced sibling child.usda must anchor to the isolated directory"
+    );
+
+    assert_eq!(
+        backed
+            .prim("/World")?
+            .attribute("bim:rootTag")
+            .get::<String>()?,
+        canonical
+            .prim("/World")?
+            .attribute("bim:rootTag")
+            .get::<String>()?
+    );
+    assert_eq!(
+        backed
+            .prim("/World")?
+            .attribute("bim:rootTag")
+            .get::<String>()?
+            .as_deref(),
+        Some("root-snapshot")
+    );
+    assert_eq!(
+        backed
+            .prim("/World/Part")?
+            .attribute("bim:childTag")
+            .get::<String>()?,
+        canonical
+            .prim("/World/Part")?
+            .attribute("bim:childTag")
+            .get::<String>()?
+    );
+    assert_eq!(
+        backed
+            .prim("/World/Part")?
+            .attribute("bim:childTag")
+            .get::<String>()?
+            .as_deref(),
+        Some("child-snapshot")
+    );
+    let backed_points = backed
+        .prim("/World/Part/Quad")?
+        .attribute("points")
+        .get::<Value>()?;
+    let canonical_points = canonical
+        .prim("/World/Part/Quad")?
+        .attribute("points")
+        .get::<Value>()?;
+    assert!(
+        backed_points.is_some(),
+        "composed child mesh points must be present"
+    );
+    assert_eq!(backed_points, canonical_points);
+    Ok(())
+}
+
+#[test]
+fn prepared_authoritative_rejects_stale_isolated_file_after_capture() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let child = directory.path().join("child.usda");
+    let root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    custom string bim:rootTag = "root-v1"
+    def Xform "Part" (
+        prepend references = @./child.usda@
+    ) {
+    }
+}
+"#;
+    let child_bytes = br#"#usda 1.0
+(
+    defaultPrim = "Child"
+)
+def Xform "Child" {
+    custom string bim:childTag = "child-v1"
+}
+"#;
+    fs::write(&root, root_bytes)?;
+    fs::write(&child, child_bytes)?;
+
+    let mut backing = QualifiedBinaryBacking::new();
+    backing.encode_and_qualify_usda_layer(&root, root_bytes)?;
+    backing.encode_and_qualify_usda_layer(&child, child_bytes)?;
+
+    let stale_after_child_edit = PreparedDocumentSource::capture(&root)?;
+    fs::write(
+        &child,
+        br#"#usda 1.0
+(
+    defaultPrim = "Child"
+)
+def Xform "Child" {
+    custom string bim:childTag = "child-mutated"
+}
+"#,
+    )?;
+    assert!(
+        LiveStage::open_prepared_authoritative(&root, stale_after_child_edit, Some(backing))
+            .is_err(),
+        "modifying a referenced sibling file after capture must fail closed"
+    );
+
+    fs::write(&child, child_bytes)?;
+    let stale_after_root_edit = PreparedDocumentSource::capture(&root)?;
+    fs::write(
+        &root,
+        br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    custom string bim:rootTag = "root-mutated"
+    def Xform "Part" (
+        prepend references = @./child.usda@
+    ) {
+    }
+}
+"#,
+    )?;
+    assert!(
+        LiveStage::open_prepared_authoritative(&root, stale_after_root_edit, None).is_err(),
+        "modifying the isolated root file after capture must fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn prepared_authoritative_falls_back_cleanly_without_backing_or_with_wrong_anchor() -> Result<()> {
+    let isolated_dir = tempfile::tempdir()?;
+    let other_dir = tempfile::tempdir()?;
+
+    let isolated_root = isolated_dir.path().join("root.usda");
+    let isolated_child = isolated_dir.path().join("child.usda");
+    let isolated_root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    custom string bim:rootTag = "isolated-root"
+    def Xform "Part" (
+        prepend references = @./child.usda@
+    ) {
+    }
+}
+"#;
+    let isolated_child_bytes = br#"#usda 1.0
+(
+    defaultPrim = "Child"
+)
+def Xform "Child" {
+    custom string bim:childTag = "isolated-child"
+}
+"#;
+    fs::write(&isolated_root, isolated_root_bytes)?;
+    fs::write(&isolated_child, isolated_child_bytes)?;
+
+    let other_root = other_dir.path().join("root.usda");
+    let other_child = other_dir.path().join("child.usda");
+    let other_root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    custom string bim:rootTag = "other-root"
+    def Xform "Part" (
+        prepend references = @./child.usda@
+    ) {
+    }
+}
+"#;
+    let other_child_bytes = br#"#usda 1.0
+(
+    defaultPrim = "Child"
+)
+def Xform "Child" {
+    custom string bim:childTag = "other-child"
+}
+"#;
+    fs::write(&other_root, other_root_bytes)?;
+    fs::write(&other_child, other_child_bytes)?;
+
+    let canonical_isolated_root = fs::canonicalize(&isolated_root)?;
+    let canonical_isolated_child = fs::canonicalize(&isolated_child)?;
+    let canonical_other_root = fs::canonicalize(&other_root)?;
+    let canonical_other_child = fs::canonicalize(&other_child)?;
+
+    // Fallback with `None` opens canonical `.usda` layers from the isolated directory.
+    let prepared_none = PreparedDocumentSource::capture(&isolated_root)?;
+    let stage_none = LiveStage::open_prepared_authoritative(&isolated_root, prepared_none, None)?;
+    assert_eq!(
+        stage_none
+            .prim("/World")?
+            .attribute("bim:rootTag")
+            .get::<String>()?
+            .as_deref(),
+        Some("isolated-root")
+    );
+    assert_eq!(
+        stage_none
+            .prim("/World/Part")?
+            .attribute("bim:childTag")
+            .get::<String>()?
+            .as_deref(),
+        Some("isolated-child")
+    );
+    let none_layers = resolved_layer_keys(&stage_none)?;
+    assert!(none_layers.contains(&binding_key(&canonical_isolated_root)));
+    assert!(none_layers.contains(&binding_key(&canonical_isolated_child)));
+    assert!(!none_layers.contains(&binding_key(&canonical_other_root)));
+    assert!(!none_layers.contains(&binding_key(&canonical_other_child)));
+
+    // Backing keyed to another directory must not match or leak across anchors.
+    let mut wrong_anchor_backing = QualifiedBinaryBacking::new();
+    wrong_anchor_backing.encode_and_qualify_usda_layer(&other_root, other_root_bytes)?;
+    wrong_anchor_backing.encode_and_qualify_usda_layer(&other_child, other_child_bytes)?;
+    let prepared_wrong_anchor = PreparedDocumentSource::capture(&isolated_root)?;
+    let stage_wrong_anchor = LiveStage::open_prepared_authoritative(
+        &isolated_root,
+        prepared_wrong_anchor,
+        Some(wrong_anchor_backing),
+    )?;
+    assert_eq!(
+        stage_wrong_anchor
+            .prim("/World")?
+            .attribute("bim:rootTag")
+            .get::<String>()?
+            .as_deref(),
+        Some("isolated-root")
+    );
+    assert_eq!(
+        stage_wrong_anchor
+            .prim("/World/Part")?
+            .attribute("bim:childTag")
+            .get::<String>()?
+            .as_deref(),
+        Some("isolated-child")
+    );
+    let wrong_anchor_layers = resolved_layer_keys(&stage_wrong_anchor)?;
+    assert!(wrong_anchor_layers.contains(&binding_key(&canonical_isolated_root)));
+    assert!(wrong_anchor_layers.contains(&binding_key(&canonical_isolated_child)));
+    assert!(!wrong_anchor_layers.contains(&binding_key(&canonical_other_root)));
+    assert!(!wrong_anchor_layers.contains(&binding_key(&canonical_other_child)));
+
+    // Confirm the unrelated directory's files were not modified.
+    assert_eq!(fs::read(&other_root)?, other_root_bytes);
+    assert_eq!(fs::read(&other_child)?, other_child_bytes);
+    Ok(())
 }

@@ -10,8 +10,8 @@ use openusd::ar::SharedBuffer;
 use tempfile::{TempDir, tempdir};
 use usd_bevy::LiveStage;
 use usd_bevy::live::{
-    BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, SourceFingerprint,
-    layer_mirror_key,
+    BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, PreparedDocumentSource,
+    QualifiedBinaryBacking, SourceFingerprint, layer_mirror_key,
 };
 use usd_git::{GitRepository, Repository};
 use usd_model::{BlobId, HashDigest};
@@ -288,7 +288,11 @@ fn lookup_mirrors(fixture: &ThreeLayerSceneFixture) -> Result<LayerMirrorLookupR
 }
 
 fn read_detail_tag(live: &LiveStage) -> Result<String> {
-    live.stage
+    read_stage_detail_tag(&live.stage)
+}
+
+fn read_stage_detail_tag(stage: &openusd::usd::Stage) -> Result<String> {
+    stage
         .prim("/SceneRoot/AssemblyRef/DetailMesh")?
         .attribute("userProperties:tag")
         .get::<String>()?
@@ -1296,6 +1300,7 @@ fn lookup_enforces_deterministic_source_layer_count_and_total_byte_budgets() -> 
         let lookup = fixture
             .mirror_store()
             .lookup_binary_backing_for_source_with_budget_and_observer(
+                &fixture.root,
                 candidate_sources,
                 &proof,
                 count_budget,
@@ -1320,6 +1325,7 @@ fn lookup_enforces_deterministic_source_layer_count_and_total_byte_budgets() -> 
     let lookup_total = fixture
         .mirror_store()
         .lookup_binary_backing_for_source_with_budget_and_observer(
+            &fixture.root,
             &source_files,
             &proof,
             total_byte_budget,
@@ -1354,6 +1360,7 @@ fn lookup_enforces_deterministic_source_layer_count_and_total_byte_budgets() -> 
     let lookup_source = fixture
         .mirror_store()
         .lookup_binary_backing_for_source_with_budget_and_observer(
+            &fixture.root,
             &source_files,
             &proof,
             source_budget,
@@ -1405,6 +1412,7 @@ fn invalidation_barrier_committed_before_lock_or_between_lookup_phases_blocks_ad
     let blocked_between_phases = fixture
         .mirror_store()
         .lookup_binary_backing_for_source_with_budget_and_observer(
+            &fixture.root,
             &source_files,
             &proof,
             DEFAULT_LAYER_MIRROR_BUDGET,
@@ -1783,6 +1791,7 @@ fn oversized_corrupt_cas_blob_is_rejected_bounded_without_unbounded_read_or_over
     let lookup = fixture
         .mirror_store()
         .lookup_binary_backing_for_source_with_budget_and_observer(
+            &fixture.root,
             &source_files,
             &proof,
             small_budget,
@@ -1886,6 +1895,7 @@ fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_recor
     let lookup_plus_one = fixture
         .mirror_store()
         .lookup_binary_backing_for_source_with_budget_and_observer(
+            &fixture.root,
             &source_files,
             &proof,
             bounded_budget,
@@ -1932,6 +1942,7 @@ fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_recor
     let lookup_at_cap = fixture
         .mirror_store()
         .lookup_binary_backing_for_source_with_budget_and_observer(
+            &fixture.root,
             &source_files,
             &proof,
             bounded_budget,
@@ -2170,4 +2181,332 @@ fn concurrent_in_budget_length_changing_cas_restoration_reuses_record_verbatim()
         "restored-length-v1",
         CasMutationKind::AppendByte,
     )
+}
+
+#[test]
+fn lookup_in_materialized_root_reuses_content_matched_mirrors_and_rejects_escapes_and_mismatches()
+-> Result<()> {
+    let fixture = ThreeLayerSceneFixture::create("Materialized Root Lookup", 0.0, "hist-v1")?;
+    configure_git_repo(&fixture.root);
+    run_git(&fixture.root, &["add", "."]);
+    run_git(&fixture.root, &["commit", "-m", "commit v1"]);
+
+    let repo = Repository::open(&fixture.root)?;
+    let v1_head = repo.head()?.context("missing v1 HEAD commit")?.id().clone();
+
+    let (_v1_desc, _v1_id, v1_mirrors) = warm_scene_ready(&fixture)?;
+    assert_eq!(v1_mirrors.layers.len(), 3);
+
+    // Advance the active working tree so v1 only exists in Git history while
+    // its content-addressed mirrors remain retained in `.usdhub/cache/`.
+    fixture.write_detail_layer(4.0, "hist-v2")?;
+    run_git(&fixture.root, &["add", "."]);
+    run_git(&fixture.root, &["commit", "-m", "commit v2"]);
+
+    let materialized_dir = tempdir()?;
+    repo.materialize_revision(&v1_head, materialized_dir.path())?;
+    let materialized_root_canon = fs::canonicalize(materialized_dir.path())?;
+    let materialized_scene = materialized_dir.path().join(scene_relative_path(&fixture));
+    let materialized_assembly = materialized_dir
+        .path()
+        .join(mirror_relative_path(&fixture, "assembly.usda"));
+    let materialized_detail = materialized_dir
+        .path()
+        .join(mirror_relative_path(&fixture, "detail.usda"));
+    let materialized_scene_canon = fs::canonicalize(&materialized_scene)?;
+    let materialized_assembly_canon = fs::canonicalize(&materialized_assembly)?;
+    let materialized_detail_canon = fs::canonicalize(&materialized_detail)?;
+
+    let source = PreparedDocumentSource::capture(&materialized_scene)?;
+    let fingerprint = source.source_fingerprint()?;
+    let lookup = fixture
+        .mirror_store()
+        .lookup_binary_backing_for_source_in_root(
+            materialized_dir.path(),
+            source.source_files(),
+            &fingerprint,
+        )?;
+    assert_eq!(lookup.report.matched_layers.len(), 3);
+    assert!(lookup.report.fallback_reasons.is_empty());
+    assert!(lookup.lease.is_some());
+    for layer_path in [
+        &materialized_scene_canon,
+        &materialized_assembly_canon,
+        &materialized_detail_canon,
+    ] {
+        assert!(
+            lookup
+                .backing
+                .layer(layer_path)
+                .is_some_and(|layer| !layer.is_mapped()),
+            "historical materialized layer {} must use owned immutable backing, not a memory mapping",
+            layer_path.display()
+        );
+    }
+    for matched in &lookup.report.matched_layers {
+        let canonical_matched = fs::canonicalize(matched)?;
+        assert!(
+            canonical_matched.starts_with(&materialized_root_canon),
+            "matched materialized layer {} must stay inside {}",
+            canonical_matched.display(),
+            materialized_root_canon.display()
+        );
+    }
+    drop(lookup.lease);
+
+    // Paths outside `materialized_root` (including active working-tree layers
+    // with matching warmed mirrors and external `.usda` files) must be ignored.
+    let external_dir = tempdir()?;
+    let external_usda = external_dir.path().join("external.usda");
+    fs::copy(&materialized_assembly, &external_usda)?;
+    let external_canon = fs::canonicalize(&external_usda)?;
+    let working_tree_assembly_canon = fs::canonicalize(&fixture.assembly_path)?;
+
+    let mut augmented_files = source.source_files().clone();
+    augmented_files.insert(
+        working_tree_assembly_canon.clone(),
+        SharedBuffer::new(fs::read(&working_tree_assembly_canon)?),
+    );
+    augmented_files.insert(
+        external_canon.clone(),
+        SharedBuffer::new(fs::read(&external_canon)?),
+    );
+    let scoped_lookup = fixture
+        .mirror_store()
+        .lookup_binary_backing_for_source_in_root(
+            materialized_dir.path(),
+            &augmented_files,
+            &fingerprint,
+        )?;
+    assert_eq!(scoped_lookup.report.matched_layers.len(), 3);
+    assert!(
+        !scoped_lookup
+            .report
+            .matched_layers
+            .contains(&working_tree_assembly_canon),
+        "active working-tree path outside materialized root must not be admitted"
+    );
+    assert!(
+        !scoped_lookup
+            .report
+            .matched_layers
+            .contains(&external_canon),
+        "external file outside materialized root must not be admitted"
+    );
+    assert!(
+        scoped_lookup
+            .backing
+            .layer(&working_tree_assembly_canon)
+            .is_none()
+    );
+    assert!(scoped_lookup.backing.layer(&external_canon).is_none());
+    drop(scoped_lookup.lease);
+
+    // Passing a mismatched root rejects every materialized layer.
+    let wrong_root_lookup = fixture
+        .mirror_store()
+        .lookup_binary_backing_for_source_in_root(
+            &fixture.root,
+            source.source_files(),
+            &fingerprint,
+        )?;
+    assert!(wrong_root_lookup.report.matched_layers.is_empty());
+    assert!(wrong_root_lookup.backing.is_empty());
+    assert!(wrong_root_lookup.lease.is_none());
+
+    // Tampering with source bytes against a stale proof must be rejected.
+    let mut tampered_files = source.source_files().clone();
+    let tampered_bytes =
+        b"#usda 1.0\n(\n    defaultPrim = \"Tampered\"\n)\ndef Xform \"Tampered\" {}\n";
+    let assembly_key = tampered_files
+        .keys()
+        .find(|path| {
+            fs::canonicalize(path)
+                .ok()
+                .is_some_and(|canon| canon == materialized_assembly_canon)
+        })
+        .cloned()
+        .context("materialized assembly key missing from captured source files")?;
+    tampered_files.insert(assembly_key, SharedBuffer::new(tampered_bytes.to_vec()));
+    let stale_proof_lookup = fixture
+        .mirror_store()
+        .lookup_binary_backing_for_source_in_root(
+            materialized_dir.path(),
+            &tampered_files,
+            &fingerprint,
+        )?;
+    assert_eq!(stale_proof_lookup.report.matched_layers.len(), 2);
+    assert!(
+        !stale_proof_lookup
+            .report
+            .matched_layers
+            .contains(&materialized_assembly_canon)
+    );
+    assert_eq!(
+        find_fallback_reason(&stale_proof_lookup.report, &materialized_assembly_canon),
+        Some("source_proof_mismatch")
+    );
+    drop(stale_proof_lookup.lease);
+
+    // Modifying a materialized layer to bytes without a persisted mirror falls
+    // back for only that layer while reusing unchanged sibling mirrors.
+    let modified_detail = fs::read_to_string(&materialized_detail)?.replace("hist-v1", "hist-v3");
+    write_file_atomic(&materialized_detail, modified_detail.as_bytes())?;
+    let modified_source = PreparedDocumentSource::capture(&materialized_scene)?;
+    let modified_fingerprint = modified_source.source_fingerprint()?;
+    let modified_lookup = fixture
+        .mirror_store()
+        .lookup_binary_backing_for_source_in_root(
+            materialized_dir.path(),
+            modified_source.source_files(),
+            &modified_fingerprint,
+        )?;
+    assert_eq!(modified_lookup.report.matched_layers.len(), 2);
+    assert!(
+        modified_lookup
+            .report
+            .matched_layers
+            .contains(&materialized_scene_canon)
+    );
+    assert!(
+        modified_lookup
+            .report
+            .matched_layers
+            .contains(&materialized_assembly_canon)
+    );
+    assert!(
+        !modified_lookup
+            .report
+            .matched_layers
+            .contains(&materialized_detail_canon)
+    );
+    assert_eq!(
+        find_fallback_reason(&modified_lookup.report, &materialized_detail_canon),
+        Some("mirror_missing")
+    );
+    Ok(())
+}
+
+#[test]
+fn open_materialized_stage_reuses_retained_mirrors_and_falls_back_on_deleted_or_corrupt_cache()
+-> Result<()> {
+    let fixture = ThreeLayerSceneFixture::create("Open Materialized Stage", 0.0, "commit-v1")?;
+    configure_git_repo(&fixture.root);
+    run_git(&fixture.root, &["add", "."]);
+    run_git(&fixture.root, &["commit", "-m", "commit v1"]);
+
+    let repo = Repository::open(&fixture.root)?;
+    let v1_head = repo.head()?.context("missing v1 HEAD commit")?.id().clone();
+
+    let (_v1_desc, _v1_id, v1_mirrors) = warm_scene_ready(&fixture)?;
+    assert_eq!(v1_mirrors.layers.len(), 3);
+
+    // Move the active working tree forward so the historical commit differs
+    // from working-tree files.
+    fixture.write_detail_layer(6.0, "commit-v2")?;
+    run_git(&fixture.root, &["add", "."]);
+    run_git(&fixture.root, &["commit", "-m", "commit v2"]);
+    let canonical_before = snapshot_canonical_files(&fixture)?;
+    assert!(
+        !Repository::open(&fixture.root)?
+            .working_tree_status()?
+            .dirty,
+        "active working tree must start clean"
+    );
+
+    let materialized_dir = tempdir()?;
+    repo.materialize_revision(&v1_head, materialized_dir.path())?;
+    let materialized_scene = materialized_dir.path().join(scene_relative_path(&fixture));
+
+    // Subcase A: matching retained mirrors in `.usdhub/cache/` are reusable and
+    // `open_materialized_stage` opens the historical commit cleanly.
+    let captured = PreparedDocumentSource::capture(&materialized_scene)?;
+    let fingerprint = captured.source_fingerprint()?;
+    let precheck = fixture
+        .mirror_store()
+        .lookup_binary_backing_for_source_in_root(
+            materialized_dir.path(),
+            captured.source_files(),
+            &fingerprint,
+        )?;
+    assert_eq!(precheck.report.matched_layers.len(), 3);
+    assert!(precheck.lease.is_some());
+    drop(precheck.lease);
+
+    let stage_mirrored = fixture
+        .mirror_store()
+        .open_materialized_stage(materialized_dir.path(), &materialized_scene)?;
+    assert_eq!(read_stage_detail_tag(&stage_mirrored)?, "commit-v1");
+    assert_eq!(snapshot_canonical_files(&fixture)?, canonical_before);
+    assert!(
+        !Repository::open(&fixture.root)?
+            .working_tree_status()?
+            .dirty
+    );
+    drop(stage_mirrored);
+
+    // Subcase B: corrupting a retained mirror CAS blob falls back to canonical
+    // `.usda` cleanly without modifying the active working tree.
+    let detail_rel = mirror_relative_path(&fixture, "detail.usda");
+    let detail_blob_path =
+        shared_blob_path(&fixture.layout(), &v1_mirrors.layers[&detail_rel].blob_id);
+    let mut corrupted = fs::read(&detail_blob_path)?;
+    corrupted[0] ^= 0xFF;
+    fs::write(&detail_blob_path, &corrupted)?;
+
+    let materialized_detail_canon = fs::canonicalize(
+        materialized_dir
+            .path()
+            .join(mirror_relative_path(&fixture, "detail.usda")),
+    )?;
+    let corrupt_lookup = fixture
+        .mirror_store()
+        .lookup_binary_backing_for_source_in_root(
+            materialized_dir.path(),
+            captured.source_files(),
+            &fingerprint,
+        )?;
+    assert_eq!(corrupt_lookup.report.matched_layers.len(), 2);
+    assert!(
+        corrupt_lookup
+            .backing
+            .layer(&materialized_detail_canon)
+            .is_none(),
+        "corrupted CAS blob for historical detail.usda must not be admitted"
+    );
+    drop(corrupt_lookup.lease);
+
+    let stage_corrupt_cache = fixture
+        .mirror_store()
+        .open_materialized_stage(materialized_dir.path(), &materialized_scene)?;
+    assert_eq!(read_stage_detail_tag(&stage_corrupt_cache)?, "commit-v1");
+    assert_eq!(snapshot_canonical_files(&fixture)?, canonical_before);
+    assert!(
+        !Repository::open(&fixture.root)?
+            .working_tree_status()?
+            .dirty
+    );
+    drop(stage_corrupt_cache);
+
+    // Subcase C: deleting `.usdhub/cache/` falls back to canonical `.usda`
+    // cleanly without recreating cache state or modifying the working tree.
+    let cache_dir = fixture.layout().cache_dir();
+    fs::remove_dir_all(&cache_dir)?;
+    assert!(!cache_dir.exists());
+
+    let stage_deleted_cache = fixture
+        .mirror_store()
+        .open_materialized_stage(materialized_dir.path(), &materialized_scene)?;
+    assert_eq!(read_stage_detail_tag(&stage_deleted_cache)?, "commit-v1");
+    assert!(
+        !cache_dir.exists(),
+        "read-only materialized stage open must not recreate deleted cache directory"
+    );
+    assert_eq!(snapshot_canonical_files(&fixture)?, canonical_before);
+    assert!(
+        !Repository::open(&fixture.root)?
+            .working_tree_status()?
+            .dirty
+    );
+    Ok(())
 }
