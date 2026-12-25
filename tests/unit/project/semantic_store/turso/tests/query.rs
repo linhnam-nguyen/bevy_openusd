@@ -2,7 +2,8 @@ use usd_model::EntityKey;
 
 use super::super::TursoSemanticStore;
 use super::{runtime, snapshot};
-use crate::semantic::store::{GroupField, SemanticFilter, SemanticQuery, SemanticStore};
+use crate::semantic::query::{GroupField, SemanticFilter, SemanticQuery};
+use crate::semantic::store::SemanticStore;
 
 #[test]
 fn put_get_entity_and_query_round_trip() {

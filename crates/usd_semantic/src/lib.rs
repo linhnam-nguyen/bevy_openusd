@@ -5,6 +5,7 @@
 //! depend on Bevy or on the viewer's projection layer.
 
 mod config;
+mod derived;
 mod extractor;
 mod geometry;
 mod identity;
@@ -15,6 +16,10 @@ mod transform;
 pub mod units;
 
 pub use config::{IdentityConfig, SemanticConfig};
+pub use derived::{
+    DerivedExtractionInput, compute_derived_provenance, extract_derived_index,
+    normalize_layer_logical_id, normalize_portable_relative_path,
+};
 pub use extractor::{SemanticExtractor, extract_stage};
 pub use geometry::extract_geometry;
 pub use identity::resolve_identity;

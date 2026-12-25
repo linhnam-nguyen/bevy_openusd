@@ -7,6 +7,7 @@
 pub mod change;
 pub mod hash;
 pub mod identity;
+pub mod index;
 pub mod measurement;
 pub mod semantic;
 pub mod signature;
@@ -18,6 +19,15 @@ pub use hash::{HashDigest, HashDigestError};
 pub use identity::{
     EngineeringEntityKey, EngineeringRole, EntityKey, IdentityScopeError, IdentitySource,
     SourceDocumentScope,
+};
+pub use index::{
+    CompositionArcKind, DERIVED_EXTRACTION_RECIPE_VERSION, DERIVED_INDEX_SCHEMA_VERSION,
+    DependencyEdge, DependencyEdgeKind, DependencyNodeRef, DerivedSemanticIndex, EdgeProvenance,
+    EngineeringIdentityProvenance, EngineeringRecord, EngineeringTypeRecord, ExtractionDiagnostic,
+    OccurrenceEngineeringBinding, PhysicalOccurrenceKey, PhysicalOccurrenceRecord,
+    RuntimeOccurrenceRef, SemanticIndexProvenance, StageUnitContext, TechnicalSpecKey,
+    TechnicalSpecKind, TechnicalSpecRecord, TimedValueSample, TypeAttributionStatus,
+    TypedAuthoredField,
 };
 pub use measurement::{MeasurementMetadata, QuantitySpecId, UnitId};
 pub use semantic::{

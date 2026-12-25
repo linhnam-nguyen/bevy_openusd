@@ -6,13 +6,13 @@ use usd_bevy::{
 };
 use usd_model::SemanticSnapshot;
 
+use crate::api::RenderServerInterface;
 use crate::cache::blobs::PreparedMeshBlob;
 use crate::cache::historical_geometry::{
     PreparedRenderPayloads, prepare_render_blobs, prepare_render_blobs_for_entities,
 };
 use crate::cache::hydration::ActiveProjectCacheContext;
 use crate::document::stages::recovery::RecoverySettings;
-use crate::api::RenderServerInterface;
 
 use super::super::state::SemanticSyncState;
 use super::action::SemanticSyncAction;
@@ -180,8 +180,8 @@ pub(crate) fn drain_runtime_delivery_results(world: &mut World) {
                     cache_context: result.cache_context,
                     cache_provenance: result.cache_provenance,
                 });
-                if let Some(mut counters) = world
-                    .get_resource_mut::<crate::diagnostics::performance::RendererCounters>()
+                if let Some(mut counters) =
+                    world.get_resource_mut::<crate::diagnostics::performance::RendererCounters>()
                 {
                     counters.runtime_delivery_generation_retries += 1;
                 }

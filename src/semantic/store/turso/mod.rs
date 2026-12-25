@@ -1,14 +1,19 @@
 //! Turso implementation of the durable semantic-store contract.
 
 mod connection;
+mod derived_index;
 mod entity;
 mod query;
 mod snapshot;
 
-pub(crate) use connection::TursoSemanticStore;
+pub(super) use connection::is_transient_or_access_error;
+pub(crate) use connection::{DerivedStoreOpenStatus, TursoSemanticStore};
 
 use anyhow::Result;
-use usd_model::{EntityKey, EntitySnapshot, SemanticSnapshot, SnapshotId};
+use usd_model::{
+    DerivedSemanticIndex, EntityKey, EntitySnapshot, SemanticIndexProvenance, SemanticSnapshot,
+    SnapshotId,
+};
 
 use super::SemanticStore;
 use crate::semantic::query::{SemanticQuery, SemanticQueryResult};
@@ -40,6 +45,17 @@ impl SemanticStore for TursoSemanticStore {
         query: &SemanticQuery,
     ) -> Result<SemanticQueryResult> {
         self.query_impl(snapshot, query).await
+    }
+
+    async fn put_derived_index(&mut self, index: &DerivedSemanticIndex) -> Result<()> {
+        self.put_derived_index_impl(index).await
+    }
+
+    async fn get_derived_index(
+        &self,
+        expected: &SemanticIndexProvenance,
+    ) -> Result<Option<DerivedSemanticIndex>> {
+        self.get_derived_index_impl(expected).await
     }
 }
 

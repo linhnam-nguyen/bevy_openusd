@@ -45,7 +45,7 @@ pub enum IdentitySource {
     Synthetic,
 }
 
-/// Validation errors for scoped engineering entity identities.
+/// Validation errors for scoped semantic, technical, and occurrence identities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdentityScopeError {
     EmptySourceScope,
@@ -54,6 +54,14 @@ pub enum IdentityScopeError {
     InvalidRole,
     EmptyNativeId,
     InvalidNativeId,
+    EmptyLogicalLayerId,
+    InvalidLogicalLayerId,
+    EmptySpecPath,
+    InvalidSpecPath,
+    EmptyPlacementSegment,
+    InvalidPlacementSegment,
+    EmptyAnchorPrimPath,
+    InvalidAnchorPrimPath,
 }
 
 impl fmt::Display for IdentityScopeError {
@@ -77,6 +85,25 @@ impl fmt::Display for IdentityScopeError {
             Self::InvalidNativeId => {
                 formatter.write_str("native entity identifier must not contain control characters")
             }
+            Self::EmptyLogicalLayerId => {
+                formatter.write_str("logical layer identifier must not be empty")
+            }
+            Self::InvalidLogicalLayerId => {
+                formatter.write_str("logical layer identifier must not contain control characters")
+            }
+            Self::EmptySpecPath => formatter.write_str("spec path must not be empty"),
+            Self::InvalidSpecPath => formatter
+                .write_str("spec path must start with '/' and must not contain control characters"),
+            Self::EmptyPlacementSegment => {
+                formatter.write_str("placement chain segment must not be empty")
+            }
+            Self::InvalidPlacementSegment => {
+                formatter.write_str("placement chain segment must not contain control characters")
+            }
+            Self::EmptyAnchorPrimPath => formatter.write_str("anchor prim path must not be empty"),
+            Self::InvalidAnchorPrimPath => formatter.write_str(
+                "anchor prim path must start with '/' and must not contain control characters",
+            ),
         }
     }
 }

@@ -1,3 +1,4 @@
+mod derived_index;
 mod query;
 mod schema;
 mod snapshot;

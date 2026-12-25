@@ -1,17 +1,15 @@
 use bevy::prelude::*;
 use viewport_protocol::{SemanticSyncPhase, SemanticSyncStatus};
 
+use crate::api::RenderServerInterface;
 use crate::semantic::store::sync::{
     TursoClientSyncProvisionRequest, TursoClientSyncRuntime, TursoClientSyncRuntimeCommand,
     TursoClientSyncRuntimeSubmitError,
 };
-use crate::api::RenderServerInterface;
 use crate::semantic::viewport::SemanticSyncState;
 
 #[derive(Resource, Default)]
-pub(crate) struct SemanticSyncRuntimeResource(
-    pub(crate) Option<TursoClientSyncRuntime>,
-);
+pub(crate) struct SemanticSyncRuntimeResource(pub(crate) Option<TursoClientSyncRuntime>);
 
 pub(crate) fn convert_semantic_sync_request(
     request: viewport_streaming::SemanticSyncRequest,

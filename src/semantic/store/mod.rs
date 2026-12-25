@@ -1,28 +1,37 @@
 //! Persistent BIM semantic snapshots, queries, Turso storage, and synchronization.
 
+mod derived;
 mod migration;
 mod schema;
 pub(crate) mod sync;
 mod turso;
 
-use std::{future::Future, path::Path};
+use std::future::Future;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use usd_git::GitRepository;
-use usd_model::{EntityKey, EntitySnapshot, SemanticSnapshot, SnapshotId, SnapshotSource};
+use usd_model::{
+    DerivedSemanticIndex, EntityKey, EntitySnapshot, SemanticIndexProvenance, SemanticSnapshot,
+    SnapshotId, SnapshotSource,
+};
 use usd_semantic::{SemanticConfig, SemanticExtractor};
 
-pub(crate) use crate::semantic::query::{
-    DistinctFieldKeys, DistinctFieldKeysResult, GroupField, SemanticFilter, SemanticGroup,
-    SemanticKey, SemanticQuery, SemanticQueryResult, SemanticQueryRow, SortField,
+pub(crate) use crate::semantic::query::{SemanticQuery, SemanticQueryResult};
+pub(crate) use derived::{
+    DerivedIndexLoadSource, compute_portable_stage_source_proof_hash, get_or_rebuild_derived_index,
+    match_stage_engineering_profile, resolve_project_layer_source_scopes,
 };
+pub(crate) use turso::{DerivedStoreOpenStatus, TursoSemanticStore};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/project/semantic_store/test_support.rs"]
 pub(crate) mod test_support;
-pub(crate) use turso::TursoSemanticStore;
 
-/// Storage contract for committed semantic snapshots.
+/// Relative path inside a Project root for the rebuildable derived semantic Turso database.
+pub(crate) const SEMANTIC_CACHE_RELATIVE_PATH: &str = ".usdhub/cache/semantic-snapshots.db";
+
+/// Storage contract for committed semantic snapshots and derived semantic indices.
 #[allow(async_fn_in_trait)]
 pub(crate) trait SemanticStore {
     async fn put_snapshot(&mut self, snapshot: &SemanticSnapshot) -> Result<()>;
@@ -38,6 +47,15 @@ pub(crate) trait SemanticStore {
         snapshot: &SnapshotId,
         request: &SemanticQuery,
     ) -> Result<SemanticQueryResult>;
+    async fn put_derived_index(&mut self, _index: &DerivedSemanticIndex) -> Result<()> {
+        bail!("derived semantic index storage is not supported by this SemanticStore")
+    }
+    async fn get_derived_index(
+        &self,
+        _expected: &SemanticIndexProvenance,
+    ) -> Result<Option<DerivedSemanticIndex>> {
+        Ok(None)
+    }
 }
 
 /// Load a cached commit snapshot, regenerating and persisting it on a miss.

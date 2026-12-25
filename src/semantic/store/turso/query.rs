@@ -3,8 +3,8 @@ use usd_model::{EntityKey, SnapshotId};
 
 use super::TursoSemanticStore;
 use super::entity::{nullable_integer, nullable_text};
-use crate::semantic::query::{SemanticGroup, SemanticQuery, SemanticQueryResult, SemanticQueryRow};
 use crate::semantic::query::sql::{append_order_by, build_where, group_column, limit};
+use crate::semantic::query::{SemanticGroup, SemanticQuery, SemanticQueryResult, SemanticQueryRow};
 
 impl TursoSemanticStore {
     pub(super) async fn query_impl(

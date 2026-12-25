@@ -6,12 +6,13 @@ use anyhow::{Context, Result};
 use openusd::sdf::Path;
 use openusd::usd::{PrimPredicate, Stage};
 use usd_model::{
-    Bounds3, CanonicalValue, EntityKey, EntitySnapshot, GeometrySignature, HashDigest,
-    SemanticInfo, SemanticProperty, SemanticSnapshot, SnapshotId, SnapshotSource,
+    Bounds3, CanonicalValue, DerivedSemanticIndex, EntityKey, EntitySnapshot, GeometrySignature,
+    HashDigest, SemanticInfo, SemanticProperty, SemanticSnapshot, SnapshotId, SnapshotSource,
     TransformSignature,
 };
 
 use crate::config::SemanticConfig;
+use crate::derived::DerivedExtractionInput;
 use crate::geometry::extract_geometry;
 use crate::identity::resolve_identity;
 use crate::metadata::extract_metadata;
@@ -33,6 +34,21 @@ impl SemanticExtractor {
 
     pub fn extract(&self, stage: &Stage, source: SnapshotSource) -> Result<SemanticSnapshot> {
         extract_stage(stage, source, &self.config)
+    }
+
+    /// Extract a complete derived semantic index covering authored specs,
+    /// verified engineering identities, physical occurrences, and typed
+    /// dependency graphs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when stage traversal, layer reads, or key validation fails.
+    pub fn extract_derived_index(
+        &self,
+        stage: &Stage,
+        input: &DerivedExtractionInput<'_>,
+    ) -> Result<DerivedSemanticIndex> {
+        crate::derived::extract_derived_index(stage, input, &self.config)
     }
 
     /// Extract one prim using the same configuration as a full snapshot.

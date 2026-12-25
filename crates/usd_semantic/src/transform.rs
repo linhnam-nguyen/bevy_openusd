@@ -27,6 +27,14 @@ pub fn extract_transform(
     config: &SemanticConfig,
 ) -> Result<TransformSignature> {
     let matrix = compose_transform(stage, path)?;
+    Ok(transform_signature_from_matrix(matrix, config))
+}
+
+/// Decompose and quantize a 4x4 transform matrix into a deterministic [`TransformSignature`].
+pub(crate) fn transform_signature_from_matrix(
+    matrix: Matrix4,
+    config: &SemanticConfig,
+) -> TransformSignature {
     let (translation, rotation, scale) = decompose_matrix(matrix);
     let translation_mm =
         translation.map(|value| quantize_i64(value * config.translation_mm_per_unit));
@@ -45,12 +53,12 @@ pub fn extract_transform(
         bytes.extend_from_slice(&value.to_le_bytes());
     }
 
-    Ok(TransformSignature {
+    TransformSignature {
         translation_mm,
         rotation_quantized,
         scale_quantized,
         hash: digest(&bytes),
-    })
+    }
 }
 
 fn compose_transform(stage: &Stage, path: &Path) -> Result<Matrix4> {

@@ -4,28 +4,31 @@
 #[path = "../../../tests/unit/project/versioning/commit/runtime_lease_tests.rs"]
 mod lease_tests;
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
-    time::Duration,
-};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use openusd::usd::{PrimPredicate, Stage};
 use project_protocol::{ProjectCommitTarget, ProjectWriteError, ProjectWriteErrorCode};
-use usd_model::SnapshotSource;
+use usd_model::{HashDigest, SnapshotSource, SourceDocumentScope};
 use usd_project::{ProjectId, ProjectRoot, SceneId};
-use usd_semantic::{SemanticConfig, SemanticExtractor};
+use usd_semantic::{
+    DerivedExtractionInput, ProfileRegistry, SemanticConfig, SemanticExtractor,
+    compute_derived_provenance,
+};
 
 use crate::document::runtime::authority::{ProjectRuntimeAuthority, ProjectRuntimeSnapshot};
-use crate::semantic::store::{SemanticStore, TursoSemanticStore};
+use crate::semantic::store::{
+    DerivedIndexLoadSource, DerivedStoreOpenStatus, SEMANTIC_CACHE_RELATIVE_PATH, SemanticStore,
+    TursoSemanticStore, compute_portable_stage_source_proof_hash, get_or_rebuild_derived_index,
+    match_stage_engineering_profile, resolve_project_layer_source_scopes,
+};
 
-const SEMANTIC_CACHE_RELATIVE_PATH: &str = ".usdhub/cache/semantic-snapshots.db";
 const RUNTIME_LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
 struct LeaseHeartbeat {
@@ -209,7 +212,9 @@ pub(super) fn persist_semantic_snapshot(
     stage
         .traverse(PrimPredicate::DEFAULT, |_| {})
         .context("validate committed runtime Scene before semantic extraction")?;
-    let snapshot = SemanticExtractor::new(SemanticConfig::default()).extract(
+    let config = SemanticConfig::default();
+    let extractor = SemanticExtractor::new(config.clone());
+    let snapshot = extractor.extract(
         &stage,
         SnapshotSource::GitCommit {
             oid: revision.to_owned(),
@@ -220,8 +225,140 @@ pub(super) fn persist_semantic_snapshot(
         .enable_all()
         .build()
         .context("create semantic persistence runtime")?;
-    let mut store = runtime.block_on(TursoSemanticStore::open(database_path))?;
-    runtime.block_on(store.put_snapshot(&snapshot))
+    let (mut store, open_status) =
+        runtime.block_on(TursoSemanticStore::open_or_rebuild(&database_path))?;
+    if open_status == DerivedStoreOpenStatus::RebuiltAfterCorruption {
+        log::warn!(
+            "[semantic-commit] rebuilt corrupt Turso semantic store at {}",
+            database_path.display()
+        );
+    }
+    runtime.block_on(store.put_snapshot(&snapshot))?;
+    drop(store);
+
+    persist_committed_derived_index(
+        &runtime,
+        &database_path,
+        staging,
+        &stage_path,
+        &stage,
+        scene_id,
+        revision,
+        &config,
+        &extractor,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_committed_derived_index(
+    runtime: &tokio::runtime::Runtime,
+    database_path: &Path,
+    staging: &Path,
+    stage_path: &Path,
+    stage: &Stage,
+    scene_id: SceneId,
+    revision: &str,
+    config: &SemanticConfig,
+    extractor: &SemanticExtractor,
+) -> Result<()> {
+    let source_proof_hash = compute_staged_source_proof_hash(stage_path, staging)?;
+    let source_scope = SourceDocumentScope::try_new(format!("scene:{scene_id}"))
+        .context("building source document scope for committed Scene derived index")?;
+    let profile_registry = match ProfileRegistry::load_latest_installed() {
+        Ok(registry) => Some(registry),
+        Err(error) => {
+            log::warn!(
+                "[semantic-commit] failed to load engineering profile registry; continuing with generic derived extraction: {error}"
+            );
+            None
+        }
+    };
+    let profile = profile_registry
+        .as_ref()
+        .and_then(|registry| match_stage_engineering_profile(stage, registry));
+
+    let mut input = DerivedExtractionInput {
+        source_scope,
+        source_proof_hash,
+        revision_id: format!("git:{revision}"),
+        is_dirty_working: false,
+        profile,
+        logical_root_dir: Some(staging.to_path_buf()),
+        layer_source_scopes: BTreeMap::new(),
+        placement_prefix: Vec::new(),
+        scene_member_paths: Vec::new(),
+        runtime_occurrence_bindings: BTreeMap::new(),
+    };
+    let expected_provenance = compute_derived_provenance(&input, config);
+    let outcome = runtime.block_on(get_or_rebuild_derived_index(
+        database_path,
+        &expected_provenance,
+        || async {
+            input.layer_source_scopes = resolve_project_layer_source_scopes(stage, Some(staging));
+            input.scene_member_paths = collect_scene_member_paths(stage, scene_id);
+            extractor.extract_derived_index(stage, &input)
+        },
+    ))?;
+
+    match &outcome.source {
+        DerivedIndexLoadSource::CachedTurso => {
+            log::debug!(
+                "[semantic-commit] reused cached derived semantic index {} for scene {scene_id} revision {revision}",
+                outcome.index.index_id.to_hex()
+            );
+        }
+        DerivedIndexLoadSource::RebuiltIntoTurso => {
+            log::debug!(
+                "[semantic-commit] persisted derived semantic index {} for scene {scene_id} revision {revision}",
+                outcome.index.index_id.to_hex()
+            );
+        }
+        DerivedIndexLoadSource::CanonicalFallback { reason } => {
+            log::warn!(
+                "[semantic-commit] derived semantic index for scene {scene_id} revision {revision} fell back to canonical extraction: {reason}"
+            );
+        }
+    }
+
+    if outcome.index.has_identity_collisions() {
+        log::warn!(
+            "[semantic-commit] derived semantic index {} for scene {scene_id} revision {revision} contains identity collisions (diagnostics={})",
+            outcome.index.index_id.to_hex(),
+            outcome.index.diagnostics.len()
+        );
+    }
+
+    Ok(())
+}
+
+fn compute_staged_source_proof_hash(stage_path: &Path, staging: &Path) -> Result<HashDigest> {
+    if let Ok(digest) = compute_portable_stage_source_proof_hash(stage_path, Some(staging)) {
+        return Ok(digest);
+    }
+    let bytes = fs::read(stage_path).with_context(|| {
+        format!(
+            "reading staged Scene bytes for derived source proof {}",
+            stage_path.display()
+        )
+    })?;
+    Ok(HashDigest::new(*blake3::hash(&bytes).as_bytes()))
+}
+
+fn collect_scene_member_paths(stage: &Stage, scene_id: SceneId) -> Vec<(String, String)> {
+    let Ok(members) =
+        crate::project::scene::authoring::read_scene_members_from_stage(stage, scene_id)
+    else {
+        return Vec::new();
+    };
+    members
+        .into_iter()
+        .filter_map(|member| {
+            crate::project::scene::authoring::scene_member_path_for_stage(stage, member.id)
+                .ok()
+                .map(|path| (member.id.to_string(), path))
+        })
+        .collect()
 }
 
 fn commit_error() -> ProjectWriteError {

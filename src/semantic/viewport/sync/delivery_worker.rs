@@ -10,9 +10,7 @@ use usd_bevy::LiveRevision;
 use usd_model::SemanticSnapshot;
 use viewport_protocol::RuntimeProfile;
 
-use crate::cache::blobs::{
-    BlobStore, FilesystemBlobStore, OBJECTS_DIRECTORY, PreparedMeshBlob,
-};
+use crate::cache::blobs::{BlobStore, FilesystemBlobStore, OBJECTS_DIRECTORY, PreparedMeshBlob};
 use crate::cache::hydration::ActiveProjectCacheContext;
 use crate::document::runtime::delivery::{
     RuntimeDeliveryBundle, build_runtime_delivery_with_payloads,
@@ -73,7 +71,8 @@ impl DeliveryCacheProvenance {
             }
         };
         let store = crate::cache::ProjectCacheStore::new(&context.project_root);
-        let generation = match store.ensure_matching_generation(&context.identity, revision_digest) {
+        let generation = match store.ensure_matching_generation(&context.identity, revision_digest)
+        {
             Ok(Some(generation)) => generation,
             Ok(None) => return None,
             Err(error) => {
@@ -387,7 +386,9 @@ fn build_delivery(work: &DeliveryWork) -> anyhow::Result<RuntimeDeliveryBundle> 
                         );
                     }
                     Err(error) => {
-                        bevy::log::warn!("[project-cache] ready descriptor publish failed: {error:#}");
+                        bevy::log::warn!(
+                            "[project-cache] ready descriptor publish failed: {error:#}"
+                        );
                     }
                 }
             } else {

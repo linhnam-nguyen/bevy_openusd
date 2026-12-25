@@ -5,13 +5,20 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, ensure};
 use usd_model::SemanticSnapshot;
 
-use super::schema::SCHEMA_SQL;
+use super::schema::{SCHEMA_SQL, SCHEMA_VERSION};
 
 pub(crate) async fn apply(connection: &mut turso::Connection) -> Result<()> {
+    if let Ok(version) = read_current_schema_version(connection).await
+        && version >= SCHEMA_VERSION
+        && has_v5_schema_read_only(connection).await
+    {
+        return Ok(());
+    }
     connection
         .execute_batch(SCHEMA_SQL)
         .await
         .context("applying durable semantic-store schema")?;
+    let current_version = read_current_schema_version(connection).await?;
     let mut rows = connection
         .query("PRAGMA table_info(properties)", ())
         .await
@@ -53,21 +60,73 @@ pub(crate) async fn apply(connection: &mut turso::Connection) -> Result<()> {
                 .context("decoding durable semantic entity column")?,
         );
     }
-    if !entity_columns.iter().any(|column| column == "bim_enabled") {
+    let had_bim_column = entity_columns.iter().any(|column| column == "bim_enabled");
+    if !had_bim_column {
         connection
             .execute("ALTER TABLE entities ADD COLUMN bim_enabled INTEGER", ())
             .await
             .context("adding durable semantic BIM flag")?;
     }
-    backfill_bim_enabled(connection).await?;
+    if current_version < 4 || !had_bim_column {
+        backfill_bim_enabled(connection).await?;
+    }
     connection
         .execute(
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES (4)",
             (),
         )
         .await
+        .context("recording durable semantic schema version 4")?;
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?1)",
+            turso::params![SCHEMA_VERSION],
+        )
+        .await
         .context("recording durable semantic schema version")?;
     Ok(())
+}
+
+async fn has_v5_schema_read_only(connection: &turso::Connection) -> bool {
+    let Ok(mut entity_rows) = connection.query("PRAGMA table_info(entities)", ()).await else {
+        return false;
+    };
+    let mut has_bim_enabled = false;
+    while let Ok(Some(row)) = entity_rows.next().await {
+        if row
+            .get::<String>(1)
+            .is_ok_and(|column| column == "bim_enabled")
+        {
+            has_bim_enabled = true;
+            break;
+        }
+    }
+    if !has_bim_enabled {
+        return false;
+    }
+    connection
+        .query("SELECT 1 FROM derived_indices LIMIT 0", ())
+        .await
+        .is_ok()
+}
+
+async fn read_current_schema_version(connection: &turso::Connection) -> Result<i64> {
+    let mut rows = connection
+        .query(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            (),
+        )
+        .await
+        .context("reading current durable semantic schema version")?;
+    let Some(row) = rows
+        .next()
+        .await
+        .context("reading current durable semantic schema version row")?
+    else {
+        return Ok(0);
+    };
+    row.get::<i64>(0)
+        .context("decoding current durable semantic schema version")
 }
 
 /// Reconstruct the indexed BIM flag from the immutable semantic payload before

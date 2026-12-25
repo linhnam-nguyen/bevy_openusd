@@ -3,6 +3,7 @@ mod changed_info;
 mod classification_catalogue;
 mod delivery;
 mod delivery_worker;
+mod derived;
 mod identity;
 mod remote;
 mod subtree;
@@ -114,10 +115,15 @@ fn synchronize_live_stage_inner(world: &mut World) {
 
     let root_count = identity::resync_root_count(pending_batch.as_ref());
 
-    let prepared = world.resource_mut::<SemanticSyncState>().prepared_initial.take();
+    let prepared = world
+        .resource_mut::<SemanticSyncState>()
+        .prepared_initial
+        .take();
     let (cached_snapshot, cached_index) = prepared
         .filter(|_| previous_snapshot.is_none() && live_revision == LiveRevision::default())
-        .map_or((None, None), |(snapshot, index)| (Some(snapshot), Some(index)));
+        .map_or((None, None), |(snapshot, index)| {
+            (Some(snapshot), Some(index))
+        });
     if previous_snapshot.is_none() && cached_snapshot.is_none() {
         if let Some(mut c) =
             world.get_resource_mut::<crate::diagnostics::performance::RendererCounters>()
@@ -333,7 +339,8 @@ fn synchronize_live_stage_inner(world: &mut World) {
     let mut published_catalogue = None;
     let submitted = match update {
         SemanticSyncAction::Replace(snapshot) => {
-            let bim_index = cached_index.unwrap_or_else(|| Arc::new(BimReadIndex::build(snapshot.as_ref())));
+            let bim_index =
+                cached_index.unwrap_or_else(|| Arc::new(BimReadIndex::build(snapshot.as_ref())));
             let catalogue = BimReadService::with_index(snapshot.as_ref(), Arc::clone(&bim_index))
                 .classification_field_catalogue(live_revision.0);
             let submitted = world
@@ -385,6 +392,19 @@ fn synchronize_live_stage_inner(world: &mut World) {
         }
     };
     if submitted {
+        let derived_started = Instant::now();
+        let preserve_cached_profile = matches!(outcome, SemanticExtractionOutcome::ChangedInfo);
+        let derived_outcome = derived::extract_or_load_live_derived_index(
+            world,
+            session_id,
+            live_revision,
+            preserve_cached_profile,
+        );
+        if let Some(mut c) =
+            world.get_resource_mut::<crate::diagnostics::performance::RendererCounters>()
+        {
+            c.semantic_extract_ms += derived_started.elapsed().as_secs_f64() * 1000.0;
+        }
         if let Some(catalogue) = published_catalogue
             && !world.contains_resource::<crate::viewport::stage::CandidateReadModel>()
         {
@@ -395,10 +415,27 @@ fn synchronize_live_stage_inner(world: &mut World) {
         {
             c.semantic_worker_submissions += 1;
         }
+        let current_generation = identity::activation_generation(world);
         let mut state = world.resource_mut::<SemanticSyncState>();
         state.session_id = Some(session_id);
         state.revision = Some(live_revision);
-        state.activation_generation = activation_generation;
+        state.activation_generation = current_generation;
+        match derived_outcome {
+            derived::DerivedSyncOutcome::Updated(derived_index) => {
+                if !state.set_derived_index(derived_index, activation_generation) {
+                    bevy::log::debug!(
+                        target: "semantic_sync",
+                        expected_generation = activation_generation,
+                        current_generation = state.activation_generation(),
+                        "[semantic-sync] rejected derived semantic index due to generation or config mismatch"
+                    );
+                }
+            }
+            derived::DerivedSyncOutcome::Failed => {
+                state.clear_derived_index();
+            }
+            derived::DerivedSyncOutcome::Unchanged => {}
+        }
     } else {
         if let Some(mut c) =
             world.get_resource_mut::<crate::diagnostics::performance::RendererCounters>()
