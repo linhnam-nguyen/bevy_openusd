@@ -96,33 +96,54 @@ fn effective_state_is_not_published_until_pending_request_is_applied() {
 }
 
 #[test]
-fn demand_scheduler_stays_dirty_while_webrtc_or_fly_to_is_active() {
+fn demand_scheduler_idles_without_remote_subscriber_and_stays_dirty_when_stream_or_fly_to_active() {
+    use crate::transport::FrameTransportResource;
     use crate::viewport::navigation::camera::FlyTo;
+    use viewport_streaming::FrameTransportMetrics;
+
+    let idle_wait = Some(Duration::from_millis(100));
+    let active_wait = Some(Duration::from_secs_f64(1.0 / 30.0));
 
     let mut world = bevy::prelude::World::new();
+    // Installing FrameTransportResource alone (headless startup with no WebRTC
+    // peer connected) must NOT defeat demand-driven idling.
+    world.insert_resource(FrameTransportResource(FrameTransportMetrics::default()));
     world.insert_resource(RendererCadence {
         effective_renderer_target_fps: Some(30),
-        effective_encoded_fps: Some(30),
+        effective_encoded_fps: None,
+        demand_scheduler: DemandRenderScheduler::new(SchedulerMode::DemandDriven),
         ..RendererCadence::default()
     });
 
-    let now = Instant::now();
-    // Active WebRTC encoded stream marks RemoteSubscriber on every consecutive tick.
     let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
-    let first_mask = world
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        idle_wait
+    );
+
+    // Once a WebRTC subscriber stream is active, every consecutive tick stays at active cadence.
+    world
         .resource_mut::<RendererCadence>()
-        .demand_scheduler
-        .record_rendered(now);
-    assert_ne!(first_mask & (DirtyReason::RemoteSubscriber as u16), 0);
+        .effective_encoded_fps = Some(30);
+    let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        active_wait
+    );
 
     let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
-    let second_mask = world
-        .resource_mut::<RendererCadence>()
-        .demand_scheduler
-        .record_rendered(now + Duration::from_millis(33));
-    assert_ne!(second_mask & (DirtyReason::RemoteSubscriber as u16), 0);
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        active_wait
+    );
 
-    // Clearing stream and activating FlyTo marks TimelineOrAnimation cleanly.
+    // Clearing the stream and activating FlyTo keeps active cadence until FlyTo finishes.
     world
         .resource_mut::<RendererCadence>()
         .effective_encoded_fps = None;
@@ -132,21 +153,22 @@ fn demand_scheduler_stays_dirty_while_webrtc_or_fly_to_is_active() {
         ..Default::default()
     });
     let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
-    let fly_mask = world
-        .resource_mut::<RendererCadence>()
-        .demand_scheduler
-        .record_rendered(now + Duration::from_millis(66));
-    assert_eq!(fly_mask & (DirtyReason::RemoteSubscriber as u16), 0);
-    assert_ne!(fly_mask & (DirtyReason::TimelineOrAnimation as u16), 0);
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        active_wait
+    );
 
-    // Once FlyTo completes, no stale dirty bits remain.
+    // Once FlyTo completes, no stale dirty bits remain and demand mode idles cleanly.
     world.resource_mut::<FlyTo>().remaining = 0.0;
     let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
-    let idle_mask = world
-        .resource_mut::<RendererCadence>()
-        .demand_scheduler
-        .record_rendered(now + Duration::from_millis(100));
-    assert_eq!(idle_mask, 0);
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        idle_wait
+    );
 }
 
 #[test]
@@ -158,6 +180,9 @@ fn demand_scheduler_stays_dirty_while_residency_load_is_in_flight_after_dequeue(
     use bevy::mesh::Mesh;
     use usd_model::HashDigest;
     use usd_project::SceneId;
+
+    let active_wait = Some(Duration::from_secs_f64(1.0 / 60.0));
+    let idle_wait = Some(Duration::from_millis(100));
 
     let scene = SceneId::new_v4();
     let payload_key = ScenePayloadKey {
@@ -180,18 +205,19 @@ fn demand_scheduler_stays_dirty_while_residency_load_is_in_flight_after_dequeue(
     assert!(authority.has_pending_work());
 
     let mut world = bevy::prelude::World::new();
-    world.insert_resource(RendererCadence::new(Some(60)));
+    world.insert_resource(RendererCadence {
+        effective_renderer_target_fps: Some(60),
+        demand_scheduler: DemandRenderScheduler::new(SchedulerMode::DemandDriven),
+        ..RendererCadence::default()
+    });
     world.insert_resource(authority);
 
-    let now = Instant::now();
     let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
-    let in_flight_mask = world
-        .resource_mut::<RendererCadence>()
-        .demand_scheduler
-        .record_rendered(now);
-    assert_ne!(
-        in_flight_mask & (DirtyReason::PendingResourceOrAck as u16),
-        0
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        active_wait
     );
 
     // Complete CPU load (now awaiting GPU upload): still dirty.
@@ -201,13 +227,14 @@ fn demand_scheduler_stays_dirty_while_residency_load_is_in_flight_after_dequeue(
             .complete_cpu(job.key, 1, 8, 8)
     );
     let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
-    let upload_mask = world
-        .resource_mut::<RendererCadence>()
-        .demand_scheduler
-        .record_rendered(now + Duration::from_millis(16));
-    assert_ne!(upload_mask & (DirtyReason::PendingResourceOrAck as u16), 0);
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        active_wait
+    );
 
-    // Upload completes: pending work clears cleanly.
+    // Upload completes: pending work clears cleanly and scheduler idles.
     let mut assets = Assets::<Mesh>::default();
     let uploaded = world
         .resource_mut::<ResidencyAuthority>()
@@ -215,9 +242,10 @@ fn demand_scheduler_stays_dirty_while_residency_load_is_in_flight_after_dequeue(
     assert_eq!(uploaded, vec![payload_key]);
     assert!(!world.resource::<ResidencyAuthority>().has_pending_work());
     let _ = RendererCadence::sync_demand_dirty_reasons(&mut world);
-    let clean_mask = world
-        .resource_mut::<RendererCadence>()
-        .demand_scheduler
-        .record_rendered(now + Duration::from_millis(32));
-    assert_eq!(clean_mask & (DirtyReason::PendingResourceOrAck as u16), 0);
+    assert_eq!(
+        world
+            .resource_mut::<RendererCadence>()
+            .record_frame_and_wait(),
+        idle_wait
+    );
 }

@@ -25,11 +25,15 @@ use usd_semantic::{SemanticConfig, SemanticExtractor};
 use viewport_protocol::{EditorOperation, ViewportCommand, ViewportEvent};
 
 use super::super::*;
+use super::metrics::{DEFAULT_MIN_QUALIFIED_LAYER_SOURCE_BYTES, QualificationEvidence};
 use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
 use crate::app::headless::OffscreenTarget;
 use crate::cache::SceneCacheStore;
 use crate::cache::contract::SceneCacheState;
 use crate::cache::hydration::default_project_cache_config_hash;
+use crate::cache::layer_mirror::policy::fixtures::{
+    disabled_qualification, eligible_profile as shared_eligible_profile, eligible_qualification,
+};
 use crate::cache::warming::ProjectCacheWarmQueue;
 use crate::cache::warming::runtime::build_and_publish_managed_scene_cache_generation_with_delta;
 use crate::document::stages::activation::ProjectStageActivation;
@@ -54,30 +58,15 @@ impl SceneKind {
 }
 
 pub(super) fn eligible_profile(min_layer_source_bytes: usize) -> BinaryBackingProfile {
-    BinaryBackingProfile {
-        policy_version: BINARY_BACKING_POLICY_VERSION,
-        recipe_id: BINARY_BACKING_RECIPE_ID.to_owned(),
-        context_id: LAYER_MIRROR_CONTEXT_ID.to_owned(),
-        openusd_pin_rev: OPENUSD_QUALIFIED_PIN_REV.to_owned(),
-        min_layer_source_bytes,
-        allow_dirty_worktree_owned: true,
-        allow_historical_materialized_owned: true,
-    }
+    shared_eligible_profile(min_layer_source_bytes)
 }
 
 pub(super) fn eligible_qual(min_bytes: usize) -> BinaryBackingQualification {
-    BinaryBackingQualification::Eligible(eligible_profile(min_bytes))
+    eligible_qualification(min_bytes)
 }
 
 pub(super) fn disabled_qual() -> BinaryBackingQualification {
-    BinaryBackingQualification::Disabled {
-        policy_version: BINARY_BACKING_POLICY_VERSION,
-        recipe_id: BINARY_BACKING_RECIPE_ID.to_owned(),
-        context_id: LAYER_MIRROR_CONTEXT_ID.to_owned(),
-        reason: BinaryBackingDisableReason::Unqualified {
-            detail: "baseline".to_owned(),
-        },
-    }
+    disabled_qualification()
 }
 
 pub(super) fn passing_evidence() -> QualificationEvidence {
@@ -358,10 +347,6 @@ impl ManagedFixture {
                     jsons.push(p);
                 }
             }
-        }
-        let sidecar = layout.scene_cache_binary_mirrors_path(self.scene_id);
-        if sidecar.is_file() {
-            jsons.push(sidecar);
         }
         for path in jsons {
             let bytes = fs::read(&path)?;

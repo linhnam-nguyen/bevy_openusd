@@ -3067,11 +3067,13 @@ fn run_fixture_matrix(kind: FixtureKind) {
 }
 
 #[test]
+#[ignore = "controlled benchmark matrix; run explicitly with --ignored"]
 fn profiles_small_composed_usda_versus_usdc_baseline() {
     run_fixture_matrix(FixtureKind::SmallComposed);
 }
 
 #[test]
+#[ignore = "controlled benchmark matrix; run explicitly with --ignored"]
 fn profiles_geometry_heavy_usda_versus_usdc_baseline() {
     run_fixture_matrix(FixtureKind::GeometryHeavy);
 }

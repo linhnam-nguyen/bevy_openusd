@@ -12,7 +12,8 @@ use openusd::usd::{InitialLoadSet, PrimPredicate, Stage};
 use openusd::usd_utils::all_dependencies;
 
 use super::binary_backing::{
-    BinaryBackingAdmission, QualifiedBinaryBacking, RegistryBinaryAdmission, is_usda_path,
+    BinaryBackingAdmission, QualifiedBinaryBacking, RegistryBinaryAdmission, VerifiedBinaryBacking,
+    is_usda_path,
 };
 use super::change::LiveRevision;
 
@@ -251,8 +252,6 @@ impl SnapshotTextures {
             revisions: HashMap::new(),
             binary_backing: None,
             binary_admission: None,
-            probe_active: Rc::new(Cell::new(false)),
-            pending_probes: Rc::new(RefCell::new(BTreeSet::new())),
             sealed: true,
         };
         let result = resolver
@@ -275,24 +274,12 @@ pub(super) struct VisualStage {
     source: Rc<RefCell<LayerBytes>>,
     bindings: Rc<RefCell<SourceBindings>>,
     revisions: LayerBytes,
-    binary_backing: Option<Rc<QualifiedBinaryBacking>>,
-    canonical_admission: Option<RegistryBinaryAdmission>,
-    visual_admission: Option<RegistryBinaryAdmission>,
+    binary_backing: Option<Rc<VerifiedBinaryBacking>>,
+    canonical_admission: Option<Rc<RefCell<RegistryBinaryAdmission>>>,
+    visual_admission: Option<Rc<RefCell<RegistryBinaryAdmission>>>,
     session_path: PathBuf,
     pub(super) stage: Stage,
     pub(super) authoring_revision: LiveRevision,
-}
-
-struct BinaryAdmissionProbeGuard {
-    probe_active: Rc<Cell<bool>>,
-    pending_probes: Rc<RefCell<BTreeSet<PathBuf>>>,
-}
-
-impl Drop for BinaryAdmissionProbeGuard {
-    fn drop(&mut self) {
-        self.probe_active.set(false);
-        self.pending_probes.borrow_mut().clear();
-    }
 }
 
 struct SnapshotResolver {
@@ -300,10 +287,8 @@ struct SnapshotResolver {
     source: Rc<RefCell<LayerBytes>>,
     bindings: Rc<RefCell<SourceBindings>>,
     revisions: LayerBytes,
-    binary_backing: Option<Rc<QualifiedBinaryBacking>>,
+    binary_backing: Option<Rc<VerifiedBinaryBacking>>,
     binary_admission: Option<Rc<RefCell<RegistryBinaryAdmission>>>,
-    probe_active: Rc<Cell<bool>>,
-    pending_probes: Rc<RefCell<BTreeSet<PathBuf>>>,
     sealed: bool,
 }
 
@@ -495,7 +480,7 @@ impl Resolver for SnapshotResolver {
     }
 
     fn open_layer_cache(&self, resolved_path: &ResolvedPath) -> Option<AssetBuffer> {
-        if !self.sealed || !self.probe_active.get() {
+        if !self.sealed {
             return None;
         }
         let backing = self.binary_backing.as_ref()?;
@@ -514,20 +499,11 @@ impl Resolver for SnapshotResolver {
             }
             return None;
         }
-        let entry = backing.get_by_key(&key)?;
-        let source = self.source.borrow();
-        let canonical_bytes = source.get(raw_key).or_else(|| {
-            source
-                .iter()
-                .find(|(candidate, _)| binding_key(candidate) == key)
-                .map(|(_, bytes)| bytes)
-        })?;
-        match QualifiedBinaryBacking::verify_entry(entry, canonical_bytes.as_ref()) {
+        match backing.get(&key)? {
             Ok(usdc_bytes) => {
                 let is_mapped = usdc_bytes.is_mapping();
-                self.pending_probes.borrow_mut().insert(key.clone());
                 self.record_binary_admitted(key, is_mapped);
-                Some(AssetBuffer::Shared(usdc_bytes))
+                Some(AssetBuffer::Shared(usdc_bytes.clone()))
             }
             Err(reason) => {
                 self.record_binary_fallback(key, reason);
@@ -542,20 +518,6 @@ impl Resolver for SnapshotResolver {
             return Ok(Box::new(Cursor::new(AssetBuffer::Shared(bytes))));
         }
         if let Some(bytes) = self.source.borrow().get(key).cloned() {
-            if self.sealed
-                && self.probe_active.get()
-                && let Some(admission) = &self.binary_admission
-            {
-                let normalized = binding_key(key);
-                if self.pending_probes.borrow_mut().remove(&normalized) {
-                    let mut admission = admission.borrow_mut();
-                    admission.admitted.remove(&normalized);
-                    admission.mapped.remove(&normalized);
-                    admission
-                        .fallback_reasons
-                        .insert(normalized, "binary_decode_fallback_to_usda".to_owned());
-                }
-            }
             return Ok(Box::new(Cursor::new(AssetBuffer::Shared(bytes))));
         }
         let bytes = if let Some((outer, inner)) =
@@ -651,37 +613,25 @@ impl VisualStage {
 
     pub(super) fn binary_backing_admission(&self) -> Option<BinaryBackingAdmission> {
         Some(BinaryBackingAdmission {
-            canonical: self.canonical_admission.clone()?,
-            visual: self.visual_admission.clone()?,
+            canonical: self.canonical_admission.as_ref()?.borrow().clone(),
+            visual: self.visual_admission.as_ref()?.borrow().clone(),
         })
     }
 
     pub(super) fn open_pair(path: &Path) -> Result<(Stage, Self)> {
-        Self::open_pair_with_backing(path, None, None)
+        Self::open_pair_with_project(path, None)
     }
 
     pub(super) fn open_project_pair(path: &Path, project_root: &Path) -> Result<(Stage, Self)> {
-        Self::open_pair_with_backing(path, Some(project_root), None)
+        Self::open_pair_with_project(path, Some(project_root))
     }
 
-    pub(super) fn open_pair_with_binary_backing(
-        path: &Path,
-        project_root: Option<&Path>,
-        binary_backing: QualifiedBinaryBacking,
-    ) -> Result<(Stage, Self)> {
-        Self::open_pair_with_backing(path, project_root, Some(binary_backing))
-    }
-
-    fn open_pair_with_backing(
-        path: &Path,
-        project_root: Option<&Path>,
-        binary_backing: Option<QualifiedBinaryBacking>,
-    ) -> Result<(Stage, Self)> {
+    fn open_pair_with_project(path: &Path, project_root: Option<&Path>) -> Result<(Stage, Self)> {
         let path = path.canonicalize().context("resolve USD document entry")?;
         // Discovery is staged and never installed. The two published stages
         // use independent registries over exactly the same sealed source bytes.
         let captured = capture_source_snapshot(&path)?;
-        Self::compose_pair(path, captured, project_root, binary_backing)
+        Self::compose_pair(path, captured, project_root, None)
     }
 
     pub(super) fn open_prepared_pair(
@@ -711,15 +661,16 @@ impl VisualStage {
         path: PathBuf,
         captured: CapturedSource,
         project_root: Option<&Path>,
-        mut binary_backing: Option<QualifiedBinaryBacking>,
+        binary_backing: Option<QualifiedBinaryBacking>,
     ) -> Result<(Stage, Self)> {
         let CapturedSource { source, bindings } = captured;
-        if let Some(root) = project_root.and_then(|root| root.canonicalize().ok()) {
+        let canonical_project_root = project_root.and_then(|root| root.canonicalize().ok());
+        if let Some(root) = canonical_project_root.as_deref() {
             for (logical, bytes) in source.borrow_mut().iter_mut() {
                 // Root and authored text remain owned; package-relative views
                 // and external/unknown dependencies keep their original bytes.
                 if logical != &path
-                    && logical.starts_with(&root)
+                    && logical.starts_with(root)
                     && logical
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("usdc"))
@@ -729,27 +680,27 @@ impl VisualStage {
                     *bytes = view;
                 }
             }
-            if let Some(backing) = binary_backing.as_mut() {
-                backing.upgrade_project_mappings(&path, &root);
-            }
         }
-        let binary_backing = binary_backing.map(Rc::new);
+        let binary_backing = binary_backing.map(|backing| {
+            let source_guard = source.borrow();
+            let project_mapping = canonical_project_root
+                .as_deref()
+                .map(|root| (path.as_path(), root));
+            Rc::new(backing.into_verified(&source_guard, project_mapping))
+        });
         let canonical_admission = binary_backing
             .as_ref()
             .map(|_| Rc::new(RefCell::new(RegistryBinaryAdmission::default())));
-        let stage = {
-            let (stage, _probe_guard) = open(
-                &path,
-                &source,
-                &bindings,
-                HashMap::new(),
-                binary_backing.clone(),
-                canonical_admission.clone(),
-                true,
-            )?;
-            validate_composition(&stage)?;
-            stage
-        };
+        let stage = open(
+            &path,
+            &source,
+            &bindings,
+            HashMap::new(),
+            binary_backing.clone(),
+            canonical_admission.clone(),
+            true,
+        )?;
+        validate_composition(&stage)?;
         let session_path = path.with_extension("nemeton_visual_session.usda");
         ensure!(
             !source.borrow().contains_key(&session_path),
@@ -758,21 +709,16 @@ impl VisualStage {
         let visual_admission = binary_backing
             .as_ref()
             .map(|_| Rc::new(RefCell::new(RegistryBinaryAdmission::default())));
-        let visual = {
-            let (visual, _probe_guard) = open_visual(
-                &path,
-                &source,
-                &bindings,
-                HashMap::new(),
-                binary_backing.clone(),
-                visual_admission.clone(),
-                &session_path,
-            )?;
-            validate_composition(&visual)?;
-            visual
-        };
-        let canonical_admission = canonical_admission.map(|cell| cell.borrow().clone());
-        let visual_admission = visual_admission.map(|cell| cell.borrow().clone());
+        let visual = open_visual(
+            &path,
+            &source,
+            &bindings,
+            HashMap::new(),
+            binary_backing.clone(),
+            visual_admission.clone(),
+            &session_path,
+        )?;
+        validate_composition(&visual)?;
         Ok((
             stage,
             Self {
@@ -817,23 +763,20 @@ impl VisualStage {
             .binary_backing
             .as_ref()
             .map(|_| Rc::new(RefCell::new(RegistryBinaryAdmission::default())));
-        let stage = {
-            let (stage, _probe_guard) = open_visual(
-                &self.path,
-                &self.source,
-                &self.bindings,
-                revisions.clone(),
-                self.binary_backing.clone(),
-                next_visual_admission.clone(),
-                &self.session_path,
-            )?;
-            stage.set_load_rules(self.stage.load_rules());
-            validate_composition(&stage)?;
-            stage
-        };
+        let stage = open_visual(
+            &self.path,
+            &self.source,
+            &self.bindings,
+            revisions.clone(),
+            self.binary_backing.clone(),
+            next_visual_admission.clone(),
+            &self.session_path,
+        )?;
+        stage.set_load_rules(self.stage.load_rules());
+        validate_composition(&stage)?;
         self.stage = stage;
         self.revisions = revisions;
-        self.visual_admission = next_visual_admission.map(|cell| cell.borrow().clone());
+        self.visual_admission = next_visual_admission;
         self.authoring_revision = revision;
         Ok(())
     }
@@ -844,7 +787,7 @@ pub(super) fn open_read_only(path: &Path) -> Result<Stage> {
         .canonicalize()
         .context("resolve authoritative USD entry")?;
     let CapturedSource { source, bindings } = capture_source_snapshot(&path)?;
-    let (stage, _probe_guard) = open(&path, &source, &bindings, HashMap::new(), None, None, true)?;
+    let stage = open(&path, &source, &bindings, HashMap::new(), None, None, true)?;
     validate_composition(&stage)?;
     Ok(stage)
 }
@@ -860,14 +803,16 @@ pub(super) fn open_prepared_read_only(
         source,
         bindings,
     } = prepared;
+    let binary_backing =
+        binary_backing.map(|backing| Rc::new(backing.into_verified(&source, None)));
     let source = Rc::new(RefCell::new(source));
     let bindings = Rc::new(RefCell::new(bindings));
-    let (stage, _probe_guard) = open(
+    let stage = open(
         &entry,
         &source,
         &bindings,
         HashMap::new(),
-        binary_backing.map(Rc::new),
+        binary_backing,
         None,
         true,
     )?;
@@ -901,8 +846,6 @@ pub(super) fn open_retained(
             revisions: HashMap::new(),
             binary_backing: None,
             binary_admission: None,
-            probe_active: Rc::new(Cell::new(false)),
-            pending_probes: Rc::new(RefCell::new(BTreeSet::new())),
             sealed: true,
         },
     )?;
@@ -1189,12 +1132,8 @@ fn verify_source_bindings(
 fn capture_source_snapshot(path: &Path) -> Result<CapturedSource> {
     let source = Rc::new(RefCell::new(HashMap::new()));
     let bindings = Rc::new(RefCell::new(SourceBindings::default()));
-    let inspection = {
-        let (stage, _probe_guard) =
-            open(path, &source, &bindings, HashMap::new(), None, None, false)?;
-        validate_composition(&stage)?;
-        stage
-    };
+    let inspection = open(path, &source, &bindings, HashMap::new(), None, None, false)?;
+    validate_composition(&inspection)?;
     let identifier = path
         .to_str()
         .context("USD snapshot path must be valid UTF-8")?;
@@ -1214,8 +1153,6 @@ fn capture_source_snapshot(path: &Path) -> Result<CapturedSource> {
         revisions: HashMap::new(),
         binary_backing: None,
         binary_admission: None,
-        probe_active: Rc::new(Cell::new(false)),
-        pending_probes: Rc::new(RefCell::new(BTreeSet::new())),
         sealed: false,
     };
     let _scope = ar::CacheScope::begin();
@@ -1293,17 +1230,11 @@ fn open(
     source: &Rc<RefCell<LayerBytes>>,
     bindings: &Rc<RefCell<SourceBindings>>,
     revisions: LayerBytes,
-    binary_backing: Option<Rc<QualifiedBinaryBacking>>,
+    binary_backing: Option<Rc<VerifiedBinaryBacking>>,
     binary_admission: Option<Rc<RefCell<RegistryBinaryAdmission>>>,
     sealed: bool,
-) -> Result<(Stage, BinaryAdmissionProbeGuard)> {
-    let probe_active = Rc::new(Cell::new(true));
-    let pending_probes = Rc::new(RefCell::new(BTreeSet::new()));
-    let guard = BinaryAdmissionProbeGuard {
-        probe_active: probe_active.clone(),
-        pending_probes: pending_probes.clone(),
-    };
-    let stage = open_with_resolver(
+) -> Result<Stage> {
+    open_with_resolver(
         path,
         SnapshotResolver {
             filesystem: DefaultResolver::new(),
@@ -1312,12 +1243,9 @@ fn open(
             revisions,
             binary_backing,
             binary_admission,
-            probe_active,
-            pending_probes,
             sealed,
         },
-    )?;
-    Ok((stage, guard))
+    )
 }
 
 fn open_with_resolver(path: &Path, resolver: SnapshotResolver) -> Result<Stage> {
@@ -1336,10 +1264,10 @@ fn open_visual(
     source: &Rc<RefCell<LayerBytes>>,
     bindings: &Rc<RefCell<SourceBindings>>,
     mut revisions: LayerBytes,
-    binary_backing: Option<Rc<QualifiedBinaryBacking>>,
+    binary_backing: Option<Rc<VerifiedBinaryBacking>>,
     binary_admission: Option<Rc<RefCell<RegistryBinaryAdmission>>>,
     session_path: &Path,
-) -> Result<(Stage, BinaryAdmissionProbeGuard)> {
+) -> Result<Stage> {
     let identifier = path
         .to_str()
         .context("USD stage path must be valid UTF-8")?;
@@ -1350,13 +1278,7 @@ fn open_visual(
         session_path.to_owned(),
         SharedBuffer::new(b"#usda 1.0\n".to_vec()),
     );
-    let probe_active = Rc::new(Cell::new(true));
-    let pending_probes = Rc::new(RefCell::new(BTreeSet::new()));
-    let guard = BinaryAdmissionProbeGuard {
-        probe_active: probe_active.clone(),
-        pending_probes: pending_probes.clone(),
-    };
-    let stage = Stage::builder()
+    Ok(Stage::builder()
         .resolver(SnapshotResolver {
             filesystem: DefaultResolver::new(),
             source: source.clone(),
@@ -1364,15 +1286,12 @@ fn open_visual(
             revisions,
             binary_backing,
             binary_admission,
-            probe_active,
-            pending_probes,
             sealed: true,
         })
         .schema_registry(openusd_schemas::schema_registry())
         .session_layer(session_name)
         .load(InitialLoadSet::LoadAll)
-        .open(identifier)?;
-    Ok((stage, guard))
+        .open(identifier)?)
 }
 
 fn validate_composition(stage: &Stage) -> Result<()> {

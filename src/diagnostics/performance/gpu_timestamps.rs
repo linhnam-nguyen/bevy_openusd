@@ -73,7 +73,6 @@ pub(crate) struct RenderTimingEpoch {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct GpuTimestampSample {
     submission_id: u64,
-    epoch: RenderTimingEpoch,
     gpu_duration_ms: f64,
 }
 
@@ -81,7 +80,6 @@ struct GpuTimestampSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimestampRecordOutcome {
     Recorded,
-    RecordedWithEviction,
     RetiredStaleEpoch,
     RejectedUnavailable,
     RejectedInvalid,
@@ -198,6 +196,10 @@ impl GpuTimestampCollector {
         self.dropped_samples = self.dropped_samples.saturating_add(drops);
     }
 
+    fn record_render_invalid(&mut self, invalid: u64) {
+        self.invalid_samples = self.invalid_samples.saturating_add(invalid);
+    }
+
     /// Records a completed hardware GPU timestamp duration in a non-blocking
     /// bounded ring buffer. Never accepts synthetic timings when unavailable
     /// and retires out-of-order completions from superseded epochs.
@@ -219,25 +221,17 @@ impl GpuTimestampCollector {
             return TimestampRecordOutcome::RejectedInvalid;
         }
 
-        let evicted = if self.samples.len() >= self.capacity {
+        if self.samples.len() >= self.capacity {
             let _ = self.samples.pop_front();
             self.dropped_samples = self.dropped_samples.saturating_add(1);
-            true
-        } else {
-            false
-        };
+        }
 
         self.samples.push_back(GpuTimestampSample {
             submission_id,
-            epoch,
             gpu_duration_ms,
         });
 
-        if evicted {
-            TimestampRecordOutcome::RecordedWithEviction
-        } else {
-            TimestampRecordOutcome::Recorded
-        }
+        TimestampRecordOutcome::Recorded
     }
 
     #[must_use]
@@ -260,7 +254,6 @@ impl GpuTimestampCollector {
         let mut durations: Vec<f64> = self
             .samples
             .iter()
-            .filter(|sample| sample.epoch == self.current_epoch)
             .map(|sample| sample.gpu_duration_ms)
             .collect();
         durations.sort_by(f64::total_cmp);
@@ -299,9 +292,30 @@ fn availability_from_device_and_period(
     GpuTimingAvailability::Available
 }
 
+/// Decodes a 16-byte little-endian `[start_ticks, end_ticks]` GPU timestamp
+/// readback into milliseconds using the queue's timestamp period.
+///
+/// Rejects non-finite/non-positive periods, unwritten zero start ticks, and
+/// inverted (`end_ticks < start_ticks`) timestamps rather than fabricating zero.
+#[must_use]
+fn decode_frame_duration_ms(bytes: &[u8; 16], period_ns: f32) -> Option<f64> {
+    let period_ns = f64::from(period_ns);
+    if !period_ns.is_finite() || period_ns <= 0.0 {
+        return None;
+    }
+    let start_ticks = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let end_ticks = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if start_ticks == 0 || end_ticks < start_ticks {
+        return None;
+    }
+    let duration_ms = ((end_ticks - start_ticks) as f64) * period_ns / 1_000_000.0;
+    (duration_ms.is_finite() && duration_ms >= 0.0).then_some(duration_ms)
+}
+
 struct SharedGpuTimestampChannel {
     pending_completions: Mutex<VecDeque<(u64, RenderTimingEpoch, f64)>>,
     render_dropped: AtomicU64,
+    render_invalid: AtomicU64,
     scene_epoch: AtomicU64,
     device_epoch: AtomicU64,
     render_availability: Mutex<GpuTimingAvailability>,
@@ -314,6 +328,7 @@ impl SharedGpuTimestampChannel {
                 DEFAULT_GPU_TIMESTAMP_CAPACITY,
             )),
             render_dropped: AtomicU64::new(0),
+            render_invalid: AtomicU64::new(0),
             scene_epoch: AtomicU64::new(0),
             device_epoch: AtomicU64::new(0),
             render_availability: Mutex::new(initial_availability),
@@ -347,6 +362,16 @@ impl SharedGpuTimestampChannel {
 #[derive(Resource, Clone)]
 struct GpuTimestampBridge(Arc<SharedGpuTimestampChannel>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotHarvestAction {
+    StillPending,
+    ReadAndUnmap {
+        submission_id: u64,
+        epoch: RenderTimingEpoch,
+    },
+    FailedRelease,
+}
+
 enum TimestampSlotState {
     Free,
     InFlight {
@@ -354,6 +379,34 @@ enum TimestampSlotState {
         epoch: RenderTimingEpoch,
         status: Arc<AtomicU8>,
     },
+}
+
+impl TimestampSlotState {
+    fn poll_harvest(&mut self) -> SlotHarvestAction {
+        let Self::InFlight {
+            submission_id,
+            epoch,
+            ref status,
+        } = *self
+        else {
+            return SlotHarvestAction::StillPending;
+        };
+
+        match status.load(Ordering::Acquire) {
+            MAP_PENDING => SlotHarvestAction::StillPending,
+            MAP_READY => {
+                *self = Self::Free;
+                SlotHarvestAction::ReadAndUnmap {
+                    submission_id,
+                    epoch,
+                }
+            }
+            _ => {
+                *self = Self::Free;
+                SlotHarvestAction::FailedRelease
+            }
+        }
+    }
 }
 
 struct TimestampSlot {
@@ -390,7 +443,7 @@ impl RenderGpuTimestampRing {
         self.next_submission_id = 1;
         let wgpu_device = device.wgpu_device();
         self.slots = (0..RENDER_RING_SLOTS)
-            .map(|slot_index| {
+            .map(|_| {
                 let query_set = wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("usdhub_frame_gpu_timestamps"),
                     ty: wgpu::QueryType::Timestamp,
@@ -406,11 +459,7 @@ impl RenderGpuTimestampRing {
                     .into();
                 let readback_buf: Buffer = wgpu_device
                     .create_buffer(&BufferDescriptor {
-                        label: Some(if slot_index == 0 {
-                            "usdhub_frame_gpu_timestamp_readback_0"
-                        } else {
-                            "usdhub_frame_gpu_timestamp_readback"
-                        }),
+                        label: Some("usdhub_frame_gpu_timestamp_readback"),
                         size: TIMESTAMP_BUFFER_BYTES,
                         usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
                         mapped_at_creation: false,
@@ -620,7 +669,7 @@ fn harvest_gpu_timestamps_system(
     if ring.availability != GpuTimingAvailability::Available || ring.slots.is_empty() {
         return;
     }
-    let period_ns = f64::from(render_queue.get_timestamp_period());
+    let period_ns = render_queue.get_timestamp_period();
     if !period_ns.is_finite() || period_ns <= 0.0 {
         ring.availability = GpuTimingAvailability::Unavailable {
             reason: GpuTimingUnavailableReason::InvalidTimestampPeriod,
@@ -632,36 +681,36 @@ fn harvest_gpu_timestamps_system(
     let _ = render_device.poll(PollType::Poll);
 
     for slot in &mut ring.slots {
-        let TimestampSlotState::InFlight {
-            submission_id,
-            epoch,
-            ref status,
-        } = slot.state
-        else {
-            continue;
-        };
-
-        match status.load(Ordering::Acquire) {
-            MAP_PENDING => continue,
-            MAP_READY => {
-                if let Ok(mapped) = slot.readback_buf.slice(..).get_mapped_range()
-                    && mapped.len() >= TIMESTAMP_BUFFER_BYTES as usize
-                    && let (Ok(start_bytes), Ok(end_bytes)) =
-                        (mapped[0..8].try_into(), mapped[8..16].try_into())
-                {
-                    let start_ticks = u64::from_le_bytes(start_bytes);
-                    let end_ticks = u64::from_le_bytes(end_bytes);
-                    if end_ticks >= start_ticks {
-                        let duration_ms =
-                            ((end_ticks - start_ticks) as f64) * period_ns / 1_000_000.0;
+        match slot.state.poll_harvest() {
+            SlotHarvestAction::StillPending => continue,
+            SlotHarvestAction::ReadAndUnmap {
+                submission_id,
+                epoch,
+            } => {
+                let decoded = slot
+                    .readback_buf
+                    .slice(..)
+                    .get_mapped_range()
+                    .ok()
+                    .and_then(|mapped| {
+                        let bytes: &[u8; 16] = mapped
+                            .get(..TIMESTAMP_BUFFER_BYTES as usize)?
+                            .try_into()
+                            .ok()?;
+                        decode_frame_duration_ms(bytes, period_ns)
+                    });
+                slot.readback_buf.unmap();
+                match decoded {
+                    Some(duration_ms) => {
                         bridge.0.push_completion(submission_id, epoch, duration_ms);
                     }
+                    None => {
+                        bridge.0.render_invalid.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                slot.readback_buf.unmap();
-                slot.state = TimestampSlotState::Free;
             }
-            _ => {
-                slot.state = TimestampSlotState::Free;
+            SlotHarvestAction::FailedRelease => {
+                bridge.0.render_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -697,12 +746,15 @@ fn sync_gpu_timestamp_epoch_system(
     if render_drops > 0 {
         collector.record_render_drops(render_drops);
     }
+    let render_invalid = bridge.0.render_invalid.swap(0, Ordering::AcqRel);
+    if render_invalid > 0 {
+        collector.record_render_invalid(render_invalid);
+    }
 
     if let Ok(mut queue) = bridge.0.pending_completions.lock() {
         while let Some((submission_id, sample_epoch, duration_ms)) = queue.pop_front() {
             match collector.record_completion(submission_id, sample_epoch, duration_ms) {
-                TimestampRecordOutcome::Recorded | TimestampRecordOutcome::RecordedWithEviction => {
-                }
+                TimestampRecordOutcome::Recorded => {}
                 TimestampRecordOutcome::RetiredStaleEpoch => {
                     bevy::log::debug!(
                         "retired stale GPU timestamp submission {submission_id} for epoch {sample_epoch:?}"

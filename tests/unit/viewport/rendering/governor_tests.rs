@@ -220,29 +220,84 @@ fn resize_transition_resets_ewma_and_slow_streak_window() {
 
 #[test]
 fn demand_scheduler_preserves_continuous_mode_and_gates_demand_driven_waits() {
-    let now = Instant::now();
     let configured = Some(Duration::from_millis(16));
 
     let continuous = DemandRenderScheduler::default();
-    assert_eq!(continuous.next_wait(configured, now), configured);
+    assert_eq!(continuous.next_wait(configured), configured);
 
-    let mut demand = DemandRenderScheduler {
-        mode: SchedulerMode::DemandDriven,
-        ..Default::default()
-    };
-    // Initial clean frame without prior render schedules immediately.
-    assert_eq!(demand.next_wait(configured, now), Some(Duration::ZERO));
-    let _ = demand.record_rendered(now);
-    // Clean after render sleeps up to idle poll interval.
+    let mut demand = DemandRenderScheduler::new(SchedulerMode::DemandDriven);
+    // Clean demand-driven tick returns the full idle poll interval so callers
+    // subtracting frame step cost achieve a steady 10 Hz poll cadence.
     assert_eq!(
-        demand.next_wait(configured, now),
+        demand.next_wait(configured),
         Some(DEFAULT_IDLE_POLL_INTERVAL)
     );
-    // Marking dirty immediately restores active cadence wait.
-    demand.mark_dirty(DirtyReason::CameraOrInput);
-    assert_eq!(demand.next_wait(configured, now), configured);
+    demand.record_rendered();
     assert_eq!(
-        demand.record_rendered(now + Duration::from_millis(16)),
-        DirtyReason::CameraOrInput as u16
+        demand.next_wait(configured),
+        Some(DEFAULT_IDLE_POLL_INTERVAL)
     );
+    // Marking dirty immediately restores active cadence wait until consumed.
+    demand.mark_dirty(DirtyReason::CameraOrInput);
+    assert_eq!(demand.next_wait(configured), configured);
+    demand.record_rendered();
+    assert_eq!(
+        demand.next_wait(configured),
+        Some(DEFAULT_IDLE_POLL_INTERVAL)
+    );
+}
+
+#[test]
+fn demand_scheduler_idle_loop_maintains_steady_poll_period_without_double_counting() {
+    let mut demand = DemandRenderScheduler::new(SchedulerMode::DemandDriven);
+    let configured = Some(Duration::from_millis(16));
+    let step_cost = Duration::from_millis(2);
+
+    // Simulate consecutive idle iterations matching run_headless and native::step,
+    // where each caller subtracts step_cost from the returned target interval.
+    let mut sleeps = Vec::new();
+    for _ in 0..3 {
+        let wait = demand
+            .next_wait(configured)
+            .expect("demand mode returns an idle poll interval");
+        demand.record_rendered();
+        sleeps.push(wait.saturating_sub(step_cost));
+    }
+
+    let expected_sleep = DEFAULT_IDLE_POLL_INTERVAL - step_cost;
+    assert_eq!(sleeps, vec![expected_sleep, expected_sleep, expected_sleep]);
+}
+
+#[test]
+fn same_workload_compares_fixed_and_adaptive_policies_with_production_percentiles() {
+    use crate::diagnostics::performance::aggregate::calculate_percentile;
+
+    let frame_cpu_ms = [
+        24.0, 26.0, 28.0, 30.0, 32.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0, 40.0, 41.0, 42.0, 43.0,
+        44.0,
+    ];
+    let mut sorted = frame_cpu_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let p50 = calculate_percentile(&sorted, 0.50);
+    let p95 = calculate_percentile(&sorted, 0.95);
+    assert!(p50 > 16.666 && p95 >= p50);
+
+    let mut fixed = ViewQualityGovernor::default();
+    fixed.sync_configuration(QualityPolicy::Fixed, QualityFloor::Medium);
+    let mut adaptive = ViewQualityGovernor::default();
+    adaptive.sync_configuration(QualityPolicy::Adaptive, QualityFloor::Medium);
+
+    let start = Instant::now();
+    for (idx, &cpu_ms) in frame_cpu_ms.iter().enumerate() {
+        let now = start + Duration::from_millis((idx as u64) * 50);
+        let obs = sample(0, cpu_ms, None, FrameSampleCondition::SteadyState);
+        let _ = fixed.observe(obs, now);
+        let _ = adaptive.observe(obs, now);
+    }
+
+    assert_eq!(fixed.current_level(), AdaptiveQualityLevel::Full);
+    assert_eq!(fixed.edge_budget_scale(), 1.0);
+    assert!(adaptive.current_level() > AdaptiveQualityLevel::Full);
+    assert!(adaptive.current_level() <= AdaptiveQualityLevel::Medium);
+    assert!(adaptive.edge_budget_scale() < 1.0);
 }

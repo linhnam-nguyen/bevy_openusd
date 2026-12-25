@@ -11,10 +11,6 @@ use std::collections::{BTreeMap, VecDeque};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues};
 use meshopt::VertexDataAdapter;
-use serde::{Deserialize, Serialize};
-
-/// Versioned content recipe for render-only vertex/index optimization.
-pub(crate) const RENDER_DERIVATIVE_RECIPE: &str = "meshopt-rs-0.7.0-render-reorder-v1";
 
 /// Bounded in-memory scratch ceiling when hydrating render-only derivatives.
 pub(crate) const MAX_IN_MEMORY_DERIVATIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -33,7 +29,7 @@ const ALLOWED_STATIC_ATTRIBUTES: [MeshVertexAttribute; 6] = [
 /// Overdraw optimization eligibility policy. Overdraw reordering is strictly
 /// restricted to qualified opaque surfaces so alpha-blended draw order is never
 /// disturbed.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum OverdrawMode {
     #[default]
     Disabled,
@@ -41,8 +37,8 @@ pub(crate) enum OverdrawMode {
 }
 
 /// Output index element width selected after vertex-fetch compaction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum IndexWidth {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexWidth {
     U16,
     U32,
 }
@@ -79,12 +75,54 @@ impl RenderDerivativePolicy {
 
 /// Render-only optimized mesh verified against canonical source triangles.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RenderDerivativeMesh {
-    pub(crate) recipe: &'static str,
-    pub(crate) mesh: Mesh,
-    pub(crate) index_width: IndexWidth,
-    pub(crate) overdraw_mode: OverdrawMode,
-    pub(crate) triangle_count: usize,
+struct RenderDerivativeMesh {
+    mesh: Mesh,
+    index_width: IndexWidth,
+    overdraw_mode: OverdrawMode,
+    triangle_count: usize,
+}
+
+/// Applies the configured render-only geometry derivative policy to one
+/// hydrated mesh within the remaining in-memory scratch budget.
+///
+/// Returns `mesh` unchanged when the policy is disabled, the remaining byte
+/// budget is smaller than `byte_size`, or the mesh is ineligible for
+/// render-only reordering.
+#[must_use]
+pub(crate) fn apply_render_derivative_policy(
+    mesh: Mesh,
+    blob_id: &str,
+    byte_size: u64,
+    policy: RenderDerivativePolicy,
+    surface_overdraw: OverdrawMode,
+    budget_remaining: &mut u64,
+) -> Mesh {
+    let RenderDerivativePolicy::Enabled { overdraw } = policy else {
+        return mesh;
+    };
+    if byte_size > *budget_remaining {
+        return mesh;
+    }
+    let effective_overdraw = match (overdraw, surface_overdraw) {
+        (OverdrawMode::OpaqueQualified, OverdrawMode::OpaqueQualified) => {
+            OverdrawMode::OpaqueQualified
+        }
+        _ => OverdrawMode::Disabled,
+    };
+    let Some(derived) = prepare_render_derivative(&mesh, effective_overdraw) else {
+        return mesh;
+    };
+    *budget_remaining = budget_remaining.saturating_sub(byte_size);
+    let width_label = match derived.index_width {
+        IndexWidth::U16 => "u16",
+        IndexWidth::U32 => "u32",
+    };
+    log::debug!(
+        "hydrated in-memory render derivative for {blob_id}: index_width={width_label}, overdraw={:?}, triangles={}",
+        derived.overdraw_mode,
+        derived.triangle_count,
+    );
+    derived.mesh
 }
 
 struct ValidatedStaticAttributes<'a> {
@@ -102,7 +140,7 @@ struct ValidatedStaticAttributes<'a> {
 ///
 /// Canonical `source` is borrowed immutably and never mutated.
 #[must_use]
-pub(crate) fn prepare_render_derivative(
+fn prepare_render_derivative(
     source: &Mesh,
     overdraw_mode: OverdrawMode,
 ) -> Option<RenderDerivativeMesh> {
@@ -253,7 +291,6 @@ pub(crate) fn prepare_render_derivative(
     };
 
     Some(RenderDerivativeMesh {
-        recipe: RENDER_DERIVATIVE_RECIPE,
         mesh: derived_mesh,
         index_width,
         overdraw_mode,

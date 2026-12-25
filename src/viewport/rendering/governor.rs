@@ -376,37 +376,38 @@ pub(crate) enum SchedulerMode {
     DemandDriven,
 }
 
+impl SchedulerMode {
+    #[must_use]
+    pub(crate) fn from_env() -> Self {
+        if std::env::var_os("NEMETON_DEMAND_RENDER").is_some_and(|value| value == "1") {
+            Self::DemandDriven
+        } else {
+            Self::Continuous
+        }
+    }
+}
+
 /// Accumulates frame dirty reasons and computes demand-driven sleep windows.
 #[derive(Debug, Clone)]
 pub(crate) struct DemandRenderScheduler {
     mode: SchedulerMode,
     dirty_mask: u16,
     idle_poll_interval: Duration,
-    last_render_at: Option<Instant>,
 }
 
 impl Default for DemandRenderScheduler {
     fn default() -> Self {
-        Self {
-            mode: SchedulerMode::Continuous,
-            dirty_mask: 0,
-            idle_poll_interval: DEFAULT_IDLE_POLL_INTERVAL,
-            last_render_at: None,
-        }
+        Self::new(SchedulerMode::Continuous)
     }
 }
 
 impl DemandRenderScheduler {
     #[must_use]
-    pub(crate) fn from_env() -> Self {
-        let mode = if std::env::var_os("NEMETON_DEMAND_RENDER").is_some_and(|value| value == "1") {
-            SchedulerMode::DemandDriven
-        } else {
-            SchedulerMode::Continuous
-        };
+    pub(crate) fn new(mode: SchedulerMode) -> Self {
         Self {
             mode,
-            ..Self::default()
+            dirty_mask: 0,
+            idle_poll_interval: DEFAULT_IDLE_POLL_INTERVAL,
         }
     }
 
@@ -415,35 +416,23 @@ impl DemandRenderScheduler {
     }
 
     /// Consumes accumulated dirty reasons after a rendered frame.
-    pub(crate) fn record_rendered(&mut self, now: Instant) -> u16 {
-        let consumed = self.dirty_mask;
+    pub(crate) fn record_rendered(&mut self) {
         self.dirty_mask = 0;
-        self.last_render_at = Some(now);
-        consumed
     }
 
-    /// Returns the wait duration before the next frame tick. In
+    /// Returns the target frame interval before the next tick. Callers
+    /// subtract the current frame's elapsed duration before sleeping. In
     /// [`SchedulerMode::Continuous`] mode, `configured_wait` is returned
     /// unchanged.
     #[must_use]
-    pub(crate) fn next_wait(
-        &self,
-        configured_wait: Option<Duration>,
-        now: Instant,
-    ) -> Option<Duration> {
+    pub(crate) fn next_wait(&self, configured_wait: Option<Duration>) -> Option<Duration> {
         match self.mode {
             SchedulerMode::Continuous => configured_wait,
             SchedulerMode::DemandDriven => {
                 if self.dirty_mask != 0 {
                     configured_wait
                 } else {
-                    let remaining = match self.last_render_at {
-                        Some(last) => self
-                            .idle_poll_interval
-                            .saturating_sub(now.saturating_duration_since(last)),
-                        None => Duration::ZERO,
-                    };
-                    Some(remaining)
+                    Some(self.idle_poll_interval)
                 }
             }
         }

@@ -44,14 +44,6 @@ impl WebRtcEncodeRoute {
     }
 
     #[must_use]
-    pub(super) fn uses_cpu_readback(&self) -> bool {
-        matches!(
-            self,
-            Self::AsyncReadbackHardwareEncode { .. } | Self::AsyncReadbackSoftwareEncode { .. }
-        )
-    }
-
-    #[must_use]
     pub(super) fn uses_hardware_encoder(&self) -> bool {
         matches!(self, Self::AsyncReadbackHardwareEncode { .. })
     }
@@ -103,11 +95,10 @@ impl EncodePipeline {
 
         let encode_route = WebRtcEncodeRoute::classify(&encoder_name);
         info!(
-            "[viewport-encode] Creating pipeline with codec {:?} using encoder `{}` (route={}, detail={encode_route:?}, cpu_readback={}, hw_encoder={})",
+            "[viewport-encode] Creating pipeline with codec {:?} using encoder `{}` (route={}, detail={encode_route:?}, hw_encoder={})",
             codec,
             encoder_name,
             encode_route.diagnostic_label(),
-            encode_route.uses_cpu_readback(),
             encode_route.uses_hardware_encoder(),
         );
 

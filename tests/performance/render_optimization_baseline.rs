@@ -1,9 +1,11 @@
-//! Deterministic synthetic baseline harness for viewport rendering optimization.
+//! Deterministic synthetic headless USD projection-latency baseline smoke test.
 //!
-//! Generates repeatable repeated-prototype and unique-mesh USD grids, computes
-//! nearest-rank p50/p95/p99 latency summaries, compares fixed identical-quality
-//! versus adaptive configurations, and verifies zero mutation of canonical USD
-//! files and Git working tree state.
+//! Generates repeatable repeated-prototype and unique-mesh USD grids, summarizes
+//! headless projection latency percentiles, and verifies zero mutation of
+//! canonical USD files. (Fixed vs Adaptive governor policy comparisons run in
+//! `tests/unit/viewport/rendering/governor_tests.rs`, where crate-private
+//! `ViewQualityGovernor` and `aggregate::calculate_percentile` are directly
+//! exercised on identical timing streams.)
 
 use std::fs;
 use std::path::Path;
@@ -18,7 +20,6 @@ use bevy::prelude::App;
 use serde::Serialize;
 use tempfile::TempDir;
 use usd_bevy::{LiveStage, PrimEntities, UsdPlugin, project_stage};
-use viewport_protocol::{QualityFloor, QualityPolicy, RenderMode, RendererConfiguration};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct PercentileSummary {
@@ -29,10 +30,8 @@ struct PercentileSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-struct BaselineComparisonRow {
+struct ProjectionBaselineRow {
     scene_kind: &'static str,
-    quality_policy: QualityPolicy,
-    quality_floor: QualityFloor,
     prim_count: usize,
     projection_latency: PercentileSummary,
 }
@@ -138,21 +137,6 @@ fn synthetic_grid_baseline_preserves_canonical_usd_without_mutation() -> Result<
     let repeated_digest_before = blake3::hash(fs::read(&repeated_path)?.as_slice());
     let unique_digest_before = blake3::hash(fs::read(&unique_path)?.as_slice());
 
-    let fixed_config = RendererConfiguration {
-        render_mode: RenderMode::Shaded,
-        quality_policy: QualityPolicy::Fixed,
-        quality_floor: QualityFloor::Medium,
-        ..Default::default()
-    };
-    let adaptive_config = RendererConfiguration {
-        render_mode: RenderMode::Shaded,
-        quality_policy: QualityPolicy::Adaptive,
-        quality_floor: QualityFloor::Medium,
-        ..Default::default()
-    };
-    fixed_config.validate()?;
-    adaptive_config.validate()?;
-
     let (repeated_prims, repeated_samples) = measure_headless_projection(&repeated_path, 3)?;
     let (unique_prims, unique_samples) = measure_headless_projection(&unique_path, 3)?;
 
@@ -160,18 +144,14 @@ fn synthetic_grid_baseline_preserves_canonical_usd_without_mutation() -> Result<
     ensure!(unique_prims >= 16, "expected >=16 unique prims");
 
     let rows = [
-        BaselineComparisonRow {
+        ProjectionBaselineRow {
             scene_kind: "repeated_grid",
-            quality_policy: fixed_config.quality_policy,
-            quality_floor: fixed_config.quality_floor,
             prim_count: repeated_prims,
             projection_latency: summarize_nearest_rank(&repeated_samples)
                 .context("repeated percentile summary")?,
         },
-        BaselineComparisonRow {
+        ProjectionBaselineRow {
             scene_kind: "unique_grid",
-            quality_policy: adaptive_config.quality_policy,
-            quality_floor: adaptive_config.quality_floor,
             prim_count: unique_prims,
             projection_latency: summarize_nearest_rank(&unique_samples)
                 .context("unique percentile summary")?,

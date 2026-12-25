@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -218,6 +218,35 @@ pub struct BinaryBackingAdmission {
     pub visual: RegistryBinaryAdmission,
 }
 
+/// Result of verifying a [`QualifiedBinaryBacking`] once against a sealed
+/// canonical source snapshot.
+///
+/// Both the canonical source buffers and qualified binary buffers are immutable
+/// once sealed, so digest and recipe verification runs once up front and every
+/// subsequent registry open, late payload/variant load, or visual
+/// synchronization performs an O(1) lookup without re-hashing buffers or
+/// faulting mapped pages.
+#[derive(Debug, Default)]
+pub(super) struct VerifiedBinaryBacking {
+    entries: BTreeMap<PathBuf, std::result::Result<SharedBuffer, &'static str>>,
+}
+
+impl VerifiedBinaryBacking {
+    pub(super) fn contains_key(&self, key: &Path) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(super) fn get(
+        &self,
+        key: &Path,
+    ) -> Option<std::result::Result<&SharedBuffer, &'static str>> {
+        self.entries.get(key).map(|entry| match entry {
+            Ok(bytes) => Ok(bytes),
+            Err(reason) => Err(*reason),
+        })
+    }
+}
+
 impl QualifiedBinaryBacking {
     pub fn new() -> Self {
         Self::default()
@@ -260,22 +289,6 @@ impl QualifiedBinaryBacking {
     }
 
     /// Encodes a canonical `.usda` layer into an in-memory binary crate
-    /// without flattening or rewriting relative asset paths, using
-    /// [`DEFAULT_MAX_BINARY_LAYER_BYTES`] as the output budget, then qualifies
-    /// it against the parsed canonical layer before inserting it.
-    pub fn encode_and_qualify_usda_layer(
-        &mut self,
-        canonical_path: impl AsRef<Path>,
-        canonical_usda_bytes: &[u8],
-    ) -> Result<()> {
-        self.encode_and_qualify_usda_layer_bounded(
-            canonical_path,
-            canonical_usda_bytes,
-            DEFAULT_MAX_BINARY_LAYER_BYTES,
-        )
-    }
-
-    /// Encodes a canonical `.usda` layer into an in-memory binary crate
     /// without flattening or rewriting relative asset paths while enforcing
     /// `max_output_bytes` during writing, then qualifies it against the parsed
     /// canonical layer before inserting it.
@@ -307,19 +320,6 @@ impl QualifiedBinaryBacking {
             canonical_usda_bytes,
             &original,
             SharedBuffer::new(encoded),
-        )
-    }
-
-    /// Convenience constructor encoding and qualifying a single canonical
-    /// `.usda` layer using [`DEFAULT_MAX_BINARY_LAYER_BYTES`].
-    pub fn from_canonical_usda_layer(
-        canonical_path: impl AsRef<Path>,
-        canonical_usda_bytes: &[u8],
-    ) -> Result<Self> {
-        Self::from_canonical_usda_layer_bounded(
-            canonical_path,
-            canonical_usda_bytes,
-            DEFAULT_MAX_BINARY_LAYER_BYTES,
         )
     }
 
@@ -369,15 +369,7 @@ impl QualifiedBinaryBacking {
         Ok(())
     }
 
-    pub(super) fn contains_key(&self, key: &Path) -> bool {
-        self.layers.contains_key(key)
-    }
-
-    pub(super) fn get_by_key(&self, key: &Path) -> Option<&QualifiedBinaryLayer> {
-        self.layers.get(key)
-    }
-
-    pub(super) fn verify_entry(
+    fn verify_entry(
         entry: &QualifiedBinaryLayer,
         canonical_bytes: &[u8],
     ) -> std::result::Result<SharedBuffer, &'static str> {
@@ -396,22 +388,46 @@ impl QualifiedBinaryBacking {
         Ok(entry.usdc_bytes.clone())
     }
 
-    pub(super) fn upgrade_project_mappings(&mut self, root_path: &Path, project_root: &Path) {
-        let root_key = binding_key(root_path);
-        let project_key = binding_key(project_root);
-        for (logical, entry) in &mut self.layers {
-            if logical != &root_key
-                && logical.starts_with(&project_key)
-                && is_usda_path(logical)
-                && ar::split_package_relative_path_outer(&logical.to_string_lossy()).is_none()
-                && entry.recipe_id == BINARY_BACKING_RECIPE_ID
-                && entry.usdc_bytes.starts_with(openusd::usdc::MAGIC)
-                && let Some(view) = super::sealed_source::mapped_copy(&entry.usdc_bytes)
-                && *blake3::hash(view.as_ref()).as_bytes() == entry.artifact_blake3
-            {
-                entry.usdc_bytes = view;
-            }
+    /// Verifies every backing entry once against the immutable sealed `source`
+    /// snapshot, optionally upgrading eligible project dependency layers into
+    /// private immutable mappings without re-hashing mapped views.
+    pub(super) fn into_verified(
+        self,
+        source: &HashMap<PathBuf, SharedBuffer>,
+        project_mapping: Option<(&Path, &Path)>,
+    ) -> VerifiedBinaryBacking {
+        let project_keys = project_mapping
+            .map(|(root_path, project_root)| (binding_key(root_path), binding_key(project_root)));
+        let canonical_by_key: HashMap<PathBuf, &SharedBuffer> = source
+            .iter()
+            .filter(|(path, _)| {
+                ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none()
+            })
+            .map(|(path, bytes)| (binding_key(path), bytes))
+            .collect();
+        let mut entries = BTreeMap::new();
+        for (key, entry) in self.layers {
+            let Some(canonical_bytes) = canonical_by_key.get(&key) else {
+                continue;
+            };
+            let verified = match Self::verify_entry(&entry, canonical_bytes.as_ref()) {
+                Ok(mut usdc_bytes) => {
+                    if let Some((root_key, project_key)) = &project_keys
+                        && &key != root_key
+                        && key.starts_with(project_key)
+                        && is_usda_path(&key)
+                        && ar::split_package_relative_path_outer(&key.to_string_lossy()).is_none()
+                        && let Some(view) = super::sealed_source::mapped_copy(&usdc_bytes)
+                    {
+                        usdc_bytes = view;
+                    }
+                    Ok(usdc_bytes)
+                }
+                Err(reason) => Err(reason),
+            };
+            entries.insert(key, verified);
         }
+        VerifiedBinaryBacking { entries }
     }
 }
 

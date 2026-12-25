@@ -30,7 +30,6 @@ const SCENE_CACHE_DIRECTORY: &str = "scenes";
 const SCENE_CACHE_DESCRIPTOR_FILE: &str = "descriptor.json";
 const SCENE_CACHE_INDEX_FILE: &str = "index.bin";
 const SCENE_CACHE_SPATIAL_FILE: &str = "spatial.bin";
-const SCENE_CACHE_BINARY_MIRRORS_FILE: &str = "binary-mirrors.json";
 const PROJECT_CACHE_INDEX_FILE: &str = "project-index.bin";
 const SHARED_CACHE_OBJECTS_DIRECTORY: &str = "shared";
 const CACHE_LAYER_MIRRORS_DIRECTORY: &str = "layer-mirrors";
@@ -59,11 +58,6 @@ impl ProjectStorageLayout {
     pub(crate) fn scene_cache_spatial_path(&self, scene_id: SceneId) -> PathBuf {
         self.scene_cache_dir(scene_id)
             .join(SCENE_CACHE_SPATIAL_FILE)
-    }
-
-    pub(crate) fn scene_cache_binary_mirrors_path(&self, scene_id: SceneId) -> PathBuf {
-        self.scene_cache_dir(scene_id)
-            .join(SCENE_CACHE_BINARY_MIRRORS_FILE)
     }
 
     pub(crate) fn scene_cache_objects_dir(&self, scene_id: SceneId) -> PathBuf {

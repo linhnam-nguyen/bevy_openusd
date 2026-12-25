@@ -2,11 +2,9 @@
 //!
 //! Stores digest-addressed [`LayerMirrorRecord`] entries under
 //! `.usdhub/cache/layer-mirrors/` referencing immutable crate payloads in the
-//! shared CAS pool (`objects/shared/`). Each Scene may publish a generation-
-//! bound [`SceneBinaryMirrorsRecord`] manifest under
-//! `.usdhub/cache/scenes/<scene_id>/binary-mirrors.json` so conservative GC
-//! tracks active mirror blobs and readers can acquire live pin leases before
-//! admitting cached binary layers.
+//! shared CAS pool (`objects/shared/`). Retained Scene revisions root active
+//! mirror blobs so conservative GC preserves needed payloads while readers
+//! pin candidate blobs only during verification and owned buffer materialization.
 
 use std::path::{Path, PathBuf};
 
@@ -18,27 +16,26 @@ use crate::project::storage::ProjectStorageLayout;
 
 mod gc;
 mod lookup;
-mod policy;
+pub(crate) mod policy;
 mod records;
 mod warm;
 
 pub(crate) use gc::{
-    collect_layer_mirror_gc_plan, collect_scene_binary_mirror_blobs, sweep_orphaned_mirror_temps,
+    MAX_EXTRA_LAYER_MIRROR_BYTES, collect_layer_mirror_gc_plan, sweep_orphaned_mirror_temps,
 };
 pub(crate) use policy::{
     BinaryBackingQualification, WorktreeState, active_binary_backing_qualification,
 };
 
-use records::{LayerMirrorRecord, SceneBinaryMirrorsRecord, SceneBinaryMirrorsState};
+use records::LayerMirrorRecord;
 
 const LAYER_MIRROR_RECORD_SCHEMA_VERSION: u16 = 1;
-const SCENE_BINARY_MIRRORS_SCHEMA_VERSION: u16 = 1;
 const MAX_LAYER_MIRROR_SOURCE_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_LAYER_MIRROR_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_LAYER_MIRROR_ARTIFACT_BYTES: usize =
+    usd_bevy::live::DEFAULT_MAX_BINARY_LAYER_BYTES;
 const MAX_SCENE_LAYER_MIRRORS: usize = 256;
 const MAX_SCENE_LAYER_MIRROR_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_LAYER_MIRROR_RECORD_BYTES: u64 = 128 * 1024;
-const MAX_SCENE_BINARY_MIRRORS_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LayerMirrorBudget {
@@ -115,4 +112,4 @@ impl LayerMirrorStore {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/project/cache/layer_mirror_tests.rs"]
-pub(crate) mod tests;
+mod tests;

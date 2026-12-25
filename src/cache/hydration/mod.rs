@@ -23,8 +23,8 @@ use super::blobs::{
     read_mesh_payload,
 };
 use super::render_derivative::{
-    IndexWidth, MAX_IN_MEMORY_DERIVATIVE_BYTES, OverdrawMode, RENDER_DERIVATIVE_RECIPE,
-    RenderDerivativePolicy, prepare_render_derivative,
+    MAX_IN_MEMORY_DERIVATIVE_BYTES, OverdrawMode, RenderDerivativePolicy,
+    apply_render_derivative_policy,
 };
 use super::{ProjectCacheIdentity, ProjectCacheState, ProjectCacheStore};
 use crate::document::runtime::delivery::{RUNTIME_HIERARCHY_VERSION, RuntimeHierarchyBlob};
@@ -236,45 +236,19 @@ pub(crate) fn hydrate_project_cache(
         meshes
             .into_iter()
             .map(|(id, mesh, byte_size)| {
-                let render_mesh = match derivative_policy {
-                    RenderDerivativePolicy::Disabled => mesh,
-                    RenderDerivativePolicy::Enabled { overdraw } => {
-                        if byte_size <= derivative_budget_remaining {
-                            let effective_overdraw = match overdraw {
-                                OverdrawMode::Disabled => OverdrawMode::Disabled,
-                                OverdrawMode::OpaqueQualified => {
-                                    if opaque_meshes.contains(id.as_str()) {
-                                        OverdrawMode::OpaqueQualified
-                                    } else {
-                                        OverdrawMode::Disabled
-                                    }
-                                }
-                            };
-                            if let Some(derived) =
-                                prepare_render_derivative(&mesh, effective_overdraw)
-                            {
-                                debug_assert_eq!(derived.recipe, RENDER_DERIVATIVE_RECIPE);
-                                derivative_budget_remaining =
-                                    derivative_budget_remaining.saturating_sub(byte_size);
-                                let width_label = match derived.index_width {
-                                    IndexWidth::U16 => "u16",
-                                    IndexWidth::U32 => "u32",
-                                };
-                                log::debug!(
-                                    "hydrated in-memory render derivative for {id}: recipe={}, index_width={width_label}, overdraw={:?}, triangles={}",
-                                    derived.recipe,
-                                    derived.overdraw_mode,
-                                    derived.triangle_count,
-                                );
-                                derived.mesh
-                            } else {
-                                mesh
-                            }
-                        } else {
-                            mesh
-                        }
-                    }
+                let surface_overdraw = if opaque_meshes.contains(id.as_str()) {
+                    OverdrawMode::OpaqueQualified
+                } else {
+                    OverdrawMode::Disabled
                 };
+                let render_mesh = apply_render_derivative_policy(
+                    mesh,
+                    &id,
+                    byte_size,
+                    derivative_policy,
+                    surface_overdraw,
+                    &mut derivative_budget_remaining,
+                );
                 let handle = assets.add(render_mesh);
                 (id, handle)
             })

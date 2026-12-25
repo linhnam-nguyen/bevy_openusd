@@ -4,7 +4,6 @@ use super::pipeline::WebRtcEncodeRoute;
 #[test]
 fn encode_route_classifies_hardware_and_software_encoders_truthfully() {
     let nvenc = WebRtcEncodeRoute::classify("nvh265enc");
-    assert!(nvenc.uses_cpu_readback());
     assert!(nvenc.uses_hardware_encoder());
     assert_eq!(nvenc.diagnostic_label(), "async_readback_hardware_encode");
     assert_eq!(
@@ -16,7 +15,6 @@ fn encode_route_classifies_hardware_and_software_encoders_truthfully() {
     );
 
     let software = WebRtcEncodeRoute::classify("x264enc");
-    assert!(software.uses_cpu_readback());
     assert!(!software.uses_hardware_encoder());
     assert_eq!(
         software.diagnostic_label(),

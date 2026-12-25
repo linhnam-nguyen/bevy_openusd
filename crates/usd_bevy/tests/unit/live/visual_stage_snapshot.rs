@@ -6,8 +6,9 @@ use openusd::vt::Value;
 
 use super::super::LiveStage;
 use super::super::binary_backing::{
-    BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, layer_mirror_key,
-    normalize_binary_backing_key, verify_authored_layer_equivalence,
+    BINARY_BACKING_RECIPE_ID, DEFAULT_MAX_BINARY_LAYER_BYTES, LAYER_MIRROR_CONTEXT_ID,
+    QualifiedBinaryBacking, layer_mirror_key, normalize_binary_backing_key,
+    verify_authored_layer_equivalence,
 };
 use super::*;
 
@@ -63,8 +64,6 @@ def Xform "World" {
         revisions: HashMap::new(),
         binary_backing: None,
         binary_admission: None,
-        probe_active: Rc::new(Cell::new(false)),
-        pending_probes: Rc::new(RefCell::new(BTreeSet::new())),
         sealed: true,
     };
     let resolved = resolver.resolve(texture_path.to_str().unwrap()).unwrap();
@@ -557,10 +556,20 @@ def Mesh "Mesh" {
     let child_key = normalize_binary_backing_key(&child);
 
     let mut backing = QualifiedBinaryBacking::new();
-    backing.encode_and_qualify_usda_layer(&root, root_bytes)?;
-    backing.encode_and_qualify_usda_layer(&child, child_bytes)?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &root,
+        root_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &child,
+        child_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
 
-    let (canonical, mut visual) = VisualStage::open_pair_with_binary_backing(&root, None, backing)?;
+    let prepared = PreparedDocumentSource::capture(&root)?;
+    let (canonical, mut visual) =
+        VisualStage::open_prepared_pair(&root, prepared, None, Some(backing))?;
 
     let initial = visual
         .binary_backing_admission()
@@ -704,7 +713,11 @@ def Xform "World" {
     assert!(backing.is_empty());
 
     // Exact matching order still qualifies cleanly.
-    backing.encode_and_qualify_usda_layer(&root, prop_ab)?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &root,
+        prop_ab,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
     assert_eq!(backing.len(), 1);
     assert_eq!(
         backing
@@ -785,7 +798,11 @@ def Xform "World" (
     assert!(var_backing.is_empty());
 
     // Exact matching variant order qualifies cleanly.
-    var_backing.encode_and_qualify_usda_layer(&root, var_lh)?;
+    var_backing.encode_and_qualify_usda_layer_bounded(
+        &root,
+        var_lh,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
     assert_eq!(var_backing.len(), 1);
 
     // 3. Reversed `list_fields` authored field sequence on identical spec/values.
@@ -848,7 +865,11 @@ def Xform "World" {
     string bim:label = "mirror-export"
 }
 "#;
-    let backing = QualifiedBinaryBacking::from_canonical_usda_layer(&root, canonical)?;
+    let backing = QualifiedBinaryBacking::from_canonical_usda_layer_bounded(
+        &root,
+        canonical,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
     let layer = backing.layer(&root).context("qualified layer present")?;
     let bytes = layer.usdc_bytes();
     assert!(bytes.starts_with(openusd::usdc::MAGIC));
@@ -949,8 +970,16 @@ def Xform "Child" {
     }
 
     let mut backing = QualifiedBinaryBacking::new();
-    backing.encode_and_qualify_usda_layer(&root, root_bytes)?;
-    backing.encode_and_qualify_usda_layer(&child, child_bytes)?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &root,
+        root_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &child,
+        child_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
     for layer_path in [&root, &child] {
         let layer = backing
             .layer(layer_path)
@@ -1059,8 +1088,16 @@ def Xform "Child" {
     fs::write(&child, child_bytes)?;
 
     let mut backing = QualifiedBinaryBacking::new();
-    backing.encode_and_qualify_usda_layer(&root, root_bytes)?;
-    backing.encode_and_qualify_usda_layer(&child, child_bytes)?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &root,
+        root_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &child,
+        child_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
 
     let stale_after_child_edit = PreparedDocumentSource::capture(&root)?;
     fs::write(
@@ -1191,8 +1228,16 @@ def Xform "Child" {
 
     // Backing keyed to another directory must not match or leak across anchors.
     let mut wrong_anchor_backing = QualifiedBinaryBacking::new();
-    wrong_anchor_backing.encode_and_qualify_usda_layer(&other_root, other_root_bytes)?;
-    wrong_anchor_backing.encode_and_qualify_usda_layer(&other_child, other_child_bytes)?;
+    wrong_anchor_backing.encode_and_qualify_usda_layer_bounded(
+        &other_root,
+        other_root_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    wrong_anchor_backing.encode_and_qualify_usda_layer_bounded(
+        &other_child,
+        other_child_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
     let prepared_wrong_anchor = PreparedDocumentSource::capture(&isolated_root)?;
     let stage_wrong_anchor = LiveStage::open_prepared_authoritative(
         &isolated_root,

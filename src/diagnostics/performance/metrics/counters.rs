@@ -18,6 +18,30 @@ use crate::viewport::stage::StageInfo;
 const MAX_BOUNDED_ENTITY_SCAN: usize = 16_384;
 const COUNTER_SCAN_STRIDE_FRAMES: u64 = 30;
 
+/// Shared monotonic clock origin for correlating open-milestone timestamps
+/// (`first_visible_ms`, `canonical_ready_ms`, and `presented_ack_ms`) across
+/// host delivery, projection, and renderer counter collection.
+#[derive(Resource, Debug, Clone, Copy)]
+pub(crate) struct SessionTimingOrigin(Instant);
+
+impl Default for SessionTimingOrigin {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl SessionTimingOrigin {
+    #[must_use]
+    pub(crate) fn instant(&self) -> Instant {
+        self.0
+    }
+
+    #[must_use]
+    pub(crate) fn elapsed_ms(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.0).as_secs_f64() * 1000.0
+    }
+}
+
 /// Runtime counters for renderer frame pacing, incident diagnostics, WebRTC, and ECS health.
 #[derive(Resource, Debug, Clone)]
 pub struct RendererCounters {
@@ -392,6 +416,7 @@ pub fn collect_renderer_counters_system(
         Option<Res<usd_bevy::ProjectionStats>>,
         Option<Res<NativeDeliveryMetrics>>,
         Option<Res<GeometryRenderPreparation>>,
+        Option<Res<SessionTimingOrigin>>,
     ),
     view_state: (
         Option<Res<DisplayToggles>>,
@@ -410,10 +435,14 @@ pub fn collect_renderer_counters_system(
         With<crate::viewport::presentation::EdgeOverlay>,
     >,
 ) {
-    let (gpu_timestamps, edge_stats, proj_stats, native_delivery, render_prep) = telemetry;
+    let (gpu_timestamps, edge_stats, proj_stats, native_delivery, render_prep, session_origin) =
+        telemetry;
     let (toggles, stage_info, offscreen_target, windows) = view_state;
     let now = Instant::now();
-    let session_start = *counters.session_start_instant.get_or_insert(now);
+    let origin = session_origin
+        .as_deref()
+        .copied()
+        .unwrap_or_else(|| SessionTimingOrigin(*counters.session_start_instant.get_or_insert(now)));
     counters.frame_count += 1;
 
     let cpu_duration = if let Some(start) = counters.frame_start_instant {
@@ -442,8 +471,7 @@ pub fn collect_renderer_counters_system(
         counters.actual_readback_fps = snapshot.readback_fps;
         counters.actual_encoder_push_fps = snapshot.encoder_push_fps;
         if counters.presented_ack_ms.is_none() && snapshot.encoder_pushed > 0 {
-            counters.presented_ack_ms =
-                Some(now.duration_since(session_start).as_secs_f64() * 1000.0);
+            counters.presented_ack_ms = Some(origin.elapsed_ms(now));
         }
     }
     if let Some(native_delivery) = native_delivery {
@@ -457,8 +485,9 @@ pub fn collect_renderer_counters_system(
     }
     if let Some(proj_stats) = proj_stats
         && counters.canonical_ready_ms.is_none()
+        && proj_stats.initial_projection_ms.is_some()
     {
-        counters.canonical_ready_ms = proj_stats.initial_projection_ms;
+        counters.canonical_ready_ms = Some(origin.elapsed_ms(now));
     }
 
     if counters.frame_count == 1
@@ -489,8 +518,7 @@ pub fn collect_renderer_counters_system(
         counters.rendered_triangles = triangles;
         counters.draw_calls = visible_entities.saturating_add(visible_edge_overlays);
         if counters.first_visible_ms.is_none() && visible_entities > 0 {
-            counters.first_visible_ms =
-                Some(now.duration_since(session_start).as_secs_f64() * 1000.0);
+            counters.first_visible_ms = Some(origin.elapsed_ms(now));
         }
     }
 

@@ -114,7 +114,6 @@ fn optimizes_hard_seam_cube_with_exact_reversible_source_triangles_and_u16_narro
         let derived = prepare_render_derivative(&source, mode)
             .expect("static opaque hard-seam cube must produce a render derivative");
 
-        assert_eq!(derived.recipe, RENDER_DERIVATIVE_RECIPE);
         assert_eq!(derived.overdraw_mode, mode);
         assert_eq!(derived.index_width, IndexWidth::U16);
         assert_eq!(derived.triangle_count, 12);
@@ -287,4 +286,51 @@ fn rejects_ineligible_non_indexed_degenerate_skinned_nan_and_non_triangle_meshes
     );
     lines.insert_indices(Indices::U32(vec![0, 1]));
     assert!(prepare_render_derivative(&lines, OverdrawMode::Disabled).is_none());
+}
+
+#[test]
+fn hydration_policy_applies_render_derivative_within_budget_and_preserves_disabled_passthrough() {
+    let source = build_cube_with_hard_seams();
+    assert!(matches!(source.indices(), Some(Indices::U32(_))));
+
+    // Disabled policy leaves hydrated mesh completely untouched and preserves budget.
+    let mut budget = 1024;
+    let passthrough = apply_render_derivative_policy(
+        source.clone(),
+        "blob-disabled",
+        512,
+        RenderDerivativePolicy::Disabled,
+        OverdrawMode::OpaqueQualified,
+        &mut budget,
+    );
+    assert_eq!(passthrough, source);
+    assert_eq!(budget, 1024);
+
+    // Enabled policy optimizes eligible mesh into U16 indices and decrements scratch budget.
+    let optimized = apply_render_derivative_policy(
+        source.clone(),
+        "blob-enabled",
+        512,
+        RenderDerivativePolicy::Enabled {
+            overdraw: OverdrawMode::OpaqueQualified,
+        },
+        OverdrawMode::OpaqueQualified,
+        &mut budget,
+    );
+    assert!(matches!(optimized.indices(), Some(Indices::U16(v)) if v.len() == 36));
+    assert_eq!(budget, 512);
+
+    // When remaining budget is smaller than byte_size, policy falls back to original mesh.
+    let over_budget = apply_render_derivative_policy(
+        source.clone(),
+        "blob-over-budget",
+        1024,
+        RenderDerivativePolicy::Enabled {
+            overdraw: OverdrawMode::Disabled,
+        },
+        OverdrawMode::Disabled,
+        &mut budget,
+    );
+    assert_eq!(over_budget, source);
+    assert_eq!(budget, 512);
 }

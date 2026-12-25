@@ -77,7 +77,7 @@ fn bounded_ring_evicts_oldest_and_counts_drops_without_blocking() {
     );
     assert_eq!(
         collector.record_completion(4, epoch, 8.0),
-        TimestampRecordOutcome::RecordedWithEviction
+        TimestampRecordOutcome::Recorded
     );
 
     assert_eq!(collector.snapshot().dropped_samples, 1);
@@ -140,4 +140,92 @@ fn non_finite_and_negative_durations_are_rejected_explicitly() {
     }
     assert_eq!(collector.snapshot().invalid_samples, 4);
     assert_eq!(collector.latest_gpu_duration_ms(), None);
+}
+
+#[test]
+fn decode_frame_duration_ms_validates_byte_order_period_scaling_and_zero_or_inverted_ticks() {
+    let encode = |start: u64, end: u64| -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&start.to_le_bytes());
+        bytes[8..16].copy_from_slice(&end.to_le_bytes());
+        bytes
+    };
+
+    // Valid little-endian [start, end] with ns-to-ms scaling:
+    // (2_501_000 - 1_000) ticks * 2.0 ns / 1_000_000 = 5.0 ms.
+    let valid = encode(1_000, 2_501_000);
+    let ms = decode_frame_duration_ms(&valid, 2.0).expect("valid ticks decode cleanly");
+    assert!((ms - 5.0).abs() < 1e-9, "decoded={ms}");
+
+    // Inverted end < start (also catches swapped [0..8]/[8..16] slices) is rejected.
+    let inverted = encode(2_501_000, 1_000);
+    assert_eq!(decode_frame_duration_ms(&inverted, 2.0), None);
+
+    // Unwritten zeroed buffer (start == 0) is rejected rather than fabricating 0.0 ms.
+    assert_eq!(decode_frame_duration_ms(&encode(0, 0), 1.0), None);
+    assert_eq!(decode_frame_duration_ms(&encode(0, 5_000), 1.0), None);
+
+    // Invalid timestamp period is rejected.
+    assert_eq!(decode_frame_duration_ms(&valid, 0.0), None);
+    assert_eq!(decode_frame_duration_ms(&valid, -1.0), None);
+    assert_eq!(decode_frame_duration_ms(&valid, f32::NAN), None);
+}
+
+#[test]
+fn failed_readback_map_releases_slot_back_to_free_and_syncs_counters() {
+    let epoch = RenderTimingEpoch {
+        scene_epoch: 1,
+        device_epoch: 0,
+    };
+    let status = Arc::new(AtomicU8::new(MAP_PENDING));
+    let mut state = TimestampSlotState::InFlight {
+        submission_id: 7,
+        epoch,
+        status: status.clone(),
+    };
+
+    // Pending readback remains InFlight.
+    assert_eq!(state.poll_harvest(), SlotHarvestAction::StillPending);
+    assert!(matches!(state, TimestampSlotState::InFlight { .. }));
+
+    // Failed readback transitions slot back to Free so the ring cannot wedge permanently.
+    status.store(MAP_FAILED, Ordering::Release);
+    assert_eq!(state.poll_harvest(), SlotHarvestAction::FailedRelease);
+    assert!(matches!(state, TimestampSlotState::Free));
+
+    // Ready readback returns submission/epoch and transitions slot back to Free.
+    let ready_status = Arc::new(AtomicU8::new(MAP_READY));
+    let mut ready_state = TimestampSlotState::InFlight {
+        submission_id: 9,
+        epoch,
+        status: ready_status,
+    };
+    assert_eq!(
+        ready_state.poll_harvest(),
+        SlotHarvestAction::ReadAndUnmap {
+            submission_id: 9,
+            epoch,
+        }
+    );
+    assert!(matches!(ready_state, TimestampSlotState::Free));
+
+    // Verify render-side invalid and drop counters propagate through epoch sync.
+    let bridge = GpuTimestampBridge(Arc::new(SharedGpuTimestampChannel::new(
+        GpuTimingAvailability::Available,
+    )));
+    bridge.0.render_dropped.fetch_add(2, Ordering::Relaxed);
+    bridge.0.render_invalid.fetch_add(3, Ordering::Relaxed);
+
+    let mut app = App::new();
+    app.insert_resource(GpuTimestampCollector::new(
+        8,
+        GpuTimingAvailability::Available,
+    ))
+    .insert_resource(bridge)
+    .add_systems(Update, sync_gpu_timestamp_epoch_system);
+    app.update();
+
+    let snapshot = app.world().resource::<GpuTimestampCollector>().snapshot();
+    assert_eq!(snapshot.dropped_samples, 2);
+    assert_eq!(snapshot.invalid_samples, 3);
 }

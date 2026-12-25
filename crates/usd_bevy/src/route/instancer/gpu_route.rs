@@ -82,8 +82,12 @@ impl DrawPlan {
             .filter(|(_, group)| !group.rows.is_empty())
             .collect();
         sorted.sort_unstable_by_key(|(index, _)| *index);
-        for (_, group) in &mut sorted {
-            gpu_instancing::order_rows_spatially(&mut group.rows);
+        let previous_orders = gpu_instancing::previous_prototype_orders(world, entity, capacity);
+        for (prototype_index, group) in &mut sorted {
+            gpu_instancing::order_rows_for_prototype(
+                &mut group.rows,
+                previous_orders.get(prototype_index).map(Vec::as_slice),
+            );
         }
         (!sorted.is_empty()).then_some(Self {
             groups: sorted,

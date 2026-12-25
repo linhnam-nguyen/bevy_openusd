@@ -346,22 +346,17 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         )
         .map_err(|error| log::warn!("[project-cache] BIM component unavailable: {error:#}"))
         .ok();
-    let prepared_mirrors = if mirror_qualification.active_profile().is_some() {
+    let prepared_mirrors =
         LayerMirrorStore::with_qualification(project_root, mirror_qualification.clone())
-            .warm_mirrors_for_sealed_stage(
-                descriptor.scene_id,
-                descriptor.generation,
-                &revision_identity,
-                &live,
-            )
+            .warm_mirrors_for_sealed_stage(&live)
             .map_err(|error| {
                 log::warn!("[project-cache] layer binary mirrors unavailable: {error:#}")
             })
-            .ok()
-    } else {
-        None
-    };
-    if let Some(mirrors) = prepared_mirrors.as_ref() {
+            .ok();
+    if let Some(mirrors) = prepared_mirrors
+        .as_ref()
+        .filter(|mirrors| mirrors.stats.eligible_layers > 0)
+    {
         log::debug!(
             "[project-cache] warmed layer binary mirrors for scene {}: eligible={} generated={} reused={} skipped={} bytes={}",
             descriptor.scene_id,
@@ -432,44 +427,13 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
         } else {
             store.publish_generation(&descriptor, &index, &spatial)?
         };
-        let mirror_store =
-            LayerMirrorStore::with_qualification(project_root, mirror_qualification.clone());
-        let mirror_roots_ready = matches!(
-            mirror_roots,
-            super::super::retention::OptionalMirrorRootAttachment::Attached
-                | super::super::retention::OptionalMirrorRootAttachment::AlreadyRooted
-        );
-        if let Some(mirrors) = prepared_mirrors.as_ref().filter(|_| mirror_roots_ready) {
-            match mirror_store.publish_scene_mirrors_if_current(&published, &mirrors.record) {
-                Ok(_) => {}
-                Err(error) => {
-                    log::warn!(
-                        "[project-cache] binary mirror binding publication failed: {error:#}"
-                    );
-                    if let Err(clear_error) =
-                        mirror_store.clear_obsolete_scene_mirrors_if_current(&published)
-                    {
-                        log::warn!(
-                            "[project-cache] obsolete binary mirror sidecar cleanup failed: {clear_error:#}"
-                        );
-                    }
-                }
-            }
-        } else {
-            if let super::super::retention::OptionalMirrorRootAttachment::Unavailable(ref reason) =
-                mirror_roots
-            {
-                log::warn!(
-                    "[project-cache] skipping scene binary mirror publication because retained mirror roots are unavailable: {reason}"
-                );
-            }
-            if let Err(clear_error) =
-                mirror_store.clear_obsolete_scene_mirrors_if_current(&published)
-            {
-                log::warn!(
-                    "[project-cache] obsolete binary mirror sidecar cleanup failed: {clear_error:#}"
-                );
-            }
+        if let super::super::retention::OptionalMirrorRootAttachment::Unavailable(reason) =
+            mirror_roots
+        {
+            log::warn!(
+                "[project-cache] retained binary mirror roots unavailable for scene {}: {reason}",
+                descriptor.scene_id
+            );
         }
         if let Some(domain) = timeline.as_ref() {
             if let Err(error) = store.publish_timeline_domain(&published, domain) {

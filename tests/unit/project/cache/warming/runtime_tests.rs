@@ -30,7 +30,7 @@ use crate::cache::contract::{SceneCacheIndex, SceneCacheState, SceneSpatialIndex
 use crate::cache::gc::{GcPolicy, collect_garbage};
 use crate::cache::hydration::default_project_cache_config_hash;
 use crate::cache::identity::scene_revision_identity_from_snapshot;
-use crate::cache::layer_mirror::tests::eligible_all_layers_qualification;
+use crate::cache::layer_mirror::policy::fixtures::eligible_all_layers_qualification;
 use crate::cache::retention::{
     CachePinGuard, ImmutableRevisionStore, OptionalMirrorRootAttachment, RetainedRevisionRecord,
 };
@@ -449,40 +449,32 @@ fn mirror_record_path(layout: &ProjectStorageLayout, mirror_key: HashDigest) -> 
         .join(format!("{}.json", mirror_key.to_hex()))
 }
 
-fn read_scene_mirror_layer_blobs(
-    layout: &ProjectStorageLayout,
-    scene_id: SceneId,
-    expected_generation: u64,
-    expected_revision: Option<HashDigest>,
-) -> Result<BTreeMap<String, BlobId>> {
-    let path = layout.scene_cache_binary_mirrors_path(scene_id);
-    let json: serde_json::Value = serde_json::from_slice(
-        &fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-    )?;
-    anyhow::ensure!(
-        json["generation"].as_u64() == Some(expected_generation),
-        "expected scene binary mirrors generation {expected_generation}, got {:?}",
-        json["generation"]
-    );
-    if let Some(expected_revision) = expected_revision {
-        let observed_revision: HashDigest =
-            serde_json::from_value(json["revision_identity"].clone())
-                .context("decode scene binary mirrors revision_identity")?;
-        anyhow::ensure!(
-            observed_revision == expected_revision,
-            "expected scene binary mirrors revision {}, got {}",
-            expected_revision.to_hex(),
-            observed_revision.to_hex()
-        );
-    }
-    let layers = json["layers"]
-        .as_object()
-        .context("scene binary mirrors JSON missing layers object")?;
+fn read_layer_mirror_blobs(fixture: &ThreeLayerSceneFixture) -> Result<BTreeMap<String, BlobId>> {
+    let layout = fixture.layout();
+    let assembly_path = fixture
+        .scene_path
+        .parent()
+        .context("scene directory missing")?
+        .join("assembly.usda");
     let mut blobs = BTreeMap::new();
-    for (relative, entry) in layers {
-        let blob_id: BlobId = serde_json::from_value(entry["blob_id"].clone())
+    for path in [&fixture.scene_path, &assembly_path, &fixture.detail_path] {
+        let relative = path
+            .strip_prefix(&fixture.root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let mirror_key = HashDigest::new(layer_mirror_key(
+            *blake3::hash(&bytes).as_bytes(),
+            BINARY_BACKING_RECIPE_ID,
+            LAYER_MIRROR_CONTEXT_ID,
+        ));
+        let record_path = mirror_record_path(&layout, mirror_key);
+        let json: serde_json::Value = serde_json::from_slice(
+            &fs::read(&record_path).with_context(|| format!("read {}", record_path.display()))?,
+        )?;
+        let blob_id: BlobId = serde_json::from_value(json["blob_id"].clone())
             .with_context(|| format!("decode blob_id for layer {relative}"))?;
-        blobs.insert(relative.clone(), blob_id);
+        blobs.insert(relative, blob_id);
     }
     Ok(blobs)
 }
@@ -508,12 +500,7 @@ fn warm_scene_ready(
     let published = store
         .load_descriptor(fixture.scene_id)?
         .context("published descriptor missing after build")?;
-    let mirrors = read_scene_mirror_layer_blobs(
-        &fixture.layout(),
-        fixture.scene_id,
-        published.generation,
-        published.revision_identity,
-    )?;
+    let mirrors = read_layer_mirror_blobs(fixture)?;
     Ok((published, mirrors))
 }
 
@@ -588,12 +575,7 @@ fn rapid_saves_rev1_late_worker_cannot_overwrite_rev2_pointer_and_preserves_leas
         .context("rev2 descriptor must remain published")?;
     assert_eq!(current_desc.generation, rev2_desc.generation);
     assert_eq!(current_desc.revision_identity, rev2_desc.revision_identity);
-    let current_mirrors = read_scene_mirror_layer_blobs(
-        &fixture.layout(),
-        fixture.scene_id,
-        rev2_desc.generation,
-        rev2_desc.revision_identity,
-    )?;
+    let current_mirrors = read_layer_mirror_blobs(&fixture)?;
     assert_eq!(current_mirrors[&detail_rel], rev2_mirrors[&detail_rel]);
 
     let gc_report = collect_garbage(
@@ -1166,13 +1148,6 @@ fn optional_mirror_root_attachment_failure_still_publishes_valid_base_and_recove
         published.revision_identity.map(|digest| digest.to_hex()),
         Some(rev1_key.clone())
     );
-    let scene_sidecar_path = fixture
-        .layout()
-        .scene_cache_binary_mirrors_path(fixture.scene_id);
-    assert!(
-        !scene_sidecar_path.exists(),
-        "scene binary-mirrors.json must not be advertised when retained mirror roots failed to attach"
-    );
     assert_eq!(
         snapshot_base_revision_digests(&rev1_dir)?,
         base_digests_before,
@@ -1187,7 +1162,7 @@ fn optional_mirror_root_attachment_failure_still_publishes_valid_base_and_recove
     assert_eq!(gc_blocked.removed_blobs, 0);
     assert_eq!(gc_blocked.removed_revisions, 0);
 
-    // Clear the blocker and re-warm; mirror roots and scene sidecar must attach cleanly.
+    // Clear the blocker and re-warm; retained mirror roots must attach cleanly.
     fs::remove_dir(&primary_mirrors_path)?;
     let (retry_desc, retry_mirrors) = warm_scene_ready(&fixture)?;
     assert_eq!(retry_desc.state, SceneCacheState::Ready);
@@ -1198,10 +1173,6 @@ fn optional_mirror_root_attachment_failure_still_publishes_valid_base_and_recove
     assert!(
         primary_mirrors_path.is_file(),
         "retained binary-mirrors.json must attach cleanly on retry"
-    );
-    assert!(
-        scene_sidecar_path.is_file(),
-        "scene binary-mirrors.json must publish cleanly on retry"
     );
     assert_eq!(
         snapshot_base_revision_digests(&rev1_dir)?,

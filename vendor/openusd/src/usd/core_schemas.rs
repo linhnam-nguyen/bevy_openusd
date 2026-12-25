@@ -32,8 +32,7 @@ pub mod tokens {
     /// `"collection:__INSTANCE_NAME__:includes"`: `CollectionAPI`.
     pub const COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDES: &str = "collection:__INSTANCE_NAME__:includes";
     /// `"collection:__INSTANCE_NAME__:membershipExpression"`: `CollectionAPI`.
-    pub const COLLECTION_MULTIPLE_APPLY_TEMPLATE_MEMBERSHIP_EXPRESSION: &str =
-        "collection:__INSTANCE_NAME__:membershipExpression";
+    pub const COLLECTION_MULTIPLE_APPLY_TEMPLATE_MEMBERSHIP_EXPRESSION: &str = "collection:__INSTANCE_NAME__:membershipExpression";
     /// `"collection:__INSTANCE_NAME__:mode"`: `CollectionAPI`.
     pub const COLLECTION_MULTIPLE_APPLY_TEMPLATE_MODE: &str = "collection:__INSTANCE_NAME__:mode";
     /// `"colorSpaceDefinition"`: the property namespace prefix of
@@ -41,29 +40,23 @@ pub mod tokens {
     pub const COLOR_SPACE_DEFINITION: &str = "colorSpaceDefinition";
     /// `"colorSpaceDefinition:__INSTANCE_NAME__:blueChroma"`:
     /// `ColorSpaceDefinitionAPI`.
-    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_BLUE_CHROMA: &str =
-        "colorSpaceDefinition:__INSTANCE_NAME__:blueChroma";
+    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_BLUE_CHROMA: &str = "colorSpaceDefinition:__INSTANCE_NAME__:blueChroma";
     /// `"colorSpaceDefinition:__INSTANCE_NAME__:gamma"`: `ColorSpaceDefinitionAPI`.
-    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GAMMA: &str =
-        "colorSpaceDefinition:__INSTANCE_NAME__:gamma";
+    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GAMMA: &str = "colorSpaceDefinition:__INSTANCE_NAME__:gamma";
     /// `"colorSpaceDefinition:__INSTANCE_NAME__:greenChroma"`:
     /// `ColorSpaceDefinitionAPI`.
-    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GREEN_CHROMA: &str =
-        "colorSpaceDefinition:__INSTANCE_NAME__:greenChroma";
+    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GREEN_CHROMA: &str = "colorSpaceDefinition:__INSTANCE_NAME__:greenChroma";
     /// `"colorSpaceDefinition:__INSTANCE_NAME__:linearBias"`:
     /// `ColorSpaceDefinitionAPI`.
-    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_LINEAR_BIAS: &str =
-        "colorSpaceDefinition:__INSTANCE_NAME__:linearBias";
+    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_LINEAR_BIAS: &str = "colorSpaceDefinition:__INSTANCE_NAME__:linearBias";
     /// `"colorSpaceDefinition:__INSTANCE_NAME__:name"`: `ColorSpaceDefinitionAPI`.
     pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_NAME: &str = "colorSpaceDefinition:__INSTANCE_NAME__:name";
     /// `"colorSpaceDefinition:__INSTANCE_NAME__:redChroma"`:
     /// `ColorSpaceDefinitionAPI`.
-    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_RED_CHROMA: &str =
-        "colorSpaceDefinition:__INSTANCE_NAME__:redChroma";
+    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_RED_CHROMA: &str = "colorSpaceDefinition:__INSTANCE_NAME__:redChroma";
     /// `"colorSpaceDefinition:__INSTANCE_NAME__:whitePoint"`:
     /// `ColorSpaceDefinitionAPI`.
-    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_WHITE_POINT: &str =
-        "colorSpaceDefinition:__INSTANCE_NAME__:whitePoint";
+    pub const COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_WHITE_POINT: &str = "colorSpaceDefinition:__INSTANCE_NAME__:whitePoint";
     /// `"colorSpace:name"`: `ColorSpaceAPI`.
     pub const COLOR_SPACE_NAME: &str = "colorSpace:name";
     /// `"custom"`: the fallback of `ColorSpaceDefinitionAPI.name`.
@@ -118,7 +111,7 @@ pub mod tokens {
     ::std::cmp::PartialEq,
     ::std::cmp::Eq,
     ::std::hash::Hash,
-    ::std::default::Default,
+    ::std::default::Default
 )]
 pub enum ExpansionRule {
     /// `"explicitOnly"`.
@@ -140,11 +133,15 @@ impl ExpansionRule {
         }
     }
     /// The value `token` names, or `None` where it names none.
-    pub fn from_token(token: impl ::std::convert::AsRef<str>) -> ::std::option::Option<Self> {
+    pub fn from_token(
+        token: impl ::std::convert::AsRef<str>,
+    ) -> ::std::option::Option<Self> {
         match token.as_ref() {
             tokens::EXPLICIT_ONLY => ::std::option::Option::Some(Self::ExplicitOnly),
             tokens::EXPAND_PRIMS => ::std::option::Option::Some(Self::ExpandPrims),
-            tokens::EXPAND_PRIMS_AND_PROPERTIES => ::std::option::Option::Some(Self::ExpandPrimsAndProperties),
+            tokens::EXPAND_PRIMS_AND_PROPERTIES => {
+                ::std::option::Option::Some(Self::ExpandPrimsAndProperties)
+            }
             _ => ::std::option::Option::None,
         }
     }
@@ -181,7 +178,7 @@ impl ExpansionRule {
     ::std::cmp::PartialEq,
     ::std::cmp::Eq,
     ::std::hash::Hash,
-    ::std::default::Default,
+    ::std::default::Default
 )]
 pub enum CollectionMode {
     /// `"automatic"`.
@@ -203,7 +200,9 @@ impl CollectionMode {
         }
     }
     /// The value `token` names, or `None` where it names none.
-    pub fn from_token(token: impl ::std::convert::AsRef<str>) -> ::std::option::Option<Self> {
+    pub fn from_token(
+        token: impl ::std::convert::AsRef<str>,
+    ) -> ::std::option::Option<Self> {
         match token.as_ref() {
             tokens::AUTOMATIC => ::std::option::Option::Some(Self::Automatic),
             tokens::RELATIONSHIP => ::std::option::Option::Some(Self::Relationship),
@@ -232,83 +231,203 @@ pub const LIBRARY_NAME: &str = "usd";
 pub const SCHEMAS: &::openusd::usd::SchemaFamily<'static> = &::openusd::usd::SchemaFamily::new(
     LIBRARY_NAME,
     &[
-        ::openusd::usd::SchemaDecl::new("SchemaBase", ::openusd::usd::SchemaKind::AbstractBase),
-        ::openusd::usd::SchemaDecl::new("Typed", ::openusd::usd::SchemaKind::AbstractBase).bases(&["SchemaBase"]),
-        ::openusd::usd::SchemaDecl::new("APISchemaBase", ::openusd::usd::SchemaKind::AbstractBase)
+        ::openusd::usd::SchemaDecl::new(
+            "SchemaBase",
+            ::openusd::usd::SchemaKind::AbstractBase,
+        ),
+        ::openusd::usd::SchemaDecl::new(
+                "Typed",
+                ::openusd::usd::SchemaKind::AbstractBase,
+            )
             .bases(&["SchemaBase"]),
-        ::openusd::usd::SchemaDecl::new("ModelAPI", ::openusd::usd::SchemaKind::NonAppliedApi)
+        ::openusd::usd::SchemaDecl::new(
+                "APISchemaBase",
+                ::openusd::usd::SchemaKind::AbstractBase,
+            )
+            .bases(&["SchemaBase"]),
+        ::openusd::usd::SchemaDecl::new(
+                "ModelAPI",
+                ::openusd::usd::SchemaKind::NonAppliedApi,
+            )
             .bases(&["APISchemaBase"]),
-        ::openusd::usd::SchemaDecl::new("ColorSpaceAPI", ::openusd::usd::SchemaKind::SingleApplyApi)
+        ::openusd::usd::SchemaDecl::new(
+                "ColorSpaceAPI",
+                ::openusd::usd::SchemaKind::SingleApplyApi,
+            )
             .bases(&["APISchemaBase"])
-            .properties(&[::openusd::usd::PropertyDecl::attribute("colorSpace:name", "token").uniform()]),
-        ::openusd::usd::SchemaDecl::new("ColorSpaceDefinitionAPI", ::openusd::usd::SchemaKind::MultipleApplyApi)
+            .properties(
+                &[
+                    ::openusd::usd::PropertyDecl::attribute("colorSpace:name", "token")
+                        .uniform(),
+                ],
+            ),
+        ::openusd::usd::SchemaDecl::new(
+                "ColorSpaceDefinitionAPI",
+                ::openusd::usd::SchemaKind::MultipleApplyApi,
+            )
             .bases(&["APISchemaBase"])
             .property_namespace_prefix("colorSpaceDefinition")
-            .properties(&[
-                ::openusd::usd::PropertyDecl::attribute("colorSpaceDefinition:__INSTANCE_NAME__:blueChroma", "float2")
-                    .varying()
-                    .fields(&[::openusd::usd::Field::new("default", || {
-                        ::openusd::vt::Value::Vec2f(::openusd::gf::vec2f(0f32, 0f32))
-                    })]),
-                ::openusd::usd::PropertyDecl::attribute("colorSpaceDefinition:__INSTANCE_NAME__:gamma", "float")
-                    .varying()
-                    .fields(&[::openusd::usd::Field::new("default", || {
-                        ::openusd::vt::Value::Float(1f32)
-                    })]),
-                ::openusd::usd::PropertyDecl::attribute("colorSpaceDefinition:__INSTANCE_NAME__:greenChroma", "float2")
-                    .varying()
-                    .fields(&[::openusd::usd::Field::new("default", || {
-                        ::openusd::vt::Value::Vec2f(::openusd::gf::vec2f(0f32, 1f32))
-                    })]),
-                ::openusd::usd::PropertyDecl::attribute("colorSpaceDefinition:__INSTANCE_NAME__:linearBias", "float")
-                    .varying()
-                    .fields(&[::openusd::usd::Field::new("default", || {
-                        ::openusd::vt::Value::Float(0f32)
-                    })]),
-                ::openusd::usd::PropertyDecl::attribute("colorSpaceDefinition:__INSTANCE_NAME__:name", "token")
-                    .uniform()
-                    .fields(&[::openusd::usd::Field::token("default", "custom")]),
-                ::openusd::usd::PropertyDecl::attribute("colorSpaceDefinition:__INSTANCE_NAME__:redChroma", "float2")
-                    .varying()
-                    .fields(&[::openusd::usd::Field::new("default", || {
-                        ::openusd::vt::Value::Vec2f(::openusd::gf::vec2f(1f32, 0f32))
-                    })]),
-                ::openusd::usd::PropertyDecl::attribute("colorSpaceDefinition:__INSTANCE_NAME__:whitePoint", "float2")
-                    .varying()
-                    .fields(&[::openusd::usd::Field::new("default", || {
-                        ::openusd::vt::Value::Vec2f(::openusd::gf::vec2f(0.33333334f32, 0.33333334f32))
-                    })]),
-            ]),
-        ::openusd::usd::SchemaDecl::new("CollectionAPI", ::openusd::usd::SchemaKind::MultipleApplyApi)
+            .properties(
+                &[
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "colorSpaceDefinition:__INSTANCE_NAME__:blueChroma",
+                            "float2",
+                        )
+                        .varying()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::new(
+                                    "default",
+                                    || ::openusd::vt::Value::Vec2f(
+                                        ::openusd::gf::vec2f(0f32, 0f32),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "colorSpaceDefinition:__INSTANCE_NAME__:gamma",
+                            "float",
+                        )
+                        .varying()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::new(
+                                    "default",
+                                    || ::openusd::vt::Value::Float(1f32),
+                                ),
+                            ],
+                        ),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "colorSpaceDefinition:__INSTANCE_NAME__:greenChroma",
+                            "float2",
+                        )
+                        .varying()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::new(
+                                    "default",
+                                    || ::openusd::vt::Value::Vec2f(
+                                        ::openusd::gf::vec2f(0f32, 1f32),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "colorSpaceDefinition:__INSTANCE_NAME__:linearBias",
+                            "float",
+                        )
+                        .varying()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::new(
+                                    "default",
+                                    || ::openusd::vt::Value::Float(0f32),
+                                ),
+                            ],
+                        ),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "colorSpaceDefinition:__INSTANCE_NAME__:name",
+                            "token",
+                        )
+                        .uniform()
+                        .fields(&[::openusd::usd::Field::token("default", "custom")]),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "colorSpaceDefinition:__INSTANCE_NAME__:redChroma",
+                            "float2",
+                        )
+                        .varying()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::new(
+                                    "default",
+                                    || ::openusd::vt::Value::Vec2f(
+                                        ::openusd::gf::vec2f(1f32, 0f32),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "colorSpaceDefinition:__INSTANCE_NAME__:whitePoint",
+                            "float2",
+                        )
+                        .varying()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::new(
+                                    "default",
+                                    || ::openusd::vt::Value::Vec2f(
+                                        ::openusd::gf::vec2f(0.33333334f32, 0.33333334f32),
+                                    ),
+                                ),
+                            ],
+                        ),
+                ],
+            ),
+        ::openusd::usd::SchemaDecl::new(
+                "CollectionAPI",
+                ::openusd::usd::SchemaKind::MultipleApplyApi,
+            )
             .bases(&["APISchemaBase"])
             .property_namespace_prefix("collection")
-            .properties(&[
-                ::openusd::usd::PropertyDecl::attribute("collection:__INSTANCE_NAME__", "opaque").uniform(),
-                ::openusd::usd::PropertyDecl::relationship("collection:__INSTANCE_NAME__:excludes").uniform(),
-                ::openusd::usd::PropertyDecl::attribute("collection:__INSTANCE_NAME__:expansionRule", "token")
-                    .uniform()
-                    .fields(&[
-                        ::openusd::usd::Field::tokens(
-                            "allowedTokens",
-                            &["explicitOnly", "expandPrims", "expandPrimsAndProperties"],
+            .properties(
+                &[
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "collection:__INSTANCE_NAME__",
+                            "opaque",
+                        )
+                        .uniform(),
+                    ::openusd::usd::PropertyDecl::relationship(
+                            "collection:__INSTANCE_NAME__:excludes",
+                        )
+                        .uniform(),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "collection:__INSTANCE_NAME__:expansionRule",
+                            "token",
+                        )
+                        .uniform()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::tokens(
+                                    "allowedTokens",
+                                    &["explicitOnly", "expandPrims", "expandPrimsAndProperties"],
+                                ),
+                                ::openusd::usd::Field::token("default", "expandPrims"),
+                            ],
                         ),
-                        ::openusd::usd::Field::token("default", "expandPrims"),
-                    ]),
-                ::openusd::usd::PropertyDecl::attribute("collection:__INSTANCE_NAME__:includeRoot", "bool").uniform(),
-                ::openusd::usd::PropertyDecl::relationship("collection:__INSTANCE_NAME__:includes").uniform(),
-                ::openusd::usd::PropertyDecl::attribute(
-                    "collection:__INSTANCE_NAME__:membershipExpression",
-                    "pathExpression",
-                )
-                .uniform(),
-                ::openusd::usd::PropertyDecl::attribute("collection:__INSTANCE_NAME__:mode", "token")
-                    .uniform()
-                    .fields(&[
-                        ::openusd::usd::Field::tokens("allowedTokens", &["automatic", "relationship", "expression"]),
-                        ::openusd::usd::Field::token("default", "automatic"),
-                    ]),
-            ]),
-        ::openusd::usd::SchemaDecl::new("ClipsAPI", ::openusd::usd::SchemaKind::NonAppliedApi)
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "collection:__INSTANCE_NAME__:includeRoot",
+                            "bool",
+                        )
+                        .uniform(),
+                    ::openusd::usd::PropertyDecl::relationship(
+                            "collection:__INSTANCE_NAME__:includes",
+                        )
+                        .uniform(),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "collection:__INSTANCE_NAME__:membershipExpression",
+                            "pathExpression",
+                        )
+                        .uniform(),
+                    ::openusd::usd::PropertyDecl::attribute(
+                            "collection:__INSTANCE_NAME__:mode",
+                            "token",
+                        )
+                        .uniform()
+                        .fields(
+                            &[
+                                ::openusd::usd::Field::tokens(
+                                    "allowedTokens",
+                                    &["automatic", "relationship", "expression"],
+                                ),
+                                ::openusd::usd::Field::token("default", "automatic"),
+                            ],
+                        ),
+                ],
+            ),
+        ::openusd::usd::SchemaDecl::new(
+                "ClipsAPI",
+                ::openusd::usd::SchemaKind::NonAppliedApi,
+            )
             .bases(&["APISchemaBase"]),
     ],
 );
@@ -446,13 +565,19 @@ impl ColorSpaceAPI {
         ::std::result::Result::Ok(Self(prim.clone().apply_api(tokens::COLOR_SPACE_API)?))
     }
     /// Whether the schema may be applied to `prim`.
-    pub fn can_apply(prim: &::openusd::usd::Prim) -> ::std::result::Result<(), ::openusd::usd::ApplyApiError> {
+    pub fn can_apply(
+        prim: &::openusd::usd::Prim,
+    ) -> ::std::result::Result<(), ::openusd::usd::ApplyApiError> {
         prim.can_apply_api(tokens::COLOR_SPACE_API)
     }
     /// Views `prim` as this schema, or `None` where it does not carry
     /// it.
-    pub fn from_prim(prim: ::openusd::usd::Prim) -> ::openusd::Result<::std::option::Option<Self>> {
-        ::std::result::Result::Ok(prim.has_api_schema(tokens::COLOR_SPACE_API)?.then_some(Self(prim)))
+    pub fn from_prim(
+        prim: ::openusd::usd::Prim,
+    ) -> ::openusd::Result<::std::option::Option<Self>> {
+        ::std::result::Result::Ok(
+            prim.has_api_schema(tokens::COLOR_SPACE_API)?.then_some(Self(prim)),
+        )
     }
     /// Views the prim at `path` as this schema, or `None` where it does
     /// not carry it — [`from_prim`](Self::from_prim) over the prim
@@ -473,19 +598,28 @@ impl ColorSpaceAPI {
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
     /// schema declares.
-    pub fn color_space_name(&self) -> ::openusd::Result<::std::option::Option<::openusd::tf::Token>> {
+    pub fn color_space_name(
+        &self,
+    ) -> ::openusd::Result<::std::option::Option<::openusd::tf::Token>> {
         self.color_space_name_attr().get::<::openusd::tf::Token>()
     }
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
-    pub fn color_space_name_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
-        self.attribute_builder(tokens::COLOR_SPACE_NAME, ::openusd::sdf::ValueTypeName::TOKEN)
+    pub fn color_space_name_attr_builder(
+        &self,
+    ) -> ::openusd::usd::AttributeBuilder<'static> {
+        self.attribute_builder(
+                tokens::COLOR_SPACE_NAME,
+                ::openusd::sdf::ValueTypeName::TOKEN,
+            )
             .custom(false)
             .variability(::openusd::sdf::Variability::Uniform)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_color_space_name_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_color_space_name_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.color_space_name_attr_builder().build()?)
     }
 }
@@ -538,10 +672,7 @@ impl ColorSpaceDefinitionAPI {
         prim: ::openusd::usd::Prim,
         name: impl ::std::convert::Into<::openusd::tf::Token>,
     ) -> Self {
-        Self {
-            prim,
-            name: name.into(),
-        }
+        Self { prim, name: name.into() }
     }
     /// The instance name this view reads its properties under.
     pub fn name(&self) -> &::openusd::tf::Token {
@@ -553,9 +684,13 @@ impl ColorSpaceDefinitionAPI {
         name: impl ::std::convert::Into<::openusd::tf::Token>,
     ) -> ::openusd::Result<Self> {
         let name = name.into();
-        let applied =
-            ::openusd::usd::SchemaRegistry::make_applied_name(tokens::COLOR_SPACE_DEFINITION_API, name.as_str());
-        ::std::result::Result::Ok(Self::from_prim_unchecked(prim.clone().apply_api(applied)?, name))
+        let applied = ::openusd::usd::SchemaRegistry::make_applied_name(
+            tokens::COLOR_SPACE_DEFINITION_API,
+            name.as_str(),
+        );
+        ::std::result::Result::Ok(
+            Self::from_prim_unchecked(prim.clone().apply_api(applied)?, name),
+        )
     }
     /// Views `prim` as this schema applied under `name`, or `None`
     /// where it does not carry it.
@@ -564,20 +699,26 @@ impl ColorSpaceDefinitionAPI {
         name: impl ::std::convert::Into<::openusd::tf::Token>,
     ) -> ::openusd::Result<::std::option::Option<Self>> {
         let name = name.into();
-        let applied =
-            ::openusd::usd::SchemaRegistry::make_applied_name(tokens::COLOR_SPACE_DEFINITION_API, name.as_str());
+        let applied = ::openusd::usd::SchemaRegistry::make_applied_name(
+            tokens::COLOR_SPACE_DEFINITION_API,
+            name.as_str(),
+        );
         let carried = prim.has_api_schema(applied)?;
-        ::std::result::Result::Ok(carried.then(|| Self::from_prim_unchecked(prim.clone(), name)))
+        ::std::result::Result::Ok(
+            carried.then(|| Self::from_prim_unchecked(prim.clone(), name)),
+        )
     }
     /// Whether the schema may be applied to `prim` under `name`.
     pub fn can_apply(
         prim: &::openusd::usd::Prim,
         name: &str,
     ) -> ::std::result::Result<(), ::openusd::usd::ApplyApiError> {
-        prim.can_apply_api(::openusd::usd::SchemaRegistry::make_applied_name(
-            tokens::COLOR_SPACE_DEFINITION_API,
-            name,
-        ))
+        prim.can_apply_api(
+            ::openusd::usd::SchemaRegistry::make_applied_name(
+                tokens::COLOR_SPACE_DEFINITION_API,
+                name,
+            ),
+        )
     }
     /// Every instance of this schema applied to `prim`.
     pub fn all(prim: &::openusd::usd::Prim) -> ::openusd::Result<::std::vec::Vec<Self>> {
@@ -601,8 +742,8 @@ impl ColorSpaceDefinitionAPI {
     /// declares, which an instance name may therefore not end with.
     pub fn is_property_base_name(base_name: &str) -> bool {
         ::std::matches!(
-            base_name,
-            "blueChroma" | "gamma" | "greenChroma" | "linearBias" | "name" | "redChroma" | "whitePoint"
+            base_name, "blueChroma" | "gamma" | "greenChroma" | "linearBias" | "name" |
+            "redChroma" | "whitePoint"
         )
     }
     /// The prim and instance name a property path of this schema names,
@@ -622,7 +763,9 @@ impl ColorSpaceDefinitionAPI {
         let base_name = instance.rsplit(':').next()?;
         match Self::is_property_base_name(base_name) {
             true => ::std::option::Option::None,
-            false => ::std::option::Option::Some((prim, ::openusd::tf::Token::from(instance))),
+            false => {
+                ::std::option::Option::Some((prim, ::openusd::tf::Token::from(instance)))
+            }
         }
     }
     /// Blue chromaticity coordinates
@@ -630,15 +773,19 @@ impl ColorSpaceDefinitionAPI {
     /// Declared `float2 colorSpaceDefinition:__INSTANCE_NAME__:blueChroma = (0,
     /// 0)`.
     pub fn blue_chroma_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_BLUE_CHROMA,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_BLUE_CHROMA,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
     /// schema declares.
-    pub fn blue_chroma(&self) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
+    pub fn blue_chroma(
+        &self,
+    ) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
         self.blue_chroma_attr().get::<::openusd::gf::Vec2f>()
     }
     /// The property's value at `time`, where `None` is the
@@ -656,26 +803,30 @@ impl ColorSpaceDefinitionAPI {
     /// declaration by itself.
     pub fn blue_chroma_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_BLUE_CHROMA,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::FLOAT2,
-        )
-        .custom(false)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_BLUE_CHROMA,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::FLOAT2,
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_blue_chroma_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_blue_chroma_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.blue_chroma_attr_builder().build()?)
     }
     /// Gamma value of the log section
     ///
     /// Declared `float colorSpaceDefinition:__INSTANCE_NAME__:gamma = 1`.
     pub fn gamma_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GAMMA,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GAMMA,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
@@ -698,13 +849,13 @@ impl ColorSpaceDefinitionAPI {
     /// declaration by itself.
     pub fn gamma_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GAMMA,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::FLOAT,
-        )
-        .custom(false)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GAMMA,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::FLOAT,
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
     pub fn create_gamma_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
@@ -715,15 +866,19 @@ impl ColorSpaceDefinitionAPI {
     /// Declared `float2 colorSpaceDefinition:__INSTANCE_NAME__:greenChroma = (0,
     /// 1)`.
     pub fn green_chroma_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GREEN_CHROMA,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GREEN_CHROMA,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
     /// schema declares.
-    pub fn green_chroma(&self) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
+    pub fn green_chroma(
+        &self,
+    ) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
         self.green_chroma_attr().get::<::openusd::gf::Vec2f>()
     }
     /// The property's value at `time`, where `None` is the
@@ -739,28 +894,34 @@ impl ColorSpaceDefinitionAPI {
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
-    pub fn green_chroma_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
+    pub fn green_chroma_attr_builder(
+        &self,
+    ) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GREEN_CHROMA,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::FLOAT2,
-        )
-        .custom(false)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_GREEN_CHROMA,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::FLOAT2,
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_green_chroma_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_green_chroma_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.green_chroma_attr_builder().build()?)
     }
     /// Linear bias of the log section
     ///
     /// Declared `float colorSpaceDefinition:__INSTANCE_NAME__:linearBias = 0`.
     pub fn linear_bias_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_LINEAR_BIAS,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_LINEAR_BIAS,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
@@ -783,16 +944,18 @@ impl ColorSpaceDefinitionAPI {
     /// declaration by itself.
     pub fn linear_bias_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_LINEAR_BIAS,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::FLOAT,
-        )
-        .custom(false)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_LINEAR_BIAS,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::FLOAT,
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_linear_bias_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_linear_bias_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.linear_bias_attr_builder().build()?)
     }
     /// The name of the color space defined on this prim.
@@ -800,24 +963,26 @@ impl ColorSpaceDefinitionAPI {
     /// Declared `uniform token colorSpaceDefinition:__INSTANCE_NAME__:name =
     /// "custom"`.
     pub fn name_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_NAME,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_NAME,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
     pub fn name_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_NAME,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::TOKEN,
-        )
-        .custom(false)
-        .variability(::openusd::sdf::Variability::Uniform)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_NAME,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::TOKEN,
+            )
+            .custom(false)
+            .variability(::openusd::sdf::Variability::Uniform)
     }
     /// Authors the property as the schema declares it, and returns it.
     pub fn create_name_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
@@ -827,15 +992,19 @@ impl ColorSpaceDefinitionAPI {
     ///
     /// Declared `float2 colorSpaceDefinition:__INSTANCE_NAME__:redChroma = (1, 0)`.
     pub fn red_chroma_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_RED_CHROMA,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_RED_CHROMA,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
     /// schema declares.
-    pub fn red_chroma(&self) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
+    pub fn red_chroma(
+        &self,
+    ) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
         self.red_chroma_attr().get::<::openusd::gf::Vec2f>()
     }
     /// The property's value at `time`, where `None` is the
@@ -853,16 +1022,18 @@ impl ColorSpaceDefinitionAPI {
     /// declaration by itself.
     pub fn red_chroma_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_RED_CHROMA,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::FLOAT2,
-        )
-        .custom(false)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_RED_CHROMA,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::FLOAT2,
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_red_chroma_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_red_chroma_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.red_chroma_attr_builder().build()?)
     }
     /// Whitepoint chromaticity coordinates
@@ -870,15 +1041,19 @@ impl ColorSpaceDefinitionAPI {
     /// Declared `float2 colorSpaceDefinition:__INSTANCE_NAME__:whitePoint =
     /// (0.33333334, 0.33333334)`.
     pub fn white_point_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_WHITE_POINT,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_WHITE_POINT,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
     /// schema declares.
-    pub fn white_point(&self) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
+    pub fn white_point(
+        &self,
+    ) -> ::openusd::Result<::std::option::Option<::openusd::gf::Vec2f>> {
         self.white_point_attr().get::<::openusd::gf::Vec2f>()
     }
     /// The property's value at `time`, where `None` is the
@@ -896,16 +1071,18 @@ impl ColorSpaceDefinitionAPI {
     /// declaration by itself.
     pub fn white_point_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_WHITE_POINT,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::FLOAT2,
-        )
-        .custom(false)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLOR_SPACE_DEFINITION_MULTIPLE_APPLY_TEMPLATE_WHITE_POINT,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::FLOAT2,
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_white_point_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_white_point_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.white_point_attr_builder().build()?)
     }
 }
@@ -1081,10 +1258,7 @@ impl CollectionAPI {
         prim: ::openusd::usd::Prim,
         name: impl ::std::convert::Into<::openusd::tf::Token>,
     ) -> Self {
-        Self {
-            prim,
-            name: name.into(),
-        }
+        Self { prim, name: name.into() }
     }
     /// The instance name this view reads its properties under.
     pub fn name(&self) -> &::openusd::tf::Token {
@@ -1096,8 +1270,13 @@ impl CollectionAPI {
         name: impl ::std::convert::Into<::openusd::tf::Token>,
     ) -> ::openusd::Result<Self> {
         let name = name.into();
-        let applied = ::openusd::usd::SchemaRegistry::make_applied_name(tokens::COLLECTION_API, name.as_str());
-        ::std::result::Result::Ok(Self::from_prim_unchecked(prim.clone().apply_api(applied)?, name))
+        let applied = ::openusd::usd::SchemaRegistry::make_applied_name(
+            tokens::COLLECTION_API,
+            name.as_str(),
+        );
+        ::std::result::Result::Ok(
+            Self::from_prim_unchecked(prim.clone().apply_api(applied)?, name),
+        )
     }
     /// Views `prim` as this schema applied under `name`, or `None`
     /// where it does not carry it.
@@ -1106,28 +1285,36 @@ impl CollectionAPI {
         name: impl ::std::convert::Into<::openusd::tf::Token>,
     ) -> ::openusd::Result<::std::option::Option<Self>> {
         let name = name.into();
-        let applied = ::openusd::usd::SchemaRegistry::make_applied_name(tokens::COLLECTION_API, name.as_str());
+        let applied = ::openusd::usd::SchemaRegistry::make_applied_name(
+            tokens::COLLECTION_API,
+            name.as_str(),
+        );
         let carried = prim.has_api_schema(applied)?;
-        ::std::result::Result::Ok(carried.then(|| Self::from_prim_unchecked(prim.clone(), name)))
+        ::std::result::Result::Ok(
+            carried.then(|| Self::from_prim_unchecked(prim.clone(), name)),
+        )
     }
     /// Whether the schema may be applied to `prim` under `name`.
     pub fn can_apply(
         prim: &::openusd::usd::Prim,
         name: &str,
     ) -> ::std::result::Result<(), ::openusd::usd::ApplyApiError> {
-        prim.can_apply_api(::openusd::usd::SchemaRegistry::make_applied_name(
-            tokens::COLLECTION_API,
-            name,
-        ))
+        prim.can_apply_api(
+            ::openusd::usd::SchemaRegistry::make_applied_name(
+                tokens::COLLECTION_API,
+                name,
+            ),
+        )
     }
     /// Every instance of this schema applied to `prim`.
     pub fn all(prim: &::openusd::usd::Prim) -> ::openusd::Result<::std::vec::Vec<Self>> {
-        prim.api_schema_instance_names(tokens::COLLECTION_API).map(|names| {
-            names
-                .into_iter()
-                .map(|name| Self::from_prim_unchecked(prim.clone(), name))
-                .collect()
-        })
+        prim.api_schema_instance_names(tokens::COLLECTION_API)
+            .map(|names| {
+                names
+                    .into_iter()
+                    .map(|name| Self::from_prim_unchecked(prim.clone(), name))
+                    .collect()
+            })
     }
     /// Whether this schema owns the property named `name`: its namespace
     /// prefix, or a name under it. A C++ `CanContainPropertyName`, where
@@ -1141,8 +1328,8 @@ impl CollectionAPI {
     /// declares, which an instance name may therefore not end with.
     pub fn is_property_base_name(base_name: &str) -> bool {
         ::std::matches!(
-            base_name,
-            "" | "excludes" | "expansionRule" | "includeRoot" | "includes" | "membershipExpression" | "mode"
+            base_name, "" | "excludes" | "expansionRule" | "includeRoot" | "includes" |
+            "membershipExpression" | "mode"
         )
     }
     /// The prim and instance name a property path of this schema names,
@@ -1162,7 +1349,9 @@ impl CollectionAPI {
         let base_name = instance.rsplit(':').next()?;
         match Self::is_property_base_name(base_name) {
             true => ::std::option::Option::None,
-            false => ::std::option::Option::Some((prim, ::openusd::tf::Token::from(instance))),
+            false => {
+                ::std::option::Option::Some((prim, ::openusd::tf::Token::from(instance)))
+            }
         }
     }
     /// This property represents the collection for the purpose of
@@ -1173,27 +1362,31 @@ impl CollectionAPI {
     ///
     /// Declared `uniform opaque collection:__INSTANCE_NAME__`.
     pub fn collection_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
     pub fn collection_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::OPAQUE,
-        )
-        .custom(false)
-        .variability(::openusd::sdf::Variability::Uniform)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::OPAQUE,
+            )
+            .custom(false)
+            .variability(::openusd::sdf::Variability::Uniform)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_collection_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_collection_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.collection_attr_builder().build()?)
     }
     /// Specifies a list of targets that are excluded below
@@ -1211,23 +1404,29 @@ impl CollectionAPI {
     ///
     /// Declared `rel collection:__INSTANCE_NAME__:excludes`.
     pub fn excludes_rel(&self) -> ::openusd::usd::Relationship {
-        self.relationship(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXCLUDES,
-            self.name.as_str(),
-        ))
+        self.relationship(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXCLUDES,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
     pub fn excludes_rel_builder(&self) -> ::openusd::usd::RelationshipBuilder<'static> {
-        self.relationship_builder(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXCLUDES,
-            self.name.as_str(),
-        ))
-        .custom(false)
+        self.relationship_builder(
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXCLUDES,
+                    self.name.as_str(),
+                ),
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_excludes_rel(&self) -> ::openusd::Result<::openusd::usd::Relationship> {
+    pub fn create_excludes_rel(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Relationship> {
         ::std::result::Result::Ok(self.excludes_rel_builder().build()?)
     }
     /// Specifies how the paths that are included in
@@ -1237,33 +1436,41 @@ impl CollectionAPI {
     /// = "expandPrims"`. One of `explicitOnly`, `expandPrims`,
     /// `expandPrimsAndProperties`.
     pub fn expansion_rule_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXPANSION_RULE,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXPANSION_RULE,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
     /// schema declares.
-    pub fn expansion_rule(&self) -> ::openusd::Result<::std::option::Option<ExpansionRule>> {
+    pub fn expansion_rule(
+        &self,
+    ) -> ::openusd::Result<::std::option::Option<ExpansionRule>> {
         self.expansion_rule_attr().get::<ExpansionRule>()
     }
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
-    pub fn expansion_rule_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
+    pub fn expansion_rule_attr_builder(
+        &self,
+    ) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXPANSION_RULE,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::TOKEN,
-        )
-        .custom(false)
-        .variability(::openusd::sdf::Variability::Uniform)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_EXPANSION_RULE,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::TOKEN,
+            )
+            .custom(false)
+            .variability(::openusd::sdf::Variability::Uniform)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_expansion_rule_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_expansion_rule_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.expansion_rule_attr_builder().build()?)
     }
     /// Boolean attribute indicating whether the pseudo-root
@@ -1273,10 +1480,12 @@ impl CollectionAPI {
     ///
     /// Declared `uniform bool collection:__INSTANCE_NAME__:includeRoot`.
     pub fn include_root_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDE_ROOT,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDE_ROOT,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
@@ -1287,19 +1496,23 @@ impl CollectionAPI {
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
-    pub fn include_root_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
+    pub fn include_root_attr_builder(
+        &self,
+    ) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDE_ROOT,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::BOOL,
-        )
-        .custom(false)
-        .variability(::openusd::sdf::Variability::Uniform)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDE_ROOT,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::BOOL,
+            )
+            .custom(false)
+            .variability(::openusd::sdf::Variability::Uniform)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_include_root_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_include_root_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.include_root_attr_builder().build()?)
     }
     /// Specifies a list of targets that are included in the collection.
@@ -1310,23 +1523,29 @@ impl CollectionAPI {
     ///
     /// Declared `rel collection:__INSTANCE_NAME__:includes`.
     pub fn includes_rel(&self) -> ::openusd::usd::Relationship {
-        self.relationship(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDES,
-            self.name.as_str(),
-        ))
+        self.relationship(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDES,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's declaration, unauthored. Give it a value and
     /// `build` it to author both as one edit; `build` it alone for the
     /// declaration by itself.
     pub fn includes_rel_builder(&self) -> ::openusd::usd::RelationshipBuilder<'static> {
-        self.relationship_builder(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDES,
-            self.name.as_str(),
-        ))
-        .custom(false)
+        self.relationship_builder(
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_INCLUDES,
+                    self.name.as_str(),
+                ),
+            )
+            .custom(false)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_includes_rel(&self) -> ::openusd::Result<::openusd::usd::Relationship> {
+    pub fn create_includes_rel(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Relationship> {
         ::std::result::Result::Ok(self.includes_rel_builder().build()?)
     }
     /// Specifies a path expression that determines membership in this
@@ -1335,34 +1554,41 @@ impl CollectionAPI {
     /// Declared `uniform pathExpression
     /// collection:__INSTANCE_NAME__:membershipExpression`.
     pub fn membership_expression_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_MEMBERSHIP_EXPRESSION,
-            self.name.as_str(),
-        ))
-    }
-    /// The property's value at the default time, as the type it is
-    /// declared with: what a layer authors, else the fallback the
-    /// schema declares.
-    pub fn membership_expression(&self) -> ::openusd::Result<::std::option::Option<::openusd::sdf::PathExpression>> {
-        self.membership_expression_attr()
-            .get::<::openusd::sdf::PathExpression>()
-    }
-    /// The property's declaration, unauthored. Give it a value and
-    /// `build` it to author both as one edit; `build` it alone for the
-    /// declaration by itself.
-    pub fn membership_expression_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
-        self.attribute_builder(
+        self.attribute(
             ::openusd::usd::SchemaRegistry::make_name_instance(
                 tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_MEMBERSHIP_EXPRESSION,
                 self.name.as_str(),
             ),
-            ::openusd::sdf::ValueTypeName::PATH_EXPRESSION,
         )
-        .custom(false)
-        .variability(::openusd::sdf::Variability::Uniform)
+    }
+    /// The property's value at the default time, as the type it is
+    /// declared with: what a layer authors, else the fallback the
+    /// schema declares.
+    pub fn membership_expression(
+        &self,
+    ) -> ::openusd::Result<::std::option::Option<::openusd::sdf::PathExpression>> {
+        self.membership_expression_attr().get::<::openusd::sdf::PathExpression>()
+    }
+    /// The property's declaration, unauthored. Give it a value and
+    /// `build` it to author both as one edit; `build` it alone for the
+    /// declaration by itself.
+    pub fn membership_expression_attr_builder(
+        &self,
+    ) -> ::openusd::usd::AttributeBuilder<'static> {
+        self.attribute_builder(
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_MEMBERSHIP_EXPRESSION,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::PATH_EXPRESSION,
+            )
+            .custom(false)
+            .variability(::openusd::sdf::Variability::Uniform)
     }
     /// Authors the property as the schema declares it, and returns it.
-    pub fn create_membership_expression_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {
+    pub fn create_membership_expression_attr(
+        &self,
+    ) -> ::openusd::Result<::openusd::usd::Attribute> {
         ::std::result::Result::Ok(self.membership_expression_attr_builder().build()?)
     }
     /// Specifies which mode the collection uses to determine
@@ -1388,10 +1614,12 @@ impl CollectionAPI {
     /// Declared `uniform token collection:__INSTANCE_NAME__:mode = "automatic"`.
     /// One of `automatic`, `relationship`, `expression`.
     pub fn mode_attr(&self) -> ::openusd::usd::Attribute {
-        self.attribute(::openusd::usd::SchemaRegistry::make_name_instance(
-            tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_MODE,
-            self.name.as_str(),
-        ))
+        self.attribute(
+            ::openusd::usd::SchemaRegistry::make_name_instance(
+                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_MODE,
+                self.name.as_str(),
+            ),
+        )
     }
     /// The property's value at the default time, as the type it is
     /// declared with: what a layer authors, else the fallback the
@@ -1404,14 +1632,14 @@ impl CollectionAPI {
     /// declaration by itself.
     pub fn mode_attr_builder(&self) -> ::openusd::usd::AttributeBuilder<'static> {
         self.attribute_builder(
-            ::openusd::usd::SchemaRegistry::make_name_instance(
-                tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_MODE,
-                self.name.as_str(),
-            ),
-            ::openusd::sdf::ValueTypeName::TOKEN,
-        )
-        .custom(false)
-        .variability(::openusd::sdf::Variability::Uniform)
+                ::openusd::usd::SchemaRegistry::make_name_instance(
+                    tokens::COLLECTION_MULTIPLE_APPLY_TEMPLATE_MODE,
+                    self.name.as_str(),
+                ),
+                ::openusd::sdf::ValueTypeName::TOKEN,
+            )
+            .custom(false)
+            .variability(::openusd::sdf::Variability::Uniform)
     }
     /// Authors the property as the schema declares it, and returns it.
     pub fn create_mode_attr(&self) -> ::openusd::Result<::openusd::usd::Attribute> {

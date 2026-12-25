@@ -197,7 +197,7 @@ fn persist_with_owned_timelines(
     } else {
         // Any write error propagates so callers unfreeze authoring without
         // calling `complete_persisted_save` or `history.mark_saved()`.
-        return write_standalone_stage(&stage.stage, filename);
+        return usd_bevy::authoring::save_stage_as(&stage.stage, filename);
     };
     let canonical_root = fs::canonicalize(&project_root)?;
     let lexical_destination = normalize_lexical_absolute(destination)?;
@@ -244,7 +244,7 @@ fn persist_with_owned_timelines(
             matches!(operation, EditorOperation::SaveStageAs) || expected_scene_id.is_none(),
             "managed Scene Save must target its canonical Project layer"
         );
-        return write_standalone_stage(&stage.stage, filename);
+        return usd_bevy::authoring::save_stage_as(&stage.stage, filename);
     }
     let manifest = ManifestStore::read_validated(&project_root)?;
     let layout = ProjectStorageLayout::new(&project_root);
@@ -310,10 +310,6 @@ fn persist_with_owned_timelines(
         );
     }
     Ok(())
-}
-
-fn write_standalone_stage(stage: &openusd::usd::Stage, filename: &str) -> Result<()> {
-    usd_bevy::authoring::save_stage_as(stage, filename)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

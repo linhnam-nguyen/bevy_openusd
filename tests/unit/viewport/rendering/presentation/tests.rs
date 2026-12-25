@@ -709,3 +709,293 @@ fn feature_edges_react_to_governor_budget_scale_without_mesh_changes() {
         .alpha;
     assert!(alpha < 0.9 - 1e-3);
 }
+
+fn quad_mesh() -> Mesh {
+    let mut quad = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    quad.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+    );
+    quad.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+    quad
+}
+
+#[derive(Resource, Default)]
+struct ChangedOverlayMeshes(Vec<Entity>);
+
+fn record_changed_overlay_meshes(
+    mut recorded: ResMut<ChangedOverlayMeshes>,
+    changed: Query<Entity, (With<EdgeOverlay>, Changed<Mesh3d>)>,
+) {
+    recorded.0.clear();
+    recorded.0.extend(&changed);
+}
+
+#[test]
+fn disabled_edges_do_zero_extraction_or_overlay_work_when_source_mesh_changes() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles::default())
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .init_resource::<ChangedOverlayMeshes>()
+        .add_systems(
+            Update,
+            (sync_edge_overlays, record_changed_overlay_meshes).chain(),
+        );
+
+    let material = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    app.insert_resource(EdgeOverlayMaterial(material));
+
+    let mesh_a = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let mesh_b = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let source = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/A"), Mesh3d(mesh_a)))
+        .id();
+
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().mesh_builds, 0);
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 0);
+    assert_eq!(edge_child(app.world(), source), None);
+
+    // Replace source mesh while edges remain disabled: still zero builds, zero cache entries, and zero overlays.
+    app.world_mut().entity_mut(source).insert(Mesh3d(mesh_b));
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().mesh_builds, 0);
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 0);
+    assert_eq!(edge_child(app.world(), source), None);
+    assert!(app.world().resource::<ChangedOverlayMeshes>().0.is_empty());
+}
+
+#[test]
+fn changing_one_source_mesh_does_not_mark_unrelated_overlays_changed() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .init_resource::<ChangedOverlayMeshes>()
+        .add_systems(
+            Update,
+            (sync_edge_overlays, record_changed_overlay_meshes).chain(),
+        );
+
+    let material = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    app.insert_resource(EdgeOverlayMaterial(material));
+
+    let tri_a = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let tri_b = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let quad_a = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+
+    let source_a = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/A"), Mesh3d(tri_a)))
+        .id();
+    let source_b = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/B"), Mesh3d(tri_b)))
+        .id();
+
+    // Frame 1: initial spawn creates overlays for both A and B.
+    app.update();
+    let overlay_a = edge_child(app.world(), source_a).expect("overlay A spawned");
+    let overlay_b = edge_child(app.world(), source_b).expect("overlay B spawned");
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
+
+    // Frame 2: steady frame clears Changed<Mesh3d> on both overlays.
+    app.update();
+    assert!(app.world().resource::<ChangedOverlayMeshes>().0.is_empty());
+
+    // Frame 3: replace only source A's mesh; overlay A updates, overlay B must NOT be marked Changed.
+    app.world_mut().entity_mut(source_a).insert(Mesh3d(quad_a));
+    app.update();
+    let changed = &app.world().resource::<ChangedOverlayMeshes>().0;
+    assert_eq!(changed, &vec![overlay_a]);
+    assert!(!changed.contains(&overlay_b));
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 7);
+}
+
+#[test]
+fn mode_and_crease_changes_evict_prior_variant_entries_and_replace_mesh_clears_old_entry() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: true,
+                feature_edges: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays);
+
+    let material = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    app.insert_resource(EdgeOverlayMaterial(material));
+
+    let tri_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let quad_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let source = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/Part"), Mesh3d(tri_handle)))
+        .id();
+
+    // Frame 1: Wireframe caches 1 entry.
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 1);
+
+    // Switch to Feature(30): old Wireframe variant is evicted; still only 1 cached mesh.
+    app.world_mut().resource_mut::<DisplayToggles>().renderer = RendererConfiguration {
+        edges: false,
+        feature_edges: true,
+        feature_edge_crease_angle_deg: 30,
+        ..Default::default()
+    };
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 1);
+
+    // Sweep several crease angles: cache must never accumulate stale variant handles.
+    for angle in [45u8, 60, 75, 90] {
+        app.world_mut()
+            .resource_mut::<DisplayToggles>()
+            .renderer
+            .feature_edge_crease_angle_deg = angle;
+        app.update();
+        assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 1);
+    }
+
+    // Replacing the source mesh evicts the replaced mesh entry instead of growing the cache.
+    app.world_mut()
+        .entity_mut(source)
+        .insert(Mesh3d(quad_handle));
+    app.update();
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 1);
+}
+
+#[test]
+fn budget_tie_breaking_is_deterministic_across_selection_archetype_changes() {
+    use crate::viewport::navigation::selection::SelectionBaseMaterial;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        // 4 triangles (12 segments) under a 6-segment cap: only 2 pinned entities fit.
+        .insert_resource(edge_cache_with_budget(6))
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays);
+
+    let mat_handle = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
+
+    let tri_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let mut entities: Vec<Entity> = ["/A", "/B", "/C", "/D"]
+        .into_iter()
+        .map(|path| {
+            app.world_mut()
+                .spawn((UsdPrimRef::new(path), Mesh3d(tri_handle.clone())))
+                .id()
+        })
+        .collect();
+    entities.sort_by_key(|entity| entity.to_bits());
+    let [first, second, third, _fourth] = [entities[0], entities[1], entities[2], entities[3]];
+
+    // Select first three entities; lowest two entity bits must be admitted.
+    for entity in [first, second, third] {
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(SelectionBaseMaterial(mat_handle.clone()));
+    }
+    app.update();
+    assert!(is_edge_visible(app.world(), first));
+    assert!(is_edge_visible(app.world(), second));
+    assert!(!is_edge_visible(app.world(), third));
+
+    // Move `first` out of and back into the selected archetype, changing table iteration order.
+    app.world_mut()
+        .entity_mut(first)
+        .remove::<SelectionBaseMaterial>();
+    app.update();
+    app.world_mut()
+        .entity_mut(first)
+        .insert(SelectionBaseMaterial(mat_handle));
+    app.update();
+
+    // Stable entity-bit tie-breaking must admit the exact same pair [first, second].
+    assert!(is_edge_visible(app.world(), first));
+    assert!(is_edge_visible(app.world(), second));
+    assert!(!is_edge_visible(app.world(), third));
+}

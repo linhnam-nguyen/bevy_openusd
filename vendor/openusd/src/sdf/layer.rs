@@ -557,6 +557,24 @@ impl Layer {
         })
     }
 
+    /// Write this layer to `filename` explicitly as `usda` text regardless of
+    /// extension, using the same [`tf::SafeOutputFile`] symlink-target
+    /// resolution, permission/ACL preservation, and `sync_all` atomic rename as
+    /// [`export`](Self::export).
+    pub fn export_as_usda(&self, filename: impl AsRef<str>) -> Result<(), ExportError> {
+        let filename = filename.as_ref();
+        let format = super::LayerRegistry::find_by_id("usda").expect("usda is a built-in format");
+        let mut temp = tf::SafeOutputFile::create(FsPath::new(filename)).map_err(|source| ExportError::Create {
+            filename: filename.to_owned(),
+            source,
+        })?;
+        format.write(self.data(), temp.file())?;
+        temp.persist().map_err(|source| ExportError::Replace {
+            filename: filename.to_owned(),
+            source,
+        })
+    }
+
     /// Serialize this layer to a `usda` text string (C++ `ExportToString`).
     ///
     /// Always emits text, the canonical human-readable form, regardless of the

@@ -30,13 +30,11 @@ use openusd::usdc::CrateWriter;
 use openusd::vt::Value;
 use tempfile::TempDir;
 use usd_bevy::UsdPlugin;
-use usd_bevy::authoring::{
-    EditHistory, UsdWriteFormat, classify_usd_write_destination, save_stage_as, save_stage_as_usda,
-    set_attribute, write_layer_as_usda_atomic,
-};
+use usd_bevy::authoring::{EditHistory, save_stage_as, set_attribute};
 use usd_bevy::live::{
-    BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission, LiveStage, LiveStagePlugin, PathStore,
-    PreparedDocumentSource, PrimEntities, QualifiedBinaryBacking, RegistryBinaryAdmission,
+    BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission, DEFAULT_MAX_BINARY_LAYER_BYTES, LiveStage,
+    LiveStagePlugin, PathStore, PreparedDocumentSource, PrimEntities, QualifiedBinaryBacking,
+    RegistryBinaryAdmission,
 };
 
 const USDC_MAGIC: &[u8] = b"PXR-USDC";
@@ -157,14 +155,25 @@ impl MultiLayerFixture {
     }
 
     fn qualified_backing(&self) -> QualifiedBinaryBacking {
-        let mut backing =
-            QualifiedBinaryBacking::from_canonical_usda_layer(&self.root_path, &self.root_bytes)
-                .expect("encode and qualify root binary backing");
+        let mut backing = QualifiedBinaryBacking::from_canonical_usda_layer_bounded(
+            &self.root_path,
+            &self.root_bytes,
+            DEFAULT_MAX_BINARY_LAYER_BYTES,
+        )
+        .expect("encode and qualify root binary backing");
         backing
-            .encode_and_qualify_usda_layer(&self.assembly_path, &self.assembly_bytes)
+            .encode_and_qualify_usda_layer_bounded(
+                &self.assembly_path,
+                &self.assembly_bytes,
+                DEFAULT_MAX_BINARY_LAYER_BYTES,
+            )
             .expect("encode and qualify assembly binary backing");
         backing
-            .encode_and_qualify_usda_layer(&self.detail_path, &self.detail_bytes)
+            .encode_and_qualify_usda_layer_bounded(
+                &self.detail_path,
+                &self.detail_bytes,
+                DEFAULT_MAX_BINARY_LAYER_BYTES,
+            )
             .expect("encode and qualify detail binary backing");
         backing
     }
@@ -178,6 +187,22 @@ impl MultiLayerFixture {
         .into_iter()
         .collect()
     }
+}
+
+fn open_backed_live_stage(
+    root_path: &Path,
+    project_root: Option<&Path>,
+    backing: QualifiedBinaryBacking,
+) -> LiveStage {
+    let prepared =
+        PreparedDocumentSource::capture(root_path).expect("capture prepared document source");
+    LiveStage::open_prepared_document_with_binary_backing(
+        root_path,
+        prepared,
+        project_root,
+        backing,
+    )
+    .expect("open prepared binary-backed document")
 }
 
 #[derive(Debug, PartialEq)]
@@ -592,14 +617,12 @@ fn binary_backed_usda_preserves_logical_identity_anchor_and_relative_assets() {
     assert!(baseline_source_files.contains_key(&fixture.albedo_path));
     assert!(baseline_source_files.contains_key(&fixture.detail_texture_path));
 
-    let owned = LiveStage::open_document_with_binary_backing(&fixture.root_path, backing.clone())
-        .expect("open owned binary-backed document");
-    let project_mapped = LiveStage::open_project_document_with_binary_backing(
+    let owned = open_backed_live_stage(&fixture.root_path, None, backing.clone());
+    let project_mapped = open_backed_live_stage(
         &fixture.root_path,
-        fixture.dir.path(),
+        Some(fixture.dir.path()),
         backing.clone(),
-    )
-    .expect("open project-mapped binary-backed document");
+    );
     let prepared = PreparedDocumentSource::capture(&fixture.root_path)
         .expect("capture prepared document source");
     let prepared_backed = LiveStage::open_prepared_document_with_binary_backing(
@@ -894,9 +917,13 @@ def Xform "World" (
         );
         assert!(
             backing
-                .encode_and_qualify_usda_layer(invalid_path, &fixture.root_bytes)
+                .encode_and_qualify_usda_layer_bounded(
+                    invalid_path,
+                    &fixture.root_bytes,
+                    DEFAULT_MAX_BINARY_LAYER_BYTES,
+                )
                 .is_err(),
-            "encode_and_qualify_usda_layer must reject {}",
+            "encode_and_qualify_usda_layer_bounded must reject {}",
             invalid_path.display()
         );
     }
@@ -909,8 +936,7 @@ def Xform "World" (
     assert!(backing.layer(&fixture.assembly_path).is_none());
     assert!(backing.layer(&fixture.detail_path).is_none());
 
-    let live = LiveStage::open_document_with_binary_backing(&fixture.root_path, backing)
-        .expect("open document with empty backing after rejected candidates");
+    let live = open_backed_live_stage(&fixture.root_path, None, backing);
     let admission = live
         .binary_backing_admission()
         .expect("admission report must be present");
@@ -934,8 +960,7 @@ fn stale_qualified_backing_after_external_disk_edit_falls_back_to_canonical_usda
     fs::write(&fixture.assembly_path, updated_assembly.as_bytes())
         .expect("update assembly.usda on disk");
 
-    let live = LiveStage::open_document_with_binary_backing(&fixture.root_path, backing)
-        .expect("open document with stale qualified backing");
+    let live = open_backed_live_stage(&fixture.root_path, None, backing);
     assert!(
         live.stage.composition_errors().is_empty(),
         "fallback composition must succeed with zero errors: {:?}",
@@ -1005,11 +1030,7 @@ fn stale_qualified_backing_after_external_disk_edit_falls_back_to_canonical_usda
 fn single_property_edit_on_binary_backed_stage_synchronizes_visual_and_preserves_untouched_layers()
 {
     let fixture = MultiLayerFixture::create();
-    let live = LiveStage::open_document_with_binary_backing(
-        &fixture.root_path,
-        fixture.qualified_backing(),
-    )
-    .expect("open binary-backed document");
+    let live = open_backed_live_stage(&fixture.root_path, None, fixture.qualified_backing());
 
     let initial_root_id = live.stage.root_layer().identifier().to_owned();
     let initial_root_resolved = live
@@ -1230,11 +1251,7 @@ fn single_property_edit_on_binary_backed_stage_synchronizes_visual_and_preserves
 #[test]
 fn canonical_saves_and_save_as_write_utf8_usda_text_without_binary_contamination() {
     let fixture = MultiLayerFixture::create();
-    let live = LiveStage::open_document_with_binary_backing(
-        &fixture.root_path,
-        fixture.qualified_backing(),
-    )
-    .expect("open binary-backed document");
+    let live = open_backed_live_stage(&fixture.root_path, None, fixture.qualified_backing());
 
     set_attribute(
         &live.stage,
@@ -1244,28 +1261,6 @@ fn canonical_saves_and_save_as_write_utf8_usda_text_without_binary_contamination
         Value::String("saved-tag".to_owned()),
     )
     .expect("author saved-tag");
-
-    // Verify explicit destination classification policy.
-    for path in ["out.usda", "out.usd", "OUT.USDA", "OUT.USD"] {
-        assert_eq!(
-            classify_usd_write_destination(Path::new(path)).expect("classify canonical USDA"),
-            UsdWriteFormat::CanonicalUsda,
-            "expected CanonicalUsda for {path}"
-        );
-    }
-    for path in ["out.usdc", "out.usdz", "OUT.USDC"] {
-        assert_eq!(
-            classify_usd_write_destination(Path::new(path)).expect("classify explicit binary"),
-            UsdWriteFormat::ExplicitBinary,
-            "expected ExplicitBinary for {path}"
-        );
-    }
-    for path in ["out.txt", "out.foo", "extensionless"] {
-        assert!(
-            classify_usd_write_destination(Path::new(path)).is_err(),
-            "classify_usd_write_destination must reject {path}"
-        );
-    }
 
     // In-place save on the binary-backed canonical `.usda` root layer.
     live.stage
@@ -1286,51 +1281,12 @@ fn canonical_saves_and_save_as_write_utf8_usda_text_without_binary_contamination
         "saved root must parse cleanly with usda::read_file"
     );
 
-    // Explicit USDA save-as and atomic writer.
-    let usda_copy = fixture.dir.path().join("explicit_copy.usda");
-    save_stage_as_usda(&live.stage, usda_copy.to_str().expect("UTF-8 path"))
-        .expect("save_stage_as_usda");
-    assert_utf8_usda_bytes(&usda_copy, "saved-tag");
-    assert_reopened_stage_has_tag(&usda_copy, "saved-tag");
-
-    let atomic_copy = fixture.dir.path().join("atomic_copy.usda");
-    write_layer_as_usda_atomic(&live.stage.root_layer(), &atomic_copy)
-        .expect("write_layer_as_usda_atomic");
-    assert_utf8_usda_bytes(&atomic_copy, "saved-tag");
-    assert_reopened_stage_has_tag(&atomic_copy, "saved-tag");
-
-    // Binary targets and unsupported extensions must be rejected without touching existing bytes.
+    // Unsupported extensions must be rejected without touching existing bytes.
     let sentinel = b"existing-destination-sentinel-bytes";
-    for forbidden_name in ["reject_binary.usdc", "reject_archive.usdz"] {
-        let forbidden = fixture.dir.path().join(forbidden_name);
-        fs::write(&forbidden, sentinel).expect("seed sentinel bytes");
-        let forbidden_str = forbidden.to_str().expect("UTF-8 forbidden path");
-        assert!(
-            save_stage_as_usda(&live.stage, forbidden_str).is_err(),
-            "save_stage_as_usda must refuse {forbidden_name}"
-        );
-        assert!(
-            write_layer_as_usda_atomic(&live.stage.root_layer(), &forbidden).is_err(),
-            "write_layer_as_usda_atomic must refuse {forbidden_name}"
-        );
-        assert_eq!(
-            fs::read(&forbidden).expect("read sentinel after rejected binary write"),
-            sentinel,
-            "rejected write must leave existing {forbidden_name} bytes unchanged"
-        );
-    }
     for unsupported_name in ["reject.txt", "reject.foo", "reject_no_ext"] {
         let unsupported = fixture.dir.path().join(unsupported_name);
         fs::write(&unsupported, sentinel).expect("seed sentinel bytes");
         let unsupported_str = unsupported.to_str().expect("UTF-8 unsupported path");
-        assert!(
-            save_stage_as_usda(&live.stage, unsupported_str).is_err(),
-            "save_stage_as_usda must refuse {unsupported_name}"
-        );
-        assert!(
-            write_layer_as_usda_atomic(&live.stage.root_layer(), &unsupported).is_err(),
-            "write_layer_as_usda_atomic must refuse {unsupported_name}"
-        );
         assert!(
             save_stage_as(&live.stage, unsupported_str).is_err(),
             "save_stage_as must refuse {unsupported_name}"
@@ -1366,11 +1322,7 @@ fn canonical_saves_and_save_as_write_utf8_usda_text_without_binary_contamination
 #[test]
 fn failed_canonical_write_returns_error_and_retains_dirty_state() {
     let fixture = MultiLayerFixture::create();
-    let live = LiveStage::open_document_with_binary_backing(
-        &fixture.root_path,
-        fixture.qualified_backing(),
-    )
-    .expect("open binary-backed document");
+    let live = open_backed_live_stage(&fixture.root_path, None, fixture.qualified_backing());
 
     set_attribute(
         &live.stage,
@@ -1393,34 +1345,17 @@ fn failed_canonical_write_returns_error_and_retains_dirty_state() {
 
     let missing_parent = fixture.dir.path().join("does_not_exist").join("out.usda");
     let missing_parent_str = missing_parent.to_str().expect("UTF-8 missing parent path");
-    assert!(save_stage_as_usda(&live.stage, missing_parent_str).is_err());
-    assert!(write_layer_as_usda_atomic(&live.stage.root_layer(), &missing_parent).is_err());
     assert!(save_stage_as(&live.stage, missing_parent_str).is_err());
 
     let dir_target = fixture.dir.path();
     let dir_target_str = dir_target.to_str().expect("UTF-8 dir path");
-    assert!(save_stage_as_usda(&live.stage, dir_target_str).is_err());
-    assert!(write_layer_as_usda_atomic(&live.stage.root_layer(), dir_target).is_err());
     assert!(save_stage_as(&live.stage, dir_target_str).is_err());
 
     let sentinel = b"preserve-existing-bytes-on-failure";
-    let binary_target = fixture.dir.path().join("invalid_usda_target.usdc");
-    fs::write(&binary_target, sentinel).expect("seed binary target sentinel");
-    let binary_target_str = binary_target.to_str().expect("UTF-8 binary target path");
-    assert!(save_stage_as_usda(&live.stage, binary_target_str).is_err());
-    assert!(write_layer_as_usda_atomic(&live.stage.root_layer(), &binary_target).is_err());
-    assert_eq!(
-        fs::read(&binary_target).expect("read binary target sentinel"),
-        sentinel,
-        "failed canonical write must not modify existing .usdc destination"
-    );
-
     for unsupported_name in ["bad.txt", "bad.foo", "bad_no_ext"] {
         let target = fixture.dir.path().join(unsupported_name);
         fs::write(&target, sentinel).expect("seed unsupported target sentinel");
         let target_str = target.to_str().expect("UTF-8 unsupported target path");
-        assert!(save_stage_as_usda(&live.stage, target_str).is_err());
-        assert!(write_layer_as_usda_atomic(&live.stage.root_layer(), &target).is_err());
         assert!(save_stage_as(&live.stage, target_str).is_err());
         assert_eq!(
             fs::read(&target).expect("read unsupported target sentinel"),
@@ -1459,9 +1394,7 @@ fn failed_canonical_write_returns_error_and_retains_dirty_state() {
 fn sealed_live_stage_external_edit_invalidates_source_proof_and_replaces_cleanly() {
     let fixture = MultiLayerFixture::create();
     let backing = fixture.qualified_backing();
-    let mut live =
-        LiveStage::open_document_with_binary_backing(&fixture.root_path, backing.clone())
-            .expect("open binary-backed LiveStage");
+    let mut live = open_backed_live_stage(&fixture.root_path, None, backing.clone());
 
     let proof = live
         .opened_source_proof()
@@ -1498,8 +1431,7 @@ fn sealed_live_stage_external_edit_invalidates_source_proof_and_replaces_cleanly
         "stale prepared document source must be rejected after external edit"
     );
 
-    let fallback_live = LiveStage::open_document_with_binary_backing(&fixture.root_path, backing)
-        .expect("reopen with stale backing must fall back to updated canonical USDA");
+    let fallback_live = open_backed_live_stage(&fixture.root_path, None, backing);
     let root_key = normalized_path_key(&fixture.root_path);
     let assembly_key = normalized_path_key(&fixture.assembly_path);
     let detail_key = normalized_path_key(&fixture.detail_path);
@@ -1717,4 +1649,253 @@ fn reloading_binary_backed_layer_after_external_usda_edit_reflects_updated_sourc
         .save()
         .expect("save reloaded assembly layer");
     assert_utf8_usda_bytes(&fixture.assembly_path, "ReloadedAssemblyChild");
+}
+
+#[test]
+fn late_loaded_visual_lod_variant_layer_uses_binary_backing_and_updates_admission() {
+    let dir = tempfile::tempdir().expect("create LOD fixture temp dir");
+    let root_path = dir.path().join("root.usda");
+    let high_path = dir.path().join("high.usda");
+    let low_path = dir.path().join("low.usda");
+
+    let root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+
+def Xform "World"
+{
+    def Xform "Asset" (
+        variants = {
+            string lod = "high"
+        }
+        prepend variantSets = "lod"
+    )
+    {
+        variantSet "lod" = {
+            "high" (
+                prepend payload = @./high.usda@
+            ) {
+            }
+            "low" (
+                prepend payload = @./low.usda@
+            ) {
+            }
+        }
+    }
+}
+"#;
+    let high_bytes = br#"#usda 1.0
+(
+    defaultPrim = "Asset"
+)
+
+def Xform "Asset"
+{
+    def Mesh "Geom"
+    {
+        float3[] extent = [(0, 0, 0), (1, 1, 1)]
+        int[] faceVertexCounts = [3, 3]
+        int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 1), (0, 1, 1)]
+    }
+}
+"#;
+    let low_bytes = br#"#usda 1.0
+(
+    defaultPrim = "Asset"
+)
+
+def Xform "Asset"
+{
+    def Mesh "Geom"
+    {
+        float3[] extent = [(0, 0, 0), (1, 1, 1)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 1), (0, 1, 1)]
+    }
+}
+"#;
+
+    fs::write(&root_path, root_bytes).expect("write root.usda");
+    fs::write(&high_path, high_bytes).expect("write high.usda");
+    fs::write(&low_path, low_bytes).expect("write low.usda");
+
+    let mut backing = QualifiedBinaryBacking::new();
+    backing
+        .encode_and_qualify_usda_layer_bounded(
+            &root_path,
+            root_bytes,
+            DEFAULT_MAX_BINARY_LAYER_BYTES,
+        )
+        .expect("qualify root.usda");
+    backing
+        .encode_and_qualify_usda_layer_bounded(
+            &high_path,
+            high_bytes,
+            DEFAULT_MAX_BINARY_LAYER_BYTES,
+        )
+        .expect("qualify high.usda");
+    backing
+        .encode_and_qualify_usda_layer_bounded(&low_path, low_bytes, DEFAULT_MAX_BINARY_LAYER_BYTES)
+        .expect("qualify low.usda");
+
+    let root_key = normalized_path_key(&root_path);
+    let high_key = normalized_path_key(&high_path);
+    let low_key = normalized_path_key(&low_path);
+
+    let live = open_backed_live_stage(&root_path, None, backing);
+    let initial = live
+        .binary_backing_admission()
+        .expect("initial admission report present");
+    assert!(initial.canonical.admitted.contains(&root_key));
+    assert!(initial.canonical.admitted.contains(&high_key));
+    assert!(!initial.canonical.admitted.contains(&low_key));
+    assert!(initial.visual.admitted.contains(&root_key));
+    assert!(initial.visual.admitted.contains(&high_key));
+    assert!(!initial.visual.admitted.contains(&low_key));
+
+    let switched = live
+        .select_visual_authored_lod("/World/Asset", "lod", Some("low"))
+        .expect("switch visual authored LOD to low");
+    assert!(switched, "switching from high to low LOD must report true");
+
+    let after = live
+        .binary_backing_admission()
+        .expect("live admission report present after LOD switch");
+    assert!(
+        after.visual.admitted.contains(&low_key),
+        "late-loaded visual LOD layer low.usda must hit binary cache and appear in live admission"
+    );
+    assert!(
+        after.visual.fallback_reasons.is_empty(),
+        "unexpected visual fallback reasons after LOD switch: {:?}",
+        after.visual.fallback_reasons
+    );
+    assert!(
+        !after.canonical.admitted.contains(&low_key),
+        "visual-only LOD switch must not compose low.usda on the canonical stage"
+    );
+}
+
+/// Custom resolver that returns valid USDA text from `open_layer_cache` to
+/// verify the layer registry rejects non-USDC cache buffers and falls back to
+/// canonical source composition.
+struct SpoofedUsdaCacheResolver {
+    inner: DefaultResolver,
+    target_path: PathBuf,
+    spoofed_usda: SharedBuffer,
+    cache_calls: Arc<AtomicUsize>,
+}
+
+impl Resolver for SpoofedUsdaCacheResolver {
+    fn create_identifier(&self, asset_path: &str, anchor: Option<&ResolvedPath>) -> String {
+        self.inner.create_identifier(asset_path, anchor)
+    }
+
+    fn resolve(&self, asset_path: &str) -> Option<ResolvedPath> {
+        self.inner.resolve(asset_path)
+    }
+
+    fn resolve_for_new_asset(&self, asset_path: &str) -> Option<ResolvedPath> {
+        self.inner.resolve_for_new_asset(asset_path)
+    }
+
+    fn open_asset(&self, resolved_path: &ResolvedPath) -> io::Result<Box<dyn Asset>> {
+        self.inner.open_asset(resolved_path)
+    }
+
+    fn uri_schemes(&self) -> &[&str] {
+        self.inner.uri_schemes()
+    }
+
+    fn is_context_dependent_path(&self, asset_path: &str) -> bool {
+        self.inner.is_context_dependent_path(asset_path)
+    }
+
+    fn in_memory_identifier<'a>(&self, asset_path: &'a str) -> Cow<'a, str> {
+        self.inner.in_memory_identifier(asset_path)
+    }
+
+    fn modification_timestamp(
+        &self,
+        asset_path: &str,
+        resolved_path: &ResolvedPath,
+    ) -> Option<SystemTime> {
+        self.inner.modification_timestamp(asset_path, resolved_path)
+    }
+
+    fn identity(&self) -> String {
+        "test:spoofed-usda-cache-buffer".to_owned()
+    }
+
+    fn open_layer_cache(&self, resolved_path: &ResolvedPath) -> Option<AssetBuffer> {
+        if normalized_path_key(resolved_path.as_ref()) == self.target_path {
+            self.cache_calls.fetch_add(1, Ordering::Relaxed);
+            return Some(AssetBuffer::Shared(self.spoofed_usda.clone()));
+        }
+        None
+    }
+
+    fn cache_id(&self) -> Option<u64> {
+        self.inner.cache_id()
+    }
+}
+
+#[test]
+fn open_layer_cache_rejects_non_usdc_usda_text_and_falls_back_to_canonical_source() {
+    let dir = tempfile::tempdir().expect("create seam guard temp dir");
+    let root_path = dir.path().join("root.usda");
+    let canonical_usda = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+
+def Xform "World"
+{
+    custom string bim:tag = "canonical-disk-tag"
+}
+"#;
+    let spoofed_usda = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+
+def Xform "World"
+{
+    custom string bim:tag = "spoofed-usda-cache-tag"
+}
+"#;
+    fs::write(&root_path, canonical_usda).expect("write canonical root.usda");
+
+    let cache_calls = Arc::new(AtomicUsize::new(0));
+    let resolver = SpoofedUsdaCacheResolver {
+        inner: DefaultResolver::new(),
+        target_path: normalized_path_key(&root_path),
+        spoofed_usda: SharedBuffer::new(spoofed_usda.to_vec()),
+        cache_calls: Arc::clone(&cache_calls),
+    };
+    let root_str = root_path.to_str().expect("UTF-8 root path");
+    let stage = Stage::builder()
+        .resolver(resolver)
+        .load(InitialLoadSet::LoadAll)
+        .open(root_str)
+        .expect("open stage with non-usdc cache fallback");
+
+    assert!(
+        cache_calls.load(Ordering::Relaxed) >= 1,
+        "resolver open_layer_cache must be queried for canonical .usda layer"
+    );
+    let tag = stage
+        .prim("/World")
+        .expect("lookup /World")
+        .attribute("bim:tag")
+        .get::<String>()
+        .expect("read bim:tag");
+    assert_eq!(
+        tag.as_deref(),
+        Some("canonical-disk-tag"),
+        "LayerRegistry::read must reject non-usdc USDA text from open_layer_cache and compose canonical disk source"
+    );
 }

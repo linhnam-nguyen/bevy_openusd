@@ -427,6 +427,12 @@ pub(crate) fn configure_product_services(
     }
 
     // Performance and incident diagnostics
+    if !app
+        .world()
+        .contains_resource::<crate::diagnostics::performance::counters::SessionTimingOrigin>()
+    {
+        app.init_resource::<crate::diagnostics::performance::counters::SessionTimingOrigin>();
+    }
     app.init_resource::<crate::diagnostics::performance::RendererCounters>()
         .init_resource::<crate::viewport::rendering::governor::ViewQualityGovernor>()
         .add_systems(

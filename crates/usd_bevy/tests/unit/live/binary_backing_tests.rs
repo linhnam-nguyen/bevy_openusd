@@ -1,94 +1,89 @@
-use std::fs;
+use std::collections::HashMap;
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
 use anyhow::{Context, Result};
 use openusd::ar::{AssetBuffer, SharedBuffer};
 use openusd::sdf::AbstractData;
 
-use super::super::visual_stage::VisualStage;
 use super::*;
 
 #[test]
-fn corrupt_layer_decode_fallback_demotes_independently_in_both_registries() -> Result<()> {
+fn into_verified_caches_matching_buffers_and_classifies_stale_canonical_entries() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let root = directory.path().join("root.usda");
-    let texture = directory.path().join("albedo.bin");
-    let root_bytes = br#"#usda 1.0
+    let fresh = directory.path().join("fresh.usda");
+    let stale = directory.path().join("stale.usda");
+    let missing = directory.path().join("missing.usda");
+    let fresh_bytes = br#"#usda 1.0
 (
     defaultPrim = "World"
 )
 def Xform "World" {
-    string bim:tag = "fallback-ok"
-    asset userProperties:albedo = @./albedo.bin@
+    string bim:tag = "fresh"
 }
 "#;
-    let texture_bytes = b"fallback-texture";
-    fs::write(&root, root_bytes)?;
-    fs::write(&texture, texture_bytes)?;
+    let stale_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "before-edit"
+}
+"#;
+    let modified_stale_bytes = br#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    string bim:tag = "after-edit"
+}
+"#;
 
-    let root_key = normalize_binary_backing_key(&root);
-    let corrupt_usdc = SharedBuffer::new(b"PXR-USDC\x00\x00\x00\x00bad".to_vec());
     let mut backing = QualifiedBinaryBacking::new();
-    backing.layers.insert(
-        root_key.clone(),
-        QualifiedBinaryLayer {
-            canonical_blake3: *blake3::hash(root_bytes).as_bytes(),
-            artifact_blake3: *blake3::hash(corrupt_usdc.as_ref()).as_bytes(),
-            recipe_id: BINARY_BACKING_RECIPE_ID,
-            usdc_bytes: corrupt_usdc,
-        },
+    backing.encode_and_qualify_usda_layer_bounded(
+        &fresh,
+        fresh_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &stale,
+        stale_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    let expected_usdc = backing
+        .layer(&fresh)
+        .context("fresh qualified layer")?
+        .usdc_bytes()
+        .to_vec();
+
+    let fresh_key = normalize_binary_backing_key(&fresh);
+    let stale_key = normalize_binary_backing_key(&stale);
+    let missing_key = normalize_binary_backing_key(&missing);
+
+    let mut source = HashMap::new();
+    source.insert(fresh.clone(), SharedBuffer::new(fresh_bytes.to_vec()));
+    source.insert(
+        stale.clone(),
+        SharedBuffer::new(modified_stale_bytes.to_vec()),
     );
 
-    let (canonical, visual) = VisualStage::open_pair_with_binary_backing(&root, None, backing)?;
-    assert_eq!(
-        canonical
-            .prim("/World")?
-            .attribute("bim:tag")
-            .get::<String>()?
-            .as_deref(),
-        Some("fallback-ok")
-    );
-    assert_eq!(
-        visual
-            .stage
-            .prim("/World")?
-            .attribute("bim:tag")
-            .get::<String>()?
-            .as_deref(),
-        Some("fallback-ok")
-    );
+    let verified = backing.into_verified(&source, None);
+    assert!(verified.contains_key(&fresh_key));
+    let verified_fresh = verified
+        .get(&fresh_key)
+        .context("fresh entry present")?
+        .expect("fresh entry must verify");
+    assert_eq!(verified_fresh.as_ref(), expected_usdc.as_slice());
 
-    let admission = visual
-        .binary_backing_admission()
-        .context("binary admission active on fallback")?;
-    assert!(admission.canonical.admitted.is_empty());
+    assert!(verified.contains_key(&stale_key));
     assert_eq!(
-        admission
-            .canonical
-            .fallback_reasons
-            .get(&root_key)
-            .map(String::as_str),
-        Some("binary_decode_fallback_to_usda")
+        verified
+            .get(&stale_key)
+            .context("stale entry present")?
+            .err(),
+        Some("source_proof_digest_mismatch")
     );
-    assert!(admission.visual.admitted.is_empty());
-    assert_eq!(
-        admission
-            .visual
-            .fallback_reasons
-            .get(&root_key)
-            .map(String::as_str),
-        Some("binary_decode_fallback_to_usda")
-    );
-
-    let texture_path = fs::canonicalize(&texture)?;
-    let root_path = fs::canonicalize(&root)?;
-    let reader = visual.texture_source((1, 0));
-    assert_eq!(
-        reader.read(texture_path.to_str().context("texture path UTF-8")?),
-        Some(texture_bytes.to_vec())
-    );
-    let _ = reader.read(root_path.to_str().context("root path UTF-8")?);
-    assert_eq!(visual.binary_backing_admission(), Some(admission));
+    assert!(!verified.contains_key(&missing_key));
+    assert!(verified.get(&missing_key).is_none());
     Ok(())
 }
 

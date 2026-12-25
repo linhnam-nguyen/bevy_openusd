@@ -154,9 +154,12 @@ impl RendererState {
             ..default()
         });
         app.add_plugins(plugins);
+        let session_origin =
+            crate::diagnostics::performance::counters::SessionTimingOrigin::default();
         app.insert_resource(NativePresentation)
-            .insert_resource(delivery_metrics::NativeDeliveryMetrics::new(
-                delivery_metrics::NativeDeliveryRoute::SharedGpuTexture,
+            .insert_resource(session_origin)
+            .insert_resource(delivery_metrics::NativeDeliveryMetrics::with_origin(
+                session_origin.instant(),
             ))
             .init_resource::<crate::viewport::rendering::governor::ViewQualityGovernor>()
             .insert_resource(HostProjectRegistry(options.registry_path))
@@ -801,17 +804,13 @@ impl RendererState {
                         delivery.record_submitted(config.metrics.generation, activation);
                         if self.profile.enabled() {
                             let snapshot = delivery.snapshot();
-                            self.profile
-                                .count("delivery_cpu_copy_bytes", snapshot.cpu_copy_bytes);
                             if snapshot.submitted_frames == 1 {
                                 eprintln!(
-                                    "[native-profile] delivery_route={:?} ack_gen={:?} ack_activation={:?} deferred={} first_ack_ms={:?} cpu_copy_bytes={}",
-                                    snapshot.route,
+                                    "[native-profile] ack_gen={:?} ack_activation={:?} deferred={} first_ack_ms={:?}",
                                     snapshot.displayed_ack_generation,
                                     snapshot.displayed_ack_activation,
                                     snapshot.deferred_frames,
                                     snapshot.first_presented_ack_ms,
-                                    snapshot.cpu_copy_bytes,
                                 );
                             }
                         }
@@ -890,7 +889,7 @@ impl RendererState {
             .app
             .world_mut()
             .get_resource_mut::<RendererCadence>()
-            .and_then(|mut cadence| cadence.record_frame_and_wait(Instant::now()));
+            .and_then(|mut cadence| cadence.record_frame_and_wait());
         let wait = interval.map(|wait| wait.saturating_sub(started.elapsed()));
         if let Some(wait) = wait {
             self.profile.duration("requested_owner_wait", wait);

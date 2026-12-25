@@ -29,13 +29,14 @@ use harness::{
     inspect_stage, passing_evidence, paused_queue, run_git, write_scene_layers,
 };
 use metrics::{
-    QualificationReport, REPORT_SCHEMA, evaluate_decision, parse_reps_and_out, run_mode_rep,
+    DEFAULT_MIN_QUALIFIED_LAYER_SOURCE_BYTES, QualificationDisableReason, QualificationEvidence,
+    QualificationReport, QualificationThresholds, REPORT_SCHEMA, evaluate_decision,
+    parse_reps_and_out, qualify_binary_backing, run_mode_rep,
 };
 
 use super::super::LayerMirrorRecord;
 use super::*;
 use crate::cache::SceneCacheStore;
-use crate::cache::hydration::default_project_cache_config_hash;
 use crate::cache::layer_mirror::LayerMirrorStore;
 use crate::cache::warming::ProjectCacheWarmQueue;
 use crate::document::stages::activation::ProjectStageActivation;
@@ -47,11 +48,6 @@ use crate::viewport::stage::{
     StagePresentationContext, activate_open_stage_with_cache_context_for_generation,
     install_scene_cache_bootstrap_with_presentation_before_stage_open,
 };
-
-/// Canonical all-layers eligible qualification shared across cache unit tests.
-pub(crate) fn eligible_all_layers_qualification() -> BinaryBackingQualification {
-    eligible_qual(0)
-}
 
 #[derive(Default)]
 struct ModeAccumulator {
@@ -80,6 +76,12 @@ fn qualification_policy_evaluates_all_disable_and_eligible_branches() {
     assert!(!p.allows_worktree_state(WorktreeState::Dirty));
     assert!(!p.allows_historical_materialized());
 
+    let mut mismatched_profile = eligible_profile(0);
+    mismatched_profile.openusd_pin_rev = "mismatch";
+    let mismatched_qual = BinaryBackingQualification::Eligible(mismatched_profile);
+    assert!(mismatched_qual.active_profile().is_none());
+    assert!(mismatched_qual.disable_reason().is_none());
+
     let ev_with = |f: fn(&mut QualificationEvidence)| {
         let mut e = passing_evidence();
         f(&mut e);
@@ -92,7 +94,7 @@ fn qualification_policy_evaluates_all_disable_and_eligible_branches() {
     let r = qualify_binary_backing(&mf, Some(&def));
     assert!(matches!(
         r.disable_reason(),
-        Some(BinaryBackingDisableReason::MissingFunctionalProofs { detail })
+        Some(QualificationDisableReason::MissingFunctionalProofs { detail })
             if detail.contains("semantic parity")
     ));
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
@@ -103,11 +105,11 @@ fn qualification_policy_evaluates_all_disable_and_eligible_branches() {
         ) = (bad, bad);
         assert!(matches!(
             qualify_binary_backing(&er, Some(&def)).disable_reason(),
-            Some(BinaryBackingDisableReason::MissingFunctionalProofs { .. })
+            Some(QualificationDisableReason::MissingFunctionalProofs { .. })
         ));
         assert!(matches!(
             qualify_binary_backing(&eh, Some(&def)).disable_reason(),
-            Some(BinaryBackingDisableReason::MissingFunctionalProofs { .. })
+            Some(QualificationDisableReason::MissingFunctionalProofs { .. })
         ));
     }
 
@@ -116,23 +118,23 @@ fn qualification_policy_evaluates_all_disable_and_eligible_branches() {
         |e| e.recipe_id = "other".to_owned(),
         |e| e.context_id = "other".to_owned(),
         |e| e.platform_supported = false,
-        |e| e.candidate_profile.openusd_pin_rev = "mismatch".to_owned(),
+        |e| e.candidate_profile.openusd_pin_rev = "mismatch",
         |e| e.candidate_profile.policy_version = BINARY_BACKING_POLICY_VERSION + 1,
     ];
     for f in env_cases {
         assert!(matches!(
             ev_with(f).disable_reason(),
-            Some(BinaryBackingDisableReason::UnsupportedEnvironment { .. })
+            Some(QualificationDisableReason::UnsupportedEnvironment { .. })
         ));
     }
 
     assert!(matches!(
         ev_with(|e| e.regression_detail = Some("mapped dirty".to_owned())).disable_reason(),
-        Some(BinaryBackingDisableReason::RegressionDetected { .. })
+        Some(QualificationDisableReason::RegressionDetected { .. })
     ));
     assert!(matches!(
         qualify_binary_backing(&passing_evidence(), None).disable_reason(),
-        Some(BinaryBackingDisableReason::MissingApprovedThresholds)
+        Some(QualificationDisableReason::MissingApprovedThresholds)
     ));
     for bad in [
         QualificationThresholds {
@@ -159,24 +161,24 @@ fn qualification_policy_evaluates_all_disable_and_eligible_branches() {
         assert!(!bad.is_valid());
         assert!(matches!(
             qualify_binary_backing(&passing_evidence(), Some(&bad)).disable_reason(),
-            Some(BinaryBackingDisableReason::MissingApprovedThresholds)
+            Some(QualificationDisableReason::MissingApprovedThresholds)
         ));
     }
 
     assert!(matches!(
         ev_with(|e| e.comparable_samples = 6).disable_reason(),
-        Some(BinaryBackingDisableReason::InsufficientSamples {
+        Some(QualificationDisableReason::InsufficientSamples {
             observed: 6,
             required: 7
         })
     ));
     assert!(matches!(
         ev_with(|e| e.regen_usdc_median_ms = 25.0).disable_reason(),
-        Some(BinaryBackingDisableReason::CostPolicyExceeded { .. })
+        Some(QualificationDisableReason::CostPolicyExceeded { .. })
     ));
     assert!(matches!(
         ev_with(|e| e.mirror_disk_total_bytes = 180_000).disable_reason(),
-        Some(BinaryBackingDisableReason::CostPolicyExceeded { .. })
+        Some(QualificationDisableReason::CostPolicyExceeded { .. })
     ));
     let weak = ev_with(|e| {
         e.candidate_readiness_median_ms = 85.0;
@@ -184,7 +186,7 @@ fn qualification_policy_evaluates_all_disable_and_eligible_branches() {
     });
     assert!(matches!(
         weak.disable_reason(),
-        Some(BinaryBackingDisableReason::NoMaterialBenefit {
+        Some(QualificationDisableReason::NoMaterialBenefit {
             readiness_reduction_pct: r,
             peak_heap_reduction_pct: h
         }) if *r < 25.0 && *h < 20.0
@@ -212,26 +214,18 @@ fn active_runtime_qualification_defaults_to_disabled_and_skips_mirrors() -> Resu
 
     let f = ManagedFixture::create("DefaultDisabledPolicy", SceneKind::GeometryHeavy)?;
     let live_w = LiveStage::open_project_document(&f.scene_path, &f.project_root)?;
-    let rev = crate::cache::identity::scene_revision_identity_from_snapshot(
-        &f.project_root,
-        f.scene_id,
-        viewport_protocol::RuntimeProfile::NativeMedium,
-        default_project_cache_config_hash(),
-        &live_w,
-    )?;
-    let prep = LayerMirrorStore::new(&f.project_root)
-        .warm_mirrors_for_sealed_stage(f.scene_id, 1, &rev, &live_w)?;
+    let prep = LayerMirrorStore::new(&f.project_root).warm_mirrors_for_sealed_stage(&live_w)?;
     assert_eq!(
         (prep.stats.generated_layers, prep.stats.reused_layers),
         (0, 0)
     );
-    assert!(prep.record.layers.is_empty() && f.mirror_disk_bytes()? == 0);
+    assert!(prep.blob_ids.is_empty() && f.mirror_disk_bytes()? == 0);
 
     let tid = ProjectStageTarget::Scene(f.scene_id);
     let cmd = ProjectActivationCommand::new("def-1".to_owned(), 1, f.project_id, tid.clone());
     let tgt = f
         .service
-        .resolve_stage_activation(f.project_id, tid)
+        .resolve_stage_activation(f.project_id, tid.clone())
         .map_err(|e| anyhow!("{e:?}"))?
         .context("tgt")?;
     let def_live = ProjectStageActivation::open(&cmd, tgt)
@@ -243,9 +237,10 @@ fn active_runtime_qualification_defaults_to_disabled_and_skips_mirrors() -> Resu
 
     let sized = eligible_qual(DEFAULT_MIN_QUALIFIED_LAYER_SOURCE_BYTES);
     let sw = LayerMirrorStore::with_qualification(&f.project_root, sized.clone())
-        .warm_mirrors_for_sealed_stage(f.scene_id, 2, &rev, &live_w)?;
+        .warm_mirrors_for_sealed_stage(&live_w)?;
     assert_eq!(sw.stats.generated_layers, 2);
     assert!(sw.stats.skipped_layers >= 1);
+    assert!(f.mirror_disk_bytes()? > 0);
     drop(live_w);
 
     let sl = f.open(2, None, &sized)?;
@@ -261,10 +256,61 @@ fn active_runtime_qualification_defaults_to_disabled_and_skips_mirrors() -> Resu
     );
     assert!(has_layer(&adm.canonical.admitted, &gc) && has_layer(&adm.canonical.admitted, &dc));
     assert!(has_layer(&adm.visual.admitted, &gc) && has_layer(&adm.visual.admitted, &dc));
+    drop(sl);
+
+    // With real qualified mirrors present on disk, default runtime entry points
+    // must still stay disabled and admit zero binary-backed layers.
+    let cmd_post_warm =
+        ProjectActivationCommand::new("def-post-warm".to_owned(), 3, f.project_id, tid.clone());
+    let tgt_post_warm = f
+        .service
+        .resolve_stage_activation(f.project_id, tid)
+        .map_err(|e| anyhow!("{e:?}"))?
+        .context("post-warm target")?;
+    let post_warm_default_live = ProjectStageActivation::open(&cmd_post_warm, tgt_post_warm)
+        .map_err(|e| anyhow!("{e}"))?
+        .into_live_stage();
+    assert!(
+        post_warm_default_live.binary_backing_admission().is_none(),
+        "default activation must ignore warmed mirrors on disk while policy is disabled"
+    );
+    assert!(has_prim(
+        &post_warm_default_live.stage,
+        "/SceneRoot/Geometry/Mesh_00"
+    ));
+    drop(post_warm_default_live);
+
+    let prepared = PreparedDocumentSource::capture(&f.scene_path)?;
+    let fingerprint = prepared.source_fingerprint()?;
+    let default_lookup = LayerMirrorStore::new(&f.project_root)
+        .lookup_binary_backing_for_source(prepared.source_files(), &fingerprint)?;
+    assert!(
+        default_lookup.backing.is_empty() && default_lookup.report.matched_layers.is_empty(),
+        "default mirror store lookup must admit zero layers even when mirrors exist on disk"
+    );
+
+    let (default_mat_stage, default_mat_report) = LayerMirrorStore::new(&f.project_root)
+        .open_materialized_stage(&f.project_root, &f.scene_path)?;
+    assert!(
+        default_mat_report.matched_layers.is_empty(),
+        "default open_materialized_stage must admit zero layers while policy is disabled"
+    );
+    assert!(has_prim(&default_mat_stage, "/SceneRoot/Geometry/Mesh_00"));
+    drop(default_mat_stage);
+
+    let (_eligible_mat_stage, eligible_mat_report) =
+        LayerMirrorStore::with_qualification(&f.project_root, sized)
+            .open_materialized_stage(&f.project_root, &f.scene_path)?;
+    assert_eq!(
+        eligible_mat_report.matched_layers.len(),
+        2,
+        "positive control: eligible store matches the 2 warmed layers on disk"
+    );
     Ok(())
 }
 
 #[test]
+#[ignore = "controlled e2e qualification benchmark; run explicitly with --ignored"]
 fn end_to_end_managed_project_qualification_compares_disabled_and_enabled_paths() -> Result<()> {
     let (reps, out_path) = parse_reps_and_out()?;
     let disabled = disabled_qual();
@@ -587,7 +633,7 @@ fn fallback_and_history_invariants_preserve_git_and_canonical_source() -> Result
     for p in &lkp.report.matched_layers {
         assert!(!lkp.backing.layer(p).expect("layer").is_mapped());
     }
-    drop((lkp.lease, dl));
+    drop(dl);
 
     // B. Commit v2; verify historical read-only open_materialized_stage + regenerate_git_snapshot.
     let _v2 = f.commit("Commit v2")?;
@@ -596,8 +642,9 @@ fn fallback_and_history_invariants_preserve_git_and_canonical_source() -> Result
     let rel = f.scene_path.strip_prefix(&f.project_root)?.to_path_buf();
     let mat_dir = tempfile::tempdir()?;
     let mat = Repository::open(&f.project_root)?.materialize_revision(&v1_rev, mat_dir.path())?;
-    let hs = LayerMirrorStore::with_qualification(&f.project_root, eligible.clone())
+    let (hs, hs_report) = LayerMirrorStore::with_qualification(&f.project_root, eligible.clone())
         .open_materialized_stage(&mat.root, &mat.root.join(&rel))?;
+    assert_eq!(hs_report.matched_layers.len(), 3);
     assert!(has_prim(&hs, "/SceneRoot/Assembly") && !has_prim(&hs, "/SceneRoot/DirtyWorktreePrim"));
     let rdir = tempfile::tempdir()?;
     let snap = regenerate_git_snapshot(

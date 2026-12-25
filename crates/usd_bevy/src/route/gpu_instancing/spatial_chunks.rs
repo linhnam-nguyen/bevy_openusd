@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use bevy::camera::primitives::Aabb;
 use bevy::math::{DQuat, DVec3, Vec3, Vec4};
+use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::WgpuFeatures;
 use bytemuck::{Pod, Zeroable};
 
@@ -27,12 +28,49 @@ pub(super) struct IndexedDrawArgs {
 const _: () = assert!(mem::size_of::<IndexedDrawArgs>() == 20);
 const _: () = assert!(mem::align_of::<IndexedDrawArgs>() == 4);
 
+/// Preserves the previous chunk row permutation when a prototype group's
+/// `logical_id` set is unchanged so [`super::InstanceChunk`] IDs are reused
+/// and coalesced dirty-range uploads fire in place; falls back to Morton
+/// spatial ordering on initial builds or structural `logical_id` changes.
+pub(in crate::route) fn order_rows_for_prototype(
+    rows: &mut [PackedRow],
+    previous_ids: Option<&[i64]>,
+) {
+    if let Some(previous_ids) = previous_ids
+        && try_preserve_row_order(rows, previous_ids)
+    {
+        return;
+    }
+    order_rows_spatially(rows);
+}
+
+fn try_preserve_row_order(rows: &mut [PackedRow], previous_ids: &[i64]) -> bool {
+    if rows.len() != previous_ids.len() {
+        return false;
+    }
+    let mut by_id = HashMap::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        if by_id.insert(row.logical_id, index).is_some() {
+            return false;
+        }
+    }
+    let mut reordered = Vec::with_capacity(rows.len());
+    for id in previous_ids {
+        let Some(&index) = by_id.get(id) else {
+            return false;
+        };
+        reordered.push(rows[index]);
+    }
+    rows.copy_from_slice(&reordered);
+    true
+}
+
 /// Orders packed instance rows by a deterministic 3D Morton (Z-order) key derived from
 /// their `f64` instancer-space translations, breaking ties by `logical_id`.
 ///
 /// Grouping spatially adjacent instances into each fixed-capacity chunk yields tighter
 /// per-chunk AABBs for camera frustum and directional shadow-cascade culling.
-pub(in crate::route) fn order_rows_spatially(rows: &mut [PackedRow]) {
+pub(super) fn order_rows_spatially(rows: &mut [PackedRow]) {
     if rows.len() <= 1 {
         return;
     }
@@ -64,24 +102,32 @@ pub(in crate::route) fn order_rows_spatially(rows: &mut [PackedRow]) {
         0.0
     };
 
-    rows.sort_unstable_by_key(|row| {
-        let p = DVec3::new(
-            f64::from(row.transform.translation[0]),
-            f64::from(row.transform.translation[1]),
-            f64::from(row.transform.translation[2]),
-        );
-        let code = if p.is_finite() {
-            let norm = ((p - min) * inv_extent).clamp(DVec3::ZERO, DVec3::splat(MORTON_AXIS_MAX));
-            encode_morton_3d(norm.x as u64, norm.y as u64, norm.z as u64)
-        } else {
-            u64::MAX
-        };
-        (code, row.logical_id)
-    });
+    let mut order: Vec<(u64, i64, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let p = DVec3::new(
+                f64::from(row.transform.translation[0]),
+                f64::from(row.transform.translation[1]),
+                f64::from(row.transform.translation[2]),
+            );
+            let code = if p.is_finite() {
+                let norm =
+                    ((p - min) * inv_extent).clamp(DVec3::ZERO, DVec3::splat(MORTON_AXIS_MAX));
+                encode_morton_3d(norm.x as u64, norm.y as u64, norm.z as u64)
+            } else {
+                u64::MAX
+            };
+            (code, row.logical_id, index)
+        })
+        .collect();
+    order.sort_unstable_by_key(|&(code, logical_id, _)| (code, logical_id));
+    let reordered: Vec<PackedRow> = order.into_iter().map(|(_, _, index)| rows[index]).collect();
+    rows.copy_from_slice(&reordered);
 }
 
 /// Computes a conservative instancer-space [`Aabb`] over all enabled instances in `f64`,
-/// rounding outward to `f32` so large-coordinate chunks never under-bound active geometry.
+/// padding for `f32` GPU vertex-transform rounding and rounding bounds outward to `f32`.
 #[must_use]
 pub(super) fn conservative_chunk_bounds(
     instances: &[GpuInstance],
@@ -130,7 +176,8 @@ pub(super) fn conservative_chunk_bounds(
         if !center.is_finite() || !radius.is_finite() {
             continue;
         }
-        let pad = (center.abs() + DVec3::splat(radius) + DVec3::ONE) * (8.0 * f64::EPSILON);
+        let pad =
+            (center.abs() + DVec3::splat(radius) + DVec3::ONE) * (4.0 * f64::from(f32::EPSILON));
         let extent = DVec3::splat(radius) + pad;
         min = min.min(center - extent);
         max = max.max(center + extent);

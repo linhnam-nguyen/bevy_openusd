@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bevy::app::{App, AppExit, PluginsState};
 
-use crate::viewport::rendering::governor::{DemandRenderScheduler, DirtyReason};
+use crate::viewport::rendering::governor::{DemandRenderScheduler, DirtyReason, SchedulerMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingCadence {
@@ -48,7 +48,7 @@ impl RendererCadence {
         Self {
             requested_fps: initial_fps,
             effective_renderer_target_fps: initial_fps,
-            demand_scheduler: DemandRenderScheduler::from_env(),
+            demand_scheduler: DemandRenderScheduler::new(SchedulerMode::from_env()),
             ..Self::default()
         }
     }
@@ -181,8 +181,6 @@ impl RendererCadence {
             .is_some_and(
                 crate::viewport::rendering::residency::ResidencyAuthority::has_pending_work,
             );
-        let remote_transport_active =
-            world.contains_resource::<crate::transport::FrameTransportResource>();
         let input_pending = world
             .get_resource::<crate::api::ViewportCommandInbox>()
             .is_some_and(|inbox| !inbox.is_empty());
@@ -214,7 +212,7 @@ impl RendererCadence {
                     .demand_scheduler
                     .mark_dirty(DirtyReason::TimelineOrAnimation);
             }
-            if cadence.effective_encoded_fps.is_some() || remote_transport_active {
+            if cadence.effective_encoded_fps.is_some() {
                 cadence
                     .demand_scheduler
                     .mark_dirty(DirtyReason::RemoteSubscriber);
@@ -236,10 +234,10 @@ impl RendererCadence {
         awaiting_initial_receipt
     }
 
-    pub(crate) fn record_frame_and_wait(&mut self, now: Instant) -> Option<Duration> {
+    pub(crate) fn record_frame_and_wait(&mut self) -> Option<Duration> {
         let configured = self.wait_duration();
-        let wait = self.demand_scheduler.next_wait(configured, now);
-        let _ = self.demand_scheduler.record_rendered(now);
+        let wait = self.demand_scheduler.next_wait(configured);
+        self.demand_scheduler.record_rendered();
         wait
     }
 }
@@ -268,43 +266,72 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
                 announced = mode_handoff::ready(Mode::Remote).is_ok();
             }
             if announced {
-                if !target_admission_committed && mode_handoff::remote_target_committed().unwrap_or(false) {
-                    if let Some(bus) = app.world().get_resource::<crate::api::RenderServerInterface>() {
-                        target_admission_committed = bus.shared().commit_target_restoration().is_ok();
+                if !target_admission_committed
+                    && mode_handoff::remote_target_committed().unwrap_or(false)
+                {
+                    if let Some(bus) = app
+                        .world()
+                        .get_resource::<crate::api::RenderServerInterface>()
+                    {
+                        target_admission_committed =
+                            bus.shared().commit_target_restoration().is_ok();
                     }
                 }
-                if let Err(error) = mode_handoff::advance_restoration(app.world_mut(), Mode::Remote) {
+                if let Err(error) = mode_handoff::advance_restoration(app.world_mut(), Mode::Remote)
+                {
                     bevy::log::error!("Target workspace restoration failed: {error}");
                 }
-                if let Some(bus) = app.world().get_resource::<crate::api::RenderServerInterface>() {
+                if let Some(bus) = app
+                    .world()
+                    .get_resource::<crate::api::RenderServerInterface>()
+                {
                     if let Ok(controller) = bus.shared().handoff_controller() {
                         if controller != published_controller
-                            && mode_handoff::controller_ready(controller.as_ref()).is_ok() {
+                            && mode_handoff::controller_ready(controller.as_ref()).is_ok()
+                        {
                             published_controller = controller;
                         }
                     }
                 }
             }
             if mode_handoff::target_abort_requested(Mode::Remote).unwrap_or(false)
-                && mode_handoff::workspace_quiescent(app.world()) {
-                let clean = app.world().get_non_send::<usd_bevy::LiveStage>().is_none_or(|stage|
-                    !stage.is_authoring_frozen() && stage.snapshot_persisted_changes().is_empty())
+                && mode_handoff::workspace_quiescent(app.world())
+            {
+                let clean = app
+                    .world()
+                    .get_non_send::<usd_bevy::LiveStage>()
+                    .is_none_or(|stage| {
+                        !stage.is_authoring_frozen()
+                            && stage.snapshot_persisted_changes().is_empty()
+                    })
                     && !crate::api::owner_document_is_dirty(app.world());
-                let sealed = clean && app.world().get_resource::<crate::api::RenderServerInterface>()
-                    .is_some_and(|bus| bus.shared().try_seal_idle_handoff().unwrap_or(false));
+                let sealed = clean
+                    && app
+                        .world()
+                        .get_resource::<crate::api::RenderServerInterface>()
+                        .is_some_and(|bus| bus.shared().try_seal_idle_handoff().unwrap_or(false));
                 if sealed {
-                    if mode_handoff::seal_target_abort(Mode::Remote).is_ok() { return AppExit::Success; }
-                    if let Some(bus) = app.world().get_resource::<crate::api::RenderServerInterface>() {
+                    if mode_handoff::seal_target_abort(Mode::Remote).is_ok() {
+                        return AppExit::Success;
+                    }
+                    if let Some(bus) = app
+                        .world()
+                        .get_resource::<crate::api::RenderServerInterface>()
+                    {
                         let _ = bus.shared().cancel_idle_handoff();
                     }
                 }
             }
-            if (mode_handoff::target_transition().is_ok_and(|target| target.is_none()) || target_admission_committed)
-                && let Ok(Some(request)) = mode_handoff::pending(Mode::Remote) {
+            if (mode_handoff::target_transition().is_ok_and(|target| target.is_none())
+                || target_admission_committed)
+                && let Ok(Some(request)) = mode_handoff::pending(Mode::Remote)
+            {
                 match mode_handoff::resolve_remote_handoff(app.world_mut(), &request) {
                     Ok(true) => return AppExit::Success,
-                    Ok(false) => {}, // allow accepted work to settle before sealing
-                    Err(error) => { let _ = mode_handoff::finish(&request, false, Some(error.to_string())); }
+                    Ok(false) => {} // allow accepted work to settle before sealing
+                    Err(error) => {
+                        let _ = mode_handoff::finish(&request, false, Some(error.to_string()));
+                    }
                 }
             }
         }
@@ -321,7 +348,7 @@ pub(crate) fn run_headless(mut app: App) -> AppExit {
             && let Some(wait) = app
                 .world_mut()
                 .get_resource_mut::<RendererCadence>()
-                .and_then(|mut cadence| cadence.record_frame_and_wait(Instant::now()))
+                .and_then(|mut cadence| cadence.record_frame_and_wait())
             && elapsed < wait
         {
             std::thread::sleep(wait - elapsed);

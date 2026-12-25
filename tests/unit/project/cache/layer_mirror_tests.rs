@@ -21,21 +21,20 @@ use usd_project::{
 use uuid::Uuid;
 use viewport_protocol::RuntimeProfile;
 
+use super::gc::collect_layer_mirror_gc_plan;
 use super::lookup::LayerMirrorLookupResult;
-pub(crate) use super::policy::tests::eligible_all_layers_qualification;
+use super::policy::fixtures::eligible_all_layers_qualification;
 use super::{
-    DEFAULT_LAYER_MIRROR_BUDGET, LayerMirrorBudget, LayerMirrorRecord, LayerMirrorStore,
-    LookupPhaseObserver, MAX_LAYER_MIRROR_ARTIFACT_BYTES, SceneBinaryMirrorsRecord,
-    SceneBinaryMirrorsState, WarmLayerObserver,
+    DEFAULT_LAYER_MIRROR_BUDGET, LAYER_MIRROR_RECORD_SCHEMA_VERSION, LayerMirrorBudget,
+    LayerMirrorRecord, LayerMirrorStore, LookupPhaseObserver, MAX_LAYER_MIRROR_ARTIFACT_BYTES,
+    WarmLayerObserver,
 };
 use crate::cache::blobs::{BlobStore, FilesystemBlobStore};
 use crate::cache::contract::{SceneCacheDescriptorV3, SceneCacheState};
 use crate::cache::fingerprint_project;
 use crate::cache::gc::{GcPolicy, collect_garbage};
 use crate::cache::hydration::default_project_cache_config_hash;
-use crate::cache::identity::{
-    CacheRevisionIdentity, compute_scene_revision_identity, scene_revision_identity_from_snapshot,
-};
+use crate::cache::identity::{CacheRevisionIdentity, compute_scene_revision_identity};
 use crate::cache::retention::CachePinGuard;
 use crate::cache::scene::store::SceneCacheStore;
 use crate::cache::sync::{
@@ -219,18 +218,48 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn expect_current_scene_binary_mirrors(
-    store: &LayerMirrorStore,
-    scene_id: SceneId,
-    expected_generation: u64,
-    expected_revision: Option<HashDigest>,
-) -> Result<SceneBinaryMirrorsRecord> {
-    match store.classify_scene_binary_mirrors(scene_id, expected_generation, expected_revision)? {
-        SceneBinaryMirrorsState::Current(record) => Ok(record),
-        other => anyhow::bail!(
-            "expected Current scene binary mirrors for {scene_id} gen {expected_generation}, got {other:?}"
-        ),
+fn read_fixture_mirror_records(
+    fixture: &ThreeLayerSceneFixture,
+) -> Result<BTreeMap<String, LayerMirrorRecord>> {
+    let store = fixture.mirror_store();
+    let mut records = BTreeMap::new();
+    for path in [
+        &fixture.scene_path,
+        &fixture.assembly_path,
+        &fixture.detail_path,
+    ] {
+        let relative = path
+            .strip_prefix(&fixture.root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = fs::read(path)?;
+        let mirror_key = HashDigest::new(layer_mirror_key(
+            *blake3::hash(&bytes).as_bytes(),
+            BINARY_BACKING_RECIPE_ID,
+            LAYER_MIRROR_CONTEXT_ID,
+        ));
+        let record_path = store.mirror_record_path(mirror_key);
+        let record: LayerMirrorRecord = serde_json::from_slice(
+            &fs::read(&record_path).with_context(|| format!("read {}", record_path.display()))?,
+        )?;
+        record.validate()?;
+        records.insert(relative, record);
     }
+    Ok(records)
+}
+
+fn open_project_with_binary_backing(
+    scene_path: &Path,
+    project_root: &Path,
+    backing: QualifiedBinaryBacking,
+) -> Result<LiveStage> {
+    let prepared = PreparedDocumentSource::capture(scene_path)?;
+    LiveStage::open_prepared_document_with_binary_backing(
+        scene_path,
+        prepared,
+        Some(project_root),
+        backing,
+    )
 }
 
 fn warm_scene_ready(
@@ -238,7 +267,7 @@ fn warm_scene_ready(
 ) -> Result<(
     SceneCacheDescriptorV3,
     CacheRevisionIdentity,
-    SceneBinaryMirrorsRecord,
+    BTreeMap<String, LayerMirrorRecord>,
 )> {
     let config_hash = default_project_cache_config_hash();
     let store = fixture.cache_store();
@@ -264,12 +293,7 @@ fn warm_scene_ready(
         RuntimeProfile::NativeMedium,
         config_hash,
     )?;
-    let mirrors = expect_current_scene_binary_mirrors(
-        &fixture.mirror_store(),
-        fixture.scene_id,
-        published.generation,
-        published.revision_identity,
-    )?;
+    let mirrors = read_fixture_mirror_records(fixture)?;
     Ok((published, identity, mirrors))
 }
 
@@ -399,26 +423,14 @@ fn three_layer_scene_partial_edit_reuses_unchanged_mirrors_and_requalifies_descr
     let fixture = ThreeLayerSceneFixture::create("Three Layer Partial Edit", 0.0, "rev1")?;
     let (rev1_desc, _rev1_id, rev1_mirrors) = warm_scene_ready(&fixture)?;
     assert_eq!(rev1_desc.state, SceneCacheState::Ready);
-    assert!(
-        fixture
-            .layout()
-            .scene_cache_binary_mirrors_path(fixture.scene_id)
-            .is_file()
-    );
-    assert_eq!(rev1_mirrors.layers.len(), 3);
+    assert_eq!(rev1_mirrors.len(), 3);
 
     let lookup_rev1 = lookup_mirrors(&fixture)?;
     assert_eq!(lookup_rev1.report.matched_layers.len(), 3);
     assert!(lookup_rev1.report.fallback_reasons.is_empty());
-    let lease_rev1 = lookup_rev1
-        .lease
-        .context("lookup with matched mirrors must hold a live CachePinGuard lease")?;
 
-    let live_rev1 = LiveStage::open_project_document_with_binary_backing(
-        &fixture.scene_path,
-        &fixture.root,
-        lookup_rev1.backing,
-    )?;
+    let live_rev1 =
+        open_project_with_binary_backing(&fixture.scene_path, &fixture.root, lookup_rev1.backing)?;
     let admission_rev1 = live_rev1
         .binary_backing_admission()
         .context("binary backing admission missing for rev1")?;
@@ -426,29 +438,18 @@ fn three_layer_scene_partial_edit_reuses_unchanged_mirrors_and_requalifies_descr
     assert_eq!(admission_rev1.visual.admitted.len(), 3);
     assert_eq!(read_detail_tag(&live_rev1)?, "rev1");
     drop(live_rev1);
-    drop(lease_rev1);
 
     // Edit only detail.usda and advance generation before measuring reuse.
     fixture.write_detail_layer(5.0, "rev2")?;
     let config_hash = default_project_cache_config_hash();
-    let rev2_generation = fixture
+    let _rev2_generation = fixture
         .cache_store()
         .advance_generation(fixture.scene_id, config_hash)?;
 
     let live_for_warm = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let rev2_identity = scene_revision_identity_from_snapshot(
-        &fixture.root,
-        fixture.scene_id,
-        RuntimeProfile::NativeMedium,
-        config_hash,
-        &live_for_warm,
-    )?;
-    let prepared_rev2 = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        rev2_generation,
-        &rev2_identity,
-        &live_for_warm,
-    )?;
+    let prepared_rev2 = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_for_warm)?;
     assert_eq!(prepared_rev2.stats.eligible_layers, 3);
     assert_eq!(prepared_rev2.stats.reused_layers, 2);
     assert_eq!(prepared_rev2.stats.generated_layers, 1);
@@ -475,51 +476,42 @@ fn three_layer_scene_partial_edit_reuses_unchanged_mirrors_and_requalifies_descr
     assert_ne!(rev2_desc.generation, rev1_desc.generation);
     assert_ne!(rev2_desc.revision_identity, rev1_desc.revision_identity);
 
-    let rev2_mirrors = expect_current_scene_binary_mirrors(
-        &fixture.mirror_store(),
-        fixture.scene_id,
-        rev2_desc.generation,
-        rev2_desc.revision_identity,
-    )?;
-    assert_eq!(rev2_mirrors.layers.len(), 3);
+    let rev2_mirrors = read_fixture_mirror_records(&fixture)?;
+    assert_eq!(rev2_mirrors.len(), 3);
 
     let root_rel = scene_relative_path(&fixture);
     let assembly_rel = mirror_relative_path(&fixture, "assembly.usda");
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
 
     assert_eq!(
-        rev1_mirrors.layers[&root_rel].mirror_key,
-        rev2_mirrors.layers[&root_rel].mirror_key
+        rev1_mirrors[&root_rel].mirror_key,
+        rev2_mirrors[&root_rel].mirror_key
     );
     assert_eq!(
-        rev1_mirrors.layers[&root_rel].blob_id,
-        rev2_mirrors.layers[&root_rel].blob_id
+        rev1_mirrors[&root_rel].blob_id,
+        rev2_mirrors[&root_rel].blob_id
     );
     assert_eq!(
-        rev1_mirrors.layers[&assembly_rel].mirror_key,
-        rev2_mirrors.layers[&assembly_rel].mirror_key
+        rev1_mirrors[&assembly_rel].mirror_key,
+        rev2_mirrors[&assembly_rel].mirror_key
     );
     assert_eq!(
-        rev1_mirrors.layers[&assembly_rel].blob_id,
-        rev2_mirrors.layers[&assembly_rel].blob_id
+        rev1_mirrors[&assembly_rel].blob_id,
+        rev2_mirrors[&assembly_rel].blob_id
     );
     assert_ne!(
-        rev1_mirrors.layers[&detail_rel].mirror_key,
-        rev2_mirrors.layers[&detail_rel].mirror_key
+        rev1_mirrors[&detail_rel].mirror_key,
+        rev2_mirrors[&detail_rel].mirror_key
     );
     assert_ne!(
-        rev1_mirrors.layers[&detail_rel].blob_id,
-        rev2_mirrors.layers[&detail_rel].blob_id
+        rev1_mirrors[&detail_rel].blob_id,
+        rev2_mirrors[&detail_rel].blob_id
     );
 
     let lookup_rev2 = lookup_mirrors(&fixture)?;
     assert_eq!(lookup_rev2.report.matched_layers.len(), 3);
-    assert!(lookup_rev2.lease.is_some());
-    let live_rev2 = LiveStage::open_project_document_with_binary_backing(
-        &fixture.scene_path,
-        &fixture.root,
-        lookup_rev2.backing,
-    )?;
+    let live_rev2 =
+        open_project_with_binary_backing(&fixture.scene_path, &fixture.root, lookup_rev2.backing)?;
     let admission_rev2 = live_rev2
         .binary_backing_admission()
         .context("binary backing admission missing for rev2")?;
@@ -537,7 +529,6 @@ fn retire_and_interrupted_temp_files_prevent_stale_ready_and_protect_leased_back
     let layout = fixture.layout();
 
     let mirror_blobs: Vec<BlobId> = mirrors
-        .layers
         .values()
         .map(|entry| entry.blob_id.clone())
         .collect();
@@ -546,11 +537,13 @@ fn retire_and_interrupted_temp_files_prevent_stale_ready_and_protect_leased_back
     let mirror_temp = layout
         .cache_layer_mirrors_dir()
         .join(format!(".mirror.{}.tmp", Uuid::new_v4()));
-    let scene_mirror_temp = layout
-        .scene_cache_dir(fixture.scene_id)
-        .join(format!(".binary-mirrors.{}.tmp", Uuid::new_v4()));
+    let shared_blob_temp = layout
+        .shared_cache_objects_dir()
+        .join(format!(".{}.12345.99999.tmp.blob", "a".repeat(64)));
+    let shared_stray_file = layout.shared_cache_objects_dir().join("desktop.ini");
     fs::write(&mirror_temp, b"{interrupted")?;
-    fs::write(&scene_mirror_temp, b"{interrupted")?;
+    fs::write(&shared_blob_temp, b"interrupted-blob")?;
+    fs::write(&shared_stray_file, b"stray")?;
 
     let legacy_store = FilesystemBlobStore::new(layout.scene_cache_objects_dir(fixture.scene_id))?;
     let legacy_blob = legacy_store.put(b"legacy-unleased-payload")?;
@@ -566,12 +559,6 @@ fn retire_and_interrupted_temp_files_prevent_stale_ready_and_protect_leased_back
             .scene_cache_descriptor_path(fixture.scene_id)
             .exists(),
         "retired scene must not retain descriptor.json"
-    );
-    assert!(
-        !layout
-            .scene_cache_binary_mirrors_path(fixture.scene_id)
-            .exists(),
-        "retired scene must not retain binary-mirrors.json"
     );
 
     let shared_store = FilesystemBlobStore::new(layout.shared_cache_objects_dir())?;
@@ -597,7 +584,7 @@ fn retire_and_interrupted_temp_files_prevent_stale_ready_and_protect_leased_back
         );
     }
     assert!(
-        mirror_temp.exists() && scene_mirror_temp.exists(),
+        mirror_temp.exists() && shared_blob_temp.exists(),
         "GC must not sweep temp files while pins are active"
     );
 
@@ -615,8 +602,12 @@ fn retire_and_interrupted_temp_files_prevent_stale_ready_and_protect_leased_back
         "GC must clean orphaned .mirror.*.tmp after pins release"
     );
     assert!(
-        !scene_mirror_temp.exists(),
-        "GC must clean orphaned .binary-mirrors.*.tmp after pins release"
+        !shared_blob_temp.exists(),
+        "GC must clean orphaned .<hex>.<pid>.<nonce>.tmp.blob after pins release"
+    );
+    assert!(
+        shared_stray_file.exists(),
+        "GC must leave stray non-temp files in objects/shared untouched"
     );
     for blob_id in &mirror_blobs {
         assert!(
@@ -635,11 +626,11 @@ fn retire_and_interrupted_temp_files_prevent_stale_ready_and_protect_leased_back
 fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_and_rebuild()
 -> Result<()> {
     let fixture = ThreeLayerSceneFixture::create("Fallback And Rebuild", 0.0, "canonical-ok")?;
-    let (desc, identity, mirrors) = warm_scene_ready(&fixture)?;
+    let (_desc, _identity, mirrors) = warm_scene_ready(&fixture)?;
     let layout = fixture.layout();
     let [root_canon, assembly_canon, detail_canon] = fixture.canonical_layer_paths()?;
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
-    let detail_entry = mirrors.layers[&detail_rel].clone();
+    let detail_entry = mirrors[&detail_rel].clone();
     let detail_blob_path = shared_blob_path(&layout, &detail_entry.blob_id);
     let detail_record_path = fixture
         .mirror_store()
@@ -656,7 +647,7 @@ fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_a
         find_fallback_reason(&lookup_corrupt.report, &detail_canon),
         Some("corrupt_or_missing_blob")
     );
-    let live_corrupt = LiveStage::open_project_document_with_binary_backing(
+    let live_corrupt = open_project_with_binary_backing(
         &fixture.scene_path,
         &fixture.root,
         lookup_corrupt.backing,
@@ -692,16 +683,12 @@ fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_a
         &detail_canon
     ));
     drop(live_corrupt);
-    drop(lookup_corrupt.lease);
 
     // Re-warm restores the corrupted CAS blob while preserving the valid mirror record.
     let live_rewarm = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let rewarm = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        desc.generation,
-        &identity,
-        &live_rewarm,
-    )?;
+    let rewarm = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_rewarm)?;
     assert_eq!(rewarm.stats.reused_layers, 3);
     assert_eq!(rewarm.stats.generated_layers, 0);
     assert_eq!(lookup_mirrors(&fixture)?.report.matched_layers.len(), 3);
@@ -714,17 +701,14 @@ fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_a
         find_fallback_reason(&lookup_missing.report, &detail_canon),
         Some("corrupt_or_missing_blob")
     );
-    drop(lookup_missing.lease);
 
-    fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        desc.generation,
-        &identity,
-        &live_rewarm,
-    )?;
+    fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_rewarm)?;
     assert_eq!(lookup_mirrors(&fixture)?.report.matched_layers.len(), 3);
 
-    // Subcase C: corrupt mirror record JSON aborts GC conservatively.
+    // Subcase C: corrupt mirror record JSON falls back on lookup and is swept
+    // cleanly by GC without aborting collection.
     fs::write(&detail_record_path, b"{not valid json")?;
     let lookup_bad_record = lookup_mirrors(&fixture)?;
     assert_eq!(lookup_bad_record.report.matched_layers.len(), 2);
@@ -732,9 +716,8 @@ fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_a
         find_fallback_reason(&lookup_bad_record.report, &detail_canon),
         Some("corrupt_mirror_record")
     );
-    drop(lookup_bad_record.lease);
 
-    let gc_aborted = collect_garbage(
+    let gc_cleaned = collect_garbage(
         &fixture.root,
         GcPolicy {
             max_retained_revisions_per_target: 0,
@@ -742,18 +725,18 @@ fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_a
         },
     )?;
     assert!(
-        gc_aborted.aborted_reason.is_some(),
-        "GC must abort conservatively when a layer mirror record is corrupt"
+        gc_cleaned.aborted_reason.is_none(),
+        "corrupt layer mirror record must not abort GC: {:?}",
+        gc_cleaned.aborted_reason
     );
-    assert_eq!(gc_aborted.removed_blobs, 0);
-    assert_eq!(gc_aborted.removed_revisions, 0);
+    assert!(
+        !detail_record_path.exists(),
+        "corrupt layer mirror record must be removed by GC"
+    );
 
-    fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        desc.generation,
-        &identity,
-        &live_rewarm,
-    )?;
+    fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_rewarm)?;
     assert_eq!(lookup_mirrors(&fixture)?.report.matched_layers.len(), 3);
 
     // Subcase D: incompatible recipe record stored at current mirror key path.
@@ -776,14 +759,10 @@ fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_a
         ),
         "unexpected fallback reason: {incompatible_reason}"
     );
-    drop(lookup_incompatible.lease);
 
-    fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        desc.generation,
-        &identity,
-        &live_rewarm,
-    )?;
+    fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_rewarm)?;
     assert_eq!(lookup_mirrors(&fixture)?.report.matched_layers.len(), 3);
 
     // Subcase E: cache invalidation barrier suppresses mirror lookup until cleared.
@@ -791,7 +770,6 @@ fn corrupt_missing_incompatible_recipe_and_unsupported_layer_fall_back_to_usda_a
     let lookup_barrier = lookup_mirrors(&fixture)?;
     assert!(lookup_barrier.report.invalidation_barrier_active);
     assert!(lookup_barrier.backing.is_empty());
-    assert!(lookup_barrier.lease.is_none());
 
     clear_cache_invalidation_barrier(&fixture.root)?;
     assert_eq!(lookup_mirrors(&fixture)?.report.matched_layers.len(), 3);
@@ -823,19 +801,9 @@ def Xform "SplineNote"
     fixture.write_root_layer(Some("./unsupported_spline.usda"))?;
     let live_with_unsupported =
         LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let unsupported_identity = scene_revision_identity_from_snapshot(
-        &fixture.root,
-        fixture.scene_id,
-        RuntimeProfile::NativeMedium,
-        default_project_cache_config_hash(),
-        &live_with_unsupported,
-    )?;
-    let unsupported_warm = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        desc.generation.saturating_add(1),
-        &unsupported_identity,
-        &live_with_unsupported,
-    )?;
+    let unsupported_warm = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_with_unsupported)?;
     assert_eq!(
         unsupported_warm.stats.eligible_layers, 4,
         "all 4 canonical .usda layers (3 valid + 1 unsupported spline) must be eligible"
@@ -859,14 +827,13 @@ def Xform "SplineNote"
         find_fallback_reason(&lookup_unsupported.report, &unsupported_canon),
         Some("mirror_missing")
     );
-    let live_unsupported = LiveStage::open_project_document_with_binary_backing(
+    let live_unsupported = open_project_with_binary_backing(
         &fixture.scene_path,
         &fixture.root,
         lookup_unsupported.backing,
     )?;
     assert_eq!(read_detail_tag(&live_unsupported)?, "canonical-ok");
     drop(live_unsupported);
-    drop(lookup_unsupported.lease);
     Ok(())
 }
 
@@ -887,7 +854,7 @@ fn branch_checkout_reuses_retained_layer_mirrors_without_stale_scene_or_anchor()
     );
 
     let (_v1_desc, _v1_id, v1_mirrors) = warm_scene_ready(&fixture)?;
-    assert_eq!(v1_mirrors.layers.len(), 3);
+    assert_eq!(v1_mirrors.len(), 3);
     assert!(
         !Repository::open(&fixture.root)?
             .working_tree_status()?
@@ -901,23 +868,13 @@ fn branch_checkout_reuses_retained_layer_mirrors_without_stale_scene_or_anchor()
     run_git(&fixture.root, &["commit", "-m", "commit v2"]);
 
     let config_hash = default_project_cache_config_hash();
-    let v2_gen = fixture
+    let _v2_gen = fixture
         .cache_store()
         .advance_generation(fixture.scene_id, config_hash)?;
     let live_v2 = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let v2_identity = scene_revision_identity_from_snapshot(
-        &fixture.root,
-        fixture.scene_id,
-        RuntimeProfile::NativeMedium,
-        config_hash,
-        &live_v2,
-    )?;
-    let v2_warm = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        v2_gen,
-        &v2_identity,
-        &live_v2,
-    )?;
+    let v2_warm = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_v2)?;
     assert_eq!(v2_warm.stats.reused_layers, 2);
     assert_eq!(v2_warm.stats.generated_layers, 1);
     drop(live_v2);
@@ -926,13 +883,9 @@ fn branch_checkout_reuses_retained_layer_mirrors_without_stale_scene_or_anchor()
     run_git(&fixture.root, &["checkout", &main_branch]);
     let lookup_v1 = lookup_mirrors(&fixture)?;
     assert_eq!(lookup_v1.report.matched_layers.len(), 3);
-    assert!(lookup_v1.lease.is_some());
 
-    let live_v1 = LiveStage::open_project_document_with_binary_backing(
-        &fixture.scene_path,
-        &fixture.root,
-        lookup_v1.backing,
-    )?;
+    let live_v1 =
+        open_project_with_binary_backing(&fixture.scene_path, &fixture.root, lookup_v1.backing)?;
     assert_eq!(read_detail_tag(&live_v1)?, "branch-v1");
     let expected_root = fs::canonicalize(&fixture.scene_path)?;
     assert_eq!(
@@ -952,22 +905,11 @@ fn branch_checkout_reuses_retained_layer_mirrors_without_stale_scene_or_anchor()
         Some(expected_root)
     );
     drop(live_v1);
-    drop(lookup_v1.lease);
 
     let live_v1_check = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let v1_check_id = scene_revision_identity_from_snapshot(
-        &fixture.root,
-        fixture.scene_id,
-        RuntimeProfile::NativeMedium,
-        config_hash,
-        &live_v1_check,
-    )?;
-    let v1_rewarm = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        v2_gen.saturating_add(1),
-        &v1_check_id,
-        &live_v1_check,
-    )?;
+    let v1_rewarm = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_v1_check)?;
     assert_eq!(v1_rewarm.stats.reused_layers, 3);
     assert_eq!(v1_rewarm.stats.generated_layers, 0);
     assert!(
@@ -1010,32 +952,27 @@ fn deleting_all_caches_leaves_canonical_project_and_git_unchanged_and_reconstruc
     // Lookup cleanly misses and canonical .usda opening still works.
     let lookup_empty = lookup_mirrors(&fixture)?;
     assert!(lookup_empty.backing.is_empty());
-    assert!(lookup_empty.lease.is_none());
-    let live_fallback = LiveStage::open_project_document_with_binary_backing(
-        &fixture.scene_path,
-        &fixture.root,
-        lookup_empty.backing,
-    )?;
+    let live_fallback =
+        open_project_with_binary_backing(&fixture.scene_path, &fixture.root, lookup_empty.backing)?;
     assert_eq!(read_detail_tag(&live_fallback)?, "durable-v1");
     drop(live_fallback);
 
     // Re-warming reconstructs all 3 mirrors and Ready descriptor cleanly.
     let (rebuilt_desc, _rebuilt_id, rebuilt_mirrors) = warm_scene_ready(&fixture)?;
     assert_eq!(rebuilt_desc.state, SceneCacheState::Ready);
-    assert_eq!(rebuilt_mirrors.layers.len(), 3);
+    assert_eq!(rebuilt_mirrors.len(), 3);
     let lookup_rebuilt = lookup_mirrors(&fixture)?;
     assert_eq!(lookup_rebuilt.report.matched_layers.len(), 3);
-    assert!(lookup_rebuilt.lease.is_some());
     Ok(())
 }
 
 #[test]
 fn misassociated_valid_crate_record_is_rejected_on_lookup_and_warm_reuse() -> Result<()> {
     let fixture = ThreeLayerSceneFixture::create("Misassociated Mirror", 0.0, "canonical-a")?;
-    let (desc, identity, mirrors) = warm_scene_ready(&fixture)?;
+    let (_desc, _identity, mirrors) = warm_scene_ready(&fixture)?;
     let [root_canon, assembly_canon, detail_canon] = fixture.canonical_layer_paths()?;
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
-    let detail_entry = mirrors.layers[&detail_rel].clone();
+    let detail_entry = mirrors[&detail_rel].clone();
     let detail_record_path = fixture
         .mirror_store()
         .mirror_record_path(detail_entry.mirror_key);
@@ -1093,11 +1030,8 @@ def Xform "DetailGroup"
         find_fallback_reason(&lookup.report, &detail_canon),
         Some("authored_equivalence_not_proven")
     );
-    let live = LiveStage::open_project_document_with_binary_backing(
-        &fixture.scene_path,
-        &fixture.root,
-        lookup.backing,
-    )?;
+    let live =
+        open_project_with_binary_backing(&fixture.scene_path, &fixture.root, lookup.backing)?;
     assert_eq!(read_detail_tag(&live)?, "canonical-a");
     let admission = live
         .binary_backing_admission()
@@ -1112,17 +1046,13 @@ def Xform "DetailGroup"
         &assembly_canon
     ));
     drop(live);
-    drop(lookup.lease);
 
     // Warm reuse must reject the non-equivalent mirror, re-encode canonical A,
     // and replace the forged record.
     let live_rewarm = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let prepared = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        desc.generation,
-        &identity,
-        &live_rewarm,
-    )?;
+    let prepared = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_rewarm)?;
     assert_eq!(prepared.stats.reused_layers, 2);
     assert_eq!(prepared.stats.generated_layers, 1);
     drop(prepared);
@@ -1136,11 +1066,8 @@ def Xform "DetailGroup"
     let lookup_after = lookup_mirrors(&fixture)?;
     assert_eq!(lookup_after.report.matched_layers.len(), 3);
     assert!(lookup_after.report.fallback_reasons.is_empty());
-    let live_after = LiveStage::open_project_document_with_binary_backing(
-        &fixture.scene_path,
-        &fixture.root,
-        lookup_after.backing,
-    )?;
+    let live_after =
+        open_project_with_binary_backing(&fixture.scene_path, &fixture.root, lookup_after.backing)?;
     assert_eq!(read_detail_tag(&live_after)?, "canonical-a");
     Ok(())
 }
@@ -1149,7 +1076,6 @@ def Xform "DetailGroup"
 fn worker_per_layer_reservation_protects_new_and_reused_blobs_from_concurrent_zero_extra_gc()
 -> Result<()> {
     let fixture = ThreeLayerSceneFixture::create("Per Layer Reservation", 0.0, "rev1")?;
-    let config_hash = default_project_cache_config_hash();
     let shared_store = FilesystemBlobStore::new(fixture.layout().shared_cache_objects_dir())?;
 
     // Pass 1: newly generated blob must survive GC while worker pauses after layer 1.
@@ -1162,21 +1088,10 @@ fn worker_per_layer_reservation_protects_new_and_reused_blobs_from_concurrent_ze
     };
     let worker_root = fixture.root.clone();
     let worker_scene_path = fixture.scene_path.clone();
-    let scene_id = fixture.scene_id;
     let worker_gen = std::thread::spawn(move || -> Result<_> {
         let live = LiveStage::open_project_document(&worker_scene_path, &worker_root)?;
-        let identity = scene_revision_identity_from_snapshot(
-            &worker_root,
-            scene_id,
-            RuntimeProfile::NativeMedium,
-            config_hash,
-            &live,
-        )?;
         LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
             .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-                scene_id,
-                1,
-                &identity,
                 &live,
                 DEFAULT_LAYER_MIRROR_BUDGET,
                 &observer_gen,
@@ -1236,18 +1151,8 @@ fn worker_per_layer_reservation_protects_new_and_reused_blobs_from_concurrent_ze
     let worker_scene_path = fixture.scene_path.clone();
     let worker_reuse = std::thread::spawn(move || -> Result<_> {
         let live = LiveStage::open_project_document(&worker_scene_path, &worker_root)?;
-        let identity = scene_revision_identity_from_snapshot(
-            &worker_root,
-            scene_id,
-            RuntimeProfile::NativeMedium,
-            config_hash,
-            &live,
-        )?;
         LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
             .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-                scene_id,
-                2,
-                &identity,
                 &live,
                 DEFAULT_LAYER_MIRROR_BUDGET,
                 &observer_reuse,
@@ -1329,8 +1234,7 @@ fn lookup_enforces_deterministic_source_layer_count_and_total_byte_budgets() -> 
     }
 
     // Total artifact byte cap admits the sorted prefix and skips the excess layer.
-    let prefix_artifact_bytes =
-        mirrors.layers[&assembly_rel].byte_size + mirrors.layers[&detail_rel].byte_size;
+    let prefix_artifact_bytes = mirrors[&assembly_rel].byte_size + mirrors[&detail_rel].byte_size;
     let total_byte_budget = LayerMirrorBudget {
         max_total_artifact_bytes: prefix_artifact_bytes,
         ..DEFAULT_LAYER_MIRROR_BUDGET
@@ -1414,11 +1318,10 @@ fn invalidation_barrier_committed_before_lock_or_between_lookup_phases_blocks_ad
     assert!(blocked_before_lock.report.invalidation_barrier_active);
     assert!(blocked_before_lock.report.matched_layers.is_empty());
     assert!(blocked_before_lock.backing.is_empty());
-    assert!(blocked_before_lock.lease.is_none());
 
     clear_cache_invalidation_barrier(&fixture.root)?;
 
-    // Case 2: barrier committed strictly between phase 1 and phase 3 drops the lease and blocks admission.
+    // Case 2: barrier committed strictly between phase 1 and phase 3 blocks admission.
     let observer = CommitBarrierAfterPhaseOneObserver {
         triggered: AtomicBool::new(false),
     };
@@ -1435,147 +1338,17 @@ fn invalidation_barrier_committed_before_lock_or_between_lookup_phases_blocks_ad
     assert!(blocked_between_phases.report.invalidation_barrier_active);
     assert!(blocked_between_phases.report.matched_layers.is_empty());
     assert!(blocked_between_phases.backing.is_empty());
-    assert!(blocked_between_phases.lease.is_none());
 
     clear_cache_invalidation_barrier(&fixture.root)?;
     let recovered = lookup_mirrors(&fixture)?;
     assert!(!recovered.report.invalidation_barrier_active);
     assert_eq!(recovered.report.matched_layers.len(), 3);
-    assert!(recovered.lease.is_some());
-    Ok(())
-}
-
-#[test]
-fn obsolete_scene_mirrors_sidecar_is_classified_cleaned_and_does_not_abort_gc() -> Result<()> {
-    let fixture = ThreeLayerSceneFixture::create("Obsolete Sidecar", 0.0, "rev1")?;
-    let (rev1_desc, _rev1_id, rev1_mirrors) = warm_scene_ready(&fixture)?;
-    let sidecar_path = fixture
-        .layout()
-        .scene_cache_binary_mirrors_path(fixture.scene_id);
-    let rev1_sidecar_bytes = fs::read(&sidecar_path)?;
-
-    fixture.write_detail_layer(3.0, "rev2")?;
-    let (rev2_desc, _rev2_id, rev2_mirrors) = warm_scene_ready(&fixture)?;
-    assert!(rev2_desc.generation > rev1_desc.generation);
-
-    // Place the validated older-generation sidecar on disk.
-    write_file_atomic(&sidecar_path, &rev1_sidecar_bytes)?;
-    let state = fixture.mirror_store().classify_scene_binary_mirrors(
-        fixture.scene_id,
-        rev2_desc.generation,
-        rev2_desc.revision_identity,
-    )?;
-    assert_eq!(state, SceneBinaryMirrorsState::Obsolete);
-
-    let gc_retained_obsolete = collect_garbage(&fixture.root, GcPolicy::default())?;
-    assert!(
-        gc_retained_obsolete.aborted_reason.is_none(),
-        "GC must not abort on a validated obsolete binary mirror sidecar: {:?}",
-        gc_retained_obsolete.aborted_reason
-    );
-    let shared_store = FilesystemBlobStore::new(fixture.layout().shared_cache_objects_dir())?;
-    for entry in rev1_mirrors.layers.values() {
-        assert!(
-            shared_store.contains(&entry.blob_id)?,
-            "retained gen1 mirror blob must remain intact"
-        );
-    }
-    for entry in rev2_mirrors.layers.values() {
-        assert!(
-            shared_store.contains(&entry.blob_id)?,
-            "retained gen2 mirror blob must remain intact"
-        );
-    }
-
-    let gc_with_obsolete = collect_garbage(
-        &fixture.root,
-        GcPolicy {
-            max_retained_revisions_per_target: 0,
-            collect_orphaned_temps: true,
-        },
-    )?;
-    assert!(gc_with_obsolete.aborted_reason.is_none());
-
-    assert!(
-        fixture
-            .mirror_store()
-            .clear_obsolete_scene_mirrors_if_current(&rev2_desc)?
-    );
-    assert!(!sidecar_path.exists());
-    assert_eq!(
-        fixture.mirror_store().classify_scene_binary_mirrors(
-            fixture.scene_id,
-            rev2_desc.generation,
-            rev2_desc.revision_identity,
-        )?,
-        SceneBinaryMirrorsState::Absent
-    );
-    assert!(
-        !fixture
-            .mirror_store()
-            .clear_obsolete_scene_mirrors_if_current(&rev2_desc)?
-    );
-
-    // Corrupt JSON sidecar must fail conservatively, abort GC, and never be deleted.
-    write_file_atomic(&sidecar_path, b"{not valid json")?;
-    let gc_corrupt = collect_garbage(&fixture.root, GcPolicy::default())?;
-    assert!(
-        gc_corrupt.aborted_reason.is_some(),
-        "GC must abort conservatively on corrupt binary-mirrors.json"
-    );
-    assert_eq!(gc_corrupt.removed_blobs, 0);
-    assert_eq!(gc_corrupt.removed_revisions, 0);
-    assert!(
-        fixture
-            .mirror_store()
-            .clear_obsolete_scene_mirrors_if_current(&rev2_desc)
-            .is_err(),
-        "cleanup must refuse to delete a corrupt binary-mirrors.json"
-    );
-    assert!(sidecar_path.exists());
-
-    // Future-generation sidecars must fail conservatively, abort GC, and never be deleted.
-    let mut future_record = rev2_mirrors;
-    future_record.generation = rev2_desc.generation.saturating_add(5);
-    future_record.integrity = future_record.compute_integrity()?;
-    future_record.validate()?;
-    write_file_atomic(&sidecar_path, &serde_json::to_vec_pretty(&future_record)?)?;
-
-    assert!(
-        fixture
-            .mirror_store()
-            .classify_scene_binary_mirrors(
-                fixture.scene_id,
-                rev2_desc.generation,
-                rev2_desc.revision_identity,
-            )
-            .is_err()
-    );
-    assert!(
-        fixture
-            .mirror_store()
-            .clear_obsolete_scene_mirrors_if_current(&rev2_desc)
-            .is_err()
-    );
-    assert!(sidecar_path.exists());
-
-    let gc_with_future = collect_garbage(
-        &fixture.root,
-        GcPolicy {
-            max_retained_revisions_per_target: 0,
-            collect_orphaned_temps: true,
-        },
-    )?;
-    assert!(gc_with_future.aborted_reason.is_some());
-    assert_eq!(gc_with_future.removed_blobs, 0);
-    assert_eq!(gc_with_future.removed_revisions, 0);
     Ok(())
 }
 
 #[test]
 fn concurrent_same_key_worker_reuses_committed_winner_without_overwriting_record() -> Result<()> {
     let fixture = ThreeLayerSceneFixture::create("Concurrent Absent Race", 0.0, "winner-v1")?;
-    let config_hash = default_project_cache_config_hash();
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
     let detail_bytes = fs::read(&fixture.detail_path)?;
     let detail_key = HashDigest::new(layer_mirror_key(
@@ -1597,21 +1370,10 @@ fn concurrent_same_key_worker_reuses_committed_winner_without_overwriting_record
 
     let worker_root = fixture.root.clone();
     let worker_scene_path = fixture.scene_path.clone();
-    let scene_id = fixture.scene_id;
     let worker_a = std::thread::spawn(move || -> Result<_> {
         let live = LiveStage::open_project_document(&worker_scene_path, &worker_root)?;
-        let identity = scene_revision_identity_from_snapshot(
-            &worker_root,
-            scene_id,
-            RuntimeProfile::NativeMedium,
-            config_hash,
-            &live,
-        )?;
         LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
             .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-                scene_id,
-                1,
-                &identity,
                 &live,
                 DEFAULT_LAYER_MIRROR_BUDGET,
                 &observer,
@@ -1625,19 +1387,9 @@ fn concurrent_same_key_worker_reuses_committed_winner_without_overwriting_record
 
     // Worker B wins the race and commits valid record + blob while Worker A is paused.
     let live_b = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let identity_b = scene_revision_identity_from_snapshot(
-        &fixture.root,
-        fixture.scene_id,
-        RuntimeProfile::NativeMedium,
-        config_hash,
-        &live_b,
-    )?;
-    let prepared_b = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        1,
-        &identity_b,
-        &live_b,
-    )?;
+    let prepared_b = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_b)?;
     assert_eq!(prepared_b.stats.reused_layers, 1);
     assert_eq!(prepared_b.stats.generated_layers, 2);
     assert_eq!(prepared_b.stats.skipped_layers, 0);
@@ -1684,9 +1436,8 @@ fn concurrent_same_key_worker_reuses_committed_winner_without_overwriting_record
 fn concurrent_repair_worker_reuses_winner_without_overwriting_record() -> Result<()> {
     let fixture = ThreeLayerSceneFixture::create("Concurrent Repair Race", 0.0, "repaired-v1")?;
     let (_desc, _id, mirrors) = warm_scene_ready(&fixture)?;
-    let config_hash = default_project_cache_config_hash();
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
-    let detail_entry = mirrors.layers[&detail_rel].clone();
+    let detail_entry = mirrors[&detail_rel].clone();
     let detail_record_path = fixture
         .mirror_store()
         .mirror_record_path(detail_entry.mirror_key);
@@ -1706,21 +1457,10 @@ fn concurrent_repair_worker_reuses_winner_without_overwriting_record() -> Result
 
     let worker_root = fixture.root.clone();
     let worker_scene_path = fixture.scene_path.clone();
-    let scene_id = fixture.scene_id;
     let worker_a = std::thread::spawn(move || -> Result<_> {
         let live = LiveStage::open_project_document(&worker_scene_path, &worker_root)?;
-        let identity = scene_revision_identity_from_snapshot(
-            &worker_root,
-            scene_id,
-            RuntimeProfile::NativeMedium,
-            config_hash,
-            &live,
-        )?;
         LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
             .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-                scene_id,
-                2,
-                &identity,
                 &live,
                 DEFAULT_LAYER_MIRROR_BUDGET,
                 &observer,
@@ -1734,19 +1474,9 @@ fn concurrent_repair_worker_reuses_winner_without_overwriting_record() -> Result
 
     // Worker B repairs detail.usda while Worker A is paused.
     let live_b = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
-    let identity_b = scene_revision_identity_from_snapshot(
-        &fixture.root,
-        fixture.scene_id,
-        RuntimeProfile::NativeMedium,
-        config_hash,
-        &live_b,
-    )?;
-    let prepared_b = fixture.mirror_store().warm_mirrors_for_sealed_stage(
-        fixture.scene_id,
-        2,
-        &identity_b,
-        &live_b,
-    )?;
+    let prepared_b = fixture
+        .mirror_store()
+        .warm_mirrors_for_sealed_stage(&live_b)?;
     assert_eq!(prepared_b.stats.reused_layers, 2);
     assert_eq!(prepared_b.stats.generated_layers, 1);
     assert_eq!(prepared_b.stats.skipped_layers, 0);
@@ -1780,14 +1510,13 @@ fn concurrent_repair_worker_reuses_winner_without_overwriting_record() -> Result
 fn oversized_corrupt_cas_blob_is_rejected_bounded_without_unbounded_read_or_overwrite() -> Result<()>
 {
     let fixture = ThreeLayerSceneFixture::create("Oversized Blob", 0.0, "bounded-v1")?;
-    let (desc, identity, mirrors) = warm_scene_ready(&fixture)?;
+    let (_desc, _identity, mirrors) = warm_scene_ready(&fixture)?;
     let [root_canon, assembly_canon, detail_canon] = fixture.canonical_layer_paths()?;
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
-    let detail_entry = mirrors.layers[&detail_rel].clone();
+    let detail_entry = mirrors[&detail_rel].clone();
     let detail_blob_path = shared_blob_path(&fixture.layout(), &detail_entry.blob_id);
 
     let max_valid_artifact = mirrors
-        .layers
         .values()
         .map(|entry| entry.byte_size as usize)
         .max()
@@ -1819,15 +1548,11 @@ fn oversized_corrupt_cas_blob_is_rejected_bounded_without_unbounded_read_or_over
         find_fallback_reason(&lookup.report, &detail_canon),
         Some("corrupt_or_missing_blob")
     );
-    drop(lookup.lease);
 
     let live_rewarm = LiveStage::open_project_document(&fixture.scene_path, &fixture.root)?;
     let rewarm = fixture
         .mirror_store()
         .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            fixture.scene_id,
-            desc.generation,
-            &identity,
             &live_rewarm,
             small_budget,
             &super::NoopWarmObserver,
@@ -1873,10 +1598,10 @@ fn rewrite_detail_mirror_with_old_timestamp(
 #[test]
 fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_record() -> Result<()> {
     let fixture = ThreeLayerSceneFixture::create("In Budget Length Corruption", 0.0, "bounded-v2")?;
-    let (desc, identity, mirrors) = warm_scene_ready(&fixture)?;
+    let (_desc, _identity, mirrors) = warm_scene_ready(&fixture)?;
     let [root_canon, assembly_canon, detail_canon] = fixture.canonical_layer_paths()?;
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
-    let detail_entry = mirrors.layers[&detail_rel].clone();
+    let detail_entry = mirrors[&detail_rel].clone();
     let detail_record_path = fixture
         .mirror_store()
         .mirror_record_path(detail_entry.mirror_key);
@@ -1886,12 +1611,11 @@ fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_recor
         rewrite_detail_mirror_with_old_timestamp(&fixture, &detail_record_path, &detail_blob_path)?;
 
     let max_valid_artifact = mirrors
-        .layers
         .values()
         .map(|entry| entry.byte_size as usize)
         .max()
         .unwrap_or(0);
-    let total_valid_artifacts: u64 = mirrors.layers.values().map(|entry| entry.byte_size).sum();
+    let total_valid_artifacts: u64 = mirrors.values().map(|entry| entry.byte_size).sum();
     let cap = max_valid_artifact + 64;
     let bounded_budget = LayerMirrorBudget {
         max_artifact_bytes: cap,
@@ -1928,14 +1652,10 @@ fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_recor
         find_fallback_reason(&lookup_plus_one.report, &detail_canon),
         Some("corrupt_or_missing_blob")
     );
-    drop(lookup_plus_one.lease);
 
     let rewarm_plus_one = fixture
         .mirror_store()
         .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            fixture.scene_id,
-            desc.generation,
-            &identity,
             &live_rewarm,
             bounded_budget,
             &super::NoopWarmObserver,
@@ -1968,14 +1688,10 @@ fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_recor
         find_fallback_reason(&lookup_at_cap.report, &detail_canon),
         Some("corrupt_or_missing_blob")
     );
-    drop(lookup_at_cap.lease);
 
     let rewarm_at_cap = fixture
         .mirror_store()
         .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            fixture.scene_id,
-            desc.generation,
-            &identity,
             &live_rewarm,
             bounded_budget,
             &super::NoopWarmObserver,
@@ -1995,9 +1711,6 @@ fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_recor
     let rewarm_over_cap = fixture
         .mirror_store()
         .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            fixture.scene_id,
-            desc.generation,
-            &identity,
             &live_rewarm,
             bounded_budget,
             &super::NoopWarmObserver,
@@ -2030,14 +1743,10 @@ fn in_budget_length_increasing_cas_corruption_recovers_and_preserves_valid_recor
         find_fallback_reason(&lookup_mismatched.report, &detail_canon),
         Some("corrupt_or_missing_blob")
     );
-    drop(lookup_mismatched.lease);
 
     let rewarm_mismatched = fixture
         .mirror_store()
         .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            fixture.scene_id,
-            desc.generation,
-            &identity,
             &live_rewarm,
             bounded_budget,
             &super::NoopWarmObserver,
@@ -2064,9 +1773,8 @@ fn run_restoration_under_unchanged_record_scenario(
 ) -> Result<()> {
     let fixture = ThreeLayerSceneFixture::create(project_name, 0.0, tag)?;
     let (_desc, _id, mirrors) = warm_scene_ready(&fixture)?;
-    let config_hash = default_project_cache_config_hash();
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
-    let detail_entry = mirrors.layers[&detail_rel].clone();
+    let detail_entry = mirrors[&detail_rel].clone();
     let detail_record_path = fixture
         .mirror_store()
         .mirror_record_path(detail_entry.mirror_key);
@@ -2105,21 +1813,10 @@ fn run_restoration_under_unchanged_record_scenario(
 
     let worker_root = fixture.root.clone();
     let worker_scene_path = fixture.scene_path.clone();
-    let scene_id = fixture.scene_id;
     let worker_a = std::thread::spawn(move || -> Result<_> {
         let live = LiveStage::open_project_document(&worker_scene_path, &worker_root)?;
-        let identity = scene_revision_identity_from_snapshot(
-            &worker_root,
-            scene_id,
-            RuntimeProfile::NativeMedium,
-            config_hash,
-            &live,
-        )?;
         LayerMirrorStore::with_qualification(&worker_root, eligible_all_layers_qualification())
             .warm_mirrors_for_sealed_stage_with_budget_and_observer(
-                scene_id,
-                2,
-                &identity,
                 &live,
                 DEFAULT_LAYER_MIRROR_BUDGET,
                 &observer,
@@ -2211,7 +1908,7 @@ fn lookup_in_materialized_root_reuses_content_matched_mirrors_and_rejects_escape
     let v1_head = repo.head()?.context("missing v1 HEAD commit")?.id().clone();
 
     let (_v1_desc, _v1_id, v1_mirrors) = warm_scene_ready(&fixture)?;
-    assert_eq!(v1_mirrors.layers.len(), 3);
+    assert_eq!(v1_mirrors.len(), 3);
 
     // Advance the active working tree so v1 only exists in Git history while
     // its content-addressed mirrors remain retained in `.usdhub/cache/`.
@@ -2244,7 +1941,6 @@ fn lookup_in_materialized_root_reuses_content_matched_mirrors_and_rejects_escape
         )?;
     assert_eq!(lookup.report.matched_layers.len(), 3);
     assert!(lookup.report.fallback_reasons.is_empty());
-    assert!(lookup.lease.is_some());
     for layer_path in [
         &materialized_scene_canon,
         &materialized_assembly_canon,
@@ -2268,7 +1964,6 @@ fn lookup_in_materialized_root_reuses_content_matched_mirrors_and_rejects_escape
             materialized_root_canon.display()
         );
     }
-    drop(lookup.lease);
 
     // Paths outside `materialized_root` (including active working-tree layers
     // with matching warmed mirrors and external `.usda` files) must be ignored.
@@ -2316,7 +2011,6 @@ fn lookup_in_materialized_root_reuses_content_matched_mirrors_and_rejects_escape
             .is_none()
     );
     assert!(scoped_lookup.backing.layer(&external_canon).is_none());
-    drop(scoped_lookup.lease);
 
     // Passing a mismatched root rejects every materialized layer.
     let wrong_root_lookup = fixture
@@ -2328,7 +2022,6 @@ fn lookup_in_materialized_root_reuses_content_matched_mirrors_and_rejects_escape
         )?;
     assert!(wrong_root_lookup.report.matched_layers.is_empty());
     assert!(wrong_root_lookup.backing.is_empty());
-    assert!(wrong_root_lookup.lease.is_none());
 
     // Tampering with source bytes against a stale proof must be rejected.
     let mut tampered_files = source.source_files().clone();
@@ -2362,7 +2055,6 @@ fn lookup_in_materialized_root_reuses_content_matched_mirrors_and_rejects_escape
         find_fallback_reason(&stale_proof_lookup.report, &materialized_assembly_canon),
         Some("source_proof_mismatch")
     );
-    drop(stale_proof_lookup.lease);
 
     // Modifying a materialized layer to bytes without a persisted mirror falls
     // back for only that layer while reusing unchanged sibling mirrors.
@@ -2415,7 +2107,7 @@ fn open_materialized_stage_reuses_retained_mirrors_and_falls_back_on_deleted_or_
     let v1_head = repo.head()?.context("missing v1 HEAD commit")?.id().clone();
 
     let (_v1_desc, _v1_id, v1_mirrors) = warm_scene_ready(&fixture)?;
-    assert_eq!(v1_mirrors.layers.len(), 3);
+    assert_eq!(v1_mirrors.len(), 3);
 
     // Move the active working tree forward so the historical commit differs
     // from working-tree files.
@@ -2434,24 +2126,17 @@ fn open_materialized_stage_reuses_retained_mirrors_and_falls_back_on_deleted_or_
     repo.materialize_revision(&v1_head, materialized_dir.path())?;
     let materialized_scene = materialized_dir.path().join(scene_relative_path(&fixture));
 
-    // Subcase A: matching retained mirrors in `.usdhub/cache/` are reusable and
-    // `open_materialized_stage` opens the historical commit cleanly.
-    let captured = PreparedDocumentSource::capture(&materialized_scene)?;
-    let fingerprint = captured.source_fingerprint()?;
-    let precheck = fixture
-        .mirror_store()
-        .lookup_binary_backing_for_source_in_root(
-            materialized_dir.path(),
-            captured.source_files(),
-            &fingerprint,
-        )?;
-    assert_eq!(precheck.report.matched_layers.len(), 3);
-    assert!(precheck.lease.is_some());
-    drop(precheck.lease);
-
-    let stage_mirrored = fixture
+    // Subcase A: matching retained mirrors in `.usdhub/cache/` are actually
+    // admitted by `open_materialized_stage`.
+    let (stage_mirrored, report_mirrored) = fixture
         .mirror_store()
         .open_materialized_stage(materialized_dir.path(), &materialized_scene)?;
+    assert_eq!(
+        report_mirrored.matched_layers.len(),
+        3,
+        "mirrored historical open must admit all 3 retained layers"
+    );
+    assert!(report_mirrored.fallback_reasons.is_empty());
     assert_eq!(read_stage_detail_tag(&stage_mirrored)?, "commit-v1");
     assert_eq!(snapshot_canonical_files(&fixture)?, canonical_before);
     assert!(
@@ -2461,11 +2146,10 @@ fn open_materialized_stage_reuses_retained_mirrors_and_falls_back_on_deleted_or_
     );
     drop(stage_mirrored);
 
-    // Subcase B: corrupting a retained mirror CAS blob falls back to canonical
-    // `.usda` cleanly without modifying the active working tree.
+    // Subcase B1: corrupting one retained mirror CAS blob falls back for that
+    // layer while still admitting intact siblings.
     let detail_rel = mirror_relative_path(&fixture, "detail.usda");
-    let detail_blob_path =
-        shared_blob_path(&fixture.layout(), &v1_mirrors.layers[&detail_rel].blob_id);
+    let detail_blob_path = shared_blob_path(&fixture.layout(), &v1_mirrors[&detail_rel].blob_id);
     let mut corrupted = fs::read(&detail_blob_path)?;
     corrupted[0] ^= 0xFF;
     fs::write(&detail_blob_path, &corrupted)?;
@@ -2475,26 +2159,36 @@ fn open_materialized_stage_reuses_retained_mirrors_and_falls_back_on_deleted_or_
             .path()
             .join(mirror_relative_path(&fixture, "detail.usda")),
     )?;
-    let corrupt_lookup = fixture
-        .mirror_store()
-        .lookup_binary_backing_for_source_in_root(
-            materialized_dir.path(),
-            captured.source_files(),
-            &fingerprint,
-        )?;
-    assert_eq!(corrupt_lookup.report.matched_layers.len(), 2);
-    assert!(
-        corrupt_lookup
-            .backing
-            .layer(&materialized_detail_canon)
-            .is_none(),
-        "corrupted CAS blob for historical detail.usda must not be admitted"
-    );
-    drop(corrupt_lookup.lease);
-
-    let stage_corrupt_cache = fixture
+    let (stage_partial_corrupt, report_partial_corrupt) = fixture
         .mirror_store()
         .open_materialized_stage(materialized_dir.path(), &materialized_scene)?;
+    assert_eq!(report_partial_corrupt.matched_layers.len(), 2);
+    assert!(
+        !report_partial_corrupt
+            .matched_layers
+            .contains(&materialized_detail_canon),
+        "corrupted CAS blob for historical detail.usda must not be admitted"
+    );
+    assert_eq!(
+        find_fallback_reason(&report_partial_corrupt, &materialized_detail_canon),
+        Some("corrupt_or_missing_blob")
+    );
+    assert_eq!(read_stage_detail_tag(&stage_partial_corrupt)?, "commit-v1");
+    drop(stage_partial_corrupt);
+
+    // Subcase B2: corrupting all retained mirror CAS blobs falls back cleanly
+    // with zero admitted layers.
+    for record in v1_mirrors.values() {
+        let blob_path = shared_blob_path(&fixture.layout(), &record.blob_id);
+        fs::write(&blob_path, b"corrupt-all-historical-mirrors")?;
+    }
+    let (stage_corrupt_cache, report_corrupt_cache) = fixture
+        .mirror_store()
+        .open_materialized_stage(materialized_dir.path(), &materialized_scene)?;
+    assert!(
+        report_corrupt_cache.matched_layers.is_empty(),
+        "fully corrupt mirror cache must admit zero layers"
+    );
     assert_eq!(read_stage_detail_tag(&stage_corrupt_cache)?, "commit-v1");
     assert_eq!(snapshot_canonical_files(&fixture)?, canonical_before);
     assert!(
@@ -2505,14 +2199,18 @@ fn open_materialized_stage_reuses_retained_mirrors_and_falls_back_on_deleted_or_
     drop(stage_corrupt_cache);
 
     // Subcase C: deleting `.usdhub/cache/` falls back to canonical `.usda`
-    // cleanly without recreating cache state or modifying the working tree.
+    // cleanly with zero admitted layers and without recreating cache state.
     let cache_dir = fixture.layout().cache_dir();
     fs::remove_dir_all(&cache_dir)?;
     assert!(!cache_dir.exists());
 
-    let stage_deleted_cache = fixture
+    let (stage_deleted_cache, report_deleted_cache) = fixture
         .mirror_store()
         .open_materialized_stage(materialized_dir.path(), &materialized_scene)?;
+    assert!(
+        report_deleted_cache.matched_layers.is_empty(),
+        "deleted mirror cache must admit zero layers"
+    );
     assert_eq!(read_stage_detail_tag(&stage_deleted_cache)?, "commit-v1");
     assert!(
         !cache_dir.exists(),
@@ -2524,5 +2222,235 @@ fn open_materialized_stage_reuses_retained_mirrors_and_falls_back_on_deleted_or_
             .working_tree_status()?
             .dirty
     );
+    Ok(())
+}
+
+#[test]
+fn stray_and_corrupt_entries_in_layer_mirrors_do_not_abort_gc() -> Result<()> {
+    let fixture = ThreeLayerSceneFixture::create("Stray And Corrupt Mirrors", 0.0, "rev1")?;
+    let (_desc, _id, mirrors) = warm_scene_ready(&fixture)?;
+    let layout = fixture.layout();
+    let mirrors_dir = layout.cache_layer_mirrors_dir();
+
+    let desktop_ini = mirrors_dir.join("desktop.ini");
+    let conflict_copy = mirrors_dir.join(format!("{} (1).json", "a".repeat(64)));
+    let stray_subdir = mirrors_dir.join("sync-conflict-dir");
+    let corrupt_json_record = mirrors_dir.join(format!("{}.json", "b".repeat(64)));
+    let mismatched_key_record = mirrors_dir.join(format!("{}.json", "c".repeat(64)));
+
+    fs::write(&desktop_ini, b"[.ShellClassInfo]\n")?;
+    fs::write(&conflict_copy, b"cloud-sync-conflict")?;
+    fs::create_dir(&stray_subdir)?;
+    fs::write(&corrupt_json_record, b"{not valid json")?;
+    let valid_record = mirrors.values().next().context("missing warmed mirror")?;
+    fs::write(
+        &mismatched_key_record,
+        serde_json::to_vec_pretty(valid_record)?,
+    )?;
+
+    let report = collect_garbage(&fixture.root, GcPolicy::default())?;
+    assert!(
+        report.aborted_reason.is_none(),
+        "stray and corrupt mirror entries must not abort GC: {:?}",
+        report.aborted_reason
+    );
+    assert!(desktop_ini.is_file(), "desktop.ini must be left untouched");
+    assert!(
+        conflict_copy.is_file(),
+        "sync-conflict copy must be left untouched"
+    );
+    assert!(
+        stray_subdir.is_dir(),
+        "stray non-symlink subdirectory must be left untouched"
+    );
+    assert!(
+        !corrupt_json_record.exists(),
+        "corrupt hex mirror record must be removed by GC"
+    );
+    assert!(
+        !mismatched_key_record.exists(),
+        "key-mismatched hex mirror record must be removed by GC"
+    );
+    Ok(())
+}
+
+#[test]
+fn collect_garbage_cleans_stale_pin_files_and_orphan_leases_while_preserving_active_pins()
+-> Result<()> {
+    let fixture = ThreeLayerSceneFixture::create("Stale Pin Cleanup", 0.0, "rev1")?;
+    let (_desc, _id, _mirrors) = warm_scene_ready(&fixture)?;
+    let pins_dir = fixture.layout().cache_pins_dir();
+
+    for _ in 0..10 {
+        let lookup = lookup_mirrors(&fixture)?;
+        assert_eq!(lookup.report.matched_layers.len(), 3);
+    }
+
+    let orphan_lease = pins_dir.join(format!("{}.lease", Uuid::new_v4()));
+    fs::write(&orphan_lease, b"")?;
+
+    let pin_entry_count = || -> Result<usize> {
+        if !pins_dir.is_dir() {
+            return Ok(0);
+        }
+        Ok(fs::read_dir(&pins_dir)?.count())
+    };
+    assert!(
+        pin_entry_count()? >= 21,
+        "repeated lookups plus orphan lease must create stale pin files before GC"
+    );
+
+    let active_pin = CachePinGuard::acquire(&fixture.root, Vec::new(), Vec::new())?;
+    let active_json = pins_dir.join(format!("{}.json", active_pin.pin_id()));
+    let active_lease = pins_dir.join(format!("{}.lease", active_pin.pin_id()));
+
+    let gc_with_active = collect_garbage(&fixture.root, GcPolicy::default())?;
+    assert!(
+        gc_with_active.aborted_reason.is_none(),
+        "GC with active pin failed: {:?}",
+        gc_with_active.aborted_reason
+    );
+    assert!(active_json.is_file() && active_lease.is_file());
+    assert!(
+        !orphan_lease.exists(),
+        "unlocked orphan lease must be swept"
+    );
+    assert_eq!(
+        pin_entry_count()?,
+        2,
+        "only the active pin's .json and .lease files should remain"
+    );
+
+    drop(active_pin);
+    let gc_after_drop = collect_garbage(&fixture.root, GcPolicy::default())?;
+    assert!(
+        gc_after_drop.aborted_reason.is_none(),
+        "GC after pin release failed: {:?}",
+        gc_after_drop.aborted_reason
+    );
+    assert_eq!(
+        pin_entry_count()?,
+        0,
+        "all stale pin files must be cleaned once no pins are active"
+    );
+    Ok(())
+}
+
+fn write_synthetic_mirror_record(
+    store: &LayerMirrorStore,
+    seed: &[u8],
+    blob_id: BlobId,
+    byte_size: u64,
+    created_at_unix_secs: u64,
+) -> Result<(LayerMirrorRecord, PathBuf)> {
+    let canonical_blake3 = HashDigest::new(*blake3::hash(seed).as_bytes());
+    let mirror_key = HashDigest::new(layer_mirror_key(
+        *canonical_blake3.as_bytes(),
+        BINARY_BACKING_RECIPE_ID,
+        LAYER_MIRROR_CONTEXT_ID,
+    ));
+    let mut record = LayerMirrorRecord {
+        schema_version: LAYER_MIRROR_RECORD_SCHEMA_VERSION,
+        mirror_key,
+        canonical_blake3,
+        recipe_id: BINARY_BACKING_RECIPE_ID.to_owned(),
+        context_id: LAYER_MIRROR_CONTEXT_ID.to_owned(),
+        blob_id,
+        byte_size,
+        created_at_unix_secs,
+        integrity: HashDigest::new([0; 32]),
+    };
+    record.integrity = record.compute_integrity()?;
+    record.validate()?;
+    let dir = store.layout().cache_layer_mirrors_dir();
+    fs::create_dir_all(&dir)?;
+    let path = store.mirror_record_path(mirror_key);
+    fs::write(&path, serde_json::to_vec_pretty(&record)?)?;
+    Ok((record, path))
+}
+
+#[test]
+fn extra_layer_mirror_gc_enforces_default_cap_byte_budget_and_newest_first_eviction() -> Result<()>
+{
+    // Part A: newest-first eviction ordering and explicit byte-budget cap.
+    let fixture = ThreeLayerSceneFixture::create("Extra Mirror Budgets", 0.0, "rev1")?;
+    let store = fixture.mirror_store();
+    let layout = fixture.layout();
+
+    let (old_rec, old_path) =
+        write_synthetic_mirror_record(&store, b"layer-old", BlobId("1".repeat(64)), 1_000, 100)?;
+    let (mid_rec, mid_path) =
+        write_synthetic_mirror_record(&store, b"layer-mid", BlobId("2".repeat(64)), 1_000, 200)?;
+    let (new_rec, new_path) =
+        write_synthetic_mirror_record(&store, b"layer-new", BlobId("3".repeat(64)), 1_000, 300)?;
+
+    let mut reachable_count = BTreeSet::new();
+    let removable_count = collect_layer_mirror_gc_plan(&layout, &mut reachable_count, 2, u64::MAX)?;
+    assert_eq!(removable_count, vec![old_path.clone()]);
+    assert!(reachable_count.contains(&new_rec.blob_id));
+    assert!(reachable_count.contains(&mid_rec.blob_id));
+    assert!(!reachable_count.contains(&old_rec.blob_id));
+
+    let mut reachable_bytes = BTreeSet::new();
+    let removable_bytes = collect_layer_mirror_gc_plan(&layout, &mut reachable_bytes, 10, 2_000)?;
+    assert_eq!(removable_bytes, vec![old_path]);
+    assert!(reachable_bytes.contains(&new_rec.blob_id));
+    assert!(reachable_bytes.contains(&mid_rec.blob_id));
+    assert!(!reachable_bytes.contains(&old_rec.blob_id));
+
+    let mut reachable_one_byte_cap = BTreeSet::new();
+    let removable_tight =
+        collect_layer_mirror_gc_plan(&layout, &mut reachable_one_byte_cap, 10, 1_500)?;
+    let mut expected_tight = vec![mid_path, store.mirror_record_path(old_rec.mirror_key)];
+    expected_tight.sort();
+    assert_eq!(removable_tight, expected_tight);
+    assert!(reachable_one_byte_cap.contains(&new_rec.blob_id));
+    assert!(!reachable_one_byte_cap.contains(&mid_rec.blob_id));
+    assert!(!reachable_one_byte_cap.contains(&old_rec.blob_id));
+    fs::remove_file(&new_path)?;
+    fs::remove_file(store.mirror_record_path(mid_rec.mirror_key))?;
+    fs::remove_file(store.mirror_record_path(old_rec.mirror_key))?;
+
+    // Part B: default GcPolicy retains unreferenced extra mirrors within the
+    // default budget, whereas zero-extra GcPolicy sweeps them.
+    let (_desc, _id, mirrors) = warm_scene_ready(&fixture)?;
+    fixture.cache_store().retire_scene(fixture.scene_id)?;
+    let revisions_dir = layout.cache_revisions_dir();
+    if revisions_dir.is_dir() {
+        fs::remove_dir_all(&revisions_dir)?;
+    }
+
+    let gc_default = collect_garbage(&fixture.root, GcPolicy::default())?;
+    assert!(gc_default.aborted_reason.is_none());
+    let shared_store = FilesystemBlobStore::new(layout.shared_cache_objects_dir())?;
+    for record in mirrors.values() {
+        assert!(
+            store.mirror_record_path(record.mirror_key).is_file(),
+            "default GC policy must retain unreferenced extra layer mirrors within budget"
+        );
+        assert!(
+            shared_store.contains(&record.blob_id)?,
+            "default GC policy must retain blobs rooted by extra layer mirrors"
+        );
+    }
+
+    let gc_zero_extra = collect_garbage(
+        &fixture.root,
+        GcPolicy {
+            max_retained_revisions_per_target: 0,
+            collect_orphaned_temps: true,
+        },
+    )?;
+    assert!(gc_zero_extra.aborted_reason.is_none());
+    for record in mirrors.values() {
+        assert!(
+            !store.mirror_record_path(record.mirror_key).exists(),
+            "zero-extra GC policy must evict unreferenced layer mirrors"
+        );
+        assert!(
+            !shared_store.contains(&record.blob_id)?,
+            "zero-extra GC policy must sweep unreferenced mirror blobs"
+        );
+    }
     Ok(())
 }

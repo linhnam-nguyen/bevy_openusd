@@ -18,7 +18,7 @@ use usd_bevy::live::{BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, Prepared
 use usd_git::{GitRepository, Repository, RevisionId};
 use usd_model::{EntityKey, EntitySnapshot, HashDigest, SnapshotSource};
 use usd_project::{ProjectId, SceneId};
-use usd_semantic::SemanticConfig;
+use usd_semantic::{SemanticConfig, SemanticExtractor};
 use viewport_protocol::{EditorOperation, ViewportCommand, ViewportEvent};
 
 use super::*;
@@ -26,7 +26,7 @@ use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
 use crate::cache::SceneCacheStore;
 use crate::cache::contract::{SceneCacheDescriptorV3, SceneCacheState};
 use crate::cache::layer_mirror::LayerMirrorStore;
-use crate::cache::layer_mirror::tests::eligible_all_layers_qualification;
+use crate::cache::layer_mirror::policy::fixtures::eligible_all_layers_qualification;
 use crate::cache::warming::ProjectCacheWarmQueue;
 use crate::project::storage::ProjectStorageLayout;
 use crate::viewport::stage::{SceneCacheOwnershipContext, StageHandle};
@@ -369,9 +369,14 @@ struct HistoricalFallbackCheck<'a> {
 
 impl HistoricalFallbackCheck<'_> {
     fn verify(&self, label: &str) -> Result<()> {
-        let stage = self
+        let (stage, report) = self
             .mirror_store
             .open_materialized_stage(self.materialized_root, self.materialized_scene_path)?;
+        assert!(
+            report.matched_layers.is_empty(),
+            "{label}: fallback open must admit zero binary mirrors, got {:?}",
+            report.matched_layers
+        );
         assert_prim_presence(
             &stage,
             &["/SceneRoot/HistoricalV1Mesh"],
@@ -387,7 +392,7 @@ impl HistoricalFallbackCheck<'_> {
         )?;
         assert_eq!(
             &snapshot.entities, self.expected_entities,
-            "{label}: fallback semantic snapshot must match mirror-backed v1 snapshot"
+            "{label}: fallback semantic snapshot must match baseline v1 canonical snapshot"
         );
         assert_eq!(
             &self.fixture.snapshot_worktree()?,
@@ -670,7 +675,6 @@ fn save_uncommitted_scene_reopens_with_owned_binary_mirror_and_clean_gix_cache_e
         !layer.is_mapped(),
         "dirty worktree mirror backing must use safe owned buffers"
     );
-    drop(lookup.lease);
     Ok(())
 }
 
@@ -880,7 +884,6 @@ fn external_modification_and_branch_switch_reject_stale_mirrors_and_reuse_exact_
             registry_contains_layer(&lookup_a.report.matched_layers, &canonical_scene),
             "returning to branch A should reuse its retained per-layer mirror by exact content key"
         );
-        drop(lookup_a.lease);
 
         let stage_a = fixture.open_scene(3, None)?;
         assert_scene_mirror_admitted(&stage_a, &canonical_scene, "branch A reopen")?;
@@ -922,35 +925,50 @@ fn historical_materialization_uses_read_only_mirror_and_falls_back_on_deleted_or
         eligible_all_layers_qualification(),
     );
 
-    let materialized_stage =
+    let (materialized_stage, mirrored_report) =
         mirror_store.open_materialized_stage(&materialized.root, &materialized_scene_path)?;
+    assert_eq!(
+        mirrored_report.matched_layers.len(),
+        1,
+        "historical open_materialized_stage must actually admit the retained v1 mirror"
+    );
     assert_prim_presence(
         &materialized_stage,
         &["/SceneRoot/HistoricalV1Mesh"],
         &["/SceneRoot/HistoricalV2Mesh"],
     );
+    let mirrored_stage_snapshot = SemanticExtractor::new(SemanticConfig::default()).extract(
+        &materialized_stage,
+        SnapshotSource::GitCommit {
+            oid: v1_rev.to_string(),
+        },
+    )?;
 
-    let regen_mirror_dir = tempfile::tempdir()?;
-    let snapshot_via_mirror = crate::semantic::store::regenerate_git_snapshot(
+    let regen_baseline_dir = tempfile::tempdir()?;
+    let canonical_v1_snapshot = crate::semantic::store::regenerate_git_snapshot(
         &fixture.project_root,
         &v1_rev,
-        regen_mirror_dir.path(),
+        regen_baseline_dir.path(),
         &scene_relative,
         SemanticConfig::default(),
     )?;
     assert_eq!(
-        snapshot_via_mirror.source,
+        canonical_v1_snapshot.source,
         SnapshotSource::GitCommit {
             oid: v1_rev.to_string(),
         }
     );
-    let mirror_prim_paths: BTreeSet<String> = snapshot_via_mirror
+    assert_eq!(
+        mirrored_stage_snapshot.entities, canonical_v1_snapshot.entities,
+        "mirror-backed historical stage must match canonical regenerate_git_snapshot semantics"
+    );
+    let snapshot_prim_paths: BTreeSet<String> = canonical_v1_snapshot
         .entities
         .values()
         .map(|entity| entity.prim_path.clone())
         .collect();
-    assert!(mirror_prim_paths.contains("/SceneRoot/HistoricalV1Mesh"));
-    assert!(!mirror_prim_paths.contains("/SceneRoot/HistoricalV2Mesh"));
+    assert!(snapshot_prim_paths.contains("/SceneRoot/HistoricalV1Mesh"));
+    assert!(!snapshot_prim_paths.contains("/SceneRoot/HistoricalV2Mesh"));
     assert_eq!(
         fixture.snapshot_worktree()?,
         active_v2_snapshot,
@@ -964,7 +982,7 @@ fn historical_materialization_uses_read_only_mirror_and_falls_back_on_deleted_or
         materialized_scene_path: &materialized_scene_path,
         scene_relative: &scene_relative,
         v1_rev: &v1_rev,
-        expected_entities: &snapshot_via_mirror.entities,
+        expected_entities: &canonical_v1_snapshot.entities,
         active_v2_snapshot: &active_v2_snapshot,
     };
 

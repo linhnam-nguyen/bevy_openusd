@@ -1,6 +1,9 @@
 use openusd::usd::Stage;
 use openusd::vt::Value;
 
+use super::ops::{
+    UsdWriteFormat, classify_usd_write_destination, save_stage_as_usda, write_layer_as_usda_atomic,
+};
 use super::*;
 
 fn stage_with(root: &str) -> Stage {
@@ -312,90 +315,135 @@ fn classify_usd_write_destination_handles_supported_and_unsupported_extensions()
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn exclusive_sibling_temp_collision_preserves_unowned_file_bytes() {
+fn save_stage_as_preserves_symlink_target_and_unix_mode_for_usda_and_usd() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
     let dir = tempfile::tempdir().expect("create temp dir");
-    let sentinel = b"unowned-sentinel";
-    let colliding_zero = dir.path().join("candidate-0.tmp");
-    let colliding_one = dir.path().join("candidate-1.tmp");
-    std::fs::write(&colliding_zero, sentinel).unwrap();
+    let stage = stage_with("/World");
+    define_prim(&stage, "/World/SymlinkTargetSaved", "Cube").unwrap();
 
-    let (file, owned) = ops::create_exclusive_sibling_temp(dir.path(), 4, |attempt| {
-        format!("candidate-{attempt}.tmp")
-    })
-    .expect("attempt 1 should succeed when attempt 0 collides");
-    assert_eq!(owned.path(), colliding_one.as_path());
-    drop(file);
-    assert_eq!(std::fs::read(&colliding_zero).unwrap(), sentinel);
-    drop(owned);
-    assert!(
-        !colliding_one.exists(),
-        "dropping guard should remove the owned sibling temp"
-    );
-    assert_eq!(
-        std::fs::read(&colliding_zero).unwrap(),
-        sentinel,
-        "unowned colliding file must remain intact"
-    );
+    for (target_name, link_name) in [("scene.usda", "link.usda"), ("scene.usd", "link.usd")] {
+        let target = dir.path().join(target_name);
+        let link = dir.path().join(link_name);
+        std::fs::write(&target, b"#usda 1.0\ndef Xform \"Old\" {}\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
 
-    std::fs::write(&colliding_one, sentinel).unwrap();
-    let exhausted = ops::create_exclusive_sibling_temp(dir.path(), 2, |attempt| {
-        format!("candidate-{attempt}.tmp")
-    });
-    let err = exhausted.expect_err("all colliding attempts must fail");
-    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-    assert_eq!(std::fs::read(&colliding_zero).unwrap(), sentinel);
-    assert_eq!(std::fs::read(&colliding_one).unwrap(), sentinel);
+        save_stage_as(&stage, link.to_str().unwrap()).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{link_name} must remain a symlink after save_stage_as"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            text.starts_with("#usda 1.0"),
+            "{target_name} must hold canonical UTF-8 USDA text"
+        );
+        assert!(
+            text.contains("SymlinkTargetSaved"),
+            "{target_name} must receive the newly saved stage content"
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "{target_name} must preserve its existing Unix mode 0o640"
+        );
+    }
 }
 
 #[test]
-fn owned_sibling_temp_cleans_only_owned_file_on_failure_and_keeps_destination_on_disarm() {
+fn canonical_usda_writer_writes_utf8_text_atomically_and_rejects_invalid_destinations() {
     let dir = tempfile::tempdir().expect("create temp dir");
+    let stage = stage_with("/World");
+    define_prim(&stage, "/World/UpdatedPrim", "Sphere").unwrap();
+
     let unrelated = dir.path().join("unrelated.usda");
     let unrelated_bytes = b"#usda 1.0\ndef Xform \"Unrelated\" {}\n";
     std::fs::write(&unrelated, unrelated_bytes).unwrap();
 
-    let existing_dir = dir.path().join("blocked.usda");
-    std::fs::create_dir(&existing_dir).unwrap();
+    // Both `.usda` and `.usd` write canonical UTF-8 USDA text (never binary
+    // USDC), overwrite existing files cleanly, and leave no stray temp files.
+    for file_name in ["scene.usda", "scene.usd"] {
+        let dest = dir.path().join(file_name);
+        std::fs::write(&dest, b"#usda 1.0\ndef Xform \"Before\" {}\n").unwrap();
+        save_stage_as(&stage, dest.to_str().unwrap()).unwrap();
+
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            bytes.starts_with(b"#usda 1.0"),
+            "{file_name} must start with USDA header"
+        );
+        assert!(
+            !bytes.starts_with(b"PXR-USDC"),
+            "{file_name} must not contain binary USDC magic"
+        );
+        let text = String::from_utf8(bytes).expect("canonical output must be valid UTF-8");
+        assert!(text.contains("UpdatedPrim"));
+
+        let reopened = Stage::builder()
+            .schema_registry(openusd_schemas::schema_registry())
+            .open(dest.to_str().unwrap())
+            .unwrap();
+        assert!(prim_exists(&reopened, "/World/UpdatedPrim"));
+    }
+
+    let direct_usda = dir.path().join("direct_copy.usda");
+    save_stage_as_usda(&stage, direct_usda.to_str().unwrap()).unwrap();
     assert!(
-        ops::replace_with_exclusive_sibling(dir.path(), &existing_dir, b"#usda 1.0\n").is_err(),
-        "renaming onto an existing directory must fail"
+        std::fs::read(&direct_usda)
+            .unwrap()
+            .starts_with(b"#usda 1.0")
     );
+
+    let layer_copy = dir.path().join("layer_copy.usd");
+    write_layer_as_usda_atomic(&stage.root_layer(), &layer_copy).unwrap();
+    assert!(
+        std::fs::read(&layer_copy)
+            .unwrap()
+            .starts_with(b"#usda 1.0")
+    );
+
+    // Binary targets, unsupported extensions, missing parents, and directory
+    // targets are refused without touching existing bytes.
+    let sentinel = b"existing-sentinel-bytes";
+    for forbidden_name in ["reject.usdc", "reject.usdz", "reject.txt", "reject_no_ext"] {
+        let target = dir.path().join(forbidden_name);
+        std::fs::write(&target, sentinel).unwrap();
+        assert!(
+            save_stage_as_usda(&stage, target.to_str().unwrap()).is_err(),
+            "save_stage_as_usda must refuse {forbidden_name}"
+        );
+        assert!(
+            write_layer_as_usda_atomic(&stage.root_layer(), &target).is_err(),
+            "write_layer_as_usda_atomic must refuse {forbidden_name}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), sentinel);
+    }
+
+    let missing_parent = dir.path().join("missing_dir").join("out.usda");
+    assert!(save_stage_as_usda(&stage, missing_parent.to_str().unwrap()).is_err());
+    assert!(write_layer_as_usda_atomic(&stage.root_layer(), &missing_parent).is_err());
+
+    let dir_target = dir.path().join("blocked.usda");
+    std::fs::create_dir(&dir_target).unwrap();
+    assert!(save_stage_as_usda(&stage, dir_target.to_str().unwrap()).is_err());
+    assert!(write_layer_as_usda_atomic(&stage.root_layer(), &dir_target).is_err());
+
     assert_eq!(std::fs::read(&unrelated).unwrap(), unrelated_bytes);
-    let stray_on_error: Vec<_> = std::fs::read_dir(dir.path())
+    let stray_temps: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".nemeton-usda-") && name.ends_with(".tmp"))
+        .filter(|name| name.ends_with(".tmp"))
         .collect();
     assert!(
-        stray_on_error.is_empty(),
-        "failed replace left stray sibling temp files: {stray_on_error:?}"
+        stray_temps.is_empty(),
+        "safe output writes must not leave stray temp files: {stray_temps:?}"
     );
-
-    let destination = dir.path().join("fresh.usda");
-    let payload = b"#usda 1.0\ndef Xform \"Fresh\" {}\n";
-    ops::replace_with_exclusive_sibling(dir.path(), &destination, payload).unwrap();
-    assert_eq!(std::fs::read(&destination).unwrap(), payload);
-    let stray_on_success: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".nemeton-usda-") && name.ends_with(".tmp"))
-        .collect();
-    assert!(
-        stray_on_success.is_empty(),
-        "successful replace left stray sibling temp files: {stray_on_success:?}"
-    );
-
-    let (mut file, mut owned) = ops::create_exclusive_sibling_temp(dir.path(), 4, |attempt| {
-        format!("disarm-{attempt}.tmp")
-    })
-    .unwrap();
-    let disarmed_path = owned.path().to_path_buf();
-    std::io::Write::write_all(&mut file, b"kept").unwrap();
-    drop(file);
-    owned.disarm();
-    drop(owned);
-    assert_eq!(std::fs::read(&disarmed_path).unwrap(), b"kept");
 }

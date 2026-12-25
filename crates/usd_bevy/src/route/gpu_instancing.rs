@@ -62,7 +62,7 @@ mod spatial_chunks;
 pub(in crate::route) use picking::MAX_TRIANGLE_WORK;
 pub use picking::{GpuPointHit, GpuPointPickResult, GpuPointPicker};
 use shadows::{DrawShadowIndirect, ShadowBuffers, cull_shadow_instances, prepare_shadow_draws};
-pub(in crate::route) use spatial_chunks::order_rows_spatially;
+pub(in crate::route) use spatial_chunks::order_rows_for_prototype;
 
 /// Instances per chunk: one buffer, one culling dispatch, one bounding box.
 pub(crate) const CHUNK: usize = 1 << 20;
@@ -1440,6 +1440,47 @@ pub(crate) fn existing_draws(world: &World, instancer: Entity) -> HashMap<DrawKe
         .flat_map(|children| children.iter())
         .filter_map(|entity| Some((world.get::<UsdInstancedDraw>(entity)?.key, entity)))
         .collect()
+}
+
+pub(in crate::route) fn previous_prototype_orders(
+    world: &World,
+    instancer: Entity,
+    capacity: usize,
+) -> HashMap<usize, Vec<i64>> {
+    let mut per_prototype: HashMap<usize, Vec<(usize, &[i64])>> = HashMap::default();
+    for child in world
+        .get::<Children>(instancer)
+        .into_iter()
+        .flat_map(|children| children.iter())
+    {
+        let Some(draw) = world.get::<UsdInstancedDraw>(child) else {
+            continue;
+        };
+        if draw.key.part == 0 {
+            per_prototype
+                .entry(draw.key.prototype)
+                .or_default()
+                .push((draw.key.chunk, draw.chunk.logical_ids.as_slice()));
+        }
+    }
+
+    let mut orders = HashMap::with_capacity(per_prototype.len());
+    for (prototype, mut chunks) in per_prototype {
+        chunks.sort_unstable_by_key(|&(chunk_index, _)| chunk_index);
+        let contiguous = chunks.iter().enumerate().all(|(idx, &(chunk_index, ids))| {
+            chunk_index == idx && (idx + 1 == chunks.len() || ids.len() == capacity)
+        });
+        if !contiguous {
+            continue;
+        }
+        let total_len: usize = chunks.iter().map(|(_, ids)| ids.len()).sum();
+        let mut logical_ids = Vec::with_capacity(total_len);
+        for (_, ids) in chunks {
+            logical_ids.extend_from_slice(ids);
+        }
+        orders.insert(prototype, logical_ids);
+    }
+    orders
 }
 
 pub(in crate::route) fn reconcile_draws(

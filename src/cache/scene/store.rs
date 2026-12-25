@@ -196,10 +196,6 @@ impl SceneCacheStore {
             if super::super::sync::qualify_cache_file(&path, false)? {
                 super::super::gc::safe_remove_cache_file(&root, &path)?;
             }
-            let mirrors_path = self.layout.scene_cache_binary_mirrors_path(scene_id);
-            if super::super::sync::qualify_cache_file(&mirrors_path, false)? {
-                super::super::gc::safe_remove_cache_file(&root, &mirrors_path)?;
-            }
             Ok(retired_generation)
         })
     }

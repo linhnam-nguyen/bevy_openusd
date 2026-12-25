@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use usd_model::{BlobId, HashDigest};
 use uuid::Uuid;
 
+use crate::cache::gc::safe_remove_cache_file;
 use crate::cache::is_valid_lower_hex_64;
 use crate::cache::sync::{
     qualified_cache_root, qualify_cache_directory, qualify_cache_entry, unix_now_secs,
@@ -150,9 +151,10 @@ impl CachePinGuard {
 }
 
 /// Inspect leases under the same Project transaction as GC and pin admission.
-/// Invalid or pre-migration records remain protected by aborting collection.
-/// Stale valid lease files are not reachability roots; they can be cleaned by
-/// an explicit maintenance operation after complete qualification.
+/// Invalid or pre-migration active records remain protected by aborting
+/// collection. Once all pin entries validate cleanly, inactive current-schema
+/// pin records (`.json` first, then `.lease`) and unlocked orphan `.lease`
+/// files are removed so stale leases cannot accumulate unboundedly.
 pub(crate) fn load_active_pins(project_root: &Path) -> Result<Vec<CachePinRecord>> {
     let Some(cache_root) = qualified_cache_root(project_root, false)? else {
         return Ok(Vec::new());
@@ -171,6 +173,8 @@ pub(crate) fn load_active_pins(project_root: &Path) -> Result<Vec<CachePinRecord
         let mut active = Vec::new();
         let mut records = BTreeSet::new();
         let mut leases = Vec::new();
+        let mut stale_v2_pins = Vec::<(PathBuf, PathBuf)>::new();
+        let mut stale_orphan_leases = Vec::<PathBuf>::new();
         for entry in entries {
             let path = entry?.path();
             let extension = path.extension().and_then(|ext| ext.to_str());
@@ -206,10 +210,12 @@ pub(crate) fn load_active_pins(project_root: &Path) -> Result<Vec<CachePinRecord
             records.insert(record.pin_id.clone());
             match lease.try_lock() {
                 Ok(()) => {
+                    drop(lease);
                     // A legacy record can be ignored only when its exact lease
                     // is proved inactive. Do not rewrite or delete its bytes.
                     if record.schema_version == PIN_RECORD_SCHEMA_VERSION {
                         record.validate()?;
+                        stale_v2_pins.push((path, lease_path));
                     }
                 }
                 Err(TryLockError::WouldBlock) => {
@@ -231,7 +237,10 @@ pub(crate) fn load_active_pins(project_root: &Path) -> Result<Vec<CachePinRecord
             }
             let lease = OpenOptions::new().read(true).write(true).open(&path)?;
             match lease.try_lock() {
-                Ok(()) => {}
+                Ok(()) => {
+                    drop(lease);
+                    stale_orphan_leases.push(path);
+                }
                 Err(TryLockError::WouldBlock) => {
                     bail!("active cache pin lease has no reference record: {id}")
                 }
@@ -239,6 +248,16 @@ pub(crate) fn load_active_pins(project_root: &Path) -> Result<Vec<CachePinRecord
                     return Err(error).context("qualify orphan cache pin lease");
                 }
             }
+        }
+        // Remove proved-inactive current-schema pins (.json before .lease so an
+        // interrupted delete leaves only a cleanable orphan .lease) and orphan
+        // leases only after the entire pin scan succeeds conservatively.
+        for (pin_path, lease_path) in stale_v2_pins {
+            safe_remove_cache_file(&cache_root, &pin_path)?;
+            safe_remove_cache_file(&cache_root, &lease_path)?;
+        }
+        for lease_path in stale_orphan_leases {
+            safe_remove_cache_file(&cache_root, &lease_path)?;
         }
         Ok(active)
     })

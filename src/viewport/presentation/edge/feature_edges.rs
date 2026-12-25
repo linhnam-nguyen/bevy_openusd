@@ -46,7 +46,14 @@ pub(super) struct ExtractedFeatureEdges {
 
 struct EdgeAdjacency {
     representative: (u32, u32),
-    face_normals: Vec<Vec3>,
+    faces: Vec<(Vec3, bool)>,
+}
+
+struct UniqueFace {
+    vertices: [u32; 3],
+    pos_ids: [u32; 3],
+    normal: Vec3,
+    double_sided: bool,
 }
 
 /// Extracts deterministic feature edges from a triangle mesh using geometric
@@ -94,7 +101,7 @@ pub(super) fn extract_feature_edges(
     }
 
     let position_ids = canonical_position_ids(positions);
-    let mut adjacency: BTreeMap<(u32, u32), EdgeAdjacency> = BTreeMap::new();
+    let mut unique_faces: BTreeMap<[u32; 3], UniqueFace> = BTreeMap::new();
 
     for &[i0, i1, i2] in &triangles {
         let (Some(&p0), Some(&p1), Some(&p2)) = (
@@ -114,19 +121,52 @@ pub(super) fn extract_feature_edges(
         }
         let normal = cross / len_sq.sqrt();
 
-        for (u, v) in [(i0, i1), (i1, i2), (i2, i0)] {
-            let pu = position_ids[u as usize];
-            let pv = position_ids[v as usize];
-            if pu == pv {
-                continue;
+        let pos_ids = [
+            position_ids[i0 as usize],
+            position_ids[i1 as usize],
+            position_ids[i2 as usize],
+        ];
+        if pos_ids[0] == pos_ids[1] || pos_ids[1] == pos_ids[2] || pos_ids[2] == pos_ids[0] {
+            continue;
+        }
+        let mut face_key = pos_ids;
+        face_key.sort_unstable();
+        // Deduplicate coincident triangles (including opposite-wound twins on
+        // double-sided thin plates) before edge classification so internal
+        // triangulation diagonals are not promoted to non-manifold edges.
+        if let Some(existing) = unique_faces.get_mut(&face_key) {
+            if existing.normal.dot(normal) < 0.0 {
+                existing.double_sided = true;
             }
+            continue;
+        }
+        unique_faces.insert(
+            face_key,
+            UniqueFace {
+                vertices: [i0, i1, i2],
+                pos_ids,
+                normal,
+                double_sided: false,
+            },
+        );
+    }
+
+    let mut adjacency: BTreeMap<(u32, u32), EdgeAdjacency> = BTreeMap::new();
+    for face in unique_faces.values() {
+        let [i0, i1, i2] = face.vertices;
+        let [p0, p1, p2] = face.pos_ids;
+        for ((u, v), (pu, pv)) in [
+            ((i0, i1), (p0, p1)),
+            ((i1, i2), (p1, p2)),
+            ((i2, i0), (p2, p0)),
+        ] {
             let key = if pu < pv { (pu, pv) } else { (pv, pu) };
             let representative = if u < v { (u, v) } else { (v, u) };
             let entry = adjacency.entry(key).or_insert_with(|| EdgeAdjacency {
                 representative,
-                face_normals: Vec::with_capacity(2),
+                faces: Vec::with_capacity(2),
             });
-            entry.face_normals.push(normal);
+            entry.faces.push((face.normal, face.double_sided));
         }
     }
 
@@ -134,7 +174,7 @@ pub(super) fn extract_feature_edges(
     let mut segments = Vec::new();
 
     for edge in adjacency.into_values() {
-        let Some(kind) = classify_edge(&edge.face_normals, cos_threshold) else {
+        let Some(kind) = classify_edge(&edge.faces, cos_threshold) else {
             continue;
         };
         segments.push(FeatureEdgeSegment {
@@ -169,12 +209,17 @@ pub(super) fn extract_feature_edges(
     })
 }
 
-fn classify_edge(face_normals: &[Vec3], cos_threshold: f32) -> Option<FeatureEdgeKind> {
-    match face_normals.len() {
+fn classify_edge(faces: &[(Vec3, bool)], cos_threshold: f32) -> Option<FeatureEdgeKind> {
+    match faces.len() {
         0 => None,
         1 => Some(FeatureEdgeKind::Boundary),
         2 => {
-            let dot = face_normals[0].dot(face_normals[1]).clamp(-1.0, 1.0);
+            let raw_dot = faces[0].0.dot(faces[1].0).clamp(-1.0, 1.0);
+            let dot = if faces[0].1 || faces[1].1 {
+                raw_dot.abs()
+            } else {
+                raw_dot
+            };
             if dot < cos_threshold - COPLANAR_DOT_EPSILON {
                 Some(FeatureEdgeKind::Crease)
             } else {
@@ -285,18 +330,46 @@ impl EdgeSegmentBudget {
         }
     }
 
+    #[must_use]
+    pub(super) fn effective_cap(&self, budget_scale: f32) -> usize {
+        let clamped_scale = if budget_scale.is_finite() {
+            budget_scale.clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        ((self.max_segments as f32 * clamped_scale).round() as usize).max(1)
+    }
+
+    #[must_use]
+    pub(super) fn is_in_fallback(&self) -> bool {
+        self.in_fallback
+    }
+
+    #[must_use]
+    pub(super) fn fade_alpha_for_total(
+        &self,
+        total_requested_segments: usize,
+        budget_scale: f32,
+    ) -> f32 {
+        let effective_cap = self.effective_cap(budget_scale);
+        let utilization = total_requested_segments as f32 / effective_cap as f32;
+        if utilization <= self.fade_start_ratio {
+            1.0
+        } else if utilization >= 1.0 {
+            MIN_FADE_ALPHA
+        } else {
+            let t = (utilization - self.fade_start_ratio) / (1.0 - self.fade_start_ratio);
+            1.0 - t * (1.0 - MIN_FADE_ALPHA)
+        }
+    }
+
     /// Allocates edge overlay slots under `effective_cap = max_segments * scale`.
     pub(super) fn allocate(
         &mut self,
         candidates: &[EdgeOverlayCandidate],
         budget_scale: f32,
     ) -> EdgeBudgetAllocation {
-        let clamped_scale = if budget_scale.is_finite() {
-            budget_scale.clamp(0.1, 1.0)
-        } else {
-            1.0
-        };
-        let effective_cap = ((self.max_segments as f32 * clamped_scale).round() as usize).max(1);
+        let effective_cap = self.effective_cap(budget_scale);
         let total_requested_segments: usize = candidates
             .iter()
             .map(|candidate| candidate.segment_count)
@@ -340,15 +413,7 @@ impl EdgeSegmentBudget {
             }
         }
 
-        let utilization = total_requested_segments as f32 / effective_cap as f32;
-        let fade_alpha = if utilization <= self.fade_start_ratio {
-            1.0
-        } else if utilization >= 1.0 {
-            MIN_FADE_ALPHA
-        } else {
-            let t = (utilization - self.fade_start_ratio) / (1.0 - self.fade_start_ratio);
-            1.0 - t * (1.0 - MIN_FADE_ALPHA)
-        };
+        let fade_alpha = self.fade_alpha_for_total(total_requested_segments, budget_scale);
 
         EdgeBudgetAllocation {
             admitted_indices,

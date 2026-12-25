@@ -239,3 +239,63 @@ fn segment_budget_pins_selected_outlines_fades_and_uses_hysteretic_fallback() {
     assert!(!alloc_recover.grouped_outline_fallback);
     assert!(alloc_recover.fade_alpha < 1.0 && alloc_recover.fade_alpha > MIN_FADE_ALPHA);
 }
+
+#[test]
+fn double_sided_thin_plate_suppresses_diagonal_and_keeps_outer_boundaries() {
+    // Author a double-sided quad with interleaved opposite-wound triangles.
+    let mut plate = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    plate.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+    );
+    plate.insert_indices(Indices::U32(vec![
+        0, 2, 1, // back of first triangle listed first
+        0, 1, 2, // front of first triangle
+        0, 2, 3, // front of second triangle
+        0, 3, 2, // back of second triangle
+    ]));
+
+    let extracted = extract_feature_edges(&plate, 30).expect("double-sided plate extracts outline");
+    assert_eq!(extracted.segments.len(), 4);
+    assert_eq!(extracted.boundary_count, 4);
+    assert_eq!(extracted.non_manifold_count, 0);
+    assert_eq!(extracted.crease_count, 0);
+}
+
+#[test]
+fn double_sided_right_angle_bracket_preserves_bend_crease_and_suppresses_diagonals() {
+    let mut bracket = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    bracket.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ],
+    );
+    bracket.insert_indices(Indices::U32(vec![
+        // XY plate front + back
+        0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2, // YZ plate front + back
+        0, 3, 5, 0, 5, 4, 0, 5, 3, 0, 4, 5,
+    ]));
+
+    let extracted = extract_feature_edges(&bracket, 30).expect("bracket extracts edges");
+    assert_eq!(extracted.boundary_count, 6);
+    assert_eq!(extracted.crease_count, 1);
+    assert_eq!(extracted.non_manifold_count, 0);
+    assert_eq!(extracted.segments.len(), 7);
+}

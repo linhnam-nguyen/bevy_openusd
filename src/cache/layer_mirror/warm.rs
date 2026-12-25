@@ -11,20 +11,18 @@ use usd_bevy::live::{
     BINARY_BACKING_RECIPE_ID, LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, layer_mirror_key,
 };
 use usd_model::{BlobId, HashDigest};
-use usd_project::SceneId;
 use uuid::Uuid;
 
-use super::records::{eligible_relative_usda_path, entry_from_record};
+use super::records::eligible_relative_usda_path;
 use super::{
     DEFAULT_LAYER_MIRROR_BUDGET, LAYER_MIRROR_RECORD_SCHEMA_VERSION, LayerMirrorBudget,
     LayerMirrorRecord, LayerMirrorStore, MAX_LAYER_MIRROR_RECORD_BYTES, NoopWarmObserver,
-    SCENE_BINARY_MIRRORS_SCHEMA_VERSION, SceneBinaryMirrorsRecord, WarmLayerObserver,
+    WarmLayerObserver,
 };
 use crate::cache::blobs::{
     BlobDigestMismatch, BlobSizeLimitExceeded, BlobStore, BoundedBlobVerifyOutcome,
     FilesystemBlobStore,
 };
-use crate::cache::identity::CacheRevisionIdentity;
 use crate::cache::read_bounded_file;
 use crate::cache::retention::CachePinGuard;
 use crate::cache::sync::{
@@ -48,17 +46,16 @@ pub(crate) struct LayerMirrorWarmStats {
 ///
 /// Retains per-layer [`CachePinGuard`] leases continuously from reservation
 /// until the caller finishes publishing or drops this value.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct PreparedSceneBinaryMirrors {
-    pub(crate) record: SceneBinaryMirrorsRecord,
     pub(crate) blob_ids: Vec<BlobId>,
     pub(crate) stats: LayerMirrorWarmStats,
-    _pins: Vec<CachePinGuard>,
+    pins: Vec<CachePinGuard>,
 }
 
 impl PreparedSceneBinaryMirrors {
     pub(crate) fn pin_ids(&self) -> Vec<&str> {
-        self._pins.iter().map(CachePinGuard::pin_id).collect()
+        self.pins.iter().map(CachePinGuard::pin_id).collect()
     }
 }
 
@@ -169,15 +166,9 @@ impl LayerMirrorStore {
     /// layer so peak memory remains bounded by a single layer.
     pub(crate) fn warm_mirrors_for_sealed_stage(
         &self,
-        scene_id: SceneId,
-        generation: u64,
-        revision_identity: &CacheRevisionIdentity,
         live: &usd_bevy::LiveStage,
     ) -> Result<PreparedSceneBinaryMirrors> {
         self.warm_mirrors_for_sealed_stage_with_budget_and_observer(
-            scene_id,
-            generation,
-            revision_identity,
             live,
             DEFAULT_LAYER_MIRROR_BUDGET,
             &NoopWarmObserver,
@@ -186,21 +177,18 @@ impl LayerMirrorStore {
 
     pub(super) fn warm_mirrors_for_sealed_stage_with_budget_and_observer<O: WarmLayerObserver>(
         &self,
-        scene_id: SceneId,
-        generation: u64,
-        revision_identity: &CacheRevisionIdentity,
         live: &usd_bevy::LiveStage,
         budget: LayerMirrorBudget,
         observer: &O,
     ) -> Result<PreparedSceneBinaryMirrors> {
         let Some(profile) = self.qualification.active_profile() else {
-            return empty_prepared_mirrors(scene_id, generation, revision_identity);
+            return Ok(PreparedSceneBinaryMirrors::default());
         };
         if live.opened_source_proof().is_err() {
-            return empty_prepared_mirrors(scene_id, generation, revision_identity);
+            return Ok(PreparedSceneBinaryMirrors::default());
         }
         let Some(source_files) = live.opened_source_files() else {
-            return empty_prepared_mirrors(scene_id, generation, revision_identity);
+            return Ok(PreparedSceneBinaryMirrors::default());
         };
         let canonical_root = fs::canonicalize(self.layout().root()).with_context(|| {
             format!(
@@ -222,14 +210,14 @@ impl LayerMirrorStore {
             eligible_layers: eligible.len(),
             ..LayerMirrorWarmStats::default()
         };
-        let mut layers = BTreeMap::new();
+        let mut warmed_layers = 0usize;
         let mut blob_ids = BTreeSet::new();
         let mut reserved_pins = Vec::new();
         let shared_store = self.shared_object_store()?;
 
         for (relative, (layer_path, bytes)) in eligible {
             if !profile.admits_layer_size(bytes.as_ref().len())
-                || layers.len() >= budget.max_layers
+                || warmed_layers >= budget.max_layers
                 || bytes.as_ref().len() > budget.max_source_bytes
             {
                 stats.skipped_layers += 1;
@@ -281,7 +269,7 @@ impl LayerMirrorStore {
                         blob_ids.insert(record.blob_id.clone());
                         stats.reused_layers += 1;
                         stats.total_artifact_bytes += record.byte_size;
-                        layers.insert(relative.clone(), entry_from_record(record));
+                        warmed_layers += 1;
                         reserved_pins.push(pin);
                         observer.after_layer_reserved(self.layout().root(), &relative);
                         continue;
@@ -344,7 +332,7 @@ impl LayerMirrorStore {
                     blob_ids.insert(record.blob_id.clone());
                     stats.generated_layers += 1;
                     stats.total_artifact_bytes += record.byte_size;
-                    layers.insert(relative.clone(), entry_from_record(record));
+                    warmed_layers += 1;
                     reserved_pins.push(pin);
                     observer.after_layer_reserved(self.layout().root(), &relative);
                 }
@@ -352,7 +340,7 @@ impl LayerMirrorStore {
                     blob_ids.insert(record.blob_id.clone());
                     stats.reused_layers += 1;
                     stats.total_artifact_bytes += record.byte_size;
-                    layers.insert(relative.clone(), entry_from_record(record));
+                    warmed_layers += 1;
                     reserved_pins.push(pin);
                     observer.after_layer_reserved(self.layout().root(), &relative);
                 }
@@ -362,26 +350,10 @@ impl LayerMirrorStore {
             }
         }
 
-        let mut record = SceneBinaryMirrorsRecord {
-            schema_version: SCENE_BINARY_MIRRORS_SCHEMA_VERSION,
-            scene_id,
-            generation,
-            revision_identity: revision_identity.digest(),
-            source_closure_digest: revision_identity.source_closure_digest,
-            recipe_id: BINARY_BACKING_RECIPE_ID.to_owned(),
-            context_id: LAYER_MIRROR_CONTEXT_ID.to_owned(),
-            layers,
-            created_at_unix_secs: unix_now_secs(),
-            integrity: HashDigest::new([0; 32]),
-        };
-        record.integrity = record.compute_integrity()?;
-        record.validate()?;
-
         Ok(PreparedSceneBinaryMirrors {
-            record,
             blob_ids: blob_ids.into_iter().collect(),
             stats,
-            _pins: reserved_pins,
+            pins: reserved_pins,
         })
     }
 
@@ -703,16 +675,24 @@ impl LayerMirrorStore {
         if self.put_candidate_blob_locked(candidate)?.is_none() {
             return Ok(PublishAttempt::Skip);
         }
-        let pin = CachePinGuard::acquire(
+        match CachePinGuard::acquire(
             self.layout().root(),
             Vec::new(),
             vec![record.blob_id.clone()],
-        )?;
-        Ok(PublishAttempt::VerifyWinner {
-            record,
-            pin,
-            raw_digest,
-        })
+        ) {
+            Ok(pin) => Ok(PublishAttempt::VerifyWinner {
+                record,
+                pin,
+                raw_digest,
+            }),
+            Err(error) => {
+                log::warn!(
+                    "skipping binary mirror reservation for {}: {error:#}",
+                    candidate.layer_path.display()
+                );
+                Ok(PublishAttempt::Skip)
+            }
+        }
     }
 
     fn inspect_existing_mirror_locked(
@@ -844,31 +824,4 @@ fn verify_reserved_mirror(
             byte_size: record.byte_size,
         }
     }
-}
-
-fn empty_prepared_mirrors(
-    scene_id: SceneId,
-    generation: u64,
-    revision_identity: &CacheRevisionIdentity,
-) -> Result<PreparedSceneBinaryMirrors> {
-    let mut record = SceneBinaryMirrorsRecord {
-        schema_version: SCENE_BINARY_MIRRORS_SCHEMA_VERSION,
-        scene_id,
-        generation,
-        revision_identity: revision_identity.digest(),
-        source_closure_digest: revision_identity.source_closure_digest,
-        recipe_id: BINARY_BACKING_RECIPE_ID.to_owned(),
-        context_id: LAYER_MIRROR_CONTEXT_ID.to_owned(),
-        layers: BTreeMap::new(),
-        created_at_unix_secs: unix_now_secs(),
-        integrity: HashDigest::new([0; 32]),
-    };
-    record.integrity = record.compute_integrity()?;
-    record.validate()?;
-    Ok(PreparedSceneBinaryMirrors {
-        record,
-        blob_ids: Vec::new(),
-        stats: LayerMirrorWarmStats::default(),
-        _pins: Vec::new(),
-    })
 }

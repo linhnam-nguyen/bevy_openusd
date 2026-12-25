@@ -1,5 +1,4 @@
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use openusd::sdf::LayerHandle;
 use openusd::usd::{NamespaceEditor, Stage};
@@ -116,7 +115,7 @@ pub fn export_stage_string(stage: &Stage) -> Result<String> {
 
 /// Target persistence encoding selected from an authorized USD file extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsdWriteFormat {
+pub(super) enum UsdWriteFormat {
     /// Canonical UTF-8 USDA text (`.usda`, `.usd`).
     CanonicalUsda,
     /// Explicit binary USD crate or package (`.usdc`, `.usdz`).
@@ -127,7 +126,7 @@ pub enum UsdWriteFormat {
 ///
 /// Matches the recognized USD extensions (`.usda`, `.usd`, `.usdc`, `.usdz`,
 /// ASCII case-insensitive) and rejects missing or unsupported extensions.
-pub fn classify_usd_write_destination(path: &Path) -> Result<UsdWriteFormat> {
+pub(super) fn classify_usd_write_destination(path: &Path) -> Result<UsdWriteFormat> {
     let Some(raw_ext) = path.extension() else {
         anyhow::bail!(
             "USD write destination has no file extension: {}",
@@ -147,96 +146,14 @@ pub fn classify_usd_write_destination(path: &Path) -> Result<UsdWriteFormat> {
     }
 }
 
-const MAX_TEMP_CREATE_ATTEMPTS: u64 = 64;
-
-#[derive(Debug)]
-pub(super) struct OwnedSiblingTemp {
-    path: Option<PathBuf>,
-}
-
-impl OwnedSiblingTemp {
-    pub(super) fn path(&self) -> &Path {
-        self.path
-            .as_deref()
-            .expect("owned sibling temp path accessed after disarm")
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for OwnedSiblingTemp {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-pub(super) fn create_exclusive_sibling_temp(
-    parent: &Path,
-    max_attempts: u64,
-    mut make_name: impl FnMut(u64) -> String,
-) -> std::io::Result<(std::fs::File, OwnedSiblingTemp)> {
-    for attempt in 0..max_attempts {
-        let candidate = parent.join(make_name(attempt));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                return Ok((
-                    file,
-                    OwnedSiblingTemp {
-                        path: Some(candidate),
-                    },
-                ));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!(
-            "failed to create exclusive sibling temporary file in {} after {max_attempts} attempts",
-            parent.display()
-        ),
-    ))
-}
-
-pub(super) fn replace_with_exclusive_sibling(
-    parent: &Path,
-    destination: &Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let (mut file, mut owned) =
-        create_exclusive_sibling_temp(parent, MAX_TEMP_CREATE_ATTEMPTS, |attempt| {
-            format!(".nemeton-usda-{pid}-{id}-{attempt}.tmp")
-        })?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    drop(file);
-    std::fs::rename(owned.path(), destination)?;
-    owned.disarm();
-    Ok(())
-}
-
-/// Write `layer` explicitly as UTF-8 USDA text into `destination` via sibling
-/// temporary file replacement.
+/// Write `layer` explicitly as UTF-8 USDA text into `destination` through
+/// OpenUSD's `SafeOutputFile` path (fsync, permission/ACL preservation,
+/// symlink-target replacement, and atomic rename).
 ///
-/// Replacing via a sibling temporary file prevents partial or truncated writes
-/// and leaves any existing destination or unowned temporary file intact on
-/// failure. Refuses explicit binary extensions (`.usdc`, `.usdz`), missing or
+/// Refuses explicit binary extensions (`.usdc`, `.usdz`), missing or
 /// unsupported extensions, directory destinations, and missing parent
 /// directories.
-pub fn write_layer_as_usda_atomic(layer: &LayerHandle, destination: &Path) -> Result<()> {
+pub(super) fn write_layer_as_usda_atomic(layer: &LayerHandle, destination: &Path) -> Result<()> {
     if matches!(
         classify_usd_write_destination(destination)?,
         UsdWriteFormat::ExplicitBinary
@@ -261,20 +178,32 @@ pub fn write_layer_as_usda_atomic(layer: &LayerHandle, destination: &Path) -> Re
         "canonical USDA destination parent directory does not exist: {}",
         parent.display()
     );
-    let text = layer.export_to_string()?;
-    replace_with_exclusive_sibling(parent, destination, text.as_bytes())?;
+    let filename = destination.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "canonical USDA destination path is not valid UTF-8: {}",
+            destination.display()
+        )
+    })?;
+    if destination
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("usda"))
+    {
+        layer.export(filename)?;
+    } else {
+        layer.try_borrow()?.export_as_usda(filename)?;
+    }
     Ok(())
 }
 
 /// Write the stage's root layer explicitly as canonical UTF-8 USDA text.
-pub fn save_stage_as_usda(stage: &Stage, filename: &str) -> Result<()> {
+pub(super) fn save_stage_as_usda(stage: &Stage, filename: &str) -> Result<()> {
     write_layer_as_usda_atomic(&stage.root_layer(), Path::new(filename))
 }
 
 /// Write the stage's root layer to `filename`.
 ///
 /// Recognized text extensions (`.usda`, `.usd`) write canonical UTF-8 USDA
-/// text via sibling temporary file replacement. Explicit binary extensions
+/// text via OpenUSD's `SafeOutputFile` path. Explicit binary extensions
 /// (`.usdc`, `.usdz`) use native binary export. Missing or unsupported
 /// extensions return an error.
 pub fn save_stage_as(stage: &Stage, filename: &str) -> Result<()> {

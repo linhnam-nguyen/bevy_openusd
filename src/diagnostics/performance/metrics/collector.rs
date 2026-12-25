@@ -82,7 +82,6 @@ pub fn collect_cache_snapshot_from_world(world: &World) -> CacheSnapshot {
 
     let counters = world.get_resource::<RendererCounters>();
     let edge_stats = world.get_resource::<EdgeOverlayStats>();
-    let proj_stats = world.get_resource::<ProjectionStats>();
     let native_delivery = world
         .get_resource::<NativeDeliveryMetrics>()
         .map(NativeDeliveryMetrics::snapshot);
@@ -92,9 +91,7 @@ pub fn collect_cache_snapshot_from_world(world: &World) -> CacheSnapshot {
         .filter(|&count| count > 0)
         .or_else(|| edge_stats.map(|stats| stats.total_segments))
         .unwrap_or(0);
-    let canonical_ready_ms = counters
-        .and_then(|c| c.canonical_ready_ms)
-        .or_else(|| proj_stats.and_then(|stats| stats.initial_projection_ms));
+    let canonical_ready_ms = counters.and_then(|c| c.canonical_ready_ms);
     let presented_ack_ms = counters
         .and_then(|c| c.presented_ack_ms)
         .or_else(|| native_delivery.and_then(|snapshot| snapshot.first_presented_ack_ms));

@@ -150,6 +150,12 @@
       "target": "crates/viewport_protocol/tests/unit/interaction/crop_view.rs"
     },
     {
+      "owner_file": "crates/viewport_protocol/src/native/bulk.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/viewport_protocol/tests/unit/native/bulk_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/navigation/section_box/clipping/candidates.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -198,6 +204,12 @@
       "target": "tests/unit/project/cache/derived_lod_tests.rs"
     },
     {
+      "owner_file": "src/cache/layer_mirror/policy.rs",
+      "module_path": "",
+      "mod_name": "fixtures",
+      "target": "tests/unit/project/cache/fixtures/qualification.rs"
+    },
+    {
       "owner_file": "src/cache/layer_mirror/mod.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -214,6 +226,12 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/residency/visual_policy_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/presentation/edge/mod.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/rendering/presentation/edge_cache_tests.rs"
     },
     {
       "owner_file": "crates/usd_bevy/src/authoring/mod.rs",

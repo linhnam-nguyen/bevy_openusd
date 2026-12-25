@@ -179,10 +179,16 @@ fn collect_garbage_locked(
     }
 
     let max_extra_layer_mirrors = policy.max_retained_revisions_per_target.saturating_mul(64);
+    let max_extra_layer_mirror_bytes = if max_extra_layer_mirrors == 0 {
+        0
+    } else {
+        super::layer_mirror::MAX_EXTRA_LAYER_MIRROR_BYTES
+    };
     let removable_mirror_records = match super::layer_mirror::collect_layer_mirror_gc_plan(
         layout,
         &mut reachable_blobs,
         max_extra_layer_mirrors,
+        max_extra_layer_mirror_bytes,
     ) {
         Ok(paths) => paths,
         Err(error) => {
@@ -218,6 +224,7 @@ fn collect_garbage_locked(
     // Do not recursively sweep arbitrary temporary names used by other owners.
     if policy.collect_orphaned_temps && pins.is_empty() {
         sweep_orphaned_temps(&canonical_cache_root, &cache_dir, &mut report)?;
+        sweep_orphaned_shared_blob_temps(&canonical_cache_root, &shared_objects, &mut report)?;
         report.removed_temps +=
             super::layer_mirror::sweep_orphaned_mirror_temps(&canonical_cache_root, layout)?;
     }
@@ -340,13 +347,6 @@ fn collect_current_scene_roots(
                     }
                 }
             }
-            super::layer_mirror::collect_scene_binary_mirror_blobs(
-                project_root,
-                scene_id,
-                descriptor.generation,
-                descriptor.revision_identity,
-                reachable_blobs,
-            )?;
         }
     }
     Ok(())
@@ -509,6 +509,57 @@ fn sweep_orphaned_temps(
         Err(error) => return Err(error).context("read revision staging directory"),
     }
     Ok(())
+}
+
+fn sweep_orphaned_shared_blob_temps(
+    canonical_cache_root: &Path,
+    pool_root: &Path,
+    report: &mut GcReport,
+) -> Result<()> {
+    if !super::sync::qualify_cache_directory(pool_root, false)? {
+        return Ok(());
+    }
+    qualify_cache_entry(canonical_cache_root, pool_root)?;
+    let entries = match fs::read_dir(pool_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("read shared blob pool directory"),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_path_alias(&metadata) || !metadata.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if is_shared_blob_temp_name(name) {
+            safe_remove_cache_file(canonical_cache_root, &path)?;
+            report.removed_temps += 1;
+        }
+    }
+    Ok(())
+}
+
+fn is_shared_blob_temp_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix('.')
+        .and_then(|value| value.strip_suffix(".tmp.blob"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(hex), Some(pid), Some(nonce), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    super::is_valid_lower_hex_64(hex)
+        && !pid.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && !nonce.is_empty()
+        && nonce.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_hex_shard_name(name: &str) -> bool {

@@ -116,8 +116,22 @@ impl ImmutableRevisionStore {
             .into_iter()
             .collect();
         let try_attach = || -> Result<OptionalMirrorRootAttachment> {
+            // Existing corrupt, aliased, or unknown metadata returns Err here and
+            // is intentionally left untouched so GC remains conservative.
+            let (existing_roots, supplement_count) =
+                self.load_revision_binary_mirror_roots_with_count(base_record)?;
+            let existing_set: BTreeSet<BlobId> = existing_roots.into_iter().collect();
+            let delta_roots: Vec<BlobId> = candidates
+                .iter()
+                .filter(|id| !existing_set.contains(*id))
+                .cloned()
+                .collect();
+            if delta_roots.is_empty() {
+                return Ok(OptionalMirrorRootAttachment::AlreadyRooted);
+            }
+
             let shared_store = self.shared_object_store()?;
-            for blob_id in &candidates {
+            for blob_id in &delta_roots {
                 match shared_store.verify_bounded(blob_id, MAX_LAYER_MIRROR_ARTIFACT_BYTES)? {
                     BoundedBlobVerifyOutcome::Valid => {}
                     BoundedBlobVerifyOutcome::Missing => {
@@ -150,19 +164,6 @@ impl ImmutableRevisionStore {
                         return Ok(OptionalMirrorRootAttachment::Unavailable(reason));
                     }
                 }
-            }
-            // Existing corrupt, aliased, or unknown metadata returns Err here and
-            // is intentionally left untouched so GC remains conservative.
-            let (existing_roots, supplement_count) =
-                self.load_revision_binary_mirror_roots_with_count(base_record)?;
-            let existing_set: BTreeSet<BlobId> = existing_roots.into_iter().collect();
-            let delta_roots: Vec<BlobId> = candidates
-                .iter()
-                .filter(|id| !existing_set.contains(*id))
-                .cloned()
-                .collect();
-            if delta_roots.is_empty() {
-                return Ok(OptionalMirrorRootAttachment::AlreadyRooted);
             }
 
             let revision_dir = self.revision_dir(&base_record.revision_key);

@@ -40,8 +40,14 @@ pub(super) struct ProjectStageActivationRuntime {
 pub(super) struct ProjectActivationAuthorityRuntime(ProjectActivationAuthority);
 
 /// Canonical loaded target identity used by the local renderer handoff.
-pub(crate) fn active_project_stage(world: &bevy::prelude::World) -> Option<crate::project::service::ActiveProjectStage> {
-    world.get_resource::<ProjectActivationAuthorityRuntime>()?.0.active().cloned()
+pub(crate) fn active_project_stage(
+    world: &bevy::prelude::World,
+) -> Option<crate::project::service::ActiveProjectStage> {
+    world
+        .get_resource::<ProjectActivationAuthorityRuntime>()?
+        .0
+        .active()
+        .cloned()
 }
 
 struct ProjectActivationPreparation {
@@ -121,9 +127,7 @@ impl ProjectStageActivationRuntime {
         let requests = Arc::new(LatestActivationQueue::new());
         let (prepared, receiver) = sync_channel(2);
         let cancellation = Arc::new(ActivationCancellation::default());
-        let cache_warm = ProjectCacheWarmQueue::new(
-            crate::cache::layer_mirror::active_binary_backing_qualification(),
-        );
+        let cache_warm = ProjectCacheWarmQueue::default();
         let worker_requests = Arc::clone(&requests);
         let worker_cancellation = Arc::clone(&cancellation);
         let worker_cache_warm = cache_warm.clone();
@@ -295,9 +299,14 @@ fn resolve_project_activation_with_cache(
     // On saturation the existing main-world source open remains the fallback.
     let source = source_sender.and_then(|sender| {
         let (reply, receiver) = sync_channel(1);
-        sender.try_send(SourcePreparationJob {
-            request: request.clone(), path: target.path.clone(), reply,
-        }).ok().map(|_| Mutex::new(receiver))
+        sender
+            .try_send(SourcePreparationJob {
+                request: request.clone(),
+                path: target.path.clone(),
+                reply,
+            })
+            .ok()
+            .map(|_| Mutex::new(receiver))
     });
     let (cache_preparation, identity, scene_cache, mut pin) =
         service.prepare_cache_for_activation_with_source(&target, qualified_source);
@@ -317,7 +326,8 @@ fn resolve_project_activation_with_cache(
         }
     }
     let preview = if let Some(cache) = target.scene_cache.as_ref() {
-        match PreparedCachePreview::prepare(&target.project_root, cache, &mut pin, prepare_preview) {
+        match PreparedCachePreview::prepare(&target.project_root, cache, &mut pin, prepare_preview)
+        {
             Ok(preview) => preview,
             Err(error) => {
                 bevy::log::debug!("[project-cache] warm preview fallback: {error:#}");
@@ -350,8 +360,7 @@ fn recover_cache_after_projection(
     input_lock: Option<bevy::prelude::Res<crate::viewport::stage::StageActivationInputLock>>,
     mut observed: bevy::prelude::Local<Option<(u64, u64)>>,
 ) {
-    let (Some(stage), Some(info), Some(projection), Some(owner)) =
-        (stage, info, projection, owner)
+    let (Some(stage), Some(info), Some(projection), Some(owner)) = (stage, info, projection, owner)
     else {
         return;
     };
@@ -368,18 +377,31 @@ fn recover_cache_after_projection(
         return;
     }
     *observed = Some(identity);
-    if presentation.as_ref().is_some_and(|cache| cache.scene_id == owner.scene_id) {
+    if presentation
+        .as_ref()
+        .is_some_and(|cache| cache.scene_id == owner.scene_id)
+    {
         return;
     }
-    bevy::log::info!("[project-loading] scene_cache_recovery_queued scene={}", owner.scene_id);
-    runtime._cache_warm.recover_activated_scene(&owner.project_root, owner.scene_id);
+    bevy::log::info!(
+        "[project-loading] scene_cache_recovery_queued scene={}",
+        owner.scene_id
+    );
+    runtime
+        ._cache_warm
+        .recover_activated_scene(&owner.project_root, owner.scene_id);
 }
 
 pub(super) fn install(app: &mut App) {
     cache_presentation::install(app);
     crate::viewport::rendering::offscreen::projection_readback::install(app);
-    let activation_runtime = match app.world().get_resource::<crate::app::hosts::owner::HostProjectRegistry>() {
-        Some(registry) => ProjectStageActivationRuntime::with_registry_path(Some(registry.0.clone())),
+    let activation_runtime = match app
+        .world()
+        .get_resource::<crate::app::hosts::owner::HostProjectRegistry>()
+    {
+        Some(registry) => {
+            ProjectStageActivationRuntime::with_registry_path(Some(registry.0.clone()))
+        }
         None => ProjectStageActivationRuntime::from_environment(),
     };
     app.insert_resource(activation_runtime)

@@ -1,18 +1,15 @@
 //! Conservative garbage-collection planning and orphaned temporary cleanup for
-//! persisted binary mirrors and Scene mirror sidecars.
+//! persisted per-layer binary mirrors.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
-use usd_model::{BlobId, HashDigest};
-use usd_project::SceneId;
+use anyhow::{Context, Result, ensure};
+use usd_model::BlobId;
 
-use super::records::{is_mirror_temp_name, is_scene_mirrors_temp_name};
-use super::{
-    LayerMirrorRecord, LayerMirrorStore, MAX_LAYER_MIRROR_RECORD_BYTES, SceneBinaryMirrorsState,
-};
+use super::records::is_mirror_temp_name;
+use super::{LayerMirrorRecord, MAX_LAYER_MIRROR_RECORD_BYTES};
 use crate::cache::gc::safe_remove_cache_file;
 use crate::cache::sync::{
     is_path_alias, qualify_cache_directory, qualify_cache_entry, qualify_cache_file,
@@ -20,46 +17,26 @@ use crate::cache::sync::{
 use crate::cache::{is_valid_lower_hex_64, read_bounded_file};
 use crate::project::storage::ProjectStorageLayout;
 
-/// Add every shared blob referenced by a Scene's current verified
-/// `binary-mirrors.json` manifest to `reachable_blobs`.
-///
-/// Validated strictly obsolete sidecars are ignored so generation rollover does
-/// not block GC; old blobs remain protected by pins, retained revisions, and
-/// layer mirror records. Corrupt, aliased, future-generation, or conflicting
-/// sidecars propagate errors so garbage collection aborts conservatively.
-pub(crate) fn collect_scene_binary_mirror_blobs(
-    project_root: &Path,
-    scene_id: SceneId,
-    expected_generation: u64,
-    expected_revision: Option<HashDigest>,
-    reachable_blobs: &mut BTreeSet<BlobId>,
-) -> Result<()> {
-    match LayerMirrorStore::new(project_root).classify_scene_binary_mirrors(
-        scene_id,
-        expected_generation,
-        expected_revision,
-    )? {
-        SceneBinaryMirrorsState::Current(record) => {
-            for entry in record.layers.into_values() {
-                reachable_blobs.insert(entry.blob_id);
-            }
-            Ok(())
-        }
-        SceneBinaryMirrorsState::Absent | SceneBinaryMirrorsState::Obsolete => Ok(()),
-    }
-}
+/// Total byte ceiling on unreferenced extra layer-mirror blobs retained across
+/// garbage-collection passes.
+pub(crate) const MAX_EXTRA_LAYER_MIRROR_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Read-only GC planning for `.usdhub/cache/layer-mirrors/`.
 ///
-/// Marks up to `max_extra_retained` newest unreferenced mirror records as
-/// reachable (adding their blobs to `reachable_blobs`) and returns the paths
-/// of excess removable `.json` record files without deleting anything.
-/// Fails conservatively on symlinks/aliases, unexpected non-`.json` entries,
-/// or unreadable/invalid records.
+/// Marks up to `max_extra_retained` newest unreferenced mirror records whose
+/// combined unreferenced blob bytes fit within `max_extra_bytes` as reachable
+/// (adding their blobs to `reachable_blobs`) and returns the paths of excess
+/// or corrupt `<64hex>.json` record files without deleting anything.
+///
+/// Fails conservatively on symlinks/aliases. Non-record stray entries (such as
+/// OS metadata files or cloud-sync conflict copies) are skipped without
+/// aborting GC, while corrupt `<64hex>.json` mirror records are scheduled for
+/// removal.
 pub(crate) fn collect_layer_mirror_gc_plan(
     layout: &ProjectStorageLayout,
     reachable_blobs: &mut BTreeSet<BlobId>,
     max_extra_retained: usize,
+    max_extra_bytes: u64,
 ) -> Result<Vec<PathBuf>> {
     let mirror_dir = layout.cache_layer_mirrors_dir();
     if !qualify_cache_directory(&mirror_dir, false)? {
@@ -75,6 +52,7 @@ pub(crate) fn collect_layer_mirror_gc_plan(
     };
 
     let mut unreferenced = Vec::<(LayerMirrorRecord, PathBuf)>::new();
+    let mut corrupt_removable = Vec::<PathBuf>::new();
     for entry in entries {
         let path = entry?.path();
         let metadata = fs::symlink_metadata(&path)?;
@@ -83,41 +61,47 @@ pub(crate) fn collect_layer_mirror_gc_plan(
             "refusing symlink or alias in layer mirrors directory: {}",
             path.display()
         );
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("non-UTF8 entry in layer mirrors directory")?;
-        if metadata.is_file() && is_mirror_temp_name(name) {
+        if !metadata.is_file() {
             continue;
         }
-        ensure!(
-            metadata.is_file(),
-            "unexpected non-file entry in layer mirrors directory: {}",
-            path.display()
-        );
-        let Some(stem) = name.strip_suffix(".json") else {
-            bail!(
-                "unexpected file in layer mirrors directory: {}",
-                path.display()
-            );
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
         };
-        ensure!(
-            is_valid_lower_hex_64(stem),
-            "invalid layer mirror record filename: {name}"
-        );
-        ensure!(
-            qualify_cache_file(&path, false)?,
-            "layer mirror record disappeared during GC scan: {name}"
-        );
-        let raw = read_bounded_file(&path, MAX_LAYER_MIRROR_RECORD_BYTES)
-            .with_context(|| format!("read layer mirror record {}", path.display()))?;
-        let record: LayerMirrorRecord = serde_json::from_slice(&raw)
-            .with_context(|| format!("decode layer mirror record {}", path.display()))?;
-        record.validate()?;
-        ensure!(
-            record.mirror_key.to_hex() == stem,
-            "layer mirror record key does not match filename: {name}"
-        );
+        if is_mirror_temp_name(name) {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_valid_lower_hex_64(stem) {
+            continue;
+        }
+        if !qualify_cache_file(&path, false)? {
+            continue;
+        }
+        let parsed = read_bounded_file(&path, MAX_LAYER_MIRROR_RECORD_BYTES)
+            .with_context(|| format!("read layer mirror record {}", path.display()))
+            .and_then(|raw| {
+                let record: LayerMirrorRecord = serde_json::from_slice(&raw)
+                    .with_context(|| format!("decode layer mirror record {}", path.display()))?;
+                record.validate()?;
+                ensure!(
+                    record.mirror_key.to_hex() == stem,
+                    "layer mirror record key does not match filename: {name}"
+                );
+                Ok(record)
+            });
+        let record = match parsed {
+            Ok(record) => record,
+            Err(error) => {
+                log::debug!(
+                    "[project-cache] scheduling corrupt layer mirror record for removal {}: {error:#}",
+                    path.display()
+                );
+                corrupt_removable.push(path);
+                continue;
+            }
+        };
         if !reachable_blobs.contains(&record.blob_id) {
             unreferenced.push((record, path));
         }
@@ -131,9 +115,22 @@ pub(crate) fn collect_layer_mirror_gc_plan(
             .then_with(|| left.0.mirror_key.cmp(&right.0.mirror_key))
     });
 
-    let mut removable = Vec::new();
-    for (index, (record, path)) in unreferenced.into_iter().enumerate() {
-        if index < max_extra_retained {
+    let mut retained_count = 0usize;
+    let mut retained_bytes = 0u64;
+    let mut removable = corrupt_removable;
+    for (record, path) in unreferenced {
+        let additional_bytes = if reachable_blobs.contains(&record.blob_id) {
+            0
+        } else {
+            record.byte_size
+        };
+        if retained_count < max_extra_retained
+            && retained_bytes
+                .checked_add(additional_bytes)
+                .is_some_and(|total| total <= max_extra_bytes)
+        {
+            retained_count += 1;
+            retained_bytes += additional_bytes;
             reachable_blobs.insert(record.blob_id);
         } else {
             removable.push(path);
@@ -143,48 +140,17 @@ pub(crate) fn collect_layer_mirror_gc_plan(
     Ok(removable)
 }
 
-/// Remove orphaned `.mirror.*.tmp` files from `layer-mirrors/` and
-/// `.binary-mirrors.*.tmp` files from `scenes/<scene_id>/`.
+/// Remove orphaned `.mirror.*.tmp` files from `layer-mirrors/`.
 pub(crate) fn sweep_orphaned_mirror_temps(
     canonical_cache_root: &Path,
     layout: &ProjectStorageLayout,
 ) -> Result<usize> {
-    let mut removed = 0usize;
-
     let mirror_dir = layout.cache_layer_mirrors_dir();
-    if qualify_cache_directory(&mirror_dir, false)? {
-        qualify_cache_entry(canonical_cache_root, &mirror_dir)?;
-        removed += sweep_temp_files_in_dir(canonical_cache_root, &mirror_dir, is_mirror_temp_name)?;
+    if !qualify_cache_directory(&mirror_dir, false)? {
+        return Ok(0);
     }
-
-    let scenes_dir = layout.cache_dir().join("scenes");
-    if qualify_cache_directory(&scenes_dir, false)? {
-        qualify_cache_entry(canonical_cache_root, &scenes_dir)?;
-        let entries = match fs::read_dir(&scenes_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("read cache scenes directory {}", scenes_dir.display())
-                });
-            }
-        };
-        for entry in entries {
-            let scene_dir = entry?.path();
-            let metadata = fs::symlink_metadata(&scene_dir)?;
-            if is_path_alias(&metadata) || !metadata.is_dir() {
-                continue;
-            }
-            qualify_cache_entry(canonical_cache_root, &scene_dir)?;
-            removed += sweep_temp_files_in_dir(
-                canonical_cache_root,
-                &scene_dir,
-                is_scene_mirrors_temp_name,
-            )?;
-        }
-    }
-
-    Ok(removed)
+    qualify_cache_entry(canonical_cache_root, &mirror_dir)?;
+    sweep_temp_files_in_dir(canonical_cache_root, &mirror_dir, is_mirror_temp_name)
 }
 
 fn sweep_temp_files_in_dir(

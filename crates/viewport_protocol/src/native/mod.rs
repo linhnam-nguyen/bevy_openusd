@@ -1,8 +1,14 @@
-//! Local GPU presentation configuration. No codec or transport-specific counters.
+//! Local GPU presentation configuration and native bulk wire contracts.
+//! No codec or transport-specific counters.
+
+pub mod bulk;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ProtocolValidationError, StreamLimits, ViewportMetrics};
+use crate::{
+    ClientCommandEnvelope, InputCommand, ProtocolValidationError, ServerEventEnvelope, SessionId,
+    StreamLimits, ViewportMetrics,
+};
 
 /// Trusted host launch intent, distinct from compositor availability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,7 +18,9 @@ pub enum NativeHostMode {
     NativeReady,
     /// A retired owner has an unacknowledged initial delivery; mount only to reconcile it.
     NativeRecoveryOnly,
-    NativeUnavailable { reason: String },
+    NativeUnavailable {
+        reason: String,
+    },
 }
 
 /// The physical content rectangle relative to the composition host's client area.
@@ -43,10 +51,12 @@ impl NativeViewportConfiguration {
             return Err(ProtocolValidationError::InvalidSequence);
         }
         if let Some(rect) = self.surface {
-            if rect.width == 0 || rect.height == 0
+            if rect.width == 0
+                || rect.height == 0
                 || rect.left.checked_add(rect.width).is_none()
                 || rect.top.checked_add(rect.height).is_none()
-                || rect.width > 16_384 || rect.height > 16_384
+                || rect.width > 16_384
+                || rect.height > 16_384
             {
                 return Err(ProtocolValidationError::InvalidInput {
                     field: "native.surface",
@@ -66,13 +76,21 @@ impl NativeViewportConfiguration {
         self.surface?;
         let width = self.metrics.css_width as f32;
         let height = self.metrics.css_height as f32;
-        if !x.is_finite() || !y.is_finite() || width <= 0.0 || height <= 0.0
-            || x < 0.0 || y < 0.0 || x >= width || y >= height
+        if !x.is_finite()
+            || !y.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || x < 0.0
+            || y < 0.0
+            || x >= width
+            || y >= height
         {
             return None;
         }
-        Some((x / width * self.metrics.requested_width as f32,
-              y / height * self.metrics.requested_height as f32))
+        Some((
+            x / width * self.metrics.requested_width as f32,
+            y / height * self.metrics.requested_height as f32,
+        ))
     }
 }
 
@@ -81,7 +99,9 @@ impl NativeViewportConfiguration {
 #[serde(tag = "status", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NativeViewportAvailability {
-    Unavailable { reason: String },
+    Unavailable {
+        reason: String,
+    },
     Ready,
     /// Retained initial delivery is accessible, but rendering and authoring are not.
     RecoveryOnly,
@@ -97,8 +117,6 @@ pub enum NativeSettingsIntent {
     Vsync(bool),
 }
 
-use crate::{ClientCommandEnvelope, InputCommand, ServerEventEnvelope, SessionId};
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum NativeRequest<Activation> {
@@ -108,21 +126,46 @@ pub enum NativeRequest<Activation> {
     /// Cannot resume an already acknowledged authoring session.
     RecoverInitial,
     Command(ClientCommandEnvelope),
-    Configure { session: SessionId, configuration: NativeViewportConfiguration },
-    Motion { session: SessionId, command: InputCommand },
+    Configure {
+        session: SessionId,
+        configuration: NativeViewportConfiguration,
+    },
+    Motion {
+        session: SessionId,
+        command: InputCommand,
+    },
     /// Ordered local input, including button-position snapshots and reliable edges.
-    Input { session: SessionId, command: InputCommand },
-    Activate { session: SessionId, command: Activation },
-    Poll { session: SessionId },
-    ReleaseInput { session: SessionId },
-    Suspend { session: SessionId },
+    Input {
+        session: SessionId,
+        command: InputCommand,
+    },
+    Activate {
+        session: SessionId,
+        command: Activation,
+    },
+    Poll {
+        session: SessionId,
+    },
+    ReleaseInput {
+        session: SessionId,
+    },
+    Suspend {
+        session: SessionId,
+    },
     /// Permanently retire admission for this session; the host retains document authority.
-    Retire { session: SessionId },
+    Retire {
+        session: SessionId,
+    },
     /// Trusted main-window host only. Does not reopen command admission.
-    RetirementPoll { session: SessionId },
+    RetirementPoll {
+        session: SessionId,
+    },
     /// Acknowledge a live or retired delivery only after authoritative reduction.
     /// Retains the existing wire name for compatibility.
-    RetirementAck { session: SessionId, ticket: u64 },
+    RetirementAck {
+        session: SessionId,
+        ticket: u64,
+    },
 }
 
 /// Local presentation counters. Submitted present requests are distinct from
@@ -162,14 +205,23 @@ pub struct NativeConfigurationStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum NativeReply<Activation> {
-    Opened { session: SessionId, events: Vec<ServerEventEnvelope>, configuration: NativeViewportConfiguration,
+    Opened {
+        session: SessionId,
+        events: Vec<ServerEventEnvelope>,
+        configuration: NativeViewportConfiguration,
         /// Immutable for the lifetime of this owner; never inferred from normalization.
-        #[serde(default)] benchmark_resolution: Option<(u32, u32)>,
-        #[serde(default)] benchmark_fps_locked: bool,
-        #[serde(default)] benchmark_vsync_locked: bool,
+        #[serde(default)]
+        benchmark_resolution: Option<(u32, u32)>,
+        #[serde(default)]
+        benchmark_fps_locked: bool,
+        #[serde(default)]
+        benchmark_vsync_locked: bool,
     },
     /// Retained result delivery, used for both live and retired IPC batches.
-    RetirementDelivery { ticket: u64, reply: Box<NativeReply<Activation>> },
+    RetirementDelivery {
+        ticket: u64,
+        reply: Box<NativeReply<Activation>>,
+    },
     RetirementIdle,
     Accepted,
     InputIgnored,
@@ -193,8 +245,14 @@ pub enum NativeReply<Activation> {
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum NativeRecoveryRecord<Command, Activation> {
     ActivationAdmitted(Command),
-    CommandAdmitted { request_id: String, sequence: u64 },
-    Delivery { ticket: u64, reply: NativeReply<Activation> },
+    CommandAdmitted {
+        request_id: String,
+        sequence: u64,
+    },
+    Delivery {
+        ticket: u64,
+        reply: NativeReply<Activation>,
+    },
 }
 
 /// The host owns the logical session. Each new WebView gets a separately fenced

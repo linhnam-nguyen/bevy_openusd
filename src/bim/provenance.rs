@@ -290,9 +290,17 @@ fn property_value_for_commit(
         .materialize_revision(revision, materialized.path())
         .map_err(|error| format!("materializing BIM provenance commit {revision}: {error}"))?;
     let stage_path = materialized.path().join(stage_relative_path);
-    let stage = crate::cache::layer_mirror::LayerMirrorStore::new(repository_root)
+    let (stage, lookup_report) = crate::cache::layer_mirror::LayerMirrorStore::new(repository_root)
         .open_materialized_stage(materialized.path(), &stage_path)
         .map_err(|error| format!("opening BIM provenance commit stage: {error}"))?;
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[bim-provenance] materialized stage opened revision={revision} matched_mirrors={} fallbacks={} barrier={}",
+            lookup_report.matched_layers.len(),
+            lookup_report.fallback_reasons.len(),
+            lookup_report.invalidation_barrier_active,
+        );
+    }
     let snapshot = SemanticExtractor::new(SemanticConfig::default())
         .extract(
             &stage,

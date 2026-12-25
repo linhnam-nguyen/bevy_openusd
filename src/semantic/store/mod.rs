@@ -97,9 +97,17 @@ pub(crate) fn regenerate_git_snapshot(
         );
     }
     let project_root = repository.work_dir().unwrap_or(repository_path);
-    let stage = crate::cache::layer_mirror::LayerMirrorStore::new(project_root)
+    let (stage, lookup_report) = crate::cache::layer_mirror::LayerMirrorStore::new(project_root)
         .open_materialized_stage(&materialized.root, &stage_path)
         .with_context(|| format!("opening materialized USD stage {}", stage_path.display()))?;
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[semantic-snapshot] materialized stage opened revision={revision} matched_mirrors={} fallbacks={} barrier={}",
+            lookup_report.matched_layers.len(),
+            lookup_report.fallback_reasons.len(),
+            lookup_report.invalidation_barrier_active,
+        );
+    }
     SemanticExtractor::new(config)
         .extract(
             &stage,

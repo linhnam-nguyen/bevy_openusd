@@ -16,14 +16,249 @@ use super::harness::{
     EditorHarness, ManagedFixture, SceneKind, StageParity, inspect_stage, paused_queue,
 };
 use crate::cache::SceneCacheStore;
-use crate::cache::hydration::default_project_cache_config_hash;
 use crate::cache::layer_mirror::LayerMirrorStore;
 use crate::project::storage::ProjectStorageLayout;
 
 pub(super) const REPORT_SCHEMA: &str = "usdhub.end_to_end_binary_backing_qualification.v1";
+pub(super) const DEFAULT_MIN_QUALIFIED_LAYER_SOURCE_BYTES: usize = 32 * 1024;
 const REPS_ENV: &str = "USDHUB_END_TO_END_QUALIFICATION_REPS";
 const OUT_ENV: &str = "USDHUB_END_TO_END_QUALIFICATION_OUT";
 const REQUIRE_OUT_ENV: &str = "USDHUB_END_TO_END_QUALIFICATION_REQUIRE_OUT";
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum QualificationDisableReason {
+    Unqualified {
+        detail: String,
+    },
+    MissingFunctionalProofs {
+        detail: String,
+    },
+    UnsupportedEnvironment {
+        detail: String,
+    },
+    RegressionDetected {
+        detail: String,
+    },
+    MissingApprovedThresholds,
+    InsufficientSamples {
+        observed: usize,
+        required: usize,
+    },
+    CostPolicyExceeded {
+        detail: String,
+    },
+    NoMaterialBenefit {
+        readiness_reduction_pct: f64,
+        peak_heap_reduction_pct: f64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum QualificationDecision {
+    Eligible(BinaryBackingProfile),
+    Disabled { reason: QualificationDisableReason },
+}
+
+impl QualificationDecision {
+    pub(super) fn active_profile(&self) -> Option<&BinaryBackingProfile> {
+        match self {
+            Self::Eligible(profile) if profile.matches_runtime_environment() => Some(profile),
+            Self::Eligible(_) | Self::Disabled { .. } => None,
+        }
+    }
+
+    pub(super) fn disable_reason(&self) -> Option<&QualificationDisableReason> {
+        match self {
+            Self::Disabled { reason } => Some(reason),
+            Self::Eligible(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct QualificationThresholds {
+    pub(super) min_samples: usize,
+    pub(super) min_readiness_wall_reduction_pct: f64,
+    pub(super) min_peak_heap_reduction_pct: f64,
+    pub(super) max_save_regen_ratio: f64,
+    pub(super) max_disk_footprint_ratio: f64,
+}
+
+impl QualificationThresholds {
+    pub(super) fn owner_approved_defaults() -> Self {
+        Self {
+            min_samples: 7,
+            min_readiness_wall_reduction_pct: 25.0,
+            min_peak_heap_reduction_pct: 20.0,
+            max_save_regen_ratio: 2.0,
+            max_disk_footprint_ratio: 1.5,
+        }
+    }
+
+    pub(super) fn is_valid(&self) -> bool {
+        self.min_samples > 0
+            && self.min_readiness_wall_reduction_pct.is_finite()
+            && self.min_readiness_wall_reduction_pct >= 0.0
+            && self.min_peak_heap_reduction_pct.is_finite()
+            && self.min_peak_heap_reduction_pct >= 0.0
+            && self.max_save_regen_ratio.is_finite()
+            && self.max_save_regen_ratio > 0.0
+            && self.max_disk_footprint_ratio.is_finite()
+            && self.max_disk_footprint_ratio > 0.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct QualificationEvidence {
+    pub(super) openusd_pin_rev: String,
+    pub(super) recipe_id: String,
+    pub(super) context_id: String,
+    pub(super) platform_supported: bool,
+    pub(super) functional_proofs_complete: bool,
+    pub(super) missing_proof_detail: Option<String>,
+    pub(super) regression_detail: Option<String>,
+    pub(super) comparable_samples: usize,
+    pub(super) baseline_readiness_median_ms: f64,
+    pub(super) candidate_readiness_median_ms: f64,
+    pub(super) baseline_peak_heap_median_bytes: f64,
+    pub(super) candidate_peak_heap_median_bytes: f64,
+    pub(super) save_usda_median_ms: f64,
+    pub(super) regen_usdc_median_ms: f64,
+    pub(super) canonical_usda_total_bytes: u64,
+    pub(super) mirror_disk_total_bytes: u64,
+    pub(super) candidate_profile: BinaryBackingProfile,
+}
+
+pub(super) fn qualify_binary_backing(
+    evidence: &QualificationEvidence,
+    thresholds: Option<&QualificationThresholds>,
+) -> QualificationDecision {
+    let disabled = |reason| QualificationDecision::Disabled { reason };
+    if !evidence.functional_proofs_complete {
+        if evidence.comparable_samples == 0 && evidence.missing_proof_detail.is_none() {
+            return disabled(QualificationDisableReason::Unqualified {
+                detail: "no_end_to_end_qualification_evidence_recorded".to_owned(),
+            });
+        }
+        return disabled(QualificationDisableReason::MissingFunctionalProofs {
+            detail: evidence
+                .missing_proof_detail
+                .clone()
+                .unwrap_or_else(|| "incomplete_functional_proofs".to_owned()),
+        });
+    }
+
+    if let Some(detail) = unsupported_environment_detail(evidence) {
+        return disabled(QualificationDisableReason::UnsupportedEnvironment { detail });
+    }
+
+    if let Some(detail) = &evidence.regression_detail {
+        return disabled(QualificationDisableReason::RegressionDetected {
+            detail: detail.clone(),
+        });
+    }
+
+    let Some(thresholds) = thresholds.filter(|t| t.is_valid()) else {
+        return disabled(QualificationDisableReason::MissingApprovedThresholds);
+    };
+
+    if evidence.comparable_samples < thresholds.min_samples {
+        return disabled(QualificationDisableReason::InsufficientSamples {
+            observed: evidence.comparable_samples,
+            required: thresholds.min_samples,
+        });
+    }
+
+    if !has_valid_measurement_baselines(evidence) {
+        return disabled(QualificationDisableReason::MissingFunctionalProofs {
+            detail: "non_finite_or_non_positive_measurement_baseline".to_owned(),
+        });
+    }
+
+    let save_regen_ratio = evidence.regen_usdc_median_ms / evidence.save_usda_median_ms;
+    let disk_ratio =
+        evidence.mirror_disk_total_bytes as f64 / evidence.canonical_usda_total_bytes as f64;
+    if !save_regen_ratio.is_finite() || save_regen_ratio > thresholds.max_save_regen_ratio {
+        return disabled(QualificationDisableReason::CostPolicyExceeded {
+            detail: format!(
+                "save_regen_ratio={save_regen_ratio:.3} exceeds max={:.3}",
+                thresholds.max_save_regen_ratio
+            ),
+        });
+    }
+    if !disk_ratio.is_finite() || disk_ratio > thresholds.max_disk_footprint_ratio {
+        return disabled(QualificationDisableReason::CostPolicyExceeded {
+            detail: format!(
+                "disk_footprint_ratio={disk_ratio:.3} exceeds max={:.3}",
+                thresholds.max_disk_footprint_ratio
+            ),
+        });
+    }
+
+    let readiness_reduction_pct = ((evidence.baseline_readiness_median_ms
+        - evidence.candidate_readiness_median_ms)
+        / evidence.baseline_readiness_median_ms)
+        * 100.0;
+    let peak_heap_reduction_pct = ((evidence.baseline_peak_heap_median_bytes
+        - evidence.candidate_peak_heap_median_bytes)
+        / evidence.baseline_peak_heap_median_bytes)
+        * 100.0;
+
+    if readiness_reduction_pct >= thresholds.min_readiness_wall_reduction_pct
+        || peak_heap_reduction_pct >= thresholds.min_peak_heap_reduction_pct
+    {
+        QualificationDecision::Eligible(evidence.candidate_profile.clone())
+    } else {
+        disabled(QualificationDisableReason::NoMaterialBenefit {
+            readiness_reduction_pct,
+            peak_heap_reduction_pct,
+        })
+    }
+}
+
+fn unsupported_environment_detail(evidence: &QualificationEvidence) -> Option<String> {
+    if !evidence.platform_supported {
+        return Some("platform_not_supported".to_owned());
+    }
+    if evidence.openusd_pin_rev != OPENUSD_QUALIFIED_PIN_REV {
+        return Some(format!(
+            "openusd_pin_mismatch: observed={} expected={OPENUSD_QUALIFIED_PIN_REV}",
+            evidence.openusd_pin_rev
+        ));
+    }
+    if evidence.recipe_id != BINARY_BACKING_RECIPE_ID {
+        return Some(format!(
+            "recipe_id_mismatch: observed={} expected={BINARY_BACKING_RECIPE_ID}",
+            evidence.recipe_id
+        ));
+    }
+    if evidence.context_id != LAYER_MIRROR_CONTEXT_ID {
+        return Some(format!(
+            "context_id_mismatch: observed={} expected={LAYER_MIRROR_CONTEXT_ID}",
+            evidence.context_id
+        ));
+    }
+    if !evidence.candidate_profile.matches_runtime_environment() {
+        return Some("candidate_profile_environment_mismatch".to_owned());
+    }
+    None
+}
+
+fn has_valid_measurement_baselines(evidence: &QualificationEvidence) -> bool {
+    evidence.baseline_readiness_median_ms.is_finite()
+        && evidence.baseline_readiness_median_ms > 0.0
+        && evidence.candidate_readiness_median_ms.is_finite()
+        && evidence.candidate_readiness_median_ms >= 0.0
+        && evidence.baseline_peak_heap_median_bytes.is_finite()
+        && evidence.baseline_peak_heap_median_bytes > 0.0
+        && evidence.candidate_peak_heap_median_bytes.is_finite()
+        && evidence.candidate_peak_heap_median_bytes >= 0.0
+        && evidence.save_usda_median_ms.is_finite()
+        && evidence.save_usda_median_ms > 0.0
+        && evidence.regen_usdc_median_ms.is_finite()
+        && evidence.regen_usdc_median_ms >= 0.0
+        && evidence.canonical_usda_total_bytes > 0
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(super) struct DiagnosticOsMemory {
@@ -230,7 +465,6 @@ fn measure_open(
             );
         }
     }
-    drop(lkp.lease);
 
     let (parity, hier_ms, geom_ms) = inspect_stage(&live.stage)?;
     assert_eq!(&parity, exp, "parity mismatch");
@@ -265,28 +499,16 @@ fn measure_full_closure_usda_write(layer_paths: &[PathBuf]) -> Result<f64> {
 
 fn measure_isolated_mirror_regen(
     f: &ManagedFixture,
-    generation: u64,
     q: &BinaryBackingQualification,
 ) -> Result<f64> {
     let layout = ProjectStorageLayout::new(&f.project_root);
     if layout.cache_layer_mirrors_dir().exists() {
         fs::remove_dir_all(layout.cache_layer_mirrors_dir())?;
     }
-    let sidecar = layout.scene_cache_binary_mirrors_path(f.scene_id);
-    if sidecar.exists() {
-        fs::remove_file(&sidecar)?;
-    }
     let sealed = LiveStage::open_document(&f.scene_path)?;
-    let rev = crate::cache::identity::scene_revision_identity_from_snapshot(
-        &f.project_root,
-        f.scene_id,
-        viewport_protocol::RuntimeProfile::NativeMedium,
-        default_project_cache_config_hash(),
-        &sealed,
-    )?;
     let t0 = Instant::now();
     let _prepared = LayerMirrorStore::with_qualification(&f.project_root, q.clone())
-        .warm_mirrors_for_sealed_stage(f.scene_id, generation, &rev, &sealed)?;
+        .warm_mirrors_for_sealed_stage(&sealed)?;
     Ok(t0.elapsed().as_secs_f64() * 1_000.0)
 }
 
@@ -365,7 +587,7 @@ pub(super) fn run_mode_rep(
     drop(ed);
 
     let full_closure_save_ms = measure_full_closure_usda_write(&cold_dir.layer_paths)?;
-    let mirror_regen_only_ms = measure_isolated_mirror_regen(&cold_dir, 90 + rep as u64, q)?;
+    let mirror_regen_only_ms = measure_isolated_mirror_regen(&cold_dir, q)?;
     let warm_regen_ms = cold_dir.warm(q)?;
     push_sample(
         out,
@@ -453,8 +675,8 @@ pub(super) fn evaluate_decision(
         Some(&QualificationThresholds::owner_approved_defaults()),
     );
     let (outcome, disable_reason) = match &dec {
-        BinaryBackingQualification::Eligible(_) => ("eligible".to_owned(), None),
-        BinaryBackingQualification::Disabled { reason, .. } => {
+        QualificationDecision::Eligible(_) => ("eligible".to_owned(), None),
+        QualificationDecision::Disabled { reason } => {
             ("disabled".to_owned(), Some(format!("{reason:?}")))
         }
     };

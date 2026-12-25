@@ -388,13 +388,13 @@ impl ProjectStageActivation {
         let active_profile = qualification.active_profile();
         let mirror_profile =
             active_profile.filter(|profile| profile.allows_worktree_state(worktree_state));
-        if mirror_profile.is_none() {
+        if mirror_profile.is_none() && log::log_enabled!(log::Level::Debug) {
             let reason = if let Some(disable_reason) = qualification.disable_reason() {
-                format!("{disable_reason:?}")
+                disable_reason.detail()
             } else if active_profile.is_some() {
-                "dirty_worktree_disallowed".to_owned()
+                "dirty_worktree_disallowed"
             } else {
-                "environment_mismatch".to_owned()
+                "environment_mismatch"
             };
             log::debug!(
                 "[project-loading] layer_mirror_disabled target={} reason={reason}",
@@ -439,7 +439,6 @@ impl ProjectStageActivation {
                 Some(lookup) if !lookup.backing.is_empty() => {
                     let matched = lookup.report.matched_layers.len();
                     let fallbacks = lookup.report.fallback_reasons.len();
-                    let _mirror_lease = lookup.lease;
                     let result = usd_bevy::LiveStage::open_prepared_document_with_binary_backing(
                         &target.path,
                         source,
