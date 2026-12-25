@@ -1,0 +1,215 @@
+#usda 1.0
+(
+    comment = "Exported from Revit"
+    customLayerData = {
+        string creator = "Revit 2024 via RevitOmniPlugin 203.0"
+    }
+    defaultPrim = "SampleProject"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "SampleProject" (
+    kind = "assembly"
+)
+{
+    def Scope "Instances"
+    {
+        def Scope "Walls"
+        {
+            def Scope "BasicWall"
+            {
+                def Scope "Generic200mm"
+                {
+                    def Xform "Elem_1001" (
+                        displayName = "1001"
+                        kind = "component"
+                    )
+                    {
+                        custom string BIM:Instance:Category = "Walls"
+                        custom string BIM:Instance:ElementId = "1001"
+                        custom string BIM:Instance:IfcGUID = "1000OmniWall0000000001"
+                        custom string BIM:Instance:Length = "9000"
+                        custom string BIM:Type:Name = "Generic - 200 mm"
+                        custom string BIM:Type:tn__TypeIfcGUID_lB = "1000OmniTypeWall000001"
+
+                        def Mesh "Mesh_25"
+                        {
+                            int[] faceVertexCounts = [3]
+                            int[] faceVertexIndices = [0, 1, 2]
+                            point3f[] points = [(0, 0, 0), (9, 0, 0), (9, 0, 3)]
+                        }
+                    }
+
+                    def Xform "Elem_1002" (
+                        displayName = "1002"
+                        kind = "component"
+                    )
+                    {
+                        custom string BIM:Instance:Category = "Walls"
+                        custom string BIM:Instance:ElementId = "1002"
+                        custom string BIM:Instance:IfcGUID = "1000OmniWall0000000002"
+                        custom string BIM:Instance:Length = "6000"
+                        custom string BIM:Type:Name = "Generic - 200 mm"
+                        custom string BIM:Type:tn__TypeIfcGUID_lB = "1000OmniTypeWall000001"
+
+                        def Mesh "Mesh_25"
+                        {
+                            int[] faceVertexCounts = [3]
+                            int[] faceVertexIndices = [0, 1, 2]
+                            point3f[] points = [(0, 0, 0), (0, 6, 0), (0, 6, 3)]
+                        }
+                    }
+                }
+            }
+        }
+
+        def Scope "Floors"
+        {
+            def Scope "Floor"
+            {
+                def Scope "ConcreteSlab360mm"
+                {
+                    def Xform "Elem_2001" (
+                        displayName = "2001"
+                        kind = "component"
+                    )
+                    {
+                        custom string BIM:Instance:Area = "57 m2"
+                        custom string BIM:Instance:Category = "Floors"
+                        custom string BIM:Instance:ElementId = "2001"
+                        custom string BIM:Instance:IfcGUID = "1000OmniFloor000000001"
+                        custom string BIM:Type:Name = "Concrete Slab 360 mm"
+                        custom string BIM:Type:tn__TypeIfcGUID_lB = "1000OmniTypeFloor00001"
+
+                        def Mesh "Mesh_1250"
+                        {
+                            int[] faceVertexCounts = [3]
+                            int[] faceVertexIndices = [0, 1, 2]
+                            point3f[] points = [(0, 0, 0), (9, 0, 0), (9, 6, 0)]
+                        }
+
+                        def Mesh "Mesh_1257"
+                        {
+                            int[] faceVertexCounts = [3]
+                            int[] faceVertexIndices = [0, 1, 2]
+                            point3f[] points = [(0, 0, -0.36), (9, 0, -0.36), (9, 6, -0.36)]
+                        }
+                    }
+                }
+            }
+        }
+
+        def Scope "Levels"
+        {
+            def Scope "Level"
+            {
+                def Scope "Head8mm"
+                {
+                    def Xform "Elem_3001" (
+                        displayName = "3001"
+                        instanceable = true
+                        kind = "component"
+                        prepend references = </SampleProject/Prototypes/Levels/Level/Head8mm_0/Instance>
+                    )
+                    {
+                        custom string BIM:Instance:Category = "Levels"
+                        custom string BIM:Instance:ElementId = "3001"
+                        custom string BIM:Instance:IfcGUID = "1000OmniLevel000000001"
+                        custom string BIM:Type:Name = "8mm Head"
+                        custom string BIM:Type:tn__TypeIfcGUID_lB = "1000OmniTypeLevel00001"
+                    }
+                }
+            }
+        }
+
+        def Scope "Doors"
+        {
+            def Scope "SingleFlush"
+            {
+                def Scope "Door915x2134mm"
+                {
+                    def Xform "Elem_4001" (
+                        displayName = "4001"
+                        instanceable = true
+                        kind = "component"
+                        prepend references = </SampleProject/Prototypes/Doors/SingleFlush/Door915x2134mm_0/Instance>
+                    )
+                    {
+                        custom string BIM:Instance:Category = "Doors"
+                        custom string BIM:Instance:ElementId = "4001"
+                        custom string BIM:Instance:IfcGUID = "1000OmniDoor0000000001"
+                        custom string BIM:Type:Name = "0915 x 2134mm"
+                        custom string BIM:Type:tn__TypeIfcGUID_lB = "1000OmniTypeDoor000001"
+                        double3 xformOp:translate = (1.5, 0, 0)
+                        uniform token[] xformOpOrder = ["xformOp:translate"]
+                    }
+
+                    def Xform "Elem_4002" (
+                        displayName = "4002"
+                        instanceable = true
+                        kind = "component"
+                        prepend references = </SampleProject/Prototypes/Doors/SingleFlush/Door915x2134mm_0/Instance>
+                    )
+                    {
+                        custom string BIM:Instance:Category = "Doors"
+                        custom string BIM:Instance:ElementId = "4002"
+                        custom string BIM:Instance:IfcGUID = "1000OmniDoor0000000002"
+                        custom string BIM:Type:Name = "0915 x 2134mm"
+                        custom string BIM:Type:tn__TypeIfcGUID_lB = "1000OmniTypeDoor000001"
+                        double3 xformOp:translate = (4.5, 0, 0)
+                        uniform token[] xformOpOrder = ["xformOp:translate"]
+                    }
+                }
+            }
+        }
+    }
+
+    def Scope "Prototypes"
+    {
+        def Scope "Levels"
+        {
+            def Scope "Level"
+            {
+                def Scope "Head8mm_0"
+                {
+                    def Xform "Instance"
+                    {
+                        def Mesh "Mesh_1"
+                        {
+                            int[] faceVertexCounts = [3]
+                            int[] faceVertexIndices = [0, 1, 2]
+                            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+                        }
+                    }
+                }
+            }
+        }
+
+        def Scope "Doors"
+        {
+            def Scope "SingleFlush"
+            {
+                def Scope "Door915x2134mm_0"
+                {
+                    def Xform "Instance"
+                    {
+                        def Mesh "Mesh_Frame"
+                        {
+                            int[] faceVertexCounts = [3]
+                            int[] faceVertexIndices = [0, 1, 2]
+                            point3f[] points = [(0, 0, 0), (0.915, 0, 0), (0.915, 0, 2.134)]
+                        }
+
+                        def Mesh "Mesh_Panel"
+                        {
+                            int[] faceVertexCounts = [3]
+                            int[] faceVertexIndices = [0, 1, 2]
+                            point3f[] points = [(0.05, 0, 0), (0.865, 0, 0), (0.865, 0, 2.084)]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

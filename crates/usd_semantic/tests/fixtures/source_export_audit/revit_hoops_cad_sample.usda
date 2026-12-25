@@ -1,0 +1,246 @@
+#usda 1.0
+(
+    customLayerData = {
+        string creator = "hoops_cad_converter 11.3.0+synthetic"
+    }
+    defaultPrim = "SampleBuilding"
+    kilogramsPerUnit = 1
+    metersPerUnit = 0.001
+    upAxis = "Z"
+)
+
+def Xform "SampleBuilding" (
+    kind = "assembly"
+)
+{
+    def Xform "SiteRoot" (
+        kind = "group"
+    )
+    {
+        custom string omni:hoops:metadata:TYPE = "IFCSITE"
+
+        def Xform "BuildingRoot" (
+            kind = "group"
+        )
+        {
+            custom string omni:hoops:metadata:TYPE = "IFCBUILDING"
+
+            def Xform "Level_01" (
+                kind = "group"
+            )
+            {
+                custom string omni:hoops:metadata:Other:Category = "Levels"
+                custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Level"
+                custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Level: 8mm Head"
+                custom string omni:hoops:metadata:TYPE = "IFCBUILDINGSTOREY"
+                custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00000101"
+                custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsLevel00000001"
+                custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypeLevel0001"
+                custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "8mm Head"
+
+                def Xform "Walls" (
+                    kind = "group"
+                )
+                {
+                    def Xform "BasicWall" (
+                        kind = "group"
+                    )
+                    {
+                        def Xform "Wall_Ext_200mm_1" (
+                            kind = "component"
+                        )
+                        {
+                            custom double omni:hoops:metadata:Dimensions:Length = 6000
+                            custom string omni:hoops:metadata:Other:Category = "Walls"
+                            custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Basic Wall"
+                            custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Basic Wall: Exterior 200mm"
+                            custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00010001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsWall000000001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypeWall20001"
+                            custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "Exterior 200mm"
+
+                            def Mesh "Mesh"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(0, 0, 0), (6000, 0, 0), (6000, 0, 3000)]
+                            }
+                        }
+
+                        def Xform "Wall_Ext_200mm_2" (
+                            kind = "component"
+                        )
+                        {
+                            custom double omni:hoops:metadata:Dimensions:Length = 4500
+                            custom string omni:hoops:metadata:Other:Category = "Walls"
+                            custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Basic Wall"
+                            custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Basic Wall: Exterior 200mm"
+                            custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00010002"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsWall000000002"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypeWall20001"
+                            custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "Exterior 200mm"
+
+                            def Mesh "Mesh"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(0, 0, 0), (0, 4500, 0), (0, 4500, 3000)]
+                            }
+                        }
+                    }
+                }
+
+                def Xform "Floors" (
+                    kind = "group"
+                )
+                {
+                    def Xform "Floor" (
+                        kind = "group"
+                    )
+                    {
+                        def Xform "Slab_Concrete_250mm_1" (
+                            kind = "component"
+                        )
+                        {
+                            custom double omni:hoops:metadata:Construction:tn__DefaultThickness_tG = 250
+                            custom string omni:hoops:metadata:Other:Category = "Floors"
+                            custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Floor"
+                            custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Floor: Concrete 250mm"
+                            custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00020001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsFloor00000001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypeFloor0001"
+                            custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "Concrete 250mm"
+
+                            def Mesh "Mesh_Top"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(0, 0, 0), (6000, 0, 0), (6000, 4500, 0)]
+                            }
+
+                            def Mesh "Mesh_Deck"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(0, 0, -250), (6000, 0, -250), (6000, 4500, -250)]
+                            }
+                        }
+                    }
+                }
+
+                def Xform "Doors" (
+                    kind = "group"
+                )
+                {
+                    def Xform "SingleFlushDoor" (
+                        kind = "group"
+                    )
+                    {
+                        def Xform "Door_900x2100_1" (
+                            kind = "component"
+                        )
+                        {
+                            custom string omni:hoops:metadata:Other:Category = "Doors"
+                            custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Single Flush Door"
+                            custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Single Flush Door: 900x2100mm"
+                            custom string omni:hoops:metadata:Other:tn__HostId_g6 = "65537"
+                            custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00030001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsDoor000000001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypeDoor00001"
+                            custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "900x2100mm"
+
+                            def Mesh "Mesh_Frame"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(1000, 0, 0), (1900, 0, 0), (1900, 0, 2100)]
+                            }
+
+                            def Mesh "Mesh_Panel"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(1050, 0, 0), (1850, 0, 0), (1850, 0, 2050)]
+                            }
+                        }
+                    }
+                }
+
+                def Xform "GenericModels" (
+                    kind = "group"
+                )
+                {
+                    def Xform "ControlMarker" (
+                        kind = "group"
+                    )
+                    {
+                        def Xform "Marker_NonGeo_1" (
+                            kind = "component"
+                        )
+                        {
+                            custom string omni:hoops:metadata:Other:Category = "Generic Models"
+                            custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Control Marker"
+                            custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Control Marker: Reference Datum"
+                            custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00040001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsMarker0000001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypeMarker001"
+                            custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "Reference Datum"
+                        }
+                    }
+                }
+
+                def Xform "Pipes" (
+                    kind = "group"
+                )
+                {
+                    def Xform "PipeTypes" (
+                        kind = "group"
+                    )
+                    {
+                        def Xform "Pipe_Run_A" (
+                            kind = "component"
+                        )
+                        {
+                            custom double omni:hoops:metadata:Dimensions:Length = 2400
+                            custom string omni:hoops:metadata:Other:Category = "Pipes"
+                            custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Pipe Types"
+                            custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Pipe Types: Standard"
+                            custom string omni:hoops:metadata:UNIQUE_ID = "22222222-2222-4222-8222-222222222222-00050001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsPipeDup000001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypePipe00001"
+                            custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "Standard"
+
+                            def Mesh "Mesh"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(0, 1000, 2400), (2400, 1000, 2400), (2400, 1100, 2400)]
+                            }
+                        }
+
+                        def Xform "Pipe_Run_B" (
+                            kind = "component"
+                        )
+                        {
+                            custom double omni:hoops:metadata:Dimensions:Length = 1800
+                            custom string omni:hoops:metadata:Other:Category = "Pipes"
+                            custom string omni:hoops:metadata:Other:tn__FamilyName_mA = "Pipe Types"
+                            custom string omni:hoops:metadata:Other:tn__FamilyandType_pDA = "Pipe Types: Standard"
+                            custom string omni:hoops:metadata:UNIQUE_ID = "22222222-2222-4222-8222-222222222222-00050002"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:IfcGUID = "0000HoopsPipeDup000001"
+                            custom string omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB = "0000HoopsTypePipe00001"
+                            custom string omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8 = "Standard"
+
+                            def Mesh "Mesh"
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(2400, 1000, 2400), (4200, 1000, 2400), (4200, 1100, 2400)]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

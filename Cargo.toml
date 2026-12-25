@@ -130,6 +130,10 @@ name = "git_materialization"
 path = "tests/integration/versioning/git_materialization.rs"
 
 [[test]]
+name = "project_ownership_audit"
+path = "tests/integration/versioning/project_ownership_audit.rs"
+
+[[test]]
 name = "subtree_resync_profile"
 path = "tests/performance/projection/subtree_resync_profile.rs"
 

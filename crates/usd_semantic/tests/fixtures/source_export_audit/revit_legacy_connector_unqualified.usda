@@ -1,0 +1,90 @@
+#usda 1.0
+(
+    customLayerData = {
+        dictionary renderSettings = {
+            bool "rtx:raytracing:fractionalCutoutOpacity" = 1
+        }
+    }
+    defaultPrim = "World"
+    endTimeCode = 384
+    metersPerUnit = 0.01
+    startTimeCode = 0
+    upAxis = "Z"
+)
+
+def Xform "World" (
+    kind = "component"
+)
+{
+    def Xform "LegacyProject" (
+        kind = "assembly"
+    )
+    {
+        def Xform "Geometry" (
+            kind = "group"
+        )
+        {
+            def Xform "Walls" (
+                kind = "group"
+            )
+            {
+                def Xform "BasicWall" (
+                    kind = "group"
+                )
+                {
+                    def Xform "Generic_200mm" (
+                        kind = "group"
+                    )
+                    {
+                        def Xform "Walls_150637" (
+                            kind = "component"
+                        )
+                        {
+                            def Mesh "DefaultWall_25" (
+                                customData = {
+                                    dictionary Revit = {
+                                        string materialClass = "Default"
+                                    }
+                                }
+                            )
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(0, 0, 0), (600, 0, 0), (600, 0, 300)]
+                            }
+                        }
+
+                        def Xform "Walls_150686" (
+                            kind = "component"
+                        )
+                        {
+                            def Mesh "DefaultWall_25" (
+                                customData = {
+                                    dictionary Revit = {
+                                        string materialClass = "Default"
+                                    }
+                                }
+                            )
+                            {
+                                int[] faceVertexCounts = [3]
+                                int[] faceVertexIndices = [0, 1, 2]
+                                point3f[] points = [(0, 0, 0), (0, 600, 0), (0, 600, 300)]
+                            }
+                        }
+                    }
+                }
+            }
+
+            def Xform "Levels" (
+                kind = "group"
+            )
+            {
+                def Xform "Level_5913" (
+                    kind = "component"
+                )
+                {
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,65 @@
+#usda 1.0
+(
+    defaultPrim = "ConflictSample"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "ConflictSample" (
+    kind = "assembly"
+)
+{
+    def Scope "Walls"
+    {
+        def Xform "Wall_Dup_A" (
+            kind = "component"
+        )
+        {
+            custom string omni:hoops:metadata:Other:Category = "Walls"
+            custom string omni:hoops:metadata:UNIQUE_ID = "99999999-9999-4999-8999-999999999999-00090001"
+        }
+
+        def Xform "Wall_Dup_B" (
+            kind = "component"
+        )
+        {
+            custom string omni:hoops:metadata:Other:Category = "Walls"
+            custom string omni:hoops:metadata:UNIQUE_ID = "99999999-9999-4999-8999-999999999999-00090001"
+        }
+    }
+
+    def Scope "Doors"
+    {
+        def Xform "Door_Dup_A" (
+            kind = "component"
+        )
+        {
+            custom string BIM:Instance:Category = "Doors"
+            custom string BIM:Instance:ElementId = "9001"
+            custom string BIM:Instance:IfcGUID = "9000ConflictDupGuid001"
+        }
+
+        def Xform "Door_Dup_B" (
+            kind = "component"
+        )
+        {
+            custom string BIM:Instance:Category = "Doors"
+            custom string BIM:Instance:ElementId = "9002"
+            custom string BIM:Instance:IfcGUID = "9000ConflictDupGuid001"
+        }
+    }
+
+    def Scope "Floors"
+    {
+        def Xform "Floor_Clean" (
+            kind = "component"
+        )
+        {
+            custom string BIM:Instance:Category = "Floors"
+            custom string BIM:Instance:ElementId = "9003"
+            custom string BIM:Instance:IfcGUID = "9000CleanFloorGuid0001"
+            custom string omni:hoops:metadata:Other:Category = "Floors"
+            custom string omni:hoops:metadata:UNIQUE_ID = "99999999-9999-4999-8999-999999999999-00090003"
+        }
+    }
+}
