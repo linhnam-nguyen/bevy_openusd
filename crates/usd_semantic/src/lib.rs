@@ -10,6 +10,7 @@ mod geometry;
 mod identity;
 mod metadata;
 mod nvidia;
+mod profile;
 mod transform;
 pub mod units;
 
@@ -22,6 +23,12 @@ pub use nvidia::{
     NvidiaRevitClassificationConfig, NvidiaRevitConfig, NvidiaRevitIdentityConfig,
     NvidiaRevitMeasurementMapping, nvidia_revit_property_descriptor,
     nvidia_revit_property_descriptor_with_display_name,
+};
+pub use profile::{
+    DerivedTypeRecord, EngineeringProfile, EnrichedPrimRecord, EnrichmentDiagnostic,
+    EnrichmentError, EnrichmentOutcome, EnrichmentReport, IMPORT_PROFILES_DIR_ENV,
+    NEMETON_CUSTOM_DATA_KEY, ProfileRegistry, ProfileRegistryError, ProfileValidationError,
+    ValidatedEngineeringProfile, enrich_canonical_closure,
 };
 pub use transform::{compute_world_transform_matrix, extract_transform};
 pub use units::{UnitConversionError, UnitDefinition, UnitRegistry};

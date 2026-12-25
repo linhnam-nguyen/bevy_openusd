@@ -9420,6 +9420,10 @@ dependencies = [
  "blake3",
  "openusd",
  "openusd-schemas",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.19",
  "usd_model",
  "usd_support",
 ]

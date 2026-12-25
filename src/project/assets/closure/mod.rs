@@ -22,9 +22,10 @@ pub(crate) use discovery::{
     LocalizedDependencyReport, discover, discover_with_resolver, open_stage_with_resolver,
 };
 pub(crate) use localization::{
-    materialize_canonical_source_closure, materialize_canonical_source_closure_checked,
-    materialize_source_closure, materialize_source_closure_with_resolver, source_closure_files,
-    source_closure_fingerprint,
+    collect_owned_usda_layers, materialize_canonical_source_closure,
+    materialize_canonical_source_closure_checked,
+    materialize_canonical_source_closure_with_default_resolver, materialize_source_closure,
+    materialize_source_closure_with_resolver, source_closure_files, source_closure_fingerprint,
 };
 
 /// Discover a canonical Project asset and prove its complete dependency

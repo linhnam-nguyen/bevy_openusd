@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "profile_id": "revit_omni_plugin_203",
+  "profile_version": "1.0.0",
+  "source_system": "revit",
+  "selector": {
+    "layer_creator_prefix": null,
+    "layer_creator_contains": "RevitOmniPlugin 203.",
+    "required_source_extensions": []
+  },
+  "boundary": {
+    "allowed_specifiers": ["def"],
+    "allowed_prim_types": ["Xform"],
+    "allowed_kinds": ["component"],
+    "allow_nested_identified_prims": true
+  },
+  "exclusions": {
+    "excluded_path_segments": ["Prototypes", "Looks", "Cameras"],
+    "exclude_prototype_subtrees": true,
+    "exclude_non_owned_layers": true
+  },
+  "identity": {
+    "instance_id_attribute": "BIM:Instance:IfcGUID",
+    "instance_id_source": "ifc_guid",
+    "allowed_value_types": ["string"],
+    "display_name_attribute": "BIM:Instance:ElementId"
+  },
+  "type_mapping": {
+    "type_id_attribute": "BIM:Type:tn__TypeIfcGUID_lB",
+    "type_name_attribute": "BIM:Type:Name",
+    "mode": "derived_index_only"
+  },
+  "classification": {
+    "category_attribute": "BIM:Instance:Category",
+    "family_name_attribute": null,
+    "type_name_attribute": "BIM:Type:Name"
+  },
+  "normalization": {
+    "permit_safe_sibling_sort": true
+  },
+  "capabilities": {
+    "engineering_identity": true,
+    "bim_classification": true
+  },
+  "conflict_policy": {
+    "duplicate_id": "fail_closed",
+    "existing_nemeton_namespace": "idempotent_if_equal_else_fail_closed"
+  }
+}

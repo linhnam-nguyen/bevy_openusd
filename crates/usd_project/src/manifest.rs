@@ -9,6 +9,8 @@ use crate::{ModelId, ModelSourceKind, ProjectRoot, SceneId};
 
 pub const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 2;
 
+const PROFILE_HASH_HEX_LEN: usize = 64;
+
 /// Errors raised by the versioned Project manifest contract.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ProjectManifestError {
@@ -32,6 +34,8 @@ pub enum ProjectManifestError {
     MissingRootScene { id: SceneId },
     #[error("Project root ModelId is not registered: {id}")]
     MissingRootModel { id: ModelId },
+    #[error("invalid engineering profile provenance in Project manifest for Model {id}")]
+    InvalidEngineeringProfileProvenance { id: ModelId },
 }
 
 /// A validated one-component token used for Git-tracked Project storage.
@@ -193,6 +197,15 @@ impl ProjectManifestV1 {
             if model.source_kind.validate().is_err() {
                 return Err(ProjectManifestError::InvalidModelSourceKind);
             }
+            if model
+                .engineering_profile
+                .as_ref()
+                .is_some_and(|provenance| !is_valid_engineering_profile_provenance(provenance))
+            {
+                return Err(ProjectManifestError::InvalidEngineeringProfileProvenance {
+                    id: model.id,
+                });
+            }
         }
 
         match self.root {
@@ -280,6 +293,18 @@ pub struct SceneManifestEntry {
     pub display_name: String,
 }
 
+/// Historical provenance of the engineering profile applied when a Model was
+/// ingested. Future imports always resolve the latest installed profile.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EngineeringProfileProvenance {
+    pub profile_id: String,
+    pub profile_version: String,
+    pub profile_hash: String,
+    pub source_system: String,
+    pub enriched_instance_count: usize,
+    pub derived_type_count: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelManifestEntry {
     pub id: ModelId,
@@ -287,6 +312,26 @@ pub struct ModelManifestEntry {
     pub storage_key: StorageKey,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engineering_profile: Option<EngineeringProfileProvenance>,
+}
+
+fn is_valid_provenance_token(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
+fn is_valid_profile_hash(value: &str) -> bool {
+    value.len() == PROFILE_HASH_HEX_LEN
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_engineering_profile_provenance(provenance: &EngineeringProfileProvenance) -> bool {
+    is_valid_provenance_token(&provenance.profile_id)
+        && is_valid_provenance_token(&provenance.profile_version)
+        && is_valid_provenance_token(&provenance.source_system)
+        && is_valid_profile_hash(&provenance.profile_hash)
 }
 
 #[cfg(test)]

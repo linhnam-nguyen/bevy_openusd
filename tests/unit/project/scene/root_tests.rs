@@ -86,6 +86,7 @@ fn migrates_legacy_model_root_without_changing_model_identity() {
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("Existing Model").unwrap(),
             display_name: "Existing Model".to_owned(),
+            engineering_profile: None,
         }],
     );
     let wrapper = model_wrapper_path(directory.path(), model_id);

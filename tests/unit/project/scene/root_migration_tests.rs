@@ -1,6 +1,6 @@
 use std::{collections::HashMap, fs};
 
-use openusd::{vt, vt::Value, usd::Stage};
+use openusd::{usd::Stage, vt, vt::Value};
 use tempfile::tempdir;
 use usd_project::{
     ModelId, ModelManifestEntry, ModelSourceKind, ProjectId, ProjectManifestV1, ProjectRoot,
@@ -91,6 +91,7 @@ fn migrated_legacy_model_composes_content_and_is_idempotent() -> anyhow::Result<
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("Existing Model")?,
             display_name: "Existing Model".to_owned(),
+            engineering_profile: None,
         }],
     );
     let wrapper = model_wrapper_path(directory.path(), model_id);

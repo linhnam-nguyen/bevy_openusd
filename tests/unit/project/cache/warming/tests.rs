@@ -425,6 +425,7 @@ fn scene_owned_identity_does_not_import_child_model_payload() -> Result<()> {
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("ChildModel")?,
             display_name: "Child Model".to_owned(),
+            engineering_profile: None,
         }],
     );
     ManifestStore::write_manifest_atomic(directory.path(), &manifest)?;

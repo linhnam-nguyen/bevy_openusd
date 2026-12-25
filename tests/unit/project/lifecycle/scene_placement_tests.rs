@@ -8,10 +8,7 @@ use super::ProjectApplicationService;
 use crate::cache::{
     SceneCacheDescriptorV3, SceneCacheStore, hydration::default_project_cache_config_hash,
 };
-use crate::project::{
-    catalog::manifest_store::ManifestStore,
-    storage::ProjectStorageLayout,
-};
+use crate::project::{catalog::manifest_store::ManifestStore, storage::ProjectStorageLayout};
 
 #[test]
 fn create_scene_places_under_the_protected_project_root() {
@@ -216,6 +213,7 @@ fn create_scene_rejects_model_root_and_invalid_names_without_mutation() {
         source_kind: usd_project::ModelSourceKind::Usd,
         storage_key: usd_project::StorageKey::new("model").unwrap(),
         display_name: "Model".to_owned(),
+        engineering_profile: None,
     });
     model_root.root = usd_project::ProjectRoot::Model(model_id);
     ManifestStore::write_manifest_atomic(&project_root, &model_root).unwrap();

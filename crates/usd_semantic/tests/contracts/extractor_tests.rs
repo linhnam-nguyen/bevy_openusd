@@ -315,3 +315,48 @@ fn authored_attribute_display_name_is_extracted_and_changes_hashes() -> Result<(
 
     Ok(())
 }
+
+#[test]
+fn extract_stage_fails_closed_on_duplicate_entity_key() -> Result<()> {
+    let stage = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .in_memory("duplicate-key-collision.usda")?;
+    stage.define_prim("/World")?.set_type_name("Xform")?;
+
+    let first = stage.define_prim("/World/WallA")?.set_type_name("Xform")?;
+    first
+        .create_attribute("omni:hoops:metadata:UNIQUE_ID", "string")?
+        .set(Value::String(
+            "11111111-1111-4111-8111-111111111111-00000001".to_owned(),
+        ))?;
+
+    let second = stage.define_prim("/World/WallB")?.set_type_name("Xform")?;
+    second
+        .create_attribute("omni:hoops:metadata:UNIQUE_ID", "string")?
+        .set(Value::String(
+            "11111111-1111-4111-8111-111111111111-00000001".to_owned(),
+        ))?;
+
+    let config = SemanticConfig {
+        identity: crate::IdentityConfig {
+            revit_unique_id_candidates: vec!["omni:hoops:metadata:UNIQUE_ID".to_owned()],
+            allow_prim_path_fallback: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let err = SemanticExtractor::new(config)
+        .extract(&stage, source())
+        .expect_err("duplicate resolved EntityKey must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("duplicate semantic entity key"),
+        "unexpected error message: {message}"
+    );
+    assert!(
+        message.contains("/World/WallA") && message.contains("/World/WallB"),
+        "error should name both colliding prim paths: {message}"
+    );
+    Ok(())
+}

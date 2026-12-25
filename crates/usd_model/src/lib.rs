@@ -15,7 +15,10 @@ pub mod value;
 
 pub use change::{ChangeFlags, PresenceState};
 pub use hash::{HashDigest, HashDigestError};
-pub use identity::{EntityKey, IdentitySource};
+pub use identity::{
+    EngineeringEntityKey, EngineeringRole, EntityKey, IdentityScopeError, IdentitySource,
+    SourceDocumentScope,
+};
 pub use measurement::{MeasurementMetadata, QuantitySpecId, UnitId};
 pub use semantic::{
     BimClassificationInfo, BimIdentity, BimPropertyDescriptor, BimPropertyScope, SemanticInfo,

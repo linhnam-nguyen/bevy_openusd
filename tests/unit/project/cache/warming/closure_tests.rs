@@ -189,6 +189,7 @@ fn activation_preparation_returns_fallback_when_runtime_warm_fails() -> Result<(
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("model")?,
             display_name: "Model".to_owned(),
+            engineering_profile: None,
         }],
     );
     ManifestStore::write_manifest_atomic(directory.path(), &manifest)?;
@@ -374,8 +375,14 @@ fn scene_deletion_removes_v3_cache_and_rebuilds_project_lookup() -> Result<()> {
     ));
     assert!(!layout.scene_cache_descriptor_path(scene_b).exists());
     assert!(layout.scene_cache_objects_dir(scene_b).exists());
-    assert_eq!(fs::read(layout.scene_cache_index_path(scene_b))?, b"deleted-index");
-    assert_eq!(fs::read(layout.scene_cache_spatial_path(scene_b))?, b"deleted-spatial");
+    assert_eq!(
+        fs::read(layout.scene_cache_index_path(scene_b))?,
+        b"deleted-index"
+    );
+    assert_eq!(
+        fs::read(layout.scene_cache_spatial_path(scene_b))?,
+        b"deleted-spatial"
+    );
     assert!(layout.scene_cache_dir(scene_a).exists());
     assert!(!fs::read_to_string(layout.project_cache_index_path())?.contains(&scene_b.to_string()));
     Ok(())

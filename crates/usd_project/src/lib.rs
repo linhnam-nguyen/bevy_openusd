@@ -23,8 +23,9 @@ pub use composition_inspection::{
 pub use error::ProjectDomainError;
 pub use id::{ModelId, ProjectId, SceneId, SceneMemberId};
 pub use manifest::{
-    ModelManifestEntry, PROJECT_MANIFEST_SCHEMA_VERSION, ProjectManifestError, ProjectManifestV1,
-    SceneManifestEntry, StorageKey, ValidatedProjectManifest,
+    EngineeringProfileProvenance, ModelManifestEntry, PROJECT_MANIFEST_SCHEMA_VERSION,
+    ProjectManifestError, ProjectManifestV1, SceneManifestEntry, StorageKey,
+    ValidatedProjectManifest,
 };
 pub use read_model::{
     BranchSummary, CommitSummary, ModelSourceSummary, ProjectContentCounts, ProjectContentNode,

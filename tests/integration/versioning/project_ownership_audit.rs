@@ -307,6 +307,7 @@ fn manifest_validates_storage_keys_cross_table_uniqueness_and_canonical_order() 
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("SharedKey").expect("valid storage key"),
             display_name: "Pump Model".to_owned(),
+            engineering_profile: None,
         }],
     );
     assert_eq!(
@@ -362,6 +363,7 @@ fn manifest_validates_storage_keys_cross_table_uniqueness_and_canonical_order() 
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("SharedPump").expect("valid storage key"),
             display_name: "Shared Pump".to_owned(),
+            engineering_profile: None,
         }],
     );
     let canonical = unordered.canonicalized();
@@ -419,12 +421,14 @@ fn shared_model_multi_scene_ownership_separates_scene_layers_and_flags_shared_co
                 source_kind: ModelSourceKind::Usd,
                 storage_key: StorageKey::new("SharedPump").expect("valid key"),
                 display_name: "Shared Pump".to_owned(),
+                engineering_profile: None,
             },
             ModelManifestEntry {
                 id: local_model_id,
                 source_kind: ModelSourceKind::Usd,
                 storage_key: StorageKey::new("LocalWall").expect("valid key"),
                 display_name: "Local Wall".to_owned(),
+                engineering_profile: None,
             },
         ],
     )

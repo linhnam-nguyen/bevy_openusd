@@ -22,6 +22,7 @@ fn canonical_json_is_independent_of_insertion_order() {
         source_kind: ModelSourceKind::Usd,
         storage_key: storage_key("model-a"),
         display_name: "Model A".to_owned(),
+        engineering_profile: None,
     };
     let left = ProjectManifestV1::new(
         ProjectId::new_v4(),
@@ -98,6 +99,7 @@ fn legacy_manifest_migration_derives_names_without_changing_identity() {
             source_kind: crate::ModelSourceKind::Usd,
             storage_key: storage_key("legacy-model"),
             display_name: String::new(),
+            engineering_profile: None,
         }],
     );
     legacy.schema_version = 1;
@@ -109,4 +111,132 @@ fn legacy_manifest_migration_derives_names_without_changing_identity() {
     assert_eq!(migrated.scenes[0].display_name, "legacy-scene");
     assert_eq!(migrated.models[0].id, model_id);
     assert_eq!(migrated.models[0].display_name, "legacy-model");
+}
+
+fn valid_provenance() -> EngineeringProfileProvenance {
+    EngineeringProfileProvenance {
+        profile_id: "revit-default".to_owned(),
+        profile_version: "1.0.0".to_owned(),
+        profile_hash: "0123456789abcdef".repeat(4),
+        source_system: "revit".to_owned(),
+        enriched_instance_count: 12,
+        derived_type_count: 4,
+    }
+}
+
+#[test]
+fn v2_manifest_without_engineering_profile_remains_backward_compatible() {
+    let project_id = ProjectId::new_v4();
+    let model_id = ModelId::new_v4();
+    let legacy_v2_json = serde_json::json!({
+        "schema_version": PROJECT_MANIFEST_SCHEMA_VERSION,
+        "project_id": project_id,
+        "name": "Compat Project",
+        "root": { "Model": model_id },
+        "scenes": [],
+        "models": [{
+            "id": model_id,
+            "source_kind": "Usd",
+            "storage_key": "model-a",
+            "display_name": "Model A"
+        }]
+    });
+
+    let decoded: ProjectManifestV1 = serde_json::from_value(legacy_v2_json).unwrap();
+    assert_eq!(decoded.validate(), Ok(()));
+    assert_eq!(decoded.models[0].engineering_profile, None);
+
+    let reserialized = serde_json::to_value(&decoded).unwrap();
+    let model_object = reserialized["models"][0].as_object().unwrap();
+    assert!(
+        !model_object.contains_key("engineering_profile"),
+        "None engineering_profile must be omitted on serialization"
+    );
+}
+
+#[test]
+fn valid_engineering_profile_provenance_validates_and_round_trips() {
+    let model_id = ModelId::new_v4();
+    let provenance = valid_provenance();
+    let manifest = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Profile Project",
+        ProjectRoot::Model(model_id),
+        Vec::new(),
+        vec![ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: storage_key("model-a"),
+            display_name: "Model A".to_owned(),
+            engineering_profile: Some(provenance.clone()),
+        }],
+    );
+
+    assert_eq!(manifest.validate(), Ok(()));
+
+    let encoded = serde_json::to_string_pretty(&manifest).unwrap();
+    let decoded: ProjectManifestV1 = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, manifest);
+    assert_eq!(decoded.models[0].engineering_profile, Some(provenance));
+}
+
+#[test]
+fn invalid_engineering_profile_provenance_is_rejected() {
+    let model_id = ModelId::new_v4();
+    let mut invalid_cases = Vec::new();
+
+    for bad_token in [
+        "",
+        "   ",
+        " leading",
+        "trailing ",
+        "with\nnewline",
+        "with\0nul",
+    ] {
+        let mut bad_id = valid_provenance();
+        bad_id.profile_id = bad_token.to_owned();
+        invalid_cases.push(("profile_id", bad_id));
+
+        let mut bad_version = valid_provenance();
+        bad_version.profile_version = bad_token.to_owned();
+        invalid_cases.push(("profile_version", bad_version));
+
+        let mut bad_system = valid_provenance();
+        bad_system.source_system = bad_token.to_owned();
+        invalid_cases.push(("source_system", bad_system));
+    }
+
+    for bad_hash in [
+        String::new(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        format!("{}g", "0".repeat(63)),
+        format!("{} ", "0".repeat(63)),
+    ] {
+        let mut bad_provenance = valid_provenance();
+        bad_provenance.profile_hash = bad_hash;
+        invalid_cases.push(("profile_hash", bad_provenance));
+    }
+
+    for (field, provenance) in invalid_cases {
+        let manifest = ProjectManifestV1::new(
+            ProjectId::new_v4(),
+            "Profile Project",
+            ProjectRoot::Model(model_id),
+            Vec::new(),
+            vec![ModelManifestEntry {
+                id: model_id,
+                source_kind: ModelSourceKind::Usd,
+                storage_key: storage_key("model-a"),
+                display_name: "Model A".to_owned(),
+                engineering_profile: Some(provenance),
+            }],
+        );
+        assert_eq!(
+            manifest.validate(),
+            Err(ProjectManifestError::InvalidEngineeringProfileProvenance { id: model_id }),
+            "invalid {field} must fail manifest validation"
+        );
+    }
 }

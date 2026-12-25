@@ -33,6 +33,7 @@ fn manifest() -> ProjectManifestV1 {
             source_kind: ModelSourceKind::Usd,
             storage_key: storage_key("model"),
             display_name: "Model".to_owned(),
+            engineering_profile: None,
         }],
     )
 }

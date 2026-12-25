@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
-use openusd::{vt, sdf, vt::Value, usd::Stage};
+use openusd::{sdf, usd::Stage, vt, vt::Value};
 use tempfile::{TempDir, tempdir};
 use usd_project::{
     ModelId, ModelManifestEntry, ModelSourceKind, ProjectId, ProjectManifestV1, ProjectRoot,
@@ -94,6 +94,7 @@ fn legacy_fixture() -> LegacyFixture {
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("Chair").unwrap(),
             display_name: "Chair".to_owned(),
+            engineering_profile: None,
         }],
     );
     let layout = ProjectStorageLayout::new(directory.path());

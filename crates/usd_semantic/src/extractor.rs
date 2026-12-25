@@ -74,10 +74,18 @@ pub fn extract_stage(
         .traverse(PrimPredicate::DEFAULT, |path| paths.push(path.clone()))
         .context("traversing OpenUSD stage for semantic extraction")?;
 
-    let mut entities = HashMap::with_capacity(paths.len());
+    let mut entities: HashMap<EntityKey, EntitySnapshot> = HashMap::with_capacity(paths.len());
     for path in paths {
         let entity = extract_entity(stage, &path, config)
             .with_context(|| format!("extracting semantic entity {}", path.as_str()))?;
+        if let Some(existing) = entities.get(&entity.key) {
+            anyhow::bail!(
+                "duplicate semantic entity key '{}' resolved at '{}' and '{}'",
+                entity.key.as_str(),
+                existing.prim_path,
+                entity.prim_path
+            );
+        }
         entities.insert(entity.key.clone(), entity);
     }
 

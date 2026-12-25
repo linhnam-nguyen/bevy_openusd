@@ -99,3 +99,231 @@ fn binary_reference_layers_follow_canonical_mapping() {
     );
     assert!(destination.join("child.usda").is_file());
 }
+
+fn audit_fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/usd_semantic/tests/fixtures/source_export_audit")
+        .join(name)
+}
+
+#[test]
+fn cad_candidate_enrichment_handles_binary_hoops_output_provenance_conflicts_and_frozen_registry() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output = workspace.path().join("output");
+    fs::create_dir(&output).unwrap();
+
+    let hoops_text = fs::read_to_string(audit_fixture_path("revit_hoops_cad_sample.usda")).unwrap();
+    let binary_source = export_crate(&output, "model", &hoops_text);
+    let canonical = workspace.path().join("canonical");
+    let root_name = materialize_canonical_source_closure(&binary_source, &canonical).unwrap();
+    let root = canonical.join(&root_name);
+
+    let builtin_profiles = usd_semantic::ProfileRegistry::load_builtin().unwrap();
+    let provenance = enrich_canonical_candidate(
+        &canonical,
+        &root,
+        "cad:abcdef0123456789",
+        Some("rvt"),
+        &builtin_profiles,
+    )
+    .unwrap()
+    .expect("HOOPS CAD candidate must match revit_hoops_cad profile");
+
+    assert_eq!(provenance.profile_id, "revit_hoops_cad");
+    assert_eq!(provenance.profile_version, "1.0.0");
+    assert_eq!(provenance.profile_hash.len(), 64);
+    assert!(
+        provenance
+            .profile_hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(provenance.source_system, "revit");
+    assert_eq!(provenance.enriched_instance_count, 8);
+    assert_eq!(provenance.derived_type_count, 6);
+
+    let canonical_hash = canonical_fingerprint(&root, 10_000_000, &Cancellation::fresh()).unwrap();
+    let cad_provenance_with_profile = CadProvenance {
+        source_format: "rvt".to_owned(),
+        source_filename: "sample.rvt".to_owned(),
+        converter_output_blake3: "11".repeat(32),
+        published_closure_blake3: None,
+        source_blake3: "22".repeat(32),
+        converter: "usd-convert-cad",
+        converter_version: "0.4.0".to_owned(),
+        options: vec![],
+        canonical_closure_blake3: canonical_hash.clone(),
+        imported_at_unix_seconds: 1_700_000_000,
+        baseline_recoverability: "unavailable",
+        engineering_profile: Some(provenance.clone()),
+    };
+    assert_eq!(
+        cad_provenance_with_profile.engineering_profile(),
+        Some(&provenance)
+    );
+    let serialized_with = serde_json::to_value(&cad_provenance_with_profile).unwrap();
+    assert_eq!(
+        serialized_with["engineering_profile"]["profile_id"],
+        "revit_hoops_cad"
+    );
+    assert_eq!(
+        serialized_with["engineering_profile"]["enriched_instance_count"],
+        8
+    );
+
+    let cad_provenance_without_profile = CadProvenance {
+        engineering_profile: None,
+        ..cad_provenance_with_profile
+    };
+    let serialized_without = serde_json::to_value(&cad_provenance_without_profile).unwrap();
+    assert!(serialized_without.get("engineering_profile").is_none());
+
+    // Duplicate IDs fail closed without mutating the canonical .usda file on disk.
+    let conflict_output = workspace.path().join("conflict_output");
+    fs::create_dir(&conflict_output).unwrap();
+    let conflict_raw =
+        fs::read_to_string(audit_fixture_path("revit_duplicate_id_conflict.usda")).unwrap();
+    let conflict_with_creator = conflict_raw.replacen(
+        "(\n",
+        "(\n    customLayerData = {\n        string creator = \"hoops_cad_converter 11.3.0+synthetic\"\n    }\n",
+        1,
+    );
+    let conflict_binary = export_crate(&conflict_output, "conflict", &conflict_with_creator);
+    let conflict_canonical = workspace.path().join("conflict_canonical");
+    let conflict_name =
+        materialize_canonical_source_closure(&conflict_binary, &conflict_canonical).unwrap();
+    let conflict_root = conflict_canonical.join(conflict_name);
+    let conflict_before = fs::read(&conflict_root).unwrap();
+    assert!(
+        enrich_canonical_candidate(
+            &conflict_canonical,
+            &conflict_root,
+            "cad:conflict-hash",
+            Some("rvt"),
+            &builtin_profiles,
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&conflict_root).unwrap(), conflict_before);
+
+    // Mid-job profile mutation on disk must not affect an already-frozen ProfileRegistry.
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile_file = profile_dir.path().join("revit_hoops_cad.json");
+    let builtin_json = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("import_profiles/revit_hoops_cad.json"),
+    )
+    .unwrap();
+    fs::write(&profile_file, &builtin_json).unwrap();
+    let frozen_registry =
+        usd_semantic::ProfileRegistry::load_from_directory(profile_dir.path()).unwrap();
+
+    let updated_json = builtin_json.replacen("\"1.0.0\"", "\"2.0.0\"", 1);
+    fs::write(&profile_file, updated_json).unwrap();
+
+    let frozen_canonical = workspace.path().join("frozen_canonical");
+    let frozen_name =
+        materialize_canonical_source_closure(&binary_source, &frozen_canonical).unwrap();
+    let frozen_root = frozen_canonical.join(frozen_name);
+    let frozen_provenance = enrich_canonical_candidate(
+        &frozen_canonical,
+        &frozen_root,
+        "cad:frozen-job",
+        Some("rvt"),
+        &frozen_registry,
+    )
+    .unwrap()
+    .expect("frozen registry must match HOOPS CAD candidate");
+    assert_eq!(frozen_provenance.profile_version, "1.0.0");
+    assert_eq!(frozen_provenance.profile_hash, provenance.profile_hash);
+
+    let reloaded_registry =
+        usd_semantic::ProfileRegistry::load_from_directory(profile_dir.path()).unwrap();
+    let next_canonical = workspace.path().join("next_canonical");
+    let next_name = materialize_canonical_source_closure(&binary_source, &next_canonical).unwrap();
+    let next_root = next_canonical.join(next_name);
+    let next_provenance = enrich_canonical_candidate(
+        &next_canonical,
+        &next_root,
+        "cad:next-job",
+        Some("rvt"),
+        &reloaded_registry,
+    )
+    .unwrap()
+    .expect("reloaded registry must match HOOPS CAD candidate");
+    assert_eq!(next_provenance.profile_version, "2.0.0");
+    assert_ne!(next_provenance.profile_hash, frozen_provenance.profile_hash);
+}
+
+#[test]
+fn strict_cad_canonical_materialization_rejects_unresolved_optional_render_assets() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output = workspace.path().join("output");
+    fs::create_dir(&output).unwrap();
+    let source = export_crate(
+        &output,
+        "model",
+        r#"#usda 1.0
+(
+    defaultPrim = "Model"
+)
+def Xform "Model"
+{
+    def Material "Mat"
+    {
+        def Shader "Tex"
+        {
+            asset inputs:file = @MissingTexture.png@
+        }
+    }
+}
+"#,
+    );
+    let destination = workspace.path().join("canonical");
+    let err = materialize_canonical_source_closure_checked(&source, &destination, &mut || Ok(()))
+        .expect_err("strict CAD materialization must reject unresolved optional render assets");
+    assert!(
+        format!("{err:#}").contains("unresolved CAD assets"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn cad_candidate_enrichment_skips_when_profile_disables_engineering_identity_capability() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output = workspace.path().join("output");
+    fs::create_dir(&output).unwrap();
+    let hoops_text = fs::read_to_string(audit_fixture_path("revit_hoops_cad_sample.usda")).unwrap();
+    let binary_source = export_crate(&output, "model", &hoops_text);
+    let canonical = workspace.path().join("canonical");
+    let root_name = materialize_canonical_source_closure(&binary_source, &canonical).unwrap();
+    let root = canonical.join(root_name);
+    let bytes_before = fs::read(&root).unwrap();
+
+    let profile_dir = tempfile::tempdir().unwrap();
+    let builtin_json = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("import_profiles/revit_hoops_cad.json"),
+    )
+    .unwrap();
+    let disabled_json = builtin_json.replacen(
+        "\"engineering_identity\": true",
+        "\"engineering_identity\": false",
+        1,
+    );
+    fs::write(
+        profile_dir.path().join("revit_hoops_cad.json"),
+        disabled_json,
+    )
+    .unwrap();
+    let registry = usd_semantic::ProfileRegistry::load_from_directory(profile_dir.path()).unwrap();
+
+    let outcome = enrich_canonical_candidate(
+        &canonical,
+        &root,
+        "cad:disabled-capability",
+        Some("rvt"),
+        &registry,
+    )
+    .unwrap();
+    assert_eq!(outcome, None);
+    assert_eq!(fs::read(&root).unwrap(), bytes_before);
+}

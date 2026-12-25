@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "profile_id": "revit_hoops_cad",
+  "profile_version": "1.0.0",
+  "source_system": "revit",
+  "selector": {
+    "layer_creator_prefix": "hoops_cad_converter",
+    "layer_creator_contains": null,
+    "required_source_extensions": []
+  },
+  "boundary": {
+    "allowed_specifiers": ["def"],
+    "allowed_prim_types": ["Xform"],
+    "allowed_kinds": ["component", "group"],
+    "allow_nested_identified_prims": true
+  },
+  "exclusions": {
+    "excluded_path_segments": ["Prototypes", "Looks", "Cameras"],
+    "exclude_prototype_subtrees": true,
+    "exclude_non_owned_layers": true
+  },
+  "identity": {
+    "instance_id_attribute": "omni:hoops:metadata:UNIQUE_ID",
+    "instance_id_source": "revit_unique_id",
+    "allowed_value_types": ["string"],
+    "display_name_attribute": null
+  },
+  "type_mapping": {
+    "type_id_attribute": "omni:hoops:metadata:tn__IFCParameters_mD:tn__TypeIfcGUID_lB",
+    "type_name_attribute": "omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8",
+    "mode": "derived_index_only"
+  },
+  "classification": {
+    "category_attribute": "omni:hoops:metadata:Other:Category",
+    "family_name_attribute": "omni:hoops:metadata:Other:tn__FamilyName_mA",
+    "type_name_attribute": "omni:hoops:metadata:tn__IdentityData_qC:tn__TypeName_i8"
+  },
+  "normalization": {
+    "permit_safe_sibling_sort": true
+  },
+  "capabilities": {
+    "engineering_identity": true,
+    "bim_classification": true
+  },
+  "conflict_policy": {
+    "duplicate_id": "fail_closed",
+    "existing_nemeton_namespace": "idempotent_if_equal_else_fail_closed"
+  }
+}

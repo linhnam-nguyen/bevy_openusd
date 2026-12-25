@@ -274,6 +274,7 @@ fn tree_projection_keeps_authored_model_placement_identity() {
             source_kind: ModelSourceKind::Usd,
             storage_key: StorageKey::new("model").unwrap(),
             display_name: "Model".to_owned(),
+            engineering_profile: None,
         }],
     );
     ManifestStore::write_manifest_atomic(&repository, &manifest).unwrap();

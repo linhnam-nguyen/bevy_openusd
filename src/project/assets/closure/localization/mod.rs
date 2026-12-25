@@ -15,9 +15,7 @@ mod patterns;
 mod rewrite;
 mod validation;
 
-use super::discovery::{
-    LocalizedDependencyReport, discover, open_stage_with_resolver, resolve_asset_path_with_resolver,
-};
+use super::discovery::{LocalizedDependencyReport, discover, open_stage_with_resolver};
 use super::io::copy_file_synced;
 
 /// Copy one import into a fresh Project-owned directory and return the copied
@@ -29,12 +27,42 @@ pub(crate) fn materialize_source_closure(source: &Path, destination: &Path) -> R
     materialize_source_closure_with_resolver(source, destination, Arc::new(resolver))
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MaterializeMode {
+    /// Preserve native USD layer formats; retain missing optional render assets.
+    PreserveNative,
+    /// Export all discovered USD layers as canonical `.usda`; retain missing optional render assets.
+    CanonicalNativeUsd,
+    /// Export all discovered USD layers as canonical `.usda`; reject missing optional render assets and validate under `ConfinedResolver`.
+    StrictCanonicalCad,
+}
+
+impl MaterializeMode {
+    const fn canonical_usda_layers(self) -> bool {
+        matches!(self, Self::CanonicalNativeUsd | Self::StrictCanonicalCad)
+    }
+
+    const fn strict_optional_assets(self) -> bool {
+        matches!(self, Self::StrictCanonicalCad)
+    }
+
+    const fn confine_validation(self) -> bool {
+        matches!(self, Self::StrictCanonicalCad)
+    }
+}
+
 pub(crate) fn materialize_source_closure_with_resolver(
     source: &Path,
     destination: &Path,
     resolver: Arc<dyn Resolver>,
 ) -> Result<String> {
-    materialize(source, destination, resolver, false, &mut || Ok(()))
+    materialize(
+        source,
+        destination,
+        resolver,
+        MaterializeMode::PreserveNative,
+        &mut || Ok(()),
+    )
 }
 
 /// CAD output must be canonical ASCII per authored layer, not a flattened stage.
@@ -46,6 +74,118 @@ pub(crate) fn materialize_canonical_source_closure(
     materialize_canonical_source_closure_checked(source, destination, &mut || Ok(()))
 }
 
+/// Materialize a native USD source closure as canonical ASCII `.usda` layers
+/// using the standard parent-directory search resolver.
+pub(crate) fn materialize_canonical_source_closure_with_default_resolver(
+    source: &Path,
+    destination: &Path,
+) -> Result<String> {
+    let root_asset = super::discovery::regular_file(source).context("validate USD source")?;
+    let resolver =
+        DefaultResolver::with_search_paths([root_asset.parent().unwrap_or(Path::new("."))]);
+    materialize(
+        source,
+        destination,
+        Arc::new(resolver),
+        MaterializeMode::CanonicalNativeUsd,
+        &mut || Ok(()),
+    )
+}
+
+/// Collect all owned `.usda` layers inside `directory`, placing `root` first
+/// followed by all remaining `.usda` files sorted deterministically by POSIX
+/// relative path. Rejects symlinks and non-`.usda` root layers.
+pub(crate) fn collect_owned_usda_layers(directory: &Path, root: &Path) -> Result<Vec<PathBuf>> {
+    let dir_meta = fs::symlink_metadata(directory)
+        .with_context(|| format!("read canonical closure directory {}", directory.display()))?;
+    ensure!(
+        dir_meta.is_dir() && !dir_meta.file_type().is_symlink(),
+        "canonical closure directory must be a regular non-symlink directory: {}",
+        directory.display()
+    );
+    let canonical_dir = fs::canonicalize(directory)
+        .with_context(|| format!("canonicalize closure directory {}", directory.display()))?;
+
+    let root_meta = fs::symlink_metadata(root)
+        .with_context(|| format!("read canonical root layer {}", root.display()))?;
+    ensure!(
+        root_meta.is_file() && !root_meta.file_type().is_symlink(),
+        "canonical root layer must be a regular non-symlink file: {}",
+        root.display()
+    );
+    let canonical_root = fs::canonicalize(root)
+        .with_context(|| format!("canonicalize root layer {}", root.display()))?;
+    ensure!(
+        canonical_root.starts_with(&canonical_dir),
+        "canonical root layer escapes closure directory: {}",
+        root.display()
+    );
+    ensure!(
+        canonical_root
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("usda")),
+        "canonical root layer must have .usda extension: {}",
+        root.display()
+    );
+
+    let mut remaining: Vec<(String, PathBuf)> = Vec::new();
+    collect_usda_entries(directory, &canonical_dir, &canonical_root, &mut remaining)?;
+    remaining.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut layers = Vec::with_capacity(1 + remaining.len());
+    layers.push(root.to_path_buf());
+    layers.extend(remaining.into_iter().map(|(_, path)| path));
+    Ok(layers)
+}
+
+fn collect_usda_entries(
+    current: &Path,
+    canonical_dir: &Path,
+    canonical_root: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    for entry in fs::read_dir(current)
+        .with_context(|| format!("read canonical closure directory {}", current.display()))?
+    {
+        let entry = entry.with_context(|| {
+            format!(
+                "read entry in canonical closure directory {}",
+                current.display()
+            )
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("read metadata for {}", path.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "canonical closure must not contain symlinks: {}",
+            path.display()
+        );
+        if meta.is_dir() {
+            collect_usda_entries(&path, canonical_dir, canonical_root, out)?;
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("usda"))
+        {
+            let canonical = fs::canonicalize(&path)
+                .with_context(|| format!("canonicalize layer {}", path.display()))?;
+            if canonical == canonical_root {
+                continue;
+            }
+            let relative = canonical
+                .strip_prefix(canonical_dir)
+                .with_context(|| format!("relativize layer {}", path.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((relative, path));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn materialize_canonical_source_closure_checked(
     source: &Path,
     destination: &Path,
@@ -53,14 +193,20 @@ pub(crate) fn materialize_canonical_source_closure_checked(
 ) -> Result<String> {
     let root = super::discovery::regular_file(source)?;
     let resolver = super::ConfinedResolver::new(root.parent().context("CAD output parent")?)?;
-    materialize(source, destination, Arc::new(resolver), true, check)
+    materialize(
+        source,
+        destination,
+        Arc::new(resolver),
+        MaterializeMode::StrictCanonicalCad,
+        check,
+    )
 }
 
 fn materialize(
     source: &Path,
     destination: &Path,
     resolver: Arc<dyn Resolver>,
-    canonical_layers: bool,
+    mode: MaterializeMode,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
     check()?;
@@ -68,7 +214,7 @@ fn materialize(
         .context("discover USD source dependency closure")?;
     check()?;
     ensure_resolved(&report)?;
-    if canonical_layers {
+    if mode.strict_optional_assets() {
         ensure!(
             report.optional_unresolved.is_empty(),
             "unresolved CAD assets"
@@ -86,7 +232,7 @@ fn materialize(
         .chain(std::iter::once(&report.root_asset))
         .cloned()
         .collect::<BTreeSet<_>>();
-    let mapping = if canonical_layers {
+    let mapping = if mode.canonical_usda_layers() {
         canonical_mapping(&report, destination, &layer_set)?
     } else {
         build_mapping(&report, destination)?
@@ -114,7 +260,7 @@ fn materialize(
                 target,
                 &mapping,
                 resolver.clone(),
-                canonical_layers,
+                mode.strict_optional_assets(),
             )?;
         } else {
             copy_file_synced(&original, target)?;
@@ -134,12 +280,19 @@ fn materialize(
         "source closure did not materialize its root source"
     );
     check()?;
-    let (validation_root, validation_resolver) = if canonical_layers {
+    let (validation_root, validation_resolver) = if mode.confine_validation() {
         (
             localized_root
                 .canonicalize()
                 .context("canonicalize localized USD root")?,
             Arc::new(super::ConfinedResolver::new(destination)?) as Arc<dyn Resolver>,
+        )
+    } else if mode.canonical_usda_layers() {
+        (
+            localized_root
+                .canonicalize()
+                .context("canonicalize localized USD root")?,
+            Arc::new(DefaultResolver::with_search_paths([destination])) as Arc<dyn Resolver>,
         )
     } else {
         (localized_root.to_path_buf(), resolver)

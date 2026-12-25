@@ -19,7 +19,8 @@ use super::{
     process::{self, Cancellation},
 };
 use crate::project::assets::closure::{
-    ConfinedResolver, discover_with_resolver, materialize_canonical_source_closure_checked,
+    ConfinedResolver, collect_owned_usda_layers, discover_with_resolver,
+    materialize_canonical_source_closure_checked,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -35,6 +36,8 @@ pub(crate) struct CadProvenance {
     canonical_closure_blake3: String,
     imported_at_unix_seconds: u64,
     baseline_recoverability: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engineering_profile: Option<usd_project::EngineeringProfileProvenance>,
 }
 
 pub(crate) struct CadArtifact {
@@ -49,6 +52,10 @@ pub(crate) struct CadArtifact {
 }
 
 impl CadProvenance {
+    pub(crate) fn engineering_profile(&self) -> Option<&usd_project::EngineeringProfileProvenance> {
+        self.engineering_profile.as_ref()
+    }
+
     pub(crate) fn stage_canonical(
         &self,
         root: &Path,
@@ -128,6 +135,10 @@ pub(super) fn convert(
     permit: process::CadExecutionPermit,
 ) -> Result<CadArtifact, ProjectWriteError> {
     use ProjectWriteErrorCode::*;
+    let profiles = usd_semantic::ProfileRegistry::load_latest_installed().map_err(|error| {
+        log::warn!("failed to load installed engineering import profiles: {error:#}");
+        failed(CadInvalidConfiguration)
+    })?;
     let workspace_limit =
         super::budget::checked_reservation_bytes(config.max_input_bytes, config.max_output_bytes)
             .map_err(|_| failed(CadInvalidConfiguration))?;
@@ -219,6 +230,22 @@ pub(super) fn convert(
             })
         })?;
     let candidate = canonical.join(name);
+    if process::stopped(cancelled) {
+        return Err(failed(CadCancelled));
+    }
+    let engineering_profile = match enrich_canonical_candidate(
+        &canonical,
+        &candidate,
+        &format!("cad:{source_hash}"),
+        Some(extension),
+        &profiles,
+    ) {
+        Ok(provenance) => provenance,
+        Err(error) => {
+            log::warn!("CAD engineering identity enrichment failed: {error:#}");
+            return Err(failed(CadInvalidOutput));
+        }
+    };
     let canonical_hash = canonical_fingerprint(&candidate, config.max_output_bytes, cancelled)
         .map_err(|_| {
             failed(if process::stopped(cancelled) {
@@ -261,8 +288,47 @@ pub(super) fn convert(
             canonical_closure_blake3: canonical_hash,
             imported_at_unix_seconds: 0,
             baseline_recoverability: "unavailable",
+            engineering_profile,
         },
     })
+}
+
+fn enrich_canonical_candidate(
+    directory: &Path,
+    root: &Path,
+    source_scope_id: &str,
+    source_extension: Option<&str>,
+    profiles: &usd_semantic::ProfileRegistry,
+) -> Result<Option<usd_project::EngineeringProfileProvenance>> {
+    let owned_layers = collect_owned_usda_layers(directory, root)?;
+    let source_scope = usd_model::SourceDocumentScope::try_new(source_scope_id)?;
+    match usd_semantic::enrich_canonical_closure(
+        directory,
+        &owned_layers,
+        &source_scope,
+        source_extension,
+        profiles,
+    )? {
+        usd_semantic::EnrichmentOutcome::GenericUnmatched => Ok(None),
+        usd_semantic::EnrichmentOutcome::Enriched(report) => {
+            if let Some(first) = report.unqualified_diagnostics.first() {
+                log::warn!(
+                    "CAD engineering identity enrichment for profile '{}' skipped {} unqualified attribute(s); first: {:?}",
+                    report.profile_id,
+                    report.unqualified_diagnostics.len(),
+                    first,
+                );
+            }
+            Ok(Some(usd_project::EngineeringProfileProvenance {
+                profile_id: report.profile_id,
+                profile_version: report.profile_version,
+                profile_hash: report.profile_hash.to_hex(),
+                source_system: report.source_system,
+                enriched_instance_count: report.enriched_prims.len(),
+                derived_type_count: report.derived_types.len(),
+            }))
+        }
+    }
 }
 
 fn validate_output(root: &Path, directory: &Path, max_bytes: u64) -> Result<()> {
