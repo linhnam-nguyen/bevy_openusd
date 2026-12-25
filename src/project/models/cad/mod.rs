@@ -5,7 +5,7 @@ mod budget;
 mod config;
 mod process;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use project_protocol::{ModelImporterCapabilities, ProjectWriteError, ProjectWriteErrorCode};
@@ -48,6 +48,10 @@ fn usd_only_report(reason: &str) -> ModelImporterCapabilities {
         cad_version: None,
         cad_unavailable_reason: Some(reason.to_owned()),
     }
+}
+
+pub(super) fn set_managed_config_path(path: Option<PathBuf>) {
+    config::set_managed_config_path(path);
 }
 
 pub(super) fn capabilities() -> ModelImporterCapabilities {
@@ -149,7 +153,7 @@ fn probe_capabilities_with_permit(permit: &process::CadExecutionPermit) -> Probe
                 workspace: Some(workspace),
             }
         }
-        Err(process::ProbeError::Failed(_)) => ProbeOutcome::Failed,
+        Err(process::ProbeError::Failed) => ProbeOutcome::Failed,
     }
 }
 

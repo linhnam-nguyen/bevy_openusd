@@ -1,5 +1,12 @@
 use super::*;
 
+fn is_recovery_blocked(authority: &CadExecutionAuthority) -> bool {
+    match authority.inner.lock() {
+        Ok(inner) => matches!(inner.state, ExecutionState::RecoveryBlocked(_)),
+        Err(_) => true,
+    }
+}
+
 #[test]
 fn streamed_source_hash_and_limits() {
     let temp = tempfile::tempdir().unwrap();
@@ -235,7 +242,7 @@ fn managed_process_unconfirmed_after_grace_retains_resources() {
     }
 
     assert_eq!(state.lock().expect("fake process lock").kill_calls, 1);
-    assert!(authority.is_recovery_blocked());
+    assert!(is_recovery_blocked(&authority));
     assert!(
         workspace_path.exists(),
         "workspace must stay alive while termination is unconfirmed"
@@ -388,7 +395,7 @@ fn execution_authority_serializes_sequential_jobs() {
         .expect("second job admitted after confirmed release");
     assert!(second.is_active());
     second.finish_confirmed();
-    assert!(!authority.is_recovery_blocked());
+    assert!(!is_recovery_blocked(&authority));
 }
 
 #[test]
@@ -506,7 +513,7 @@ fn unconfirmed_termination_blocks_retries_and_hides_cached_capabilities() {
         report.cad_unavailable_reason.as_deref(),
         Some(super::super::UNCONFIRMED_PROCESS_REASON)
     );
-    assert!(authority.is_recovery_blocked());
+    assert!(is_recovery_blocked(&authority));
     assert_eq!(
         authority.try_admit().err(),
         Some(AdmissionError::RecoveryBlocked)
@@ -569,9 +576,152 @@ fn poisoned_execution_authority_fails_closed() {
         result.is_err(),
         "helper thread should panic to poison mutex"
     );
-    assert!(authority.is_recovery_blocked());
+    assert!(is_recovery_blocked(&authority));
     assert_eq!(
         authority.try_admit().err(),
         Some(AdmissionError::RecoveryBlocked)
+    );
+}
+
+#[test]
+fn command_applies_python_isolation_env_only_when_prefix_present() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let direct = command(Path::new("usd-convert-cad"), &[], temp.path());
+    assert_eq!(direct.get_args().count(), 0);
+    let direct_envs: Vec<_> = direct.get_envs().collect();
+    assert!(
+        !direct_envs
+            .iter()
+            .any(|(key, _)| *key == "PYTHONUTF8" || *key == "PYTHONNOUSERSITE")
+    );
+
+    let python = command(
+        Path::new("python"),
+        &["-I", "-m", "usd_convert_cad"],
+        temp.path(),
+    );
+    let args: Vec<_> = python.get_args().collect();
+    assert_eq!(args, vec!["-I", "-m", "usd_convert_cad"]);
+    let python_envs: Vec<_> = python.get_envs().collect();
+    assert!(
+        python_envs
+            .iter()
+            .any(|(key, value)| *key == "PYTHONUTF8" && *value == Some(std::ffi::OsStr::new("1")))
+    );
+    assert!(python_envs.iter().any(|(key, value)| {
+        *key == "PYTHONNOUSERSITE" && *value == Some(std::ffi::OsStr::new("1"))
+    }));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_job_object_terminates_child_and_grandchild_process_tree() {
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    };
+
+    struct OwnedProcessHandle(HANDLE);
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was opened by `OpenProcess` and is closed once here.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Start-Sleep -Milliseconds 100; $p = Start-Process -FilePath ping.exe -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru; Write-Output $p.Id; [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW);
+
+    let mut managed = spawn_managed_child(&mut cmd).expect("spawn job-managed powershell child");
+    let stdout = managed
+        .child
+        .stdout
+        .take()
+        .expect("child stdout must be piped");
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read grandchild PID line from child stdout");
+    let grandchild_pid: u32 = line
+        .trim()
+        .parse()
+        .expect("child stdout should contain numeric grandchild PID");
+
+    // Open a handle to the grandchild before terminating the job so Windows
+    // cannot recycle the PID while we verify termination.
+    // SAFETY: Standard Win32 call opening a query/wait handle for a live PID.
+    let grandchild_handle = OwnedProcessHandle(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                grandchild_pid,
+            )
+        }
+        .expect("grandchild process should be alive and openable before termination"),
+    );
+
+    assert!(
+        managed
+            .try_wait()
+            .expect("poll parent before kill")
+            .is_none(),
+        "parent process should still be running before job termination"
+    );
+    let mut pre_exit_code = 0_u32;
+    // SAFETY: `grandchild_handle.0` is a valid handle with PROCESS_QUERY_LIMITED_INFORMATION.
+    unsafe { GetExitCodeProcess(grandchild_handle.0, &mut pre_exit_code) }
+        .expect("query grandchild exit code before termination");
+    assert_eq!(
+        pre_exit_code, STILL_ACTIVE.0 as u32,
+        "grandchild process should still be running before job termination"
+    );
+
+    managed.kill().expect("job termination should succeed");
+
+    let parent_deadline = Instant::now() + Duration::from_secs(5);
+    let mut parent_exited = false;
+    while Instant::now() < parent_deadline {
+        if managed
+            .try_wait()
+            .expect("poll parent after kill")
+            .is_some()
+        {
+            parent_exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        parent_exited,
+        "parent process must exit promptly after job termination"
+    );
+
+    // SAFETY: `grandchild_handle.0` is a valid handle with PROCESS_SYNCHRONIZE.
+    let wait_result = unsafe { WaitForSingleObject(grandchild_handle.0, 5_000) };
+    assert_eq!(
+        wait_result, WAIT_OBJECT_0,
+        "grandchild process must exit promptly after job termination"
+    );
+    let mut post_exit_code = 0_u32;
+    // SAFETY: `grandchild_handle.0` is a valid handle with PROCESS_QUERY_LIMITED_INFORMATION.
+    unsafe { GetExitCodeProcess(grandchild_handle.0, &mut post_exit_code) }
+        .expect("query grandchild exit code after termination");
+    assert_ne!(
+        post_exit_code, STILL_ACTIVE.0 as u32,
+        "grandchild exit code must no longer be STILL_ACTIVE after job termination"
     );
 }

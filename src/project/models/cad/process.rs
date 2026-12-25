@@ -41,7 +41,7 @@ pub(super) fn stopped(cancelled: &Cancellation) -> bool {
     cancelled.stopped()
 }
 
-fn command(executable: &Path, workspace: &Path) -> Command {
+fn command(executable: &Path, prefix_args: &[&str], workspace: &Path) -> Command {
     let mut command = Command::new(executable);
     // No shell, inherited user configuration, credentials or arbitrary UI env.
     command
@@ -56,7 +56,116 @@ fn command(executable: &Path, workspace: &Path) -> Command {
     for key in ["TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE"] {
         command.env(key, workspace);
     }
+    if !prefix_args.is_empty() {
+        command
+            .args(prefix_args)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONNOUSERSITE", "1");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW prevents flashing a console window when spawning
+        // converter binaries or isolated Python from the desktop host.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
+}
+
+#[cfg(windows)]
+struct WindowsJobObject {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+// SAFETY: A Windows Job Object kernel handle is process-wide (not thread-affine),
+// and `WindowsJobObject` holds exclusive ownership of the handle until `Drop`.
+unsafe impl Send for WindowsJobObject {}
+
+#[cfg(windows)]
+impl WindowsJobObject {
+    fn create_kill_on_close() -> io::Result<Self> {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Passing `None` for security attributes and name creates an
+        // anonymous job object with default security attributes.
+        let handle = unsafe { CreateJobObjectW(None, None) }.map_err(io::Error::from)?;
+        let job = Self { handle };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let info_len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            .expect("JOBOBJECT_EXTENDED_LIMIT_INFORMATION size fits in u32");
+        // SAFETY: `job.handle` is a valid job object handle owned by `job`,
+        // `info` is an initialized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` struct
+        // matching `JobObjectExtendedLimitInformation`, and `info_len` is its byte size.
+        unsafe {
+            SetInformationJobObject(
+                job.handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast::<c_void>(),
+                info_len,
+            )
+        }
+        .map_err(io::Error::from)?;
+        Ok(job)
+    }
+
+    fn assign_process(&self, child: &Child) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let process_handle = HANDLE(child.as_raw_handle());
+        // SAFETY: `self.handle` is a valid job object handle owned by `self`,
+        // and `process_handle` is borrowed from a live `std::process::Child`
+        // whose handle remains open for the duration of this call.
+        unsafe { AssignProcessToJobObject(self.handle, process_handle) }.map_err(io::Error::from)
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `self.handle` is a valid job object handle owned by `self`.
+        unsafe { TerminateJobObject(self.handle, 1) }.map_err(io::Error::from)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+
+        // SAFETY: `self.handle` was returned by `CreateJobObjectW`, is uniquely
+        // owned by `self`, and is closed exactly once on drop.
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(windows)]
+struct JobManagedChild {
+    child: Child,
+    job: WindowsJobObject,
+}
+
+#[cfg(windows)]
+impl ManagedProcess for JobManagedChild {
+    fn kill(&mut self) -> io::Result<()> {
+        match self.job.terminate() {
+            Ok(()) => Ok(()),
+            Err(job_error) => self.child.kill().map_err(|_| job_error),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
 }
 
 pub(super) trait ManagedProcess: Send + 'static {
@@ -82,14 +191,6 @@ pub(super) enum ProcessRunError {
     },
 }
 
-impl ProcessRunError {
-    pub(super) fn code(&self) -> ProjectWriteErrorCode {
-        match self {
-            Self::Terminated(code) | Self::UnconfirmedTermination { code, .. } => *code,
-        }
-    }
-}
-
 impl std::fmt::Debug for ProcessRunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -103,7 +204,7 @@ impl std::fmt::Debug for ProcessRunError {
 }
 
 pub(super) enum ProbeError {
-    Failed(anyhow::Error),
+    Failed,
     UnconfirmedTermination {
         code: ProjectWriteErrorCode,
         child: Box<dyn ManagedProcess>,
@@ -111,14 +212,14 @@ pub(super) enum ProbeError {
 }
 
 impl From<anyhow::Error> for ProbeError {
-    fn from(error: anyhow::Error) -> Self {
-        Self::Failed(error)
+    fn from(_: anyhow::Error) -> Self {
+        Self::Failed
     }
 }
 
 impl From<io::Error> for ProbeError {
-    fn from(error: io::Error) -> Self {
-        Self::Failed(error.into())
+    fn from(_: io::Error) -> Self {
+        Self::Failed
     }
 }
 
@@ -184,14 +285,6 @@ impl CadExecutionAuthority {
                     resolved: false,
                 })
             }
-        }
-    }
-
-    pub(super) fn is_recovery_blocked(&self) -> bool {
-        match self.inner.lock() {
-            Ok(inner) => matches!(inner.state, ExecutionState::RecoveryBlocked(_)),
-            // Fail closed on a poisoned lock.
-            Err(_) => true,
         }
     }
 }
@@ -285,6 +378,7 @@ impl Drop for CadExecutionPermit {
 pub(super) fn run_conversion(
     permit: &CadExecutionPermit,
     executable: &Path,
+    prefix_args: &[&str],
     workspace: &Path,
     output_directory: &Path,
     arguments: &[OsString],
@@ -293,7 +387,7 @@ pub(super) fn run_conversion(
     output_limit: u64,
     cancelled: &Cancellation,
 ) -> Result<(), ProcessRunError> {
-    let mut command = command(executable, workspace);
+    let mut command = command(executable, prefix_args, workspace);
     command
         .args(arguments)
         .stdout(Stdio::null())
@@ -379,6 +473,27 @@ fn run_managed<P: ManagedProcess>(
     }
 }
 
+#[cfg(windows)]
+fn spawn_managed_child(command: &mut Command) -> Result<JobManagedChild, ProcessRunError> {
+    use ProjectWriteErrorCode::*;
+    let job = WindowsJobObject::create_kill_on_close()
+        .map_err(|_| ProcessRunError::Terminated(CadConversionFailed))?;
+    let child = command
+        .spawn()
+        .map_err(|_| ProcessRunError::Terminated(CadConversionFailed))?;
+    if job.assign_process(&child).is_err() {
+        return Err(finalize_child(child, CadConversionFailed, CLEANUP_GRACE));
+    }
+    Ok(JobManagedChild { child, job })
+}
+
+#[cfg(not(windows))]
+fn spawn_managed_child(command: &mut Command) -> Result<Child, ProcessRunError> {
+    command
+        .spawn()
+        .map_err(|_| ProcessRunError::Terminated(ProjectWriteErrorCode::CadConversionFailed))
+}
+
 fn run(
     permit: &CadExecutionPermit,
     command: &mut Command,
@@ -393,9 +508,7 @@ fn run(
     if stopped(cancelled) {
         return Err(ProcessRunError::Terminated(CadCancelled));
     }
-    let child = command
-        .spawn()
-        .map_err(|_| ProcessRunError::Terminated(CadConversionFailed))?;
+    let child = spawn_managed_child(command)?;
     run_managed(child, timeout, CLEANUP_GRACE, cancelled, check)
 }
 
@@ -404,13 +517,14 @@ fn run(
 pub(super) fn probe(
     permit: &CadExecutionPermit,
     executable: &Path,
+    prefix_args: &[&str],
     flag: &str,
     workspace: &Path,
     cancelled: &Cancellation,
 ) -> Result<Vec<u8>, ProbeError> {
     let out = workspace.join("probe.stdout");
     let err = workspace.join("probe.stderr");
-    let mut command = command(executable, workspace);
+    let mut command = command(executable, prefix_args, workspace);
     command
         .arg(flag)
         .stdout(File::create(&out)?)
@@ -433,9 +547,7 @@ pub(super) fn probe(
         },
     ) {
         return Err(match error {
-            ProcessRunError::Terminated(_) => {
-                ProbeError::Failed(anyhow::anyhow!("converter capability probe failed"))
-            }
+            ProcessRunError::Terminated(_) => ProbeError::Failed,
             ProcessRunError::UnconfirmedTermination { code, child } => {
                 ProbeError::UnconfirmedTermination { code, child }
             }
@@ -445,9 +557,7 @@ pub(super) fn probe(
     bytes.push(0);
     bytes.extend(fs::read(&err)?);
     if bytes.len() as u64 > PROBE_LIMIT + 1 {
-        return Err(ProbeError::Failed(anyhow::anyhow!(
-            "converter probe exceeded output limit"
-        )));
+        return Err(ProbeError::Failed);
     }
     fs::remove_file(out)?;
     fs::remove_file(err)?;

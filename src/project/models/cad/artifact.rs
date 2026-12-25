@@ -142,7 +142,7 @@ pub(super) fn convert(
                 permit.retain_and_block(child, Some(workspace), Some(budget));
                 failed(code)
             }
-            process::ProbeError::Failed(_) => failed(if process::stopped(cancelled) {
+            process::ProbeError::Failed => failed(if process::stopped(cancelled) {
                 CadCancelled
             } else {
                 CadImporterUnavailable
@@ -170,6 +170,7 @@ pub(super) fn convert(
     if let Err(error) = process::run_conversion(
         &permit,
         &config.executable,
+        config.invocation_prefix(),
         workspace.path(),
         &output_directory,
         &profile.arguments(&staged, &output),

@@ -130,6 +130,10 @@ impl ProjectModelPreparationQueue {
         }
     }
 
+    pub fn set_managed_cad_config_path(&self, path: Option<PathBuf>) {
+        super::cad::set_managed_config_path(path);
+    }
+
     pub fn importer_capabilities(&self) -> ModelImporterCapabilities {
         ModelImporterRegistry::default().capabilities()
     }

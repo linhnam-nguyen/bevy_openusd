@@ -1,22 +1,110 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::process::{Cancellation, ProbeError, fingerprint, probe};
 
 const CONFIG_ENV: &str = "USDHUB_IMPORTERS_CONFIG";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const PYTHON_MODULE_PREFIX: &[&str] = &["-I", "-m", "usd_convert_cad"];
+
+static MANAGED_CONFIG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn managed_config_slot() -> &'static Mutex<Option<PathBuf>> {
+    MANAGED_CONFIG_PATH.get_or_init(|| Mutex::new(None))
+}
+
+pub(super) fn set_managed_config_path(path: Option<PathBuf>) {
+    if let Ok(mut guard) = managed_config_slot().lock() {
+        *guard = path;
+    }
+}
+
+fn managed_config_path() -> Option<PathBuf> {
+    managed_config_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CadConfigSource {
+    AdminOverride(PathBuf),
+    HostManaged(PathBuf),
+}
+
+impl CadConfigSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::AdminOverride(path) | Self::HostManaged(path) => path,
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::AdminOverride(_) => "admin_override",
+            Self::HostManaged(_) => "host_managed",
+        }
+    }
+}
+
+fn resolve_config_source_from(
+    env_override: Option<OsString>,
+    managed: Option<PathBuf>,
+) -> Option<CadConfigSource> {
+    if let Some(value) = env_override.filter(|value| !value.is_empty()) {
+        return Some(CadConfigSource::AdminOverride(PathBuf::from(value)));
+    }
+    managed.map(CadConfigSource::HostManaged)
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum InvocationMode {
+    #[default]
+    DirectExecutable,
+    PythonModule,
+}
+
+impl InvocationMode {
+    fn valid_executable_name(self, name: &str) -> bool {
+        match self {
+            Self::DirectExecutable => name.eq_ignore_ascii_case(if cfg!(windows) {
+                "usd-convert-cad.exe"
+            } else {
+                "usd-convert-cad"
+            }),
+            Self::PythonModule => {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case("python.exe")
+                } else {
+                    name.eq_ignore_ascii_case("python3") || name.eq_ignore_ascii_case("python")
+                }
+            }
+        }
+    }
+
+    fn invocation_prefix(self) -> &'static [&'static str] {
+        match self {
+            Self::DirectExecutable => &[],
+            Self::PythonModule => PYTHON_MODULE_PREFIX,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CadConfig {
     schema_version: u32,
     platform: String,
+    #[serde(default)]
+    invocation_mode: InvocationMode,
     pub executable: PathBuf,
     executable_blake3: String,
     pub converter_version: String,
@@ -57,29 +145,42 @@ pub(super) enum Argument {
 }
 
 impl CadConfig {
+    pub fn invocation_prefix(&self) -> &'static [&'static str] {
+        self.invocation_mode.invocation_prefix()
+    }
+
+    fn resolve_config_source() -> Option<CadConfigSource> {
+        resolve_config_source_from(std::env::var_os(CONFIG_ENV), managed_config_path())
+    }
+
     /// A presentation cache key, not an authorization decision. Conversion
     /// rehashes the executable and rechecks both CLI probes regardless.
     pub fn snapshot_key() -> String {
-        let config_path = std::env::var_os(CONFIG_ENV).map(PathBuf::from);
-        let config_bytes = config_path.as_ref().and_then(|path| {
+        Self::snapshot_key_for_source(Self::resolve_config_source())
+    }
+
+    fn snapshot_key_for_source(source: Option<CadConfigSource>) -> String {
+        let source_kind = source.as_ref().map_or("none", CadConfigSource::kind_label);
+        let config_path = source.as_ref().map(CadConfigSource::path);
+        let config_bytes = config_path.and_then(|path| {
             let meta = fs::symlink_metadata(path).ok()?;
-            (meta.is_file() && meta.len() <= MAX_CONFIG_BYTES)
+            (meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_CONFIG_BYTES)
                 .then(|| fs::read(path).ok())
                 .flatten()
         });
         let config_digest = config_bytes
             .as_ref()
             .map(|bytes| blake3::hash(bytes).to_hex().to_string());
-        let exe = Self::load().ok().flatten().map(|config| config.executable);
+        let loaded = Self::load_from_source(source.clone()).ok().flatten();
+        let exe = loaded.as_ref().map(|config| &config.executable);
+        let mode = loaded.as_ref().map(|config| config.invocation_mode);
         let identity = exe
-            .as_ref()
             .and_then(|path| fs::symlink_metadata(path).ok())
             .map(|meta| (meta.len(), meta.modified().ok(), meta.is_file()));
         // Unix replacement identity; on other platforms metadata is a cache
         // hint only, with full executable verification before conversion.
         #[cfg(unix)]
         let file_identity = exe
-            .as_ref()
             .and_then(|path| fs::symlink_metadata(path).ok())
             .map(|meta| {
                 use std::os::unix::fs::MetadataExt;
@@ -87,13 +188,20 @@ impl CadConfig {
             });
         #[cfg(not(unix))]
         let file_identity: Option<()> = None;
-        format!("{config_path:?}:{config_digest:?}:{exe:?}:{identity:?}:{file_identity:?}")
+        format!(
+            "{source_kind}:{config_path:?}:{config_digest:?}:{mode:?}:{exe:?}:{identity:?}:{file_identity:?}"
+        )
     }
 
     pub fn load() -> Result<Option<Self>> {
-        let Some(path) = std::env::var_os(CONFIG_ENV).map(PathBuf::from) else {
+        Self::load_from_source(Self::resolve_config_source())
+    }
+
+    fn load_from_source(source: Option<CadConfigSource>) -> Result<Option<Self>> {
+        let Some(source) = source else {
             return Ok(None);
         };
+        let path = source.path();
         ensure!(
             path.is_absolute()
                 && path
@@ -101,14 +209,37 @@ impl CadConfig {
                     .is_some_and(|name| name == "importers.json"),
             "importer configuration must be an absolute installation importers.json"
         );
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(source, CadConfigSource::HostManaged(_))
+                    && error.kind() == io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
             metadata.is_file()
                 && !metadata.file_type().is_symlink()
                 && metadata.len() <= MAX_CONFIG_BYTES,
             "invalid importer configuration file"
         );
-        let config: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if matches!(source, CadConfigSource::HostManaged(_))
+                    && error.kind() == io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            bytes.len() as u64 <= MAX_CONFIG_BYTES,
+            "invalid importer configuration file"
+        );
+        let config: Self = serde_json::from_slice(&bytes)?;
         config.validate()?;
         Ok(Some(config))
     }
@@ -135,12 +266,8 @@ impl CadConfig {
                     .executable
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(if cfg!(windows) {
-                        "usd-convert-cad.exe"
-                    } else {
-                        "usd-convert-cad"
-                    })),
-            "only an explicitly installed usd-convert-cad binary is permitted"
+                    .is_some_and(|n| self.invocation_mode.valid_executable_name(n)),
+            "only an explicitly installed CAD converter executable is permitted"
         );
         ensure!(
             digest(&self.executable_blake3)
@@ -178,52 +305,43 @@ impl CadConfig {
         cancelled: &Cancellation,
     ) -> Result<(), ProbeError> {
         if !fs::symlink_metadata(&self.executable)?.is_file() {
-            return Err(ProbeError::Failed(anyhow::anyhow!(
-                "converter is not a regular file"
-            )));
+            return Err(ProbeError::Failed);
         }
         if fingerprint(&self.executable, 4 * 1024_u64.pow(3), cancelled)? != self.executable_blake3
         {
-            return Err(ProbeError::Failed(anyhow::anyhow!(
-                "converter executable fingerprint changed"
-            )));
+            return Err(ProbeError::Failed);
         }
+        let prefix = self.invocation_prefix();
         let version = probe(
             permit,
             &self.executable,
+            prefix,
             &self.version_probe.flag,
             workspace,
             cancelled,
         )?;
         if blake3::hash(&version).to_hex().as_str() != self.version_probe.output_blake3 {
-            return Err(ProbeError::Failed(anyhow::anyhow!(
-                "installed converter version probe changed"
-            )));
+            return Err(ProbeError::Failed);
         }
         let help = probe(
             permit,
             &self.executable,
+            prefix,
             &self.help_probe.flag,
             workspace,
             cancelled,
         )?;
         if blake3::hash(&help).to_hex().as_str() != self.help_probe.output_blake3 {
-            return Err(ProbeError::Failed(anyhow::anyhow!(
-                "installed converter help probe changed"
-            )));
+            return Err(ProbeError::Failed);
         }
-        let help = std::str::from_utf8(&help)
-            .context("converter help is not UTF-8")
-            .map_err(ProbeError::Failed)?;
+        let help = std::str::from_utf8(&help).map_err(|_| ProbeError::Failed)?;
         for profile in self.formats.values() {
             for flag in profile.arguments.iter().filter_map(Argument::flag) {
                 if !help
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
                     .any(|word| word == flag)
                 {
-                    return Err(ProbeError::Failed(anyhow::anyhow!(
-                        "configured flag is not present in the verified help"
-                    )));
+                    return Err(ProbeError::Failed);
                 }
             }
         }
@@ -319,9 +437,11 @@ fn digest(value: &str) -> bool {
 fn valid_extension(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 16
+        && !value.starts_with('_')
+        && !value.ends_with('_')
         && value
             .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
 #[cfg(test)]

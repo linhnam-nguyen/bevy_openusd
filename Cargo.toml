@@ -283,6 +283,7 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
 

@@ -5,6 +5,7 @@
 //! renderer state.
 
 mod activation;
+mod cad_converter;
 mod command;
 mod error;
 mod location;
@@ -18,6 +19,10 @@ mod write;
 pub use activation::{
     PROJECT_ACTIVATION_PROTOCOL_VERSION, ProjectActivationCommand, ProjectActivationError,
     ProjectActivationReply, ProjectActivationResult, ProjectStageTarget,
+};
+pub use cad_converter::{
+    CadConverterInstallPhase, CadConverterInstallRequest, CadConverterInstallState,
+    CadConverterLicenseDocuments, CadConverterStatus, CadEulaReceipt,
 };
 pub use command::{PROJECT_READ_PROTOCOL_VERSION, ProjectReadCommand, ProjectReadReply};
 pub use error::{ProjectReadError, ProjectReadErrorCode};
