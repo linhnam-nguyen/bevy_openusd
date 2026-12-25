@@ -480,6 +480,18 @@
       "target": "crates/usd_semantic/tests/unit/units_tests.rs"
     },
     {
+      "owner_file": "crates/usd_semantic/src/profile/enrichment/normalize.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_semantic/tests/unit/profile_normalization_tests.rs"
+    },
+    {
+      "owner_file": "crates/usd_semantic/src/profile/enrichment/verify.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_semantic/tests/unit/profile_verification_tests.rs"
+    },
+    {
       "owner_file": "crates/viewport_protocol/src/stream.rs",
       "module_path": "",
       "mod_name": "tests",

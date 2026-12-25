@@ -138,6 +138,16 @@ fn cad_candidate_enrichment_handles_binary_hoops_output_provenance_conflicts_and
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     );
+    let recipe_hash = provenance
+        .normalization_recipe_hash
+        .as_deref()
+        .expect("CAD enrichment must record normalization_recipe_hash");
+    assert_eq!(recipe_hash.len(), 64);
+    assert!(
+        recipe_hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
     assert_eq!(provenance.source_system, "revit");
     assert_eq!(provenance.enriched_instance_count, 8);
     assert_eq!(provenance.derived_type_count, 6);
@@ -169,6 +179,10 @@ fn cad_candidate_enrichment_handles_binary_hoops_output_provenance_conflicts_and
     assert_eq!(
         serialized_with["engineering_profile"]["enriched_instance_count"],
         8
+    );
+    assert_eq!(
+        serialized_with["engineering_profile"]["normalization_recipe_hash"],
+        recipe_hash
     );
 
     let cad_provenance_without_profile = CadProvenance {
@@ -326,4 +340,122 @@ fn cad_candidate_enrichment_skips_when_profile_disables_engineering_identity_cap
     .unwrap();
     assert_eq!(outcome, None);
     assert_eq!(fs::read(&root).unwrap(), bytes_before);
+}
+
+#[test]
+fn cad_candidate_enrichment_converges_permuted_usdc_exports_to_identical_canonical_hash() {
+    let workspace = tempfile::tempdir().unwrap();
+    let out_a = workspace.path().join("output_a");
+    let out_b = workspace.path().join("output_b");
+    fs::create_dir(&out_a).unwrap();
+    fs::create_dir(&out_b).unwrap();
+
+    let usdc_a = export_crate(
+        &out_a,
+        "model",
+        r#"#usda 1.0
+(
+    customLayerData = {
+        string creator = "hoops_cad_converter 11.3.0+synthetic"
+    }
+    defaultPrim = "Assembly"
+)
+
+def Xform "Assembly" (
+    kind = "assembly"
+)
+{
+    def Xform "Wall_Z" (
+        kind = "component"
+    )
+    {
+        custom string omni:hoops:metadata:UNIQUE_ID = "cad-conv-0002"
+        def Mesh "Mesh_Top" { int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] point3f[] points = [(0,0,1),(1,0,1),(1,1,1)] }
+        def Mesh "Mesh_Base" { int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] point3f[] points = [(0,0,0),(1,0,0),(1,1,0)] }
+    }
+
+    def Xform "Wall_A" (
+        kind = "component"
+    )
+    {
+        custom string omni:hoops:metadata:UNIQUE_ID = "cad-conv-0001"
+    }
+}
+"#,
+    );
+
+    let usdc_b = export_crate(
+        &out_b,
+        "model",
+        r#"#usda 1.0
+(
+    customLayerData = {
+        string creator = "hoops_cad_converter 11.3.0+synthetic"
+    }
+    defaultPrim = "Assembly"
+)
+
+def Xform "Assembly" (
+    kind = "assembly"
+)
+{
+    def Xform "Wall_A" (
+        kind = "component"
+    )
+    {
+        custom string omni:hoops:metadata:UNIQUE_ID = "cad-conv-0001"
+    }
+
+    def Xform "Wall_Z" (
+        kind = "component"
+    )
+    {
+        custom string omni:hoops:metadata:UNIQUE_ID = "cad-conv-0002"
+        def Mesh "Mesh_Base" { int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] point3f[] points = [(0,0,0),(1,0,0),(1,1,0)] }
+        def Mesh "Mesh_Top" { int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] point3f[] points = [(0,0,1),(1,0,1),(1,1,1)] }
+    }
+}
+"#,
+    );
+
+    let canonical_a = workspace.path().join("canonical_a");
+    let canonical_b = workspace.path().join("canonical_b");
+    let root_a =
+        canonical_a.join(materialize_canonical_source_closure(&usdc_a, &canonical_a).unwrap());
+    let root_b =
+        canonical_b.join(materialize_canonical_source_closure(&usdc_b, &canonical_b).unwrap());
+
+    let profiles = usd_semantic::ProfileRegistry::load_builtin().unwrap();
+    let prov_a = enrich_canonical_candidate(
+        &canonical_a,
+        &root_a,
+        "cad:shared-source-hash",
+        Some("rvt"),
+        &profiles,
+    )
+    .unwrap()
+    .expect("candidate A must enrich");
+    let prov_b = enrich_canonical_candidate(
+        &canonical_b,
+        &root_b,
+        "cad:shared-source-hash",
+        Some("rvt"),
+        &profiles,
+    )
+    .unwrap()
+    .expect("candidate B must enrich");
+
+    assert_eq!(prov_a, prov_b);
+    assert_eq!(
+        fs::read(&root_a).unwrap(),
+        fs::read(&root_b).unwrap(),
+        "permuted converter .usdc outputs must converge to byte-identical canonical .usda"
+    );
+
+    let hash_a = canonical_fingerprint(&root_a, 10_000_000, &Cancellation::fresh()).unwrap();
+    let hash_b = canonical_fingerprint(&root_b, 10_000_000, &Cancellation::fresh()).unwrap();
+    assert_eq!(
+        hash_a, hash_b,
+        "permuted converter .usdc outputs must converge to identical canonical_closure_blake3"
+    );
 }

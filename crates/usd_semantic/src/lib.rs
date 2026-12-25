@@ -27,7 +27,8 @@ pub use nvidia::{
 pub use profile::{
     DerivedTypeRecord, EngineeringProfile, EnrichedPrimRecord, EnrichmentDiagnostic,
     EnrichmentError, EnrichmentOutcome, EnrichmentReport, IMPORT_PROFILES_DIR_ENV,
-    NEMETON_CUSTOM_DATA_KEY, ProfileRegistry, ProfileRegistryError, ProfileValidationError,
+    NEMETON_CUSTOM_DATA_KEY, NormalizationDiagnostic, NormalizationSkipReason,
+    NormalizedParentRecord, ProfileRegistry, ProfileRegistryError, ProfileValidationError,
     ValidatedEngineeringProfile, enrich_canonical_closure,
 };
 pub use transform::{compute_world_transform_matrix, extract_transform};

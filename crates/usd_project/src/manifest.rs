@@ -301,8 +301,10 @@ pub struct EngineeringProfileProvenance {
     pub profile_version: String,
     pub profile_hash: String,
     pub source_system: String,
-    pub enriched_instance_count: usize,
-    pub derived_type_count: usize,
+    pub enriched_instance_count: u64,
+    pub derived_type_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalization_recipe_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -332,6 +334,10 @@ fn is_valid_engineering_profile_provenance(provenance: &EngineeringProfileProven
         && is_valid_provenance_token(&provenance.profile_version)
         && is_valid_provenance_token(&provenance.source_system)
         && is_valid_profile_hash(&provenance.profile_hash)
+        && provenance
+            .normalization_recipe_hash
+            .as_deref()
+            .is_none_or(is_valid_profile_hash)
 }
 
 #[cfg(test)]

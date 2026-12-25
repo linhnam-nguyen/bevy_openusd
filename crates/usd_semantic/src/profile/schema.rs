@@ -11,6 +11,10 @@ const MAX_EXTENSION_LEN: usize = 32;
 const MAX_USD_TOKEN_LEN: usize = 128;
 const MAX_USD_ATTRIBUTE_LEN: usize = 256;
 const PROFILE_HASH_DOMAIN: &[u8] = b"nemeton.engineering-profile.v1\0";
+const NORMALIZATION_RECIPE_HASH_DOMAIN: &[u8] = b"nemeton.canonical-normalization-recipe.v1\0";
+const NORMALIZATION_RECIPE_VERSION: u32 = 1;
+const NORMALIZATION_SORT_CONVENTION: &str = "utf8_byte_lexical_prim_name";
+const NORMALIZATION_WRITER_FORMAT: &str = "openusd-usda-text-v1";
 
 /// Validation failure returned when parsing or checking a declarative engineering profile.
 #[derive(Debug, Error)]
@@ -264,6 +268,12 @@ impl ValidatedEngineeringProfile {
     #[must_use]
     pub const fn supports_engineering_identity(&self) -> bool {
         self.profile.capabilities.engineering_identity
+    }
+
+    /// Returns `true` when this profile permits deterministic sibling `primChildren` sorting.
+    #[must_use]
+    pub const fn permits_safe_sibling_sort(&self) -> bool {
+        self.profile.normalization.permit_safe_sibling_sort
     }
 
     /// Returns `true` when `creator` and optional `source_extension` satisfy
@@ -672,6 +682,20 @@ fn compute_profile_hash(profile: &EngineeringProfile) -> HashDigest {
         .existing_nemeton_namespace
         .hash_tag()]);
 
+    HashDigest::new(*hasher.finalize().as_bytes())
+}
+
+pub(crate) fn compute_normalization_recipe_hash(
+    profile_hash: HashDigest,
+    permit_safe_sibling_sort: bool,
+) -> HashDigest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(NORMALIZATION_RECIPE_HASH_DOMAIN);
+    hash_u32(&mut hasher, NORMALIZATION_RECIPE_VERSION);
+    hasher.update(profile_hash.as_bytes());
+    hash_bool(&mut hasher, permit_safe_sibling_sort);
+    hash_str(&mut hasher, NORMALIZATION_SORT_CONVENTION);
+    hash_str(&mut hasher, NORMALIZATION_WRITER_FORMAT);
     HashDigest::new(*hasher.finalize().as_bytes())
 }
 

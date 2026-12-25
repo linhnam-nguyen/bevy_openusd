@@ -12,8 +12,8 @@ use tempfile::TempDir;
 use usd_model::{EngineeringEntityKey, EngineeringRole, SourceDocumentScope};
 use usd_semantic::{
     EnrichmentDiagnostic, EnrichmentError, EnrichmentOutcome, NEMETON_CUSTOM_DATA_KEY,
-    ProfileRegistry, ProfileRegistryError, ProfileValidationError, ValidatedEngineeringProfile,
-    enrich_canonical_closure,
+    NormalizationSkipReason, ProfileRegistry, ProfileRegistryError, ProfileValidationError,
+    ValidatedEngineeringProfile, enrich_canonical_closure,
 };
 
 const HOOPS_CAD_FIXTURE: &str = "source_export_audit/revit_hoops_cad_sample.usda";
@@ -256,7 +256,7 @@ fn invalid_profile_json_documents_and_directories_fail_closed() -> Result<()> {
 }
 
 #[test]
-fn hoops_cad_sample_enriches_all_eight_identified_prims_and_preserves_order() -> Result<()> {
+fn hoops_cad_sample_enriches_all_eight_identified_prims_and_normalizes_siblings() -> Result<()> {
     let dir = TempDir::new()?;
     let layer_path = copy_fixture_to(dir.path(), HOOPS_CAD_FIXTURE, "model.usda")?;
     let before_children = read_prim_children_snapshot(&layer_path)?;
@@ -281,6 +281,7 @@ fn hoops_cad_sample_enriches_all_eight_identified_prims_and_preserves_order() ->
     assert_eq!(report.derived_types.len(), 6);
     assert_eq!(report.already_enriched_count, 0);
     assert!(report.unqualified_diagnostics.is_empty());
+    assert_eq!(report.normalization_recipe_hash.to_hex().len(), 64);
 
     let enriched_paths: BTreeSet<&str> = report
         .enriched_prims
@@ -359,10 +360,117 @@ fn hoops_cad_sample_enriches_all_eight_identified_prims_and_preserves_order() ->
         );
     }
 
+    // Safe sibling sorting deterministically normalizes eligible parents when permitted.
+    let level_path = "/SampleBuilding/SiteRoot/BuildingRoot/Level_01";
+    let slab_path =
+        "/SampleBuilding/SiteRoot/BuildingRoot/Level_01/Floors/Floor/Slab_Concrete_250mm_1";
+    assert_eq!(
+        before_children.get(level_path).map(Vec::as_slice),
+        Some(
+            &[
+                "Walls".to_owned(),
+                "Floors".to_owned(),
+                "Doors".to_owned(),
+                "GenericModels".to_owned(),
+                "Pipes".to_owned(),
+            ][..]
+        )
+    );
+    assert_eq!(
+        before_children.get(slab_path).map(Vec::as_slice),
+        Some(&["Mesh_Top".to_owned(), "Mesh_Deck".to_owned()][..])
+    );
+
     let after_children = read_prim_children_snapshot(&layer_path)?;
     assert_eq!(
-        before_children, after_children,
-        "primChildren order must remain untouched after enrichment"
+        after_children.get(level_path).map(Vec::as_slice),
+        Some(
+            &[
+                "Doors".to_owned(),
+                "Floors".to_owned(),
+                "GenericModels".to_owned(),
+                "Pipes".to_owned(),
+                "Walls".to_owned(),
+            ][..]
+        )
+    );
+    assert_eq!(
+        after_children.get(slab_path).map(Vec::as_slice),
+        Some(&["Mesh_Deck".to_owned(), "Mesh_Top".to_owned()][..])
+    );
+
+    let normalized_parent_paths: BTreeSet<&str> = report
+        .normalized_parents
+        .iter()
+        .map(|rec| rec.parent_path.as_str())
+        .collect();
+    assert_eq!(
+        normalized_parent_paths,
+        BTreeSet::from([level_path, slab_path])
+    );
+    Ok(())
+}
+
+#[test]
+fn hoops_cad_with_sibling_sort_disabled_enriches_identities_without_reordering() -> Result<()> {
+    let profile_dir = TempDir::new()?;
+    let disabled_sort_profile = mutate_hoops_profile(|v| {
+        v["normalization"]["permit_safe_sibling_sort"] = serde_json::json!(false);
+    });
+    fs::write(
+        profile_dir.path().join("revit_hoops_cad.json"),
+        disabled_sort_profile,
+    )?;
+    let disabled_registry = ProfileRegistry::load_from_directory(profile_dir.path())?;
+    let enabled_registry = ProfileRegistry::load_builtin()?;
+
+    let dir_disabled = TempDir::new()?;
+    let layer_disabled = copy_fixture_to(dir_disabled.path(), HOOPS_CAD_FIXTURE, "model.usda")?;
+    let before_children = read_prim_children_snapshot(&layer_disabled)?;
+
+    let EnrichmentOutcome::Enriched(disabled_report) = enrich_canonical_closure(
+        dir_disabled.path(),
+        std::slice::from_ref(&layer_disabled),
+        &test_scope("hoops-nosort-doc"),
+        Some("usdz"),
+        &disabled_registry,
+    )?
+    else {
+        panic!("HOOPS CAD sample must match profile with sorting disabled");
+    };
+    assert_eq!(disabled_report.enriched_prims.len(), 8);
+    assert!(disabled_report.normalized_parents.is_empty());
+    assert!(
+        disabled_report
+            .normalization_diagnostics
+            .iter()
+            .any(|diag| {
+                diag.parent_path == "/SampleBuilding/SiteRoot/BuildingRoot/Level_01"
+                    && diag.reason == NormalizationSkipReason::DisabledByProfile
+            }),
+        "disabled sorting must emit DisabledByProfile diagnostic on multi-child parents"
+    );
+    assert_eq!(
+        read_prim_children_snapshot(&layer_disabled)?,
+        before_children,
+        "primChildren order must remain untouched when permit_safe_sibling_sort is false"
+    );
+
+    let dir_enabled = TempDir::new()?;
+    let layer_enabled = copy_fixture_to(dir_enabled.path(), HOOPS_CAD_FIXTURE, "model.usda")?;
+    let EnrichmentOutcome::Enriched(enabled_report) = enrich_canonical_closure(
+        dir_enabled.path(),
+        std::slice::from_ref(&layer_enabled),
+        &test_scope("hoops-nosort-doc"),
+        Some("usdz"),
+        &enabled_registry,
+    )?
+    else {
+        panic!("HOOPS CAD sample must match built-in profile");
+    };
+    assert_ne!(
+        disabled_report.normalization_recipe_hash, enabled_report.normalization_recipe_hash,
+        "normalization_recipe_hash must distinguish permit_safe_sibling_sort false vs true"
     );
     Ok(())
 }
@@ -1270,5 +1378,119 @@ def Xform "Root" (
         None,
         "concrete def descendant inside abstract class subtree must stay generic"
     );
+    Ok(())
+}
+
+#[test]
+fn variant_selection_paths_respect_class_and_prototype_exclusions() -> Result<()> {
+    let dir = TempDir::new()?;
+    let layer_path = dir.path().join("variant_exclusions.usda");
+    fs::write(
+        &layer_path,
+        r#"#usda 1.0
+(
+    customLayerData = {
+        string creator = "hoops_cad_converter 11.3.0+synthetic"
+    }
+    defaultPrim = "Root"
+)
+
+def Xform "Root" (
+    kind = "assembly"
+)
+{
+    class Xform "TemplateClass" (
+        prepend variantSets = "lod"
+    )
+    {
+        variantSet "lod" = {
+            "high" {
+                def Xform "ClassVariantWall" (
+                    kind = "component"
+                )
+                {
+                    custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00004001"
+                }
+            }
+        }
+    }
+
+    def Scope "Prototypes" (
+        prepend variantSets = "lod"
+    )
+    {
+        variantSet "lod" = {
+            "high" {
+                def Xform "ProtoVariantWall" (
+                    kind = "component"
+                )
+                {
+                    custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00004002"
+                }
+            }
+        }
+    }
+
+    def Xform "SharedProto" (
+        prepend variantSets = "lod"
+    )
+    {
+        variantSet "lod" = {
+            "high" {
+                def Xform "InstancedVariantWall" (
+                    kind = "component"
+                )
+                {
+                    custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00004003"
+                }
+            }
+        }
+    }
+
+    def Xform "InstanceHolder" (
+        instanceable = true
+        prepend references = </Root/SharedProto>
+    )
+    {
+    }
+
+    def Xform "RealWall" (
+        kind = "component"
+    )
+    {
+        custom string omni:hoops:metadata:UNIQUE_ID = "11111111-1111-4111-8111-111111111111-00004004"
+    }
+}
+"#,
+    )?;
+
+    let registry = ProfileRegistry::load_builtin()?;
+    let EnrichmentOutcome::Enriched(report) = enrich_canonical_closure(
+        dir.path(),
+        std::slice::from_ref(&layer_path),
+        &test_scope("variant-exclusions-doc"),
+        None,
+        &registry,
+    )?
+    else {
+        panic!("layer must match revit_hoops_cad");
+    };
+
+    assert_eq!(report.enriched_prims.len(), 1);
+    assert_eq!(report.enriched_prims[0].prim_path, "/Root/RealWall");
+
+    let reopened = Layer::open(layer_path.to_str().expect("UTF-8 layer path"))?;
+    assert!(read_nemeton_dict(&reopened, "/Root/RealWall")?.is_some());
+    for excluded_path in [
+        "/Root/TemplateClass{lod=high}ClassVariantWall",
+        "/Root/Prototypes{lod=high}ProtoVariantWall",
+        "/Root/SharedProto{lod=high}InstancedVariantWall",
+    ] {
+        assert_eq!(
+            read_nemeton_dict(&reopened, excluded_path)?,
+            None,
+            "variant-selection prim {excluded_path} under class/prototype exclusion must not be enriched"
+        );
+    }
     Ok(())
 }

@@ -121,6 +121,7 @@ fn valid_provenance() -> EngineeringProfileProvenance {
         source_system: "revit".to_owned(),
         enriched_instance_count: 12,
         derived_type_count: 4,
+        normalization_recipe_hash: Some("fedcba9876543210".repeat(4)),
     }
 }
 
@@ -151,6 +152,50 @@ fn v2_manifest_without_engineering_profile_remains_backward_compatible() {
     assert!(
         !model_object.contains_key("engineering_profile"),
         "None engineering_profile must be omitted on serialization"
+    );
+}
+
+#[test]
+fn provenance_without_normalization_recipe_hash_remains_backward_compatible() {
+    let project_id = ProjectId::new_v4();
+    let model_id = ModelId::new_v4();
+    let legacy_provenance_json = serde_json::json!({
+        "schema_version": PROJECT_MANIFEST_SCHEMA_VERSION,
+        "project_id": project_id,
+        "name": "Compat Provenance Project",
+        "root": { "Model": model_id },
+        "scenes": [],
+        "models": [{
+            "id": model_id,
+            "source_kind": "Usd",
+            "storage_key": "model-a",
+            "display_name": "Model A",
+            "engineering_profile": {
+                "profile_id": "revit-default",
+                "profile_version": "1.0.0",
+                "profile_hash": "0123456789abcdef".repeat(4),
+                "source_system": "revit",
+                "enriched_instance_count": 8,
+                "derived_type_count": 3
+            }
+        }]
+    });
+
+    let decoded: ProjectManifestV1 = serde_json::from_value(legacy_provenance_json).unwrap();
+    assert_eq!(decoded.validate(), Ok(()));
+    let provenance = decoded.models[0]
+        .engineering_profile
+        .as_ref()
+        .expect("engineering_profile must deserialize");
+    assert_eq!(provenance.normalization_recipe_hash, None);
+
+    let reserialized = serde_json::to_value(&decoded).unwrap();
+    let provenance_object = reserialized["models"][0]["engineering_profile"]
+        .as_object()
+        .unwrap();
+    assert!(
+        !provenance_object.contains_key("normalization_recipe_hash"),
+        "None normalization_recipe_hash must be omitted on serialization"
     );
 }
 
@@ -214,9 +259,13 @@ fn invalid_engineering_profile_provenance_is_rejected() {
         format!("{}g", "0".repeat(63)),
         format!("{} ", "0".repeat(63)),
     ] {
-        let mut bad_provenance = valid_provenance();
-        bad_provenance.profile_hash = bad_hash;
-        invalid_cases.push(("profile_hash", bad_provenance));
+        let mut bad_profile_hash = valid_provenance();
+        bad_profile_hash.profile_hash = bad_hash.clone();
+        invalid_cases.push(("profile_hash", bad_profile_hash));
+
+        let mut bad_recipe_hash = valid_provenance();
+        bad_recipe_hash.normalization_recipe_hash = Some(bad_hash);
+        invalid_cases.push(("normalization_recipe_hash", bad_recipe_hash));
     }
 
     for (field, provenance) in invalid_cases {

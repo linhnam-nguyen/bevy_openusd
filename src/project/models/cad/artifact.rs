@@ -319,13 +319,23 @@ fn enrich_canonical_candidate(
                     first,
                 );
             }
+            if !report.normalized_parents.is_empty() || !report.normalization_diagnostics.is_empty()
+            {
+                log::debug!(
+                    "CAD canonical normalization for profile '{}' reordered {} parent(s) and preserved {} skipped parent(s)",
+                    report.profile_id,
+                    report.normalized_parents.len(),
+                    report.normalization_diagnostics.len(),
+                );
+            }
             Ok(Some(usd_project::EngineeringProfileProvenance {
                 profile_id: report.profile_id,
                 profile_version: report.profile_version,
                 profile_hash: report.profile_hash.to_hex(),
                 source_system: report.source_system,
-                enriched_instance_count: report.enriched_prims.len(),
-                derived_type_count: report.derived_types.len(),
+                enriched_instance_count: report.enriched_prims.len() as u64,
+                derived_type_count: report.derived_types.len() as u64,
+                normalization_recipe_hash: Some(report.normalization_recipe_hash.to_hex()),
             }))
         }
     }

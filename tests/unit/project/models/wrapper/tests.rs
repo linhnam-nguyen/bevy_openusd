@@ -417,6 +417,13 @@ fn native_usd_revit_hoops_cad_import_enriches_canonical_layer_and_records_proven
     assert_eq!(provenance.profile_id, "revit_hoops_cad");
     assert_eq!(provenance.profile_version, "1.0.0");
     assert!(is_lowercase_sha_hex(&provenance.profile_hash));
+    assert!(
+        provenance
+            .normalization_recipe_hash
+            .as_deref()
+            .is_some_and(is_lowercase_sha_hex),
+        "normalization_recipe_hash must be persisted as 64-char lowercase hex"
+    );
     assert_eq!(provenance.source_system, "revit");
     assert_eq!(provenance.enriched_instance_count, 8);
     assert_eq!(provenance.derived_type_count, 6);
@@ -435,9 +442,25 @@ fn native_usd_revit_hoops_cad_import_enriches_canonical_layer_and_records_proven
 
     let canonical_layer =
         openusd::sdf::Layer::open(canonical_model_path.to_str().expect("UTF-8 path"))?;
+    let mut expected_children = baseline_children;
+    expected_children.insert(
+        "/SampleBuilding/SiteRoot/BuildingRoot/Level_01".to_owned(),
+        vec![
+            "Doors".to_owned(),
+            "Floors".to_owned(),
+            "GenericModels".to_owned(),
+            "Pipes".to_owned(),
+            "Walls".to_owned(),
+        ],
+    );
+    expected_children.insert(
+        "/SampleBuilding/SiteRoot/BuildingRoot/Level_01/Floors/Floor/Slab_Concrete_250mm_1"
+            .to_owned(),
+        vec!["Mesh_Deck".to_owned(), "Mesh_Top".to_owned()],
+    );
     assert_eq!(
         collect_layer_prim_children(&canonical_layer)?,
-        baseline_children
+        expected_children
     );
 
     let expected_prims = [
@@ -553,9 +576,17 @@ fn native_usd_revit_omni_plugin_binary_usdc_import_materializes_and_enriches_usd
     assert_eq!(provenance.profile_id, "revit_omni_plugin_203");
     assert_eq!(provenance.profile_version, "1.0.0");
     assert!(is_lowercase_sha_hex(&provenance.profile_hash));
+    assert!(
+        provenance
+            .normalization_recipe_hash
+            .as_deref()
+            .is_some_and(is_lowercase_sha_hex),
+        "RevitOmniPlugin import must persist normalization_recipe_hash"
+    );
     assert_eq!(provenance.source_system, "revit");
     assert_eq!(provenance.enriched_instance_count, 6);
     assert_eq!(provenance.derived_type_count, 4);
+    assert!(!project.path().join(".git").exists());
 
     let canonical_dir = project
         .path()
@@ -978,9 +1009,17 @@ def Scope "Looks"
     assert_eq!(provenance.profile_id, "revit_omni_plugin_203");
     assert_eq!(provenance.profile_version, "1.0.0");
     assert!(is_lowercase_sha_hex(&provenance.profile_hash));
+    assert!(
+        provenance
+            .normalization_recipe_hash
+            .as_deref()
+            .is_some_and(is_lowercase_sha_hex),
+        "RevitOmniPlugin import must persist normalization_recipe_hash"
+    );
     assert_eq!(provenance.source_system, "revit");
     assert_eq!(provenance.enriched_instance_count, 6);
     assert_eq!(provenance.derived_type_count, 4);
+    assert!(!project.path().join(".git").exists());
 
     let canonical_dir = project
         .path()
@@ -1002,6 +1041,27 @@ def Scope "Looks"
 
     let canonical_layer =
         openusd::sdf::Layer::open(canonical_root.to_str().expect("UTF-8 canonical root path"))?;
+    let canonical_children = collect_layer_prim_children(&canonical_layer)?;
+    assert_eq!(
+        canonical_children
+            .get("/SampleProject/Instances")
+            .map(Vec::as_slice),
+        Some(
+            &[
+                "Doors".to_owned(),
+                "Floors".to_owned(),
+                "Levels".to_owned(),
+                "Walls".to_owned(),
+            ][..]
+        )
+    );
+    assert_eq!(
+        canonical_children
+            .get("/SampleProject/Prototypes")
+            .map(Vec::as_slice),
+        Some(&["Levels".to_owned(), "Doors".to_owned()][..]),
+        "excluded Prototypes subtree must retain original child declaration order"
+    );
     for (prim_path, expected_guid) in [
         (
             "/SampleProject/Instances/Walls/BasicWall/Generic200mm/Elem_1001",
@@ -1129,5 +1189,67 @@ fn native_usd_revit_omni_plugin_missing_required_sublayer_fails_closed() -> Resu
     assert_eq!(fs::read(&manifest_path)?, preimage);
     assert!(!project.path().join("models").exists());
     assert!(!project.path().join("imports/models").exists());
+    Ok(())
+}
+
+#[test]
+fn generic_usd_import_with_unsorted_siblings_preserves_declaration_order() -> Result<()> {
+    let project = tempdir()?;
+    let source_dir = tempdir()?;
+    let source_path = source_dir.path().join("generic_unsorted.usda");
+    fs::write(
+        &source_path,
+        r#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+)
+
+def Xform "SceneRoot"
+{
+    def Xform "Z_Prim" {}
+    def Xform "A_Prim" {}
+}
+"#,
+    )?;
+
+    let base = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Generic Unsorted Project",
+        ProjectRoot::Empty,
+        vec![],
+        vec![],
+    );
+    ManifestStore::write_manifest_atomic(project.path(), &base)?;
+
+    let importer = UsdModelImporter;
+    let inspection = importer.inspect(&source_path)?;
+    let prepared = importer.prepare(ModelImportRequest {
+        source: source_path,
+        inspection,
+    })?;
+    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+        project_root: project.path(),
+        base_manifest: &base,
+        prepared: &prepared,
+        set_as_root: true,
+        placement: None,
+    })?;
+
+    assert!(!project.path().join(".git").exists());
+    assert_eq!(published.manifest.models[0].engineering_profile, None);
+
+    let canonical_model_path = project
+        .path()
+        .join("imports/models")
+        .join(published.id.to_string())
+        .join("model.usda");
+    let canonical_layer =
+        openusd::sdf::Layer::open(canonical_model_path.to_str().expect("UTF-8 path"))?;
+    let children = collect_layer_prim_children(&canonical_layer)?;
+    assert_eq!(
+        children.get("/SceneRoot").map(Vec::as_slice),
+        Some(&["Z_Prim".to_owned(), "A_Prim".to_owned()][..]),
+        "generic USD import must never automatically reorder siblings"
+    );
     Ok(())
 }
