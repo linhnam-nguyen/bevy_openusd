@@ -24,6 +24,8 @@ pub use error::Result;
 pub use history::BranchInfo;
 pub use history::CommitInfo;
 pub use history::CommitSignature;
+pub use history::DagPage;
+pub use history::TagInfo;
 pub use index::IndexEntrySnapshot;
 pub use index::IndexSnapshot;
 pub use index::TreeEntrySnapshot;

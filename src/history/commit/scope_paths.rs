@@ -17,7 +17,7 @@ use crate::project::storage::ProjectStorageLayout;
 
 pub(super) const MANIFEST_RELATIVE_PATH: &str = "project.json";
 
-pub(super) fn is_excluded(relative: &Path) -> bool {
+pub(in crate::history) fn is_excluded(relative: &Path) -> bool {
     relative == Path::new(".git")
         || relative.starts_with(Path::new(".git"))
         || relative.starts_with(Path::new(".usdhub/cache"))

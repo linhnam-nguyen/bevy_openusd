@@ -11,6 +11,24 @@ pub struct BranchInfo {
     pub is_current: bool,
 }
 
+/// Metadata for one local Git tag peeled to its target commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TagInfo {
+    /// The short tag name, such as `v1.0`.
+    pub name: String,
+    /// The peeled commit referenced by this tag.
+    pub target: RevisionId,
+}
+
+/// One deterministically paginated slice of a multi-tip commit DAG traversal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DagPage {
+    pub commits: Vec<CommitInfo>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub total_loaded: usize,
+}
+
 /// A Git author or committer identity and timestamp.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommitSignature {

@@ -190,12 +190,14 @@ impl ProjectRuntimeAuthority for ProjectRuntimeAuthorityQueue {
                 live_revision,
                 has_unsaved_edits,
                 root_layer_digest,
+                root_layer,
                 ..
             }) => Ok(Some(ProjectRuntimeLiveSummary {
                 scene_id,
                 live_revision: LiveRevision(live_revision),
                 has_unsaved_edits,
                 root_layer_digest,
+                root_layer,
             })),
             Some(ProjectRuntimeResponse::Inactive { .. }) => Ok(None),
             Some(ProjectRuntimeResponse::Failed { code, .. }) => {

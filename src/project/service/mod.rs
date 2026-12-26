@@ -124,6 +124,7 @@ pub use crate::document::stages::activation::{
     ProjectStageActivationTarget, ProjectStagePresentationContext,
 };
 pub use crate::document::stages::mutation::{ProjectStageMutation, ProjectStageMutationQueue};
+pub use crate::history::graph::CommitHistoryError;
 pub use crate::project::exchange::progress::ProjectImportProgressStore;
 pub use crate::project::models::preparation::ProjectModelPreparationQueue;
 pub use crate::project::scene::inspection_queue::ProjectSceneInspectionQueue;

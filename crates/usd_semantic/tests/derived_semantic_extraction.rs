@@ -15,8 +15,9 @@ use usd_model::{
 };
 use usd_semantic::{
     DerivedExtractionInput, NvidiaRevitConfig, NvidiaRevitMeasurementMapping, SemanticConfig,
-    SemanticExtractor, ValidatedEngineeringProfile, compute_derived_provenance,
-    extract_derived_index, normalize_layer_logical_id, normalize_portable_relative_path,
+    SemanticExtractor, ValidatedEngineeringProfile, build_empty_derived_index,
+    compute_derived_provenance, extract_derived_index, normalize_layer_logical_id,
+    normalize_portable_relative_path,
 };
 
 const REVIT_PROFILE_JSON: &str = r#"{
@@ -2046,4 +2047,43 @@ def Xform "SecondRoot"
     );
 
     Ok(())
+}
+
+#[test]
+fn build_empty_derived_index_is_deterministic_and_honors_unit_override() {
+    let config = SemanticConfig::default();
+    let default_a = build_empty_derived_index("empty".to_owned(), false, None, &config, None);
+    let default_b = build_empty_derived_index("empty".to_owned(), false, None, &config, None);
+
+    assert_eq!(default_a, default_b);
+    assert_eq!(default_a.stage_units.meters_per_unit, 0.01);
+    assert_eq!(default_a.stage_units.up_axis, "Y");
+    assert!(default_a.technical_specs.is_empty());
+    assert!(default_a.engineering_entities.is_empty());
+    assert!(default_a.engineering_types.is_empty());
+    assert!(default_a.physical_occurrences.is_empty());
+    assert!(default_a.dependencies.is_empty());
+    assert!(default_a.diagnostics.is_empty());
+
+    let custom_units = usd_model::StageUnitContext {
+        meters_per_unit: 1.0,
+        up_axis: "Z".to_owned(),
+        time_codes_per_second: Some(24.0),
+        frames_per_second: None,
+        start_time_code: None,
+        end_time_code: None,
+    };
+    let with_units = build_empty_derived_index(
+        "empty".to_owned(),
+        false,
+        None,
+        &config,
+        Some(&custom_units),
+    );
+    assert_eq!(with_units.stage_units, custom_units);
+    assert_ne!(with_units.index_id, default_a.index_id);
+
+    let different_rev =
+        build_empty_derived_index("git:abc123".to_owned(), false, None, &config, None);
+    assert_ne!(different_rev.index_id, default_a.index_id);
 }

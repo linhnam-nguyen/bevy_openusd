@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use gix::bstr::ByteSlice;
 use gix::object::tree::EntryKind;
+use gix::revision::walk::{CommitTimeOrder, Sorting};
 
 use crate::BranchInfo;
 use crate::BranchName;
@@ -12,6 +13,7 @@ use crate::BranchSwitchOutcome;
 use crate::CommitInfo;
 use crate::CommitRequest;
 use crate::CommitSignature;
+use crate::DagPage;
 use crate::Error;
 use crate::IndexSnapshot;
 use crate::MaterializedRevision;
@@ -21,6 +23,7 @@ use crate::RevisionId;
 use crate::RevisionSpec;
 use crate::ScopedCommitRequest;
 use crate::ScopedCommitResult;
+use crate::TagInfo;
 use crate::TreeEntrySnapshot;
 use crate::WorkingTreeStatus;
 use crate::WorktreePathState;
@@ -39,6 +42,9 @@ pub trait GitRepository {
 
     /// List local branches in stable name order.
     fn branches(&self) -> Result<Vec<BranchInfo>>;
+
+    /// List local tags peeled to their target commits in deterministic `(name, target)` order.
+    fn tags(&self) -> Result<Vec<TagInfo>>;
 
     /// Return whether the tracked worktree or index differs from HEAD.
     fn is_dirty(&self) -> Result<bool>;
@@ -95,6 +101,15 @@ pub trait GitRepository {
     /// The requested commit is included as the first entry when `limit` is
     /// non-zero. Merge histories are traversed through all parents.
     fn history(&self, id: &RevisionId, limit: usize) -> Result<Vec<CommitInfo>>;
+
+    /// Walk commits reachable from `tips` in deterministic newest-first order
+    /// with immutable-anchor cursor pagination.
+    fn dag_history_page(
+        &self,
+        tips: &[RevisionId],
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> Result<DagPage>;
 
     fn materialize_revision(
         &self,
@@ -168,6 +183,70 @@ impl Repository {
             message,
         })
     }
+
+    fn resolve_anchor_tips(&self, tips: &[RevisionId]) -> Result<(Vec<gix::ObjectId>, String)> {
+        let mut unique_tips: Vec<&RevisionId> = tips.iter().collect();
+        unique_tips.sort();
+        unique_tips.dedup();
+
+        let mut resolved: Vec<(RevisionId, gix::ObjectId)> = Vec::with_capacity(unique_tips.len());
+        for tip in unique_tips {
+            let commit = self.commit_for_id(tip)?;
+            let oid = commit.id().detach();
+            resolved.push((RevisionId::new(oid.to_string()), oid));
+        }
+        Ok(canonicalize_anchor_tips(resolved))
+    }
+
+    fn parse_dag_cursor(&self, raw: &str) -> Result<(usize, Vec<gix::ObjectId>, String)> {
+        let Some((version, rest)) = raw.split_once(':') else {
+            return Err(Error::InvalidRevisionSpec(raw.to_owned()));
+        };
+        let Some((offset_str, tips_csv)) = rest.split_once(':') else {
+            return Err(Error::InvalidRevisionSpec(raw.to_owned()));
+        };
+        if version != "v1" || tips_csv.is_empty() {
+            return Err(Error::InvalidRevisionSpec(raw.to_owned()));
+        }
+        let offset: usize = offset_str
+            .parse()
+            .map_err(|_| Error::InvalidRevisionSpec(raw.to_owned()))?;
+        if offset == 0 {
+            return Err(Error::InvalidRevisionSpec(raw.to_owned()));
+        }
+
+        let mut resolved: Vec<(RevisionId, gix::ObjectId)> = Vec::new();
+        for raw_tip in tips_csv.split(',') {
+            if raw_tip.is_empty() {
+                return Err(Error::InvalidRevisionSpec(raw.to_owned()));
+            }
+            let oid = gix::ObjectId::from_hex(raw_tip.as_bytes())
+                .map_err(|_| Error::InvalidRevisionSpec(raw.to_owned()))?;
+            let tip_id = RevisionId::new(oid.to_string());
+            let commit = self
+                .commit_for_id(&tip_id)
+                .map_err(|_| Error::InvalidRevisionSpec(raw.to_owned()))?;
+            let commit_oid = commit.id().detach();
+            resolved.push((RevisionId::new(commit_oid.to_string()), commit_oid));
+        }
+        let (anchor_oids, canonical_csv) = canonicalize_anchor_tips(resolved);
+        Ok((offset, anchor_oids, canonical_csv))
+    }
+}
+
+fn canonicalize_anchor_tips(
+    mut resolved: Vec<(RevisionId, gix::ObjectId)>,
+) -> (Vec<gix::ObjectId>, String) {
+    resolved.sort_by(|left, right| left.0.cmp(&right.0));
+    resolved.dedup_by(|left, right| left.0 == right.0);
+
+    let tips_csv = resolved
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let anchor_oids = resolved.into_iter().map(|(_, oid)| oid).collect();
+    (anchor_oids, tips_csv)
 }
 
 fn signature(value: gix::actor::SignatureRef<'_>) -> Result<CommitSignature> {
@@ -232,6 +311,38 @@ impl GitRepository for Repository {
         }
         branches.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(branches)
+    }
+
+    fn tags(&self) -> Result<Vec<TagInfo>> {
+        let mut tags = Vec::new();
+        for reference in self
+            .inner
+            .references()
+            .map_err(Error::git)?
+            .tags()
+            .map_err(Error::git)?
+        {
+            let mut reference = reference.map_err(Error::git)?;
+            let name = String::from_utf8_lossy(reference.name().shorten()).into_owned();
+            let peeled = reference.peel_to_id().map_err(Error::git)?;
+            let header = self
+                .inner
+                .find_header(peeled.detach())
+                .map_err(Error::git)?;
+            if header.kind() != gix::objs::Kind::Commit {
+                continue;
+            }
+            let commit = self
+                .inner
+                .find_commit(peeled.detach())
+                .map_err(Error::git)?;
+            tags.push(TagInfo {
+                name,
+                target: RevisionId::new(commit.id().to_string()),
+            });
+        }
+        tags.sort_by(|left, right| (&left.name, &left.target).cmp(&(&right.name, &right.target)));
+        Ok(tags)
     }
 
     fn is_dirty(&self) -> Result<bool> {
@@ -339,6 +450,73 @@ impl GitRepository for Repository {
                 self.commit_info(info.object().map_err(Error::git)?)
             })
             .collect()
+    }
+
+    fn dag_history_page(
+        &self,
+        tips: &[RevisionId],
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> Result<DagPage> {
+        if page_size == 0 {
+            return Ok(DagPage {
+                commits: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+                total_loaded: 0,
+            });
+        }
+
+        let (offset, anchor_oids, tips_csv) = match cursor {
+            None => {
+                if tips.is_empty() {
+                    return Ok(DagPage {
+                        commits: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                        total_loaded: 0,
+                    });
+                }
+                let (anchor_oids, tips_csv) = self.resolve_anchor_tips(tips)?;
+                (0usize, anchor_oids, tips_csv)
+            }
+            Some(raw) => self.parse_dag_cursor(raw)?,
+        };
+
+        let walk = self
+            .inner
+            .rev_walk(anchor_oids)
+            .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
+            .all()
+            .map_err(Error::git)?;
+
+        let mut skipped = 0usize;
+        let mut commits = Vec::new();
+        for entry in walk {
+            let info = entry.map_err(Error::git)?;
+            if skipped < offset {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            commits.push(self.commit_info(info.object().map_err(Error::git)?)?);
+            if commits.len() > page_size {
+                break;
+            }
+        }
+
+        let has_more = commits.len() > page_size;
+        if has_more {
+            commits.truncate(page_size);
+        }
+        let total_loaded = skipped.saturating_add(commits.len());
+        let next_cursor = has_more.then(|| format!("v1:{total_loaded}:{tips_csv}"));
+
+        Ok(DagPage {
+            commits,
+            next_cursor,
+            has_more,
+            total_loaded,
+        })
     }
 
     fn materialize_revision(

@@ -32,7 +32,8 @@ pub use commit_graph::{
     CommitGraphRefKind, CommitGraphRequest, CommitGraphResponse, ComparisonAvailability,
     DEFAULT_COMMIT_GRAPH_PAGE_SIZE, MAX_COMMIT_GRAPH_PAGE_SIZE,
     PROJECT_COMMIT_GRAPH_PROTOCOL_VERSION, RevisionComparisonRequest, RevisionComparisonResponse,
-    RevisionComparisonTarget, WorkingTreeRowSummary, WorkingTreeState,
+    RevisionComparisonTarget, WorkingTreePersistenceStatus, WorkingTreeRowSummary,
+    WorkingTreeState,
 };
 pub use commit_scope::{
     CommitScopeApprovalBinding, CommitScopeChangeStatus, CommitScopeConflict,

@@ -36,6 +36,7 @@ pub struct ProjectRuntimeLiveSummary {
     pub live_revision: LiveRevision,
     pub has_unsaved_edits: bool,
     pub root_layer_digest: [u8; 32],
+    pub root_layer: Option<Vec<u8>>,
 }
 
 pub trait ProjectRuntimeAuthority: Send + Sync {

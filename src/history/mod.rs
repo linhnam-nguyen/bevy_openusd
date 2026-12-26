@@ -2,3 +2,4 @@
 
 pub(crate) mod branch_service;
 pub(crate) mod commit;
+pub(crate) mod graph;

@@ -127,10 +127,21 @@ pub struct CommitGraphResponse {
     pub pagination: CommitGraphPagination,
 }
 
+/// Persistence and staging summary attached to a working-tree revision comparison.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkingTreePersistenceStatus {
+    pub state: WorkingTreeState,
+    pub has_unsaved_edits: bool,
+    pub staged_path_count: u64,
+    pub unstaged_path_count: u64,
+    pub untracked_path_count: u64,
+}
+
 /// Revision endpoint addressed by a semantic revision comparison request.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RevisionComparisonTarget {
+    Empty,
     Commit {
         commit_id: String,
     },
@@ -156,8 +167,12 @@ pub struct RevisionComparisonResponse {
     pub protocol_version: u32,
     pub project_id: ProjectId,
     pub query_generation: u64,
+    #[serde(default)]
+    pub comparison_id: String,
     pub baseline: RevisionComparisonTarget,
     pub target: RevisionComparisonTarget,
     pub available_baselines: Vec<RevisionComparisonTarget>,
+    #[serde(default)]
+    pub working_tree_persistence: Option<WorkingTreePersistenceStatus>,
     pub result: SemanticComparisonResult,
 }

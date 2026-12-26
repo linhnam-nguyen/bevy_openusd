@@ -17,8 +17,8 @@ pub mod units;
 
 pub use config::{IdentityConfig, SemanticConfig};
 pub use derived::{
-    DerivedExtractionInput, compute_derived_provenance, extract_derived_index,
-    normalize_layer_logical_id, normalize_portable_relative_path,
+    DerivedExtractionInput, build_empty_derived_index, compute_derived_provenance,
+    extract_derived_index, normalize_layer_logical_id, normalize_portable_relative_path,
 };
 pub use extractor::{SemanticExtractor, extract_stage};
 pub use geometry::extract_geometry;

@@ -1,6 +1,7 @@
 use super::*;
 use std::{sync::Arc, thread, time::Duration};
 
+use crate::document::runtime::authority::ProjectRuntimeLiveSummary;
 use crate::project::service::ProjectRuntimeAuthority;
 use project_protocol::ProjectCommitTarget;
 
@@ -138,8 +139,10 @@ fn expired_runtime_lease_unfreezes_live_stage() {
     );
 }
 
-#[test]
-fn inspect_live_state_reports_unsaved_edits_without_acquiring_lease() {
+fn run_inspect_live_state_round_trip(
+    project_name: &str,
+    mutate_live: impl FnOnce(&usd_bevy::LiveStage),
+) -> (ProjectRuntimeLiveSummary, SceneId, Vec<u8>, Vec<u8>, World) {
     let directory = tempfile::tempdir().expect("temporary runtime root");
     let parent = directory.path().join("projects");
     std::fs::create_dir(&parent).expect("create parent");
@@ -147,21 +150,21 @@ fn inspect_live_state_reports_unsaved_edits_without_acquiring_lease() {
     let mut service = crate::project::service::ProjectApplicationService::open(&registry_path)
         .expect("open service");
     let project = service
-        .create_project(&parent, "Live Inspect Project")
+        .create_project(&parent, project_name)
         .expect("create project");
-    let project_root = parent.join("Live Inspect Project");
+    let project_root = parent.join(project_name);
     let manifest =
         crate::project::catalog::manifest_store::ManifestStore::read_validated(&project_root)
             .expect("validated manifest");
     let scene = manifest.scenes().first().expect("root scene");
     let scene_path = crate::project::storage::ProjectStorageLayout::new(&project_root)
         .readable_scene_path(manifest.raw(), scene);
+    let disk_before_inspect = std::fs::read(&scene_path).expect("read canonical scene on disk");
 
     let stage = openusd::usd::Stage::open(scene_path.to_str().expect("utf8 scene path"))
         .expect("open canonical stage");
     let live = usd_bevy::LiveStage::new(stage);
-    usd_bevy::authoring::define_prim(&live.stage, "/UnsavedLiveMarker", "Xform")
-        .expect("author unsaved edit");
+    mutate_live(&live);
 
     let queue = Arc::new(
         crate::project::service::ProjectRuntimeAuthorityQueue::with_timeout_and_registry_path(
@@ -197,7 +200,7 @@ fn inspect_live_state_reports_unsaved_edits_without_acquiring_lease() {
         active_lease: None,
     });
     world.insert_resource(StageHandle {
-        path: scene_path,
+        path: scene_path.clone(),
         error: None,
     });
     world.insert_non_send(live);
@@ -208,8 +211,43 @@ fn inspect_live_state_reports_unsaved_edits_without_acquiring_lease() {
         .expect("inspect caller")
         .expect("inspect succeeded")
         .expect("active live summary");
-    assert_eq!(summary.scene_id, scene.id);
+    let disk_after_inspect =
+        std::fs::read(&scene_path).expect("read canonical scene after inspect");
+    (
+        summary,
+        scene.id,
+        disk_before_inspect,
+        disk_after_inspect,
+        world,
+    )
+}
+
+#[test]
+fn inspect_live_state_reports_unsaved_edits_without_acquiring_lease() {
+    let (summary, scene_id, disk_before, disk_after, world) =
+        run_inspect_live_state_round_trip("Live Inspect Project", |live| {
+            usd_bevy::authoring::define_prim(&live.stage, "/UnsavedLiveMarker", "Xform")
+                .expect("author unsaved edit");
+        });
+    assert_eq!(summary.scene_id, scene_id);
     assert!(summary.has_unsaved_edits);
+    let live_root_bytes = summary
+        .root_layer
+        .as_deref()
+        .expect("dirty live state must include unsaved root_layer snapshot");
+    assert_eq!(
+        *blake3::hash(live_root_bytes).as_bytes(),
+        summary.root_layer_digest,
+        "unsaved root_layer snapshot must match root_layer_digest"
+    );
+    assert!(
+        String::from_utf8_lossy(live_root_bytes).contains("UnsavedLiveMarker"),
+        "unsaved root_layer snapshot must include live edits"
+    );
+    assert_eq!(
+        disk_after, disk_before,
+        "inspect_live_state must never save to disk"
+    );
     assert!(
         world
             .resource::<ProjectRuntimeAuthorityRuntime>()
@@ -329,13 +367,35 @@ fn finish_commit_clears_editor_history_dirty_state_for_subsequent_inspect() {
     );
     match inspect {
         ProjectRuntimeResponse::LiveState {
-            has_unsaved_edits, ..
+            has_unsaved_edits,
+            root_layer,
+            ..
         } => {
             assert!(
                 !has_unsaved_edits,
                 "subsequent inspect_live_state must report has_unsaved_edits == false"
             );
+            assert!(
+                root_layer.is_none(),
+                "clean live state must omit root_layer snapshot payload"
+            );
         }
         other => panic!("expected LiveState response, got {other:?}"),
     }
+}
+
+#[test]
+fn inspect_live_state_omits_root_layer_for_clean_session_over_queue() {
+    let (summary, scene_id, disk_before, disk_after, _world) =
+        run_inspect_live_state_round_trip("Clean Live Inspect Project", |_| {});
+    assert_eq!(summary.scene_id, scene_id);
+    assert!(!summary.has_unsaved_edits);
+    assert!(
+        summary.root_layer.is_none(),
+        "clean live state must not attach root_layer bytes"
+    );
+    assert_eq!(
+        disk_after, disk_before,
+        "inspect_live_state must never modify disk files"
+    );
 }

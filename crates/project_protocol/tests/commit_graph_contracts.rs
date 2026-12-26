@@ -13,7 +13,7 @@ use project_protocol::{
     ProjectWriteCommand, ProjectWriteErrorCode, ProjectWriteReply, ProjectWriteRequest,
     ProjectWriteResponse, RevisionComparisonRequest, RevisionComparisonResponse,
     RevisionComparisonTarget, ScopedCommitOutcome, ScopedCommitRequest, SemanticComparisonResult,
-    WorkingTreeRowSummary, WorkingTreeState,
+    WorkingTreePersistenceStatus, WorkingTreeRowSummary, WorkingTreeState,
 };
 use usd_model::{
     COMPARISON_ENGINE_RECIPE_VERSION, COMPARISON_RESULT_SCHEMA_VERSION, ComparisonRecipe,
@@ -218,22 +218,61 @@ fn revision_comparison_request_and_response_round_trip_with_semantic_result() {
         fast_path_unchanged: false,
     };
 
+    let working_tree_persistence = WorkingTreePersistenceStatus {
+        state: WorkingTreeState::DirtyAndUnsaved,
+        has_unsaved_edits: true,
+        staged_path_count: 1,
+        unstaged_path_count: 2,
+        untracked_path_count: 3,
+    };
     let response = RevisionComparisonResponse {
         protocol_version: PROJECT_COMMIT_GRAPH_PROTOCOL_VERSION,
         project_id,
         query_generation: 9,
+        comparison_id: "cmp:1111111111111111111111111111111111111111..working-tree".to_owned(),
         baseline: baseline.clone(),
-        target,
-        available_baselines: vec![baseline],
-        result,
+        target: target.clone(),
+        available_baselines: vec![RevisionComparisonTarget::Empty, baseline.clone()],
+        working_tree_persistence: Some(working_tree_persistence.clone()),
+        result: result.clone(),
     };
 
     let encoded_response =
         serde_json::to_string(&response).expect("serialize revision comparison response");
     assert!(encoded_response.contains("\"kind\":\"working_tree\""));
+    assert!(encoded_response.contains("\"kind\":\"empty\""));
+    assert!(encoded_response.contains("\"comparison_id\":"));
+    assert!(encoded_response.contains("\"working_tree_persistence\":"));
     let decoded_response: RevisionComparisonResponse =
         serde_json::from_str(&encoded_response).expect("deserialize revision comparison response");
     assert_eq!(decoded_response, response);
+    assert_eq!(
+        decoded_response.working_tree_persistence,
+        Some(working_tree_persistence)
+    );
+
+    let encoded_empty = serde_json::to_string(&RevisionComparisonTarget::Empty)
+        .expect("serialize empty comparison target");
+    assert_eq!(encoded_empty, "{\"kind\":\"empty\"}");
+    let decoded_empty: RevisionComparisonTarget =
+        serde_json::from_str(&encoded_empty).expect("deserialize empty comparison target");
+    assert_eq!(decoded_empty, RevisionComparisonTarget::Empty);
+
+    let legacy_response_json = serde_json::json!({
+        "protocol_version": PROJECT_COMMIT_GRAPH_PROTOCOL_VERSION,
+        "project_id": project_id,
+        "query_generation": 9,
+        "baseline": baseline,
+        "target": target,
+        "available_baselines": [baseline],
+        "result": result,
+    });
+    let decoded_legacy: RevisionComparisonResponse =
+        serde_json::from_value(legacy_response_json).expect("deserialize legacy comparison reply");
+    assert_eq!(decoded_legacy.protocol_version, 1);
+    assert_eq!(decoded_legacy.comparison_id, "");
+    assert_eq!(decoded_legacy.working_tree_persistence, None);
+    assert_eq!(decoded_legacy.result, result);
 }
 
 #[test]

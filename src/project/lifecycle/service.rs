@@ -37,6 +37,26 @@ impl ProjectApplicationService {
         crate::history::commit::scoped_service::commit_scoped(self, request)
     }
 
+    pub fn commit_graph(
+        &self,
+        request: project_protocol::CommitGraphRequest,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<project_protocol::CommitGraphResponse, crate::project::service::CommitHistoryError>
+    {
+        crate::history::graph::commit_graph(self, request, cancelled)
+    }
+
+    pub fn compare_revisions(
+        &self,
+        request: project_protocol::RevisionComparisonRequest,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<
+        project_protocol::RevisionComparisonResponse,
+        crate::project::service::CommitHistoryError,
+    > {
+        crate::history::graph::compare_revisions(self, request, cancelled)
+    }
+
     pub fn export_scene(
         &mut self,
         request: ProjectExportSceneRequest,

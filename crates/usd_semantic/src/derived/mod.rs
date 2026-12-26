@@ -31,6 +31,7 @@ use crate::profile::ValidatedEngineeringProfile;
 
 const DEFAULT_METERS_PER_UNIT: f64 = 0.01;
 const DEFAULT_UP_AXIS: &str = "Y";
+const EMPTY_REVISION_SOURCE_PROOF_DOMAIN: &[u8] = b"USDHub empty revision baseline v1\0";
 const ANONYMOUS_LAYER_PREFIX: &str = "anon:";
 pub(super) const PLACEHOLDER_DIGEST: HashDigest = HashDigest::new([0; HashDigest::BYTE_LEN]);
 
@@ -79,6 +80,72 @@ pub fn compute_derived_provenance(
         config_hash: config.hash(),
         extraction_recipe_version: DERIVED_EXTRACTION_RECIPE_VERSION,
         schema_version: DERIVED_INDEX_SCHEMA_VERSION,
+    }
+}
+
+/// Constructs a deterministic empty [`DerivedSemanticIndex`] for empty
+/// comparison baselines or projects whose root is empty.
+///
+/// Aligns stage units with `stage_units` when supplied (typically from the
+/// opposite comparison side), otherwise defaults to `(0.01, "Y")`.
+#[must_use]
+pub fn build_empty_derived_index(
+    revision_id: String,
+    is_dirty_working: bool,
+    profile: Option<&ValidatedEngineeringProfile>,
+    config: &SemanticConfig,
+    stage_units: Option<&StageUnitContext>,
+) -> DerivedSemanticIndex {
+    let source_proof_hash =
+        HashDigest::new(*blake3::hash(EMPTY_REVISION_SOURCE_PROOF_DOMAIN).as_bytes());
+    let provenance = SemanticIndexProvenance {
+        source_proof_hash,
+        revision_id,
+        is_dirty_working,
+        profile_id: profile.map(|matched| matched.profile().profile_id.clone()),
+        profile_version: profile.map(|matched| matched.profile().profile_version.clone()),
+        profile_hash: profile.map(ValidatedEngineeringProfile::profile_hash),
+        config_hash: config.hash(),
+        extraction_recipe_version: DERIVED_EXTRACTION_RECIPE_VERSION,
+        schema_version: DERIVED_INDEX_SCHEMA_VERSION,
+    };
+    let stage_units = stage_units.cloned().unwrap_or_else(|| StageUnitContext {
+        meters_per_unit: DEFAULT_METERS_PER_UNIT,
+        up_axis: DEFAULT_UP_AXIS.to_owned(),
+        time_codes_per_second: None,
+        frames_per_second: None,
+        start_time_code: None,
+        end_time_code: None,
+    });
+
+    let mut technical_specs = BTreeMap::new();
+    let mut engineering_entities = BTreeMap::new();
+    let mut engineering_types = BTreeMap::new();
+    let mut physical_occurrences = BTreeMap::new();
+    let dependencies = Vec::new();
+    let diagnostics = Vec::new();
+
+    let index_id = signature::finalize_derived_signatures(&mut DerivedIndexSections {
+        provenance: &provenance,
+        stage_units: &stage_units,
+        technical_specs: &mut technical_specs,
+        engineering_entities: &mut engineering_entities,
+        engineering_types: &mut engineering_types,
+        physical_occurrences: &mut physical_occurrences,
+        dependencies: &dependencies,
+        diagnostics: &diagnostics,
+    });
+
+    DerivedSemanticIndex {
+        index_id,
+        provenance,
+        stage_units,
+        technical_specs,
+        engineering_entities,
+        engineering_types,
+        physical_occurrences,
+        dependencies,
+        diagnostics,
     }
 }
 

@@ -64,24 +64,29 @@ enum DerivedRepairMode {
     RebuildCorruptFile,
 }
 
-/// Loads a provenance-fenced [`DerivedSemanticIndex`] from the rebuildable Turso
-/// cache or rebuilds it from canonical USD on miss, corruption, or unavailability.
-///
-/// Canonical USD never fails solely because the derived Turso cache is missing,
-/// corrupted, or unavailable on disk. Provenance mismatches returned by `rebuild`
-/// fail closed. When a derived index row is corrupted inside an otherwise healthy
-/// database file, only matching derived rows are purged so historical `snapshots`
-/// remain untouched.
-pub(crate) async fn get_or_rebuild_derived_index<F, Fut>(
+/// Active Turso store handle and repair action returned by
+/// [`probe_derived_index_cache`] on a cache miss.
+pub(crate) struct DerivedIndexMissGuard {
+    store: TursoSemanticStore,
+    repair_mode: DerivedRepairMode,
+}
+
+/// Outcome of probing the derived Turso cache before synchronous or async
+/// canonical USD extraction.
+pub(crate) enum DerivedIndexProbeOutcome {
+    Hit(DerivedSemanticIndex),
+    Miss(DerivedIndexMissGuard),
+    Fallback { reason: String },
+}
+
+/// Probes the rebuildable Turso cache for `expected`, classifying cache hits,
+/// misses (with any required surgical purge or file rebuild), and transient
+/// fallback conditions without running USD extraction.
+pub(crate) async fn probe_derived_index_cache(
     database_path: &Path,
     expected: &SemanticIndexProvenance,
-    rebuild: F,
-) -> Result<DerivedIndexLoadOutcome>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<DerivedSemanticIndex>>,
-{
-    let mut store = match TursoSemanticStore::open_or_rebuild(database_path).await {
+) -> DerivedIndexProbeOutcome {
+    let store = match TursoSemanticStore::open_or_rebuild(database_path).await {
         Ok((store, status)) => {
             if status == DerivedStoreOpenStatus::RebuiltAfterCorruption {
                 log::warn!(
@@ -92,36 +97,25 @@ where
             store
         }
         Err(error) => {
-            let reason = format!(
-                "opening derived Turso store at {} failed: {error:#}",
-                database_path.display()
-            );
-            let rebuilt = rebuild_and_verify_provenance(expected, rebuild).await?;
-            return Ok(DerivedIndexLoadOutcome {
-                index: rebuilt,
-                source: DerivedIndexLoadSource::CanonicalFallback { reason },
-            });
+            return DerivedIndexProbeOutcome::Fallback {
+                reason: format!(
+                    "opening derived Turso store at {} failed: {error:#}",
+                    database_path.display()
+                ),
+            };
         }
     };
 
     let repair_mode = match store.get_derived_index(expected).await {
-        Ok(Some(index)) => {
-            return Ok(DerivedIndexLoadOutcome {
-                index,
-                source: DerivedIndexLoadSource::CachedTurso,
-            });
-        }
+        Ok(Some(index)) => return DerivedIndexProbeOutcome::Hit(index),
         Ok(None) => DerivedRepairMode::None,
         Err(read_error) if is_transient_or_access_error(&read_error) => {
-            let reason = format!(
-                "reading derived Turso cache at {} failed with transient/access error: {read_error:#}",
-                database_path.display()
-            );
-            let rebuilt = rebuild_and_verify_provenance(expected, rebuild).await?;
-            return Ok(DerivedIndexLoadOutcome {
-                index: rebuilt,
-                source: DerivedIndexLoadSource::CanonicalFallback { reason },
-            });
+            return DerivedIndexProbeOutcome::Fallback {
+                reason: format!(
+                    "reading derived Turso cache at {} failed with transient/access error: {read_error:#}",
+                    database_path.display()
+                ),
+            };
         }
         Err(read_error) => match store.verify_integrity().await {
             Ok(()) => {
@@ -132,15 +126,12 @@ where
                 DerivedRepairMode::PurgeCorruptDerivedRows
             }
             Err(integrity_error) if is_transient_or_access_error(&integrity_error) => {
-                let reason = format!(
-                    "verifying derived Turso store integrity at {} failed with transient/access error: {integrity_error:#}",
-                    database_path.display()
-                );
-                let rebuilt = rebuild_and_verify_provenance(expected, rebuild).await?;
-                return Ok(DerivedIndexLoadOutcome {
-                    index: rebuilt,
-                    source: DerivedIndexLoadSource::CanonicalFallback { reason },
-                });
+                return DerivedIndexProbeOutcome::Fallback {
+                    reason: format!(
+                        "verifying derived Turso store integrity at {} failed with transient/access error: {integrity_error:#}",
+                        database_path.display()
+                    ),
+                };
             }
             Err(integrity_error) => {
                 log::warn!(
@@ -152,7 +143,27 @@ where
         },
     };
 
-    let rebuilt = rebuild_and_verify_provenance(expected, rebuild).await?;
+    DerivedIndexProbeOutcome::Miss(DerivedIndexMissGuard { store, repair_mode })
+}
+
+/// Applies any pending corruption repair and persists a provenance-verified
+/// rebuilt [`DerivedSemanticIndex`] into the Turso store, falling back cleanly
+/// to the canonical index if persistence fails.
+pub(crate) async fn persist_rebuilt_derived_index(
+    database_path: &Path,
+    miss: DerivedIndexMissGuard,
+    expected: &SemanticIndexProvenance,
+    rebuilt: DerivedSemanticIndex,
+) -> Result<DerivedIndexLoadOutcome> {
+    ensure!(
+        rebuilt.matches_provenance(expected),
+        "rebuilt derived semantic index provenance does not match expected provenance"
+    );
+
+    let DerivedIndexMissGuard {
+        mut store,
+        repair_mode,
+    } = miss;
 
     match repair_mode {
         DerivedRepairMode::None => {}
@@ -221,6 +232,42 @@ where
                 index: rebuilt,
                 source: DerivedIndexLoadSource::CanonicalFallback { reason },
             })
+        }
+    }
+}
+
+/// Loads a provenance-fenced [`DerivedSemanticIndex`] from the rebuildable Turso
+/// cache or rebuilds it from canonical USD on miss, corruption, or unavailability.
+///
+/// Canonical USD never fails solely because the derived Turso cache is missing,
+/// corrupted, or unavailable on disk. Provenance mismatches returned by `rebuild`
+/// fail closed. When a derived index row is corrupted inside an otherwise healthy
+/// database file, only matching derived rows are purged so historical `snapshots`
+/// remain untouched.
+pub(crate) async fn get_or_rebuild_derived_index<F, Fut>(
+    database_path: &Path,
+    expected: &SemanticIndexProvenance,
+    rebuild: F,
+) -> Result<DerivedIndexLoadOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<DerivedSemanticIndex>>,
+{
+    match probe_derived_index_cache(database_path, expected).await {
+        DerivedIndexProbeOutcome::Hit(index) => Ok(DerivedIndexLoadOutcome {
+            index,
+            source: DerivedIndexLoadSource::CachedTurso,
+        }),
+        DerivedIndexProbeOutcome::Fallback { reason } => {
+            let rebuilt = rebuild_and_verify_provenance(expected, rebuild).await?;
+            Ok(DerivedIndexLoadOutcome {
+                index: rebuilt,
+                source: DerivedIndexLoadSource::CanonicalFallback { reason },
+            })
+        }
+        DerivedIndexProbeOutcome::Miss(miss) => {
+            let rebuilt = rebuild_and_verify_provenance(expected, rebuild).await?;
+            persist_rebuilt_derived_index(database_path, miss, expected, rebuilt).await
         }
     }
 }

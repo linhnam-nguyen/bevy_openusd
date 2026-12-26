@@ -101,6 +101,8 @@ pub(crate) enum ProjectRuntimeResponse {
         live_revision: u64,
         has_unsaved_edits: bool,
         root_layer_digest: [u8; 32],
+        #[serde(default)]
+        root_layer: Option<Vec<u8>>,
     },
     Ready {
         request_id: String,

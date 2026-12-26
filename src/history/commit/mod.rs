@@ -4,7 +4,7 @@ mod pipeline;
 pub(crate) mod runtime;
 mod scope;
 mod scope_candidates;
-mod scope_paths;
+pub(in crate::history) mod scope_paths;
 pub(crate) mod scoped_service;
 pub(crate) mod service;
 mod staging;

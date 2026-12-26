@@ -86,6 +86,9 @@ impl ProjectRuntimeAuthority for ConfigurableRuntimeAuthority {
                 live_revision: session.live_revision,
                 has_unsaved_edits: session.has_unsaved_edits,
                 root_layer_digest: *blake3::hash(&session.root_layer).as_bytes(),
+                root_layer: session
+                    .has_unsaved_edits
+                    .then(|| session.root_layer.clone()),
             }))
     }
 

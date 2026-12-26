@@ -222,12 +222,14 @@ fn inspect_live_state_response(
         std::fs::read(path).is_ok_and(|disk| disk != root_bytes)
     });
     let has_unsaved_edits = disk_differs || crate::api::owner_document_is_dirty(world);
+    let root_layer = has_unsaved_edits.then(|| root_layer.into_bytes());
     ProjectRuntimeResponse::LiveState {
         request_id: request_id.to_owned(),
         scene_id: active_scene_id,
         live_revision: live.authoring_generation().0,
         has_unsaved_edits,
         root_layer_digest,
+        root_layer,
     }
 }
 
