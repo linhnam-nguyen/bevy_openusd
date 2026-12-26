@@ -5,15 +5,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use usd_model::{
     CanonicalValue, ChangeCategory, ComparisonDiagnostic, DerivedSemanticIndex,
-    EngineeringEntityKey, EngineeringIdentityProvenance, EngineeringRole, StageUnitContext,
-    TechnicalChangeKind, TechnicalChangeRecord, TechnicalScopeKind, TechnicalSpecKey,
-    TechnicalSpecKind, TechnicalSpecRecord, TemporalChangeDetail, TemporalQualifier,
-    TypeAttributionStatus,
+    EngineeringEntityKey, EngineeringIdentityProvenance, EngineeringRole,
+    GeometryEquivalenceRecord, StageUnitContext, TechnicalChangeKind, TechnicalChangeRecord,
+    TechnicalScopeKind, TechnicalSpecKey, TechnicalSpecKind, TechnicalSpecRecord,
+    TemporalChangeDetail, TemporalQualifier, TypeAttributionStatus,
 };
 
 use crate::config::TypedDiffConfig;
 use crate::schema_classifier::is_shared_material_prim;
 use crate::typed_engine::CollisionContext;
+use crate::typed_engine::geometry_pass::{
+    PairedPrim, PairedPrimKey, evaluate_progressive_geometry_equivalence, record_paired_prim,
+};
 use crate::typed_engine::spec_diff::{diff_spec_pair, emit_spec_added, emit_spec_removed};
 use crate::typed_engine::values::{canonical_f64_eq, extract_api_schemas, opt_canonical_f64_eq};
 
@@ -21,6 +24,7 @@ use crate::typed_engine::values::{canonical_f64_eq, extract_api_schemas, opt_can
 pub(crate) struct TechnicalDiffOutput<'a> {
     pub(crate) records: Vec<TechnicalChangeRecord>,
     pub(crate) diagnostics: Vec<ComparisonDiagnostic>,
+    pub(crate) geometry_evaluations: Vec<GeometryEquivalenceRecord>,
     pub(crate) shared_material_roots: BTreeMap<u32, String>,
     pub(crate) base_side: SideIndex<'a>,
     pub(crate) target_side: SideIndex<'a>,
@@ -157,8 +161,8 @@ pub(crate) struct ResolvedScope {
 
 pub(crate) struct TechnicalEmitter<'a> {
     config: &'a TypedDiffConfig,
-    records: Vec<TechnicalChangeRecord>,
-    diagnostics: Vec<ComparisonDiagnostic>,
+    pub(super) records: Vec<TechnicalChangeRecord>,
+    pub(super) diagnostics: Vec<ComparisonDiagnostic>,
     shared_material_roots: BTreeMap<u32, String>,
     captured_pseudo_root_fields: BTreeSet<String>,
     next_id: u32,
@@ -181,7 +185,7 @@ impl<'a> TechnicalEmitter<'a> {
         mut record: TechnicalChangeRecord,
         is_unclassified: bool,
         shared_material_root: Option<String>,
-    ) {
+    ) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         record.id = id;
@@ -221,6 +225,7 @@ impl<'a> TechnicalEmitter<'a> {
         }
 
         self.records.push(record);
+        id
     }
 }
 
@@ -252,11 +257,13 @@ pub(crate) fn run_technical_diff<'a>(
     let mut emitter = TechnicalEmitter::new(config);
     let mut handled_baseline: BTreeSet<TechnicalSpecKey> = BTreeSet::new();
     let mut handled_target: BTreeSet<TechnicalSpecKey> = BTreeSet::new();
+    let mut paired_prims: BTreeMap<PairedPrimKey, PairedPrim> = BTreeMap::new();
 
     pair_moved_verified_entities(
         &ctx,
         &mut handled_baseline,
         &mut handled_target,
+        &mut paired_prims,
         &mut emitter,
     );
 
@@ -344,6 +351,7 @@ pub(crate) fn run_technical_diff<'a>(
                     if new_scope.shared_material_root.is_none() {
                         new_scope.shared_material_root = old_scope.shared_material_root;
                     }
+                    record_paired_prim(&mut paired_prims, old_record, new_record, &new_scope);
                     diff_spec_pair(&ctx, old_record, new_record, &new_scope, &mut emitter);
                 }
             }
@@ -352,10 +360,13 @@ pub(crate) fn run_technical_diff<'a>(
     }
 
     diff_stage_unit_context(baseline, target, &mut emitter);
+    let geometry_evaluations =
+        evaluate_progressive_geometry_equivalence(&ctx, &paired_prims, &mut emitter);
 
     TechnicalDiffOutput {
         records: emitter.records,
         diagnostics: emitter.diagnostics,
+        geometry_evaluations,
         shared_material_roots: emitter.shared_material_roots,
         base_side: ctx.base_side,
         target_side: ctx.target_side,
@@ -366,6 +377,7 @@ fn pair_moved_verified_entities(
     ctx: &TechnicalDiffContext<'_>,
     handled_baseline: &mut BTreeSet<TechnicalSpecKey>,
     handled_target: &mut BTreeSet<TechnicalSpecKey>,
+    paired_prims: &mut BTreeMap<PairedPrimKey, PairedPrim>,
     emitter: &mut TechnicalEmitter<'_>,
 ) {
     for (key, old_entity) in &ctx.baseline.engineering_entities {
@@ -408,6 +420,7 @@ fn pair_moved_verified_entities(
             &scope,
             handled_baseline,
             handled_target,
+            paired_prims,
             emitter,
         );
     }
@@ -458,6 +471,7 @@ fn pair_moved_verified_entities(
             &scope,
             handled_baseline,
             handled_target,
+            paired_prims,
             emitter,
         );
     }
@@ -469,6 +483,7 @@ fn pair_moved_entity_subtrees(
     scope: &ResolvedScope,
     handled_baseline: &mut BTreeSet<TechnicalSpecKey>,
     handled_target: &mut BTreeSet<TechnicalSpecKey>,
+    paired_prims: &mut BTreeMap<PairedPrimKey, PairedPrim>,
     emitter: &mut TechnicalEmitter<'_>,
 ) {
     let root_spec_key =
@@ -560,6 +575,7 @@ fn pair_moved_entity_subtrees(
                     ctx.baseline.technical_specs.get(old_sk),
                     ctx.target.technical_specs.get(new_sk),
                 ) {
+                    record_paired_prim(paired_prims, old_spec, new_spec, scope);
                     diff_spec_pair(ctx, old_spec, new_spec, scope, emitter);
                 }
             }

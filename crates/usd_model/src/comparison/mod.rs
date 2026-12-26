@@ -2,6 +2,8 @@
 
 mod category;
 mod engineering;
+mod geometry;
+mod impact;
 mod result;
 mod technical;
 
@@ -11,6 +13,12 @@ pub use category::{
 pub use engineering::{
     ComparisonDiagnostic, ComparisonSide, EngineeringEntityChange, FieldMetadataDelta,
     GenericTechnicalChange, SharedMaterialChange, StageLayerChange,
+};
+pub use geometry::{
+    GeometryEquivalenceMethod, GeometryEquivalenceOutcome, GeometryEquivalenceRecord,
+};
+pub use impact::{
+    ImpactCause, ImpactCauseKind, ImpactedOccurrence, UncertainImpactReason, UncertainImpactRecord,
 };
 pub use result::{
     COMPARISON_ENGINE_RECIPE_VERSION, COMPARISON_RESULT_SCHEMA_VERSION, CategoryCounts,

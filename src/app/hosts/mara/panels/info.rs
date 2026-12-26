@@ -190,25 +190,44 @@ pub(super) fn render(
             );
         }
         if let Some(typed_sum) = &snap.typed_diff_summary {
+            let mut badges = vec![
+                format!(
+                    "inst +{} -{} ~{} ={}",
+                    typed_sum.instances.created,
+                    typed_sum.instances.deleted,
+                    typed_sum.instances.modified,
+                    typed_sum.instances.unchanged,
+                ),
+                format!(
+                    "type +{} -{} ~{} ={}",
+                    typed_sum.types.created,
+                    typed_sum.types.deleted,
+                    typed_sum.types.modified,
+                    typed_sum.types.unchanged,
+                ),
+                format!(
+                    "impact {} ({}d/{}i)",
+                    typed_sum.impacted_occurrence_count,
+                    typed_sum.direct_impacted_occurrence_count,
+                    typed_sum.indirect_impacted_occurrence_count,
+                ),
+            ];
+            if typed_sum.geometry_proven_equivalent_count > 0 {
+                badges.push(format!(
+                    "geom-eq {}",
+                    typed_sum.geometry_proven_equivalent_count
+                ));
+            }
+            if typed_sum.geometry_uncertain_count > 0 {
+                badges.push(format!("geom-unc {}", typed_sum.geometry_uncertain_count));
+            }
+            if typed_sum.uncertain_impact_count > 0 {
+                badges.push(format!("impact-unc {}", typed_sum.uncertain_impact_count));
+            }
             diff_pods.push(
                 Pod::new(MaraId::new(("mara.info", "typed_diff_eng"))).with_badge_row(
                     "engineering",
-                    vec![
-                        format!(
-                            "inst +{} -{} ~{} ={}",
-                            typed_sum.instances.created,
-                            typed_sum.instances.deleted,
-                            typed_sum.instances.modified,
-                            typed_sum.instances.unchanged,
-                        ),
-                        format!(
-                            "type +{} -{} ~{} ={}",
-                            typed_sum.types.created,
-                            typed_sum.types.deleted,
-                            typed_sum.types.modified,
-                            typed_sum.types.unchanged,
-                        ),
-                    ],
+                    badges,
                     accent,
                 ),
             );

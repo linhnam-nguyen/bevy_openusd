@@ -1,16 +1,19 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use usd_model::{
     COMPARISON_ENGINE_RECIPE_VERSION, COMPARISON_RESULT_SCHEMA_VERSION, CanonicalValue,
     CategoryCounts, ChangeCategory, ChangeCategorySet, ChangePresence, ComparisonDiagnostic,
-    ComparisonIdentity, ComparisonRecipe, ComparisonSide, ComparisonSummary,
+    ComparisonIdentity, ComparisonRecipe, ComparisonSide, ComparisonSummary, CompositionArcKind,
     DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS, DERIVED_EXTRACTION_RECIPE_VERSION,
-    DERIVED_INDEX_SCHEMA_VERSION, EngineeringEntityChange, EngineeringEntityKey, EngineeringRole,
-    FieldMetadataDelta, GenericTechnicalChange, GeometryComparisonMode, GeometryEquivalenceConfig,
-    HashDigest, MeasurementMetadata, PresenceCounts, SemanticComparisonResult,
-    SharedMaterialChange, SourceDocumentScope, StageLayerChange, TechnicalChangeKind,
-    TechnicalChangeRecord, TechnicalScopeKind, TechnicalSpecKey, TechnicalSpecKind,
-    TechnicalSpecRecord, TemporalChangeDetail, TemporalQualifier,
+    DERIVED_INDEX_SCHEMA_VERSION, DependencyNodeRef, EngineeringEntityChange, EngineeringEntityKey,
+    EngineeringRole, FieldMetadataDelta, GenericTechnicalChange, GeometryComparisonMode,
+    GeometryEquivalenceConfig, GeometryEquivalenceMethod, GeometryEquivalenceOutcome,
+    GeometryEquivalenceRecord, HashDigest, ImpactCause, ImpactCauseKind, ImpactedOccurrence,
+    MeasurementMetadata, OccurrenceEngineeringBinding, PhysicalOccurrenceKey, PresenceCounts,
+    SemanticComparisonResult, SharedMaterialChange, SourceDocumentScope, StageLayerChange,
+    TechnicalChangeKind, TechnicalChangeRecord, TechnicalScopeKind, TechnicalSpecKey,
+    TechnicalSpecKind, TechnicalSpecRecord, TemporalChangeDetail, TemporalQualifier,
+    UncertainImpactReason, UncertainImpactRecord,
 };
 
 fn digest(seed: u8) -> HashDigest {
@@ -365,6 +368,10 @@ fn comparison_recipe_canonical_key_is_injective() {
     diff_tolerance.geometry.tolerance_nanometers += 1;
     assert_ne!(base_key, diff_tolerance.to_canonical_key());
 
+    let mut diff_mode = base.clone();
+    diff_mode.geometry.mode = GeometryComparisonMode::ExactSignatureOnly;
+    assert_ne!(base_key, diff_mode.to_canonical_key());
+
     let mut diff_details = base.clone();
     diff_details.collect_field_details = !base.collect_field_details;
     assert_ne!(base_key, diff_details.to_canonical_key());
@@ -402,20 +409,64 @@ fn comparison_identity_canonical_key_is_injective() {
     assert_ne!(base_key, diff_target_index.to_canonical_key());
 
     // Recipe sensitivity propagates through ComparisonIdentity.
-    let mut diff_recipe = base;
+    let mut diff_recipe = base.clone();
     diff_recipe.recipe.collect_field_details = false;
     assert_ne!(base_key, diff_recipe.to_canonical_key());
+
+    let mut diff_geometry_mode = base.clone();
+    diff_geometry_mode.recipe.geometry.mode = GeometryComparisonMode::ExactSignatureOnly;
+    assert_ne!(base_key, diff_geometry_mode.to_canonical_key());
+
+    let mut diff_geometry_tolerance = base;
+    diff_geometry_tolerance.recipe.geometry.tolerance_nanometers += 1;
+    assert_ne!(base_key, diff_geometry_tolerance.to_canonical_key());
 }
 
 #[test]
 fn geometry_config_defaults_and_summary_counts_behave_accurately() {
+    assert_eq!(COMPARISON_RESULT_SCHEMA_VERSION, 2);
+    assert_eq!(COMPARISON_ENGINE_RECIPE_VERSION, 2);
+
+    assert_eq!(
+        GeometryComparisonMode::default(),
+        GeometryComparisonMode::ProgressiveEquivalence
+    );
+
     let cfg = GeometryEquivalenceConfig::default();
     assert_eq!(
         cfg.tolerance_nanometers,
         DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS
     );
-    assert_eq!(cfg.mode, GeometryComparisonMode::ExactSignatureOnly);
-    assert_eq!(cfg.mode.as_str(), "exact_signature_only");
+    assert_eq!(cfg.mode, GeometryComparisonMode::ProgressiveEquivalence);
+    assert_eq!(cfg.mode.as_str(), "progressive_equivalence");
+    assert_eq!(cfg.mode.to_string(), "progressive_equivalence");
+
+    for (mode, expected) in [
+        (
+            GeometryComparisonMode::ExactSignatureOnly,
+            "exact_signature_only",
+        ),
+        (
+            GeometryComparisonMode::ProgressiveEquivalence,
+            "progressive_equivalence",
+        ),
+    ] {
+        assert_eq!(mode.as_str(), expected);
+        assert_eq!(mode.to_string(), expected);
+        let json = serde_json::to_string(&mode).expect("serialize GeometryComparisonMode");
+        assert_eq!(json, format!("\"{expected}\""));
+        let decoded: GeometryComparisonMode =
+            serde_json::from_str(&json).expect("deserialize GeometryComparisonMode");
+        assert_eq!(decoded, mode);
+    }
+
+    let empty_summary = ComparisonSummary::default();
+    assert_eq!(empty_summary.geometry_proven_equivalent_count, 0);
+    assert_eq!(empty_summary.geometry_uncertain_count, 0);
+    assert_eq!(empty_summary.impacted_occurrence_count, 0);
+    assert_eq!(empty_summary.direct_impacted_occurrence_count, 0);
+    assert_eq!(empty_summary.indirect_impacted_occurrence_count, 0);
+    assert_eq!(empty_summary.uncertain_impact_count, 0);
 
     let mut presence = PresenceCounts::default();
     presence.record(ChangePresence::Created);
@@ -566,7 +617,13 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
     summary.stage_and_layers.record(ChangePresence::Modified);
     summary.generic_technical.record(ChangePresence::Created);
     summary.technical_change_count = 1;
-    summary.diagnostic_count = 7;
+    summary.diagnostic_count = 9;
+    summary.geometry_proven_equivalent_count = 1;
+    summary.geometry_uncertain_count = 1;
+    summary.impacted_occurrence_count = 1;
+    summary.direct_impacted_occurrence_count = 1;
+    summary.indirect_impacted_occurrence_count = 1;
+    summary.uncertain_impact_count = 1;
 
     let diagnostics = vec![
         ComparisonDiagnostic::AmbiguousEngineeringIdentity {
@@ -591,7 +648,7 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
             detail: "generic prims are matched strictly by path".to_owned(),
         },
         ComparisonDiagnostic::UnknownTypeAttribution {
-            instance_key,
+            instance_key: instance_key.clone(),
             side: ComparisonSide::Baseline,
             reason: "missing type attribute".to_owned(),
         },
@@ -605,6 +662,16 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
             prim_path: "/World/Pump_001".to_owned(),
             side: ComparisonSide::Baseline,
             detail: "external reference could not be resolved".to_owned(),
+        },
+        ComparisonDiagnostic::GeometryEquivalenceUncertain {
+            layer_id: "model.usda".to_owned(),
+            baseline_prim_path: "/World/Pump_001/Body".to_owned(),
+            target_prim_path: "/World/Pump_001/Body".to_owned(),
+            reason: "non-manifold mesh prevented bidirectional surface proof".to_owned(),
+        },
+        ComparisonDiagnostic::UnattributedSharedGeometryChange {
+            instance_keys: vec![instance_key.clone()],
+            detail: "shared geometry prim changed without a verified type owner".to_owned(),
         },
     ];
 
@@ -621,6 +688,8 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
         "unknown_type_attribution",
         "invalid_engineering_metadata",
         "uncertain_dependency",
+        "geometry_equivalence_uncertain",
+        "unattributed_shared_geometry_change",
     ];
     for (diagnostic, expected_kind) in diagnostics.iter().zip(expected_kinds) {
         let value = serde_json::to_value(diagnostic).expect("serialize ComparisonDiagnostic");
@@ -629,6 +698,71 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
             serde_json::from_value(value).expect("deserialize ComparisonDiagnostic");
         assert_eq!(&decoded, diagnostic);
     }
+
+    let occurrence_key = PhysicalOccurrenceKey::try_new(
+        vec!["/World/Mechanical".to_owned()],
+        "/World/Pump_001",
+        None,
+    )
+    .expect("valid physical occurrence key");
+
+    let geometry_evaluations = vec![GeometryEquivalenceRecord {
+        layer_id: "model.usda".to_owned(),
+        baseline_prim_path: "/World/Pump_001/Body".to_owned(),
+        target_prim_path: "/World/Pump_001/Body".to_owned(),
+        schema_type: Some("Mesh".to_owned()),
+        attributed_engineering_key: Some(instance_key.clone()),
+        tolerance_nanometers: DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS,
+        outcome: GeometryEquivalenceOutcome::ProvenEquivalent {
+            method: GeometryEquivalenceMethod::CanonicalMeshFaceSignature,
+            max_observed_deviation_nanometers: 1_500,
+        },
+        technical_change_ids: vec![1],
+    }];
+
+    let impacted_occurrences = vec![ImpactedOccurrence {
+        key: occurrence_key.clone(),
+        prim_path: "/World/Pump_001".to_owned(),
+        binding: OccurrenceEngineeringBinding::VerifiedInstance {
+            key: instance_key.clone(),
+        },
+        owning_engineering_key: Some(instance_key.clone()),
+        type_key: Some(type_key.clone()),
+        is_direct: true,
+        is_indirect: true,
+        effective_world_transform_changed: true,
+        effective_material_changed: true,
+        causes: vec![
+            ImpactCause {
+                kind: ImpactCauseKind::DirectInstanceChange {
+                    instance_key: instance_key.clone(),
+                    categories: instance_categories,
+                },
+                is_direct: true,
+                hop_depth: 0,
+            },
+            ImpactCause {
+                kind: ImpactCauseKind::SharedMaterialChange {
+                    layer_id: "materials.usda".to_owned(),
+                    material_prim_path: "/World/Looks/Steel".to_owned(),
+                    categories: ChangeCategorySet::from_category(ChangeCategory::Appearance),
+                },
+                is_direct: false,
+                hop_depth: 1,
+            },
+        ],
+    }];
+
+    let uncertain_impacts = vec![UncertainImpactRecord {
+        occurrence_key: Some(occurrence_key),
+        prim_path: "/World/Pump_001".to_owned(),
+        owning_engineering_key: Some(instance_key),
+        reason: UncertainImpactReason::UncertainGeometryEquivalence {
+            layer_id: "model.usda".to_owned(),
+            prim_path: "/World/Pump_001/Body".to_owned(),
+            reason: "non-manifold mesh prevented bidirectional surface proof".to_owned(),
+        },
+    }];
 
     let result = SemanticComparisonResult {
         identity: identity.clone(),
@@ -659,6 +793,9 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
             technical_change_ids: vec![4],
         }],
         technical_changes: vec![technical_record],
+        geometry_evaluations,
+        impacted_occurrences,
+        uncertain_impacts,
         diagnostics,
         fast_path_unchanged: false,
     };
@@ -689,4 +826,288 @@ fn technical_spec_record_deserializes_with_missing_authored_prim_children() {
     let decoded: TechnicalSpecRecord =
         serde_json::from_value(legacy_json).expect("backward-compatible TechnicalSpecRecord");
     assert!(decoded.authored_prim_children.is_empty());
+}
+
+#[test]
+fn change_category_set_supports_total_ordering_and_hashing() {
+    let empty = ChangeCategorySet::empty();
+    let transform_only = ChangeCategorySet::from_category(ChangeCategory::Transform);
+    let geometry_only = ChangeCategorySet::from_category(ChangeCategory::Geometry);
+    let mut both = transform_only;
+    both.insert(ChangeCategory::Geometry);
+
+    let ordered = vec![empty, transform_only, geometry_only, both];
+    let mut sorted = vec![both, geometry_only, empty, transform_only];
+    sorted.sort();
+    assert_eq!(sorted, ordered);
+
+    let btree: BTreeSet<ChangeCategorySet> = sorted.iter().copied().collect();
+    assert_eq!(btree.into_iter().collect::<Vec<_>>(), ordered);
+
+    let mut hashed = HashSet::new();
+    for set in &ordered {
+        assert!(
+            hashed.insert(*set),
+            "each distinct category set must hash uniquely"
+        );
+    }
+    assert_eq!(hashed.len(), ordered.len());
+}
+
+#[test]
+fn geometry_equivalence_contracts_round_trip_and_order_deterministically() {
+    let methods = [
+        (
+            GeometryEquivalenceMethod::CanonicalPrimitiveParameters,
+            "canonical_primitive_parameters",
+        ),
+        (
+            GeometryEquivalenceMethod::CanonicalMeshFaceSignature,
+            "canonical_mesh_face_signature",
+        ),
+        (
+            GeometryEquivalenceMethod::CanonicalPolylineSignature,
+            "canonical_polyline_signature",
+        ),
+        (
+            GeometryEquivalenceMethod::BidirectionalSurfaceEquivalence,
+            "bidirectional_surface_equivalence",
+        ),
+        (
+            GeometryEquivalenceMethod::BidirectionalCurveEquivalence,
+            "bidirectional_curve_equivalence",
+        ),
+    ];
+
+    let mut method_values = Vec::new();
+    for (method, expected) in methods {
+        assert_eq!(method.as_str(), expected);
+        assert_eq!(method.to_string(), expected);
+        let json = serde_json::to_string(&method).expect("serialize GeometryEquivalenceMethod");
+        assert_eq!(json, format!("\"{expected}\""));
+        let decoded: GeometryEquivalenceMethod =
+            serde_json::from_str(&json).expect("deserialize GeometryEquivalenceMethod");
+        assert_eq!(decoded, method);
+        method_values.push(method);
+    }
+
+    let mut sorted_methods = method_values.clone();
+    sorted_methods.reverse();
+    sorted_methods.sort();
+    assert_eq!(sorted_methods, method_values);
+
+    let outcomes = vec![
+        GeometryEquivalenceOutcome::ExactEqual,
+        GeometryEquivalenceOutcome::ProvenEquivalent {
+            method: GeometryEquivalenceMethod::CanonicalPrimitiveParameters,
+            max_observed_deviation_nanometers: 0,
+        },
+        GeometryEquivalenceOutcome::ProvenEquivalent {
+            method: GeometryEquivalenceMethod::BidirectionalSurfaceEquivalence,
+            max_observed_deviation_nanometers: 42_000,
+        },
+        GeometryEquivalenceOutcome::Changed {
+            reason: "surface deviation exceeded tolerance".to_owned(),
+            observed_deviation_nanometers: Some(250_000),
+        },
+        GeometryEquivalenceOutcome::Uncertain {
+            reason: "unsupported curve basis".to_owned(),
+        },
+    ];
+    let expected_outcome_kinds = [
+        "exact_equal",
+        "proven_equivalent",
+        "proven_equivalent",
+        "changed",
+        "uncertain",
+    ];
+    for (outcome, expected_kind) in outcomes.iter().zip(expected_outcome_kinds) {
+        let value = serde_json::to_value(outcome).expect("serialize GeometryEquivalenceOutcome");
+        assert_eq!(value["kind"], expected_kind);
+        let decoded: GeometryEquivalenceOutcome =
+            serde_json::from_value(value).expect("deserialize GeometryEquivalenceOutcome");
+        assert_eq!(&decoded, outcome);
+    }
+
+    let mut sorted_outcomes = outcomes.clone();
+    sorted_outcomes.reverse();
+    sorted_outcomes.sort();
+    assert_eq!(sorted_outcomes, outcomes);
+
+    let record = GeometryEquivalenceRecord {
+        layer_id: "geom.usda".to_owned(),
+        baseline_prim_path: "/World/Wall_01/Mesh".to_owned(),
+        target_prim_path: "/World/Wall_01/Mesh".to_owned(),
+        schema_type: Some("Mesh".to_owned()),
+        attributed_engineering_key: Some(eng_key(EngineeringRole::Instance, "WALL-01")),
+        tolerance_nanometers: DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS,
+        outcome: GeometryEquivalenceOutcome::Changed {
+            reason: "vertex displaced".to_owned(),
+            observed_deviation_nanometers: Some(500_000),
+        },
+        technical_change_ids: vec![7, 8],
+    };
+    let record_json = serde_json::to_string(&record).expect("serialize GeometryEquivalenceRecord");
+    let decoded_record: GeometryEquivalenceRecord =
+        serde_json::from_str(&record_json).expect("deserialize GeometryEquivalenceRecord");
+    assert_eq!(decoded_record, record);
+}
+
+#[test]
+fn dependency_impact_contracts_round_trip_and_order_deterministically() {
+    let instance_key = eng_key(EngineeringRole::Instance, "BEAM-001");
+    let type_key = eng_key(EngineeringRole::Type, "TYPE-BEAM-IPE200");
+    let occurrence_key = PhysicalOccurrenceKey::try_new(
+        vec!["/World/Structure".to_owned()],
+        "/World/Beam_001",
+        Some(3),
+    )
+    .expect("valid physical occurrence key");
+
+    let cause_kinds = vec![
+        ImpactCauseKind::DirectInstanceChange {
+            instance_key: instance_key.clone(),
+            categories: ChangeCategorySet::from_category(ChangeCategory::Transform),
+        },
+        ImpactCauseKind::SharedTypeChange {
+            type_key: type_key.clone(),
+            categories: ChangeCategorySet::from_category(ChangeCategory::Geometry),
+        },
+        ImpactCauseKind::SharedMaterialChange {
+            layer_id: "materials.usda".to_owned(),
+            material_prim_path: "/World/Looks/Steel".to_owned(),
+            categories: ChangeCategorySet::from_category(ChangeCategory::Appearance),
+        },
+        ImpactCauseKind::ParentGroupChange {
+            prim_path: "/World/Structure".to_owned(),
+            categories: ChangeCategorySet::from_category(ChangeCategory::Transform),
+        },
+        ImpactCauseKind::CompositionChange {
+            source_node: DependencyNodeRef::StagePrim {
+                prim_path: "/World/Structure".to_owned(),
+            },
+            arc_kind: CompositionArcKind::Reference,
+        },
+        ImpactCauseKind::RelationshipChange {
+            source_node: DependencyNodeRef::StagePrim {
+                prim_path: "/World/Beam_001".to_owned(),
+            },
+            relationship_name: "material:binding".to_owned(),
+        },
+        ImpactCauseKind::StageUnitContextChange {
+            field_name: "metersPerUnit".to_owned(),
+        },
+        ImpactCauseKind::DirectGenericChange {
+            layer_id: "model.usda".to_owned(),
+            prim_path: "/World/Helper".to_owned(),
+            categories: ChangeCategorySet::from_category(ChangeCategory::Hierarchy),
+        },
+    ];
+    let expected_cause_tags = [
+        "direct_instance_change",
+        "shared_type_change",
+        "shared_material_change",
+        "parent_group_change",
+        "composition_change",
+        "relationship_change",
+        "stage_unit_context_change",
+        "direct_generic_change",
+    ];
+    for (kind, expected_tag) in cause_kinds.iter().zip(expected_cause_tags) {
+        let value = serde_json::to_value(kind).expect("serialize ImpactCauseKind");
+        assert_eq!(value["kind"], expected_tag);
+        let decoded: ImpactCauseKind =
+            serde_json::from_value(value).expect("deserialize ImpactCauseKind");
+        assert_eq!(&decoded, kind);
+    }
+
+    let mut sorted_kinds = cause_kinds.clone();
+    sorted_kinds.reverse();
+    sorted_kinds.sort();
+    assert_eq!(sorted_kinds, cause_kinds);
+
+    let causes: Vec<ImpactCause> = cause_kinds
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| ImpactCause {
+            kind,
+            is_direct: index == 0,
+            hop_depth: u32::try_from(index).expect("small test index"),
+        })
+        .collect();
+    let mut sorted_causes = causes.clone();
+    sorted_causes.reverse();
+    sorted_causes.sort();
+    assert_eq!(sorted_causes, causes);
+
+    let impacted = ImpactedOccurrence {
+        key: occurrence_key.clone(),
+        prim_path: "/World/Beam_001".to_owned(),
+        binding: OccurrenceEngineeringBinding::VerifiedInstance {
+            key: instance_key.clone(),
+        },
+        owning_engineering_key: Some(instance_key.clone()),
+        type_key: Some(type_key),
+        is_direct: true,
+        is_indirect: true,
+        effective_world_transform_changed: true,
+        effective_material_changed: false,
+        causes,
+    };
+    let impacted_json = serde_json::to_string(&impacted).expect("serialize ImpactedOccurrence");
+    let decoded_impacted: ImpactedOccurrence =
+        serde_json::from_str(&impacted_json).expect("deserialize ImpactedOccurrence");
+    assert_eq!(decoded_impacted, impacted);
+
+    let reasons = vec![
+        UncertainImpactReason::UncertainDependencyEdge {
+            source_prim_path: "/World/Structure".to_owned(),
+            detail: "unresolved external reference".to_owned(),
+        },
+        UncertainImpactReason::UnresolvedIdentityCollision {
+            conflicting_key: instance_key.clone(),
+            reason: "multiple prims claimed same instance key".to_owned(),
+        },
+        UncertainImpactReason::UncertainGeometryEquivalence {
+            layer_id: "model.usda".to_owned(),
+            prim_path: "/World/Beam_001/Mesh".to_owned(),
+            reason: "degenerate triangles".to_owned(),
+        },
+        UncertainImpactReason::UnknownTypeOrigin {
+            detail: "type prim missing in target revision".to_owned(),
+        },
+    ];
+    let expected_reason_tags = [
+        "uncertain_dependency_edge",
+        "unresolved_identity_collision",
+        "uncertain_geometry_equivalence",
+        "unknown_type_origin",
+    ];
+    for (reason, expected_tag) in reasons.iter().zip(expected_reason_tags) {
+        let value = serde_json::to_value(reason).expect("serialize UncertainImpactReason");
+        assert_eq!(value["kind"], expected_tag);
+        let decoded: UncertainImpactReason =
+            serde_json::from_value(value).expect("deserialize UncertainImpactReason");
+        assert_eq!(&decoded, reason);
+    }
+
+    let records: Vec<UncertainImpactRecord> = reasons
+        .into_iter()
+        .map(|reason| UncertainImpactRecord {
+            occurrence_key: Some(occurrence_key.clone()),
+            prim_path: "/World/Beam_001".to_owned(),
+            owning_engineering_key: Some(instance_key.clone()),
+            reason,
+        })
+        .collect();
+    let mut sorted_records = records.clone();
+    sorted_records.reverse();
+    sorted_records.sort();
+    assert_eq!(sorted_records, records);
+
+    let records_json =
+        serde_json::to_string(&records).expect("serialize Vec<UncertainImpactRecord>");
+    let decoded_records: Vec<UncertainImpactRecord> =
+        serde_json::from_str(&records_json).expect("deserialize Vec<UncertainImpactRecord>");
+    assert_eq!(decoded_records, records);
 }

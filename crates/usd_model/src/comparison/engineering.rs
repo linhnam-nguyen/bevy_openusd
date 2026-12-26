@@ -138,4 +138,14 @@ pub enum ComparisonDiagnostic {
         side: ComparisonSide,
         detail: String,
     },
+    GeometryEquivalenceUncertain {
+        layer_id: String,
+        baseline_prim_path: String,
+        target_prim_path: String,
+        reason: String,
+    },
+    UnattributedSharedGeometryChange {
+        instance_keys: Vec<EngineeringEntityKey>,
+        detail: String,
+    },
 }

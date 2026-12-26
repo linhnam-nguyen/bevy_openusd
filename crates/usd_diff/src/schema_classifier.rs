@@ -614,7 +614,7 @@ fn is_render_field(prim_type_name: Option<&str>, field_name: &str) -> bool {
     )
 }
 
-fn is_usd_geom_shape_prim(type_name: Option<&str>) -> bool {
+pub(crate) fn is_usd_geom_shape_prim(type_name: Option<&str>) -> bool {
     matches!(
         type_name,
         Some(
@@ -646,7 +646,7 @@ fn is_usd_geom_prim_or_unspecified(type_name: Option<&str>) -> bool {
         )
 }
 
-fn is_geometry_field(prim_type_name: Option<&str>, field_name: &str) -> bool {
+pub(crate) fn is_geometry_field(prim_type_name: Option<&str>, field_name: &str) -> bool {
     if prim_type_name == Some("BasisCurves") && field_name == "type" {
         return true;
     }

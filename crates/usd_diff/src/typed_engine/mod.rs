@@ -1,9 +1,10 @@
 //! Typed technical and engineering comparison engine over [`DerivedSemanticIndex`].
 
 mod aggregate;
+mod geometry_pass;
 mod spec_diff;
 mod technical;
-mod values;
+pub(crate) mod values;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -13,12 +14,13 @@ use usd_model::{
     ChangePresence, ComparisonDiagnostic, ComparisonIdentity, ComparisonRecipe, ComparisonSide,
     ComparisonSummary, DERIVED_EXTRACTION_RECIPE_VERSION, DERIVED_INDEX_SCHEMA_VERSION,
     DerivedSemanticIndex, EngineeringEntityChange, EngineeringEntityKey,
-    EngineeringIdentityProvenance, EngineeringRole, ExtractionDiagnostic, HashDigest,
-    OccurrenceEngineeringBinding, SemanticComparisonResult, TechnicalSpecKey, TechnicalSpecKind,
-    TypeAttributionStatus,
+    EngineeringIdentityProvenance, EngineeringRole, ExtractionDiagnostic,
+    GeometryEquivalenceOutcome, HashDigest, OccurrenceEngineeringBinding, SemanticComparisonResult,
+    TechnicalSpecKey, TechnicalSpecKind, TypeAttributionStatus,
 };
 
 use crate::config::TypedDiffConfig;
+use crate::impact::{ImpactPropagationInput, propagate_impacts};
 use crate::typed_engine::aggregate::aggregate_comparison;
 use crate::typed_engine::technical::run_technical_diff;
 use crate::typed_engine::values::stage_units_equal;
@@ -185,9 +187,50 @@ pub fn compare_derived_indices(
 
     let technical = run_technical_diff(baseline, target, config, &collisions);
     let mut aggregated = aggregate_comparison(baseline, target, config, &collisions, &technical);
+    let impact = propagate_impacts(&ImpactPropagationInput {
+        baseline,
+        target,
+        collisions: &collisions,
+        technical_records: &technical.records,
+        engineering_instances: &aggregated.engineering_instances,
+        engineering_types: &aggregated.engineering_types,
+        shared_materials: &aggregated.shared_materials,
+        stage_and_layer_changes: &aggregated.stage_and_layer_changes,
+        generic_technical_changes: &aggregated.generic_technical_changes,
+        geometry_evaluations: &technical.geometry_evaluations,
+    });
+
+    aggregated.summary.geometry_proven_equivalent_count = technical
+        .geometry_evaluations
+        .iter()
+        .filter(|eval| {
+            matches!(
+                eval.outcome,
+                GeometryEquivalenceOutcome::ProvenEquivalent { .. }
+            )
+        })
+        .count();
+    aggregated.summary.geometry_uncertain_count = technical
+        .geometry_evaluations
+        .iter()
+        .filter(|eval| matches!(eval.outcome, GeometryEquivalenceOutcome::Uncertain { .. }))
+        .count();
+    aggregated.summary.impacted_occurrence_count = impact.impacted_occurrences.len();
+    aggregated.summary.direct_impacted_occurrence_count = impact
+        .impacted_occurrences
+        .iter()
+        .filter(|occ| occ.is_direct)
+        .count();
+    aggregated.summary.indirect_impacted_occurrence_count = impact
+        .impacted_occurrences
+        .iter()
+        .filter(|occ| occ.is_indirect)
+        .count();
+    aggregated.summary.uncertain_impact_count = impact.uncertain_impacts.len();
 
     diagnostics.extend(technical.diagnostics);
     diagnostics.extend(aggregated.extra_diagnostics);
+    diagnostics.extend(impact.extra_diagnostics);
     diagnostics.sort();
     diagnostics.dedup();
     aggregated.summary.diagnostic_count = diagnostics.len();
@@ -201,6 +244,9 @@ pub fn compare_derived_indices(
         stage_and_layer_changes: aggregated.stage_and_layer_changes,
         generic_technical_changes: aggregated.generic_technical_changes,
         technical_changes: technical.records,
+        geometry_evaluations: technical.geometry_evaluations,
+        impacted_occurrences: impact.impacted_occurrences,
+        uncertain_impacts: impact.uncertain_impacts,
         diagnostics,
         fast_path_unchanged: false,
     })
@@ -373,6 +419,9 @@ fn build_fast_path_unchanged(
         stage_and_layer_changes: Vec::new(),
         generic_technical_changes: Vec::new(),
         technical_changes: Vec::new(),
+        geometry_evaluations: Vec::new(),
+        impacted_occurrences: Vec::new(),
+        uncertain_impacts: Vec::new(),
         diagnostics: Vec::new(),
         fast_path_unchanged: true,
     }

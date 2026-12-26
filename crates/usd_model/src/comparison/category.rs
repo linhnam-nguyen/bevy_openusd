@@ -123,7 +123,7 @@ impl fmt::Display for ChangeCategory {
 ///
 /// Serializes as a deterministic sorted sequence of category names and rejects
 /// duplicate or unknown category entries during deserialization.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ChangeCategorySet {
     bits: u32,
 }

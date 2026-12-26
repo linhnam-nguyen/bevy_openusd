@@ -21,9 +21,11 @@ pub use comparison::{
     ChangeCategory, ChangeCategorySet, ChangePresence, ComparisonDiagnostic, ComparisonIdentity,
     ComparisonRecipe, ComparisonSide, ComparisonSummary, DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS,
     EngineeringEntityChange, FieldMetadataDelta, GenericTechnicalChange, GeometryComparisonMode,
-    GeometryEquivalenceConfig, PresenceCounts, SemanticComparisonResult, SharedMaterialChange,
-    StageLayerChange, TechnicalChangeKind, TechnicalChangeRecord, TechnicalScopeKind,
-    TemporalChangeDetail, TemporalQualifier,
+    GeometryEquivalenceConfig, GeometryEquivalenceMethod, GeometryEquivalenceOutcome,
+    GeometryEquivalenceRecord, ImpactCause, ImpactCauseKind, ImpactedOccurrence, PresenceCounts,
+    SemanticComparisonResult, SharedMaterialChange, StageLayerChange, TechnicalChangeKind,
+    TechnicalChangeRecord, TechnicalScopeKind, TemporalChangeDetail, TemporalQualifier,
+    UncertainImpactReason, UncertainImpactRecord,
 };
 pub use hash::{HashDigest, HashDigestError};
 pub use identity::{

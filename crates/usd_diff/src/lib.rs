@@ -7,6 +7,8 @@
 mod classification;
 mod config;
 mod engine;
+mod geometry_equivalence;
+mod impact;
 mod metadata;
 pub mod recreation;
 mod schema_classifier;

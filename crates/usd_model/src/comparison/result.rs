@@ -9,15 +9,17 @@ use crate::comparison::engineering::{
     ComparisonDiagnostic, EngineeringEntityChange, GenericTechnicalChange, SharedMaterialChange,
     StageLayerChange,
 };
+use crate::comparison::geometry::GeometryEquivalenceRecord;
+use crate::comparison::impact::{ImpactedOccurrence, UncertainImpactRecord};
 use crate::comparison::technical::TechnicalChangeRecord;
 use crate::hash::HashDigest;
 use crate::index::push_length_prefixed;
 
 /// Schema version of [`SemanticComparisonResult`].
-pub const COMPARISON_RESULT_SCHEMA_VERSION: u32 = 1;
+pub const COMPARISON_RESULT_SCHEMA_VERSION: u32 = 2;
 
 /// Recipe version of the semantic and technical comparison engine.
-pub const COMPARISON_ENGINE_RECIPE_VERSION: u32 = 1;
+pub const COMPARISON_ENGINE_RECIPE_VERSION: u32 = 2;
 
 /// Default geometry equivalence tolerance in nanometers (`0.1 mm` = `1e-4 m`).
 pub const DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS: u64 = 100_000;
@@ -31,8 +33,9 @@ const COMPARISON_IDENTITY_KEY_PREFIX: &str = "cmp-id:v1:";
 )]
 #[serde(rename_all = "snake_case")]
 pub enum GeometryComparisonMode {
-    #[default]
     ExactSignatureOnly,
+    #[default]
+    ProgressiveEquivalence,
 }
 
 impl GeometryComparisonMode {
@@ -41,6 +44,7 @@ impl GeometryComparisonMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ExactSignatureOnly => "exact_signature_only",
+            Self::ProgressiveEquivalence => "progressive_equivalence",
         }
     }
 }
@@ -62,7 +66,7 @@ impl Default for GeometryEquivalenceConfig {
     fn default() -> Self {
         Self {
             tolerance_nanometers: DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS,
-            mode: GeometryComparisonMode::ExactSignatureOnly,
+            mode: GeometryComparisonMode::ProgressiveEquivalence,
         }
     }
 }
@@ -238,6 +242,12 @@ pub struct ComparisonSummary {
     pub representation_only_change_count: usize,
     pub unresolved_identity_count: usize,
     pub diagnostic_count: usize,
+    pub geometry_proven_equivalent_count: usize,
+    pub geometry_uncertain_count: usize,
+    pub impacted_occurrence_count: usize,
+    pub direct_impacted_occurrence_count: usize,
+    pub indirect_impacted_occurrence_count: usize,
+    pub uncertain_impact_count: usize,
 }
 
 /// Complete deterministic result of comparing two derived semantic indices.
@@ -251,6 +261,9 @@ pub struct SemanticComparisonResult {
     pub stage_and_layer_changes: Vec<StageLayerChange>,
     pub generic_technical_changes: Vec<GenericTechnicalChange>,
     pub technical_changes: Vec<TechnicalChangeRecord>,
+    pub geometry_evaluations: Vec<GeometryEquivalenceRecord>,
+    pub impacted_occurrences: Vec<ImpactedOccurrence>,
+    pub uncertain_impacts: Vec<UncertainImpactRecord>,
     pub diagnostics: Vec<ComparisonDiagnostic>,
     pub fast_path_unchanged: bool,
 }

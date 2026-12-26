@@ -5,8 +5,10 @@ use std::path::Path;
 use openusd::usd::Stage;
 use usd_diff::{TypedDiffConfig, compare_derived_indices};
 use usd_model::{
-    ChangeCategory, ChangePresence, ComparisonDiagnostic, DerivedSemanticIndex, HashDigest,
-    SemanticIndexProvenance, SourceDocumentScope, TechnicalChangeKind,
+    ChangeCategory, ChangePresence, ComparisonDiagnostic, DerivedSemanticIndex,
+    GeometryComparisonMode, GeometryEquivalenceOutcome, HashDigest, ImpactCauseKind,
+    ImpactedOccurrence, SemanticIndexProvenance, SourceDocumentScope, TechnicalChangeKind,
+    UncertainImpactReason,
 };
 use usd_semantic::{
     DerivedExtractionInput, SemanticConfig, SemanticExtractor, compute_derived_provenance,
@@ -31,7 +33,10 @@ fn extract_stage_usda(
     let path = rev_root.join("stage.usda");
     fs::write(&path, usda).expect("USD fixture writes");
     let source_proof_hash = HashDigest::new(*blake3::hash(usda.as_bytes()).as_bytes());
-    let stage = Stage::open(&path.to_string_lossy()).expect("USD fixture opens");
+    let stage = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .open(&path.to_string_lossy())
+        .expect("USD fixture opens");
     let input = DerivedExtractionInput {
         source_scope: SourceDocumentScope::try_new("model:plant-a").expect("valid scope"),
         source_proof_hash,
@@ -1430,4 +1435,712 @@ def Xform "Root"
         ComparisonDiagnostic::AmbiguousEngineeringIdentity { key, .. }
             if key.native_id() == "dup-99"
     )));
+}
+
+#[test]
+fn end_to_end_retriangulated_usda_persists_unchanged_and_proves_equivalent_with_zero_impacts() {
+    const BASELINE_QUAD_USDA: &str = r#"#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "Root"
+{
+    def Xform "Panel" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "panel-001"
+                string name = "Floor Panel"
+            }
+        }
+    )
+    {
+        def Mesh "Face"
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0)]
+        }
+    }
+}
+"#;
+
+    const TARGET_RETRIANGULATED_USDA: &str = r#"#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "Root"
+{
+    def Xform "Panel" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "panel-001"
+                string name = "Floor Panel"
+            }
+        }
+    )
+    {
+        def Mesh "Face"
+        {
+            int[] faceVertexCounts = [3, 3, 3, 3]
+            int[] faceVertexIndices = [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
+            point3f[] points = [(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0), (1, 1, 0)]
+        }
+    }
+}
+"#;
+
+    let dir = tempfile::tempdir().expect("tempdir creates");
+    let config = SemanticConfig::default();
+
+    let (baseline, _) =
+        extract_stage_usda(dir.path(), "retri_v1", BASELINE_QUAD_USDA, "rev:1", &config);
+    let target_stage_path = dir.path().join("retri_v2").join("stage.usda");
+    let (target, _) = extract_stage_usda(
+        dir.path(),
+        "retri_v2",
+        TARGET_RETRIANGULATED_USDA,
+        "rev:2",
+        &config,
+    );
+    let persisted_before = fs::read(&target_stage_path).expect("target usda bytes read");
+
+    let result = compare_derived_indices(&baseline, &target, &TypedDiffConfig::default())
+        .expect("retriangulated comparison succeeds");
+
+    // Newly converted re-triangulated .usda must remain untouched on disk.
+    let persisted_after = fs::read(&target_stage_path).expect("target usda bytes re-read");
+    assert_eq!(persisted_after, persisted_before);
+    assert_eq!(
+        String::from_utf8(persisted_after).expect("valid utf8"),
+        TARGET_RETRIANGULATED_USDA
+    );
+
+    assert_eq!(result.geometry_evaluations.len(), 1);
+    assert!(matches!(
+        result.geometry_evaluations[0].outcome,
+        GeometryEquivalenceOutcome::ProvenEquivalent { .. }
+    ));
+    assert_eq!(result.summary.geometry_proven_equivalent_count, 1);
+    assert_eq!(result.summary.geometry_uncertain_count, 0);
+
+    // Zero engineering geometry changes, retained suppressed technical diffs, zero impacts.
+    assert_eq!(result.summary.instances.modified, 0);
+    assert_eq!(result.summary.instances.unchanged, 1);
+    assert_eq!(result.engineering_instances.len(), 1);
+    assert_eq!(
+        result.engineering_instances[0].presence,
+        ChangePresence::Unchanged
+    );
+    assert!(
+        !result.engineering_instances[0]
+            .categories
+            .contains(ChangeCategory::Geometry)
+    );
+
+    let geom_technical: Vec<_> = result
+        .technical_changes
+        .iter()
+        .filter(|rec| rec.category == ChangeCategory::Geometry)
+        .collect();
+    assert!(
+        !geom_technical.is_empty(),
+        "raw geometry technical diffs must be retained for auditability"
+    );
+    assert!(
+        geom_technical.iter().all(|rec| rec.engineering_suppressed
+            && rec
+                .classification_reason
+                .contains("proven physically equivalent")),
+        "retained geometry diffs must be marked suppressed with equivalence provenance"
+    );
+
+    assert!(result.impacted_occurrences.is_empty());
+    assert_eq!(result.summary.impacted_occurrence_count, 0);
+    assert!(result.uncertain_impacts.is_empty());
+}
+
+#[test]
+fn comparison_cache_isolates_geometry_mode_and_tolerance_and_round_trips_equivalence_and_impacts() {
+    const BASELINE_USDA: &str = r#"#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "Root"
+{
+    def Scope "Materials"
+    {
+        def Material "Steel"
+        {
+            def Shader "Surface"
+            {
+                float inputs:roughness = 0.4
+            }
+        }
+    }
+
+    def Xform "Panel" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "panel-tol-001"
+                string name = "Tolerance Panel"
+            }
+        }
+    )
+    {
+        rel material:binding = </Root/Materials/Steel>
+
+        def Mesh "Face"
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+        }
+    }
+
+    def Xform "SubdivShell" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "subdiv-001"
+                string name = "Subdiv Shell"
+            }
+        }
+    )
+    {
+        def Mesh "Shell"
+        {
+            uniform token subdivisionScheme = "catmullClark"
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(2, 0, 0), (3, 0, 0), (3, 1, 0), (2, 1, 0)]
+        }
+    }
+}
+"#;
+
+    const TARGET_USDA: &str = r#"#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "Root"
+{
+    def Scope "Materials"
+    {
+        def Material "Steel"
+        {
+            def Shader "Surface"
+            {
+                float inputs:roughness = 0.2
+            }
+        }
+    }
+
+    def Xform "Panel" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "panel-tol-001"
+                string name = "Tolerance Panel"
+            }
+        }
+    )
+    {
+        rel material:binding = </Root/Materials/Steel>
+
+        def Mesh "Face"
+        {
+            int[] faceVertexCounts = [3, 3]
+            int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+            point3f[] points = [(0, 0, 0.00005), (1, 0, 0.00005), (1, 1, 0.00005), (0, 1, 0.00005)]
+        }
+    }
+
+    def Xform "SubdivShell" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "subdiv-001"
+                string name = "Subdiv Shell"
+            }
+        }
+    )
+    {
+        def Mesh "Shell"
+        {
+            uniform token subdivisionScheme = "catmullClark"
+            int[] faceVertexCounts = [3, 3]
+            int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+            point3f[] points = [(2, 0, 0), (3, 0, 0), (3, 1, 0), (2, 1, 0)]
+        }
+    }
+}
+"#;
+
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let db_path = dir.path().join("cache").join("semantic-snapshots.db");
+        let config = SemanticConfig::default();
+
+        let (baseline, _) =
+            extract_stage_usda(dir.path(), "mode_base", BASELINE_USDA, "rev:base", &config);
+        let (target, _) = extract_stage_usda(
+            dir.path(),
+            "mode_target",
+            TARGET_USDA,
+            "rev:target",
+            &config,
+        );
+
+        // 1. ProgressiveEquivalence at default 100_000 nm tolerance.
+        let progressive_cfg = TypedDiffConfig::default();
+        let prog_miss =
+            get_or_compute_comparison_result(&db_path, &baseline, &target, &progressive_cfg)
+                .await
+                .expect("progressive comparison computes");
+        assert_eq!(prog_miss.source, ComparisonLoadSource::ComputedIntoTurso);
+        assert_eq!(prog_miss.result.summary.geometry_proven_equivalent_count, 1);
+        assert_eq!(prog_miss.result.summary.geometry_uncertain_count, 1);
+        assert_eq!(prog_miss.result.geometry_evaluations.len(), 2);
+        // Only Panel (SharedMaterialChange) is a verified impact; uncertain-only SubdivShell stays strictly in uncertain_impacts.
+        assert_eq!(prog_miss.result.summary.impacted_occurrence_count, 1);
+        assert_eq!(
+            prog_miss.result.impacted_occurrences[0].prim_path,
+            "/Root/Panel"
+        );
+        assert!(
+            prog_miss
+                .result
+                .impacted_occurrences
+                .iter()
+                .all(|occ| occ.prim_path != "/Root/SubdivShell")
+        );
+        assert_eq!(prog_miss.result.summary.uncertain_impact_count, 1);
+        assert!(prog_miss.result.uncertain_impacts.iter().any(|u| {
+            u.prim_path == "/Root/SubdivShell"
+                && matches!(
+                    u.reason,
+                    UncertainImpactReason::UncertainGeometryEquivalence { .. }
+                )
+        }));
+
+        let panel_prog = prog_miss
+            .result
+            .engineering_instances
+            .iter()
+            .find(|inst| inst.key.native_id() == "panel-tol-001")
+            .expect("panel instance present");
+        assert_eq!(panel_prog.presence, ChangePresence::Unchanged);
+        let subdiv_prog = prog_miss
+            .result
+            .engineering_instances
+            .iter()
+            .find(|inst| inst.key.native_id() == "subdiv-001")
+            .expect("subdiv instance present");
+        assert_eq!(subdiv_prog.presence, ChangePresence::Modified);
+        assert!(subdiv_prog.categories.contains(ChangeCategory::Geometry));
+
+        let prog_hit =
+            get_or_compute_comparison_result(&db_path, &baseline, &target, &progressive_cfg)
+                .await
+                .expect("progressive comparison hits cache");
+        assert_eq!(prog_hit.source, ComparisonLoadSource::CachedTurso);
+        assert_eq!(prog_hit.result, prog_miss.result);
+
+        // 2. ExactSignatureOnly mode misses cache and suppresses nothing.
+        let mut exact_cfg = TypedDiffConfig::default();
+        exact_cfg.geometry.mode = GeometryComparisonMode::ExactSignatureOnly;
+        let exact_miss = get_or_compute_comparison_result(&db_path, &baseline, &target, &exact_cfg)
+            .await
+            .expect("exact-only comparison computes");
+        assert_eq!(exact_miss.source, ComparisonLoadSource::ComputedIntoTurso);
+        assert_ne!(
+            exact_miss.result.identity.to_canonical_key(),
+            prog_miss.result.identity.to_canonical_key()
+        );
+        assert!(exact_miss.result.geometry_evaluations.is_empty());
+        assert_eq!(
+            exact_miss.result.summary.geometry_proven_equivalent_count,
+            0
+        );
+        assert_eq!(exact_miss.result.summary.geometry_uncertain_count, 0);
+        assert_eq!(exact_miss.result.summary.uncertain_impact_count, 0);
+        assert_eq!(exact_miss.result.summary.impacted_occurrence_count, 2);
+        let panel_exact = exact_miss
+            .result
+            .engineering_instances
+            .iter()
+            .find(|inst| inst.key.native_id() == "panel-tol-001")
+            .expect("panel instance present");
+        assert_eq!(panel_exact.presence, ChangePresence::Modified);
+        assert!(panel_exact.categories.contains(ChangeCategory::Geometry));
+
+        let exact_hit = get_or_compute_comparison_result(&db_path, &baseline, &target, &exact_cfg)
+            .await
+            .expect("exact-only comparison hits cache");
+        assert_eq!(exact_hit.source, ComparisonLoadSource::CachedTurso);
+        assert_eq!(exact_hit.result, exact_miss.result);
+
+        // 3. ProgressiveEquivalence with tighter 10_000 nm tolerance misses cache and flags 50_000 nm shift.
+        let mut tight_cfg = TypedDiffConfig::default();
+        tight_cfg.geometry.tolerance_nanometers = 10_000;
+        let tight_miss = get_or_compute_comparison_result(&db_path, &baseline, &target, &tight_cfg)
+            .await
+            .expect("tight-tolerance comparison computes");
+        assert_eq!(tight_miss.source, ComparisonLoadSource::ComputedIntoTurso);
+        assert_ne!(
+            tight_miss.result.identity.to_canonical_key(),
+            prog_miss.result.identity.to_canonical_key()
+        );
+        assert_eq!(
+            tight_miss.result.summary.geometry_proven_equivalent_count,
+            0
+        );
+        let panel_tight = tight_miss
+            .result
+            .engineering_instances
+            .iter()
+            .find(|inst| inst.key.native_id() == "panel-tol-001")
+            .expect("panel instance present");
+        assert_eq!(panel_tight.presence, ChangePresence::Modified);
+        assert!(panel_tight.categories.contains(ChangeCategory::Geometry));
+
+        let tight_hit = get_or_compute_comparison_result(&db_path, &baseline, &target, &tight_cfg)
+            .await
+            .expect("tight-tolerance comparison hits cache");
+        assert_eq!(tight_hit.source, ComparisonLoadSource::CachedTurso);
+        assert_eq!(tight_hit.result, tight_miss.result);
+
+        // All 3 configs persisted as distinct cache entries.
+        let row_count: i64 = {
+            let store = TursoSemanticStore::open(&db_path)
+                .await
+                .expect("store opens for row count");
+            store
+                .connection()
+                .query("SELECT COUNT(*) FROM derived_comparisons", ())
+                .await
+                .expect("count query succeeds")
+                .next()
+                .await
+                .expect("count row reads")
+                .expect("count row exists")
+                .get(0)
+                .expect("count decodes")
+        };
+        assert_eq!(row_count, 3);
+    });
+}
+
+#[test]
+fn end_to_end_usda_shared_type_material_and_parent_group_move_round_trips_in_turso() {
+    const BASELINE_USDA: &str = r#"#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "Root"
+{
+    def Scope "Types"
+    {
+        def Xform "ValveType" (
+            customData = {
+                dictionary nemeton = {
+                    string source = "revit"
+                    string role = "type"
+                    string id = "valve-type-dn50"
+                    string name = "Gate Valve DN50"
+                }
+            }
+        )
+        {
+            custom double customPressureRating = 16.0
+        }
+    }
+
+    def Scope "Materials"
+    {
+        def Material "Coating"
+        {
+            def Shader "Surface"
+            {
+                float inputs:roughness = 0.4
+            }
+        }
+
+        def Material "Chrome"
+        {
+            def Shader "Surface"
+            {
+                float inputs:roughness = 0.1
+            }
+        }
+    }
+
+    def Xform "Rack"
+    {
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Xform "Valve_01" (
+            inherits = </Root/Types/ValveType>
+            customData = {
+                dictionary nemeton = {
+                    string source = "revit"
+                    string role = "instance"
+                    string id = "valve-001"
+                    string name = "Supply Valve 01"
+                }
+            }
+        )
+        {
+            rel material:binding = </Root/Materials/Coating>
+
+            def Mesh "Body"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            }
+        }
+
+        def Xform "Valve_02" (
+            inherits = </Root/Types/ValveType>
+            customData = {
+                dictionary nemeton = {
+                    string source = "revit"
+                    string role = "instance"
+                    string id = "valve-002"
+                    string name = "Return Valve 02"
+                }
+            }
+        )
+        {
+            rel material:binding = </Root/Materials/Chrome>
+
+            def Mesh "Body"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(2, 0, 0), (3, 0, 0), (2, 1, 0)]
+            }
+        }
+    }
+}
+"#;
+
+    const TARGET_USDA: &str = r#"#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "Root"
+{
+    def Scope "Types"
+    {
+        def Xform "ValveType" (
+            customData = {
+                dictionary nemeton = {
+                    string source = "revit"
+                    string role = "type"
+                    string id = "valve-type-dn50"
+                    string name = "Gate Valve DN50"
+                }
+            }
+        )
+        {
+            custom double customPressureRating = 25.0
+        }
+    }
+
+    def Scope "Materials"
+    {
+        def Material "Coating"
+        {
+            def Shader "Surface"
+            {
+                float inputs:roughness = 0.2
+            }
+        }
+
+        def Material "Chrome"
+        {
+            def Shader "Surface"
+            {
+                float inputs:roughness = 0.1
+            }
+        }
+    }
+
+    def Xform "Rack"
+    {
+        double3 xformOp:translate = (5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Xform "Valve_01" (
+            inherits = </Root/Types/ValveType>
+            customData = {
+                dictionary nemeton = {
+                    string source = "revit"
+                    string role = "instance"
+                    string id = "valve-001"
+                    string name = "Supply Valve 01"
+                }
+            }
+        )
+        {
+            rel material:binding = </Root/Materials/Coating>
+
+            def Mesh "Body"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            }
+        }
+
+        def Xform "Valve_02" (
+            inherits = </Root/Types/ValveType>
+            customData = {
+                dictionary nemeton = {
+                    string source = "revit"
+                    string role = "instance"
+                    string id = "valve-002"
+                    string name = "Return Valve 02"
+                }
+            }
+        )
+        {
+            rel material:binding = </Root/Materials/Chrome>
+
+            def Mesh "Body"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(2, 0, 0), (3, 0, 0), (2, 1, 0)]
+            }
+        }
+    }
+}
+"#;
+
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let db_path = dir.path().join("cache").join("semantic-snapshots.db");
+        let config = SemanticConfig::default();
+
+        let (baseline, _) = extract_stage_usda(
+            dir.path(),
+            "impact_base",
+            BASELINE_USDA,
+            "rev:base",
+            &config,
+        );
+        let (target, _) = extract_stage_usda(
+            dir.path(),
+            "impact_target",
+            TARGET_USDA,
+            "rev:target",
+            &config,
+        );
+
+        let diff_config = TypedDiffConfig::default();
+        let miss = get_or_compute_comparison_result(&db_path, &baseline, &target, &diff_config)
+            .await
+            .expect("impact comparison computes");
+        assert_eq!(miss.source, ComparisonLoadSource::ComputedIntoTurso);
+
+        let res = &miss.result;
+        // Zero direct instance multiplication.
+        assert_eq!(res.summary.instances.modified, 0);
+        assert_eq!(res.summary.instances.unchanged, 2);
+        assert_eq!(res.summary.types.modified, 1);
+        assert_eq!(res.summary.shared_materials.modified, 1);
+        assert!(res.summary.generic_technical.modified >= 1);
+
+        // Two deduplicated indirectly impacted valve occurrences (sub-meshes rolled up).
+        assert_eq!(res.summary.impacted_occurrence_count, 2);
+        assert_eq!(res.summary.direct_impacted_occurrence_count, 0);
+        assert_eq!(res.summary.indirect_impacted_occurrence_count, 2);
+        assert_eq!(res.impacted_occurrences.len(), 2);
+
+        let by_path: BTreeMap<&str, &ImpactedOccurrence> = res
+            .impacted_occurrences
+            .iter()
+            .map(|occ| (occ.prim_path.as_str(), occ))
+            .collect();
+
+        let v1 = by_path["/Root/Rack/Valve_01"];
+        assert!(!v1.is_direct);
+        assert!(v1.is_indirect);
+        assert!(v1.effective_world_transform_changed);
+        assert!(v1.effective_material_changed);
+        assert!(v1.causes.iter().any(|c| matches!(
+            &c.kind,
+            ImpactCauseKind::SharedTypeChange { type_key, .. }
+                if type_key.native_id() == "valve-type-dn50" && !c.is_direct
+        )));
+        assert!(v1.causes.iter().any(|c| matches!(
+            &c.kind,
+            ImpactCauseKind::SharedMaterialChange { material_prim_path, .. }
+                if material_prim_path == "/Root/Materials/Coating" && !c.is_direct
+        )));
+        assert!(v1.causes.iter().any(|c| matches!(
+            &c.kind,
+            ImpactCauseKind::ParentGroupChange { prim_path, .. }
+                if prim_path == "/Root/Rack" && !c.is_direct
+        )));
+
+        let v2 = by_path["/Root/Rack/Valve_02"];
+        assert!(!v2.is_direct);
+        assert!(v2.is_indirect);
+        assert!(v2.effective_world_transform_changed);
+        assert!(!v2.effective_material_changed);
+        assert!(v2.causes.iter().any(|c| matches!(
+            &c.kind,
+            ImpactCauseKind::SharedTypeChange { type_key, .. }
+                if type_key.native_id() == "valve-type-dn50" && !c.is_direct
+        )));
+        assert!(v2.causes.iter().any(|c| matches!(
+            &c.kind,
+            ImpactCauseKind::ParentGroupChange { prim_path, .. }
+                if prim_path == "/Root/Rack" && !c.is_direct
+        )));
+        assert!(
+            !v2.causes
+                .iter()
+                .any(|c| matches!(&c.kind, ImpactCauseKind::SharedMaterialChange { .. }))
+        );
+
+        // Lossless Turso cache round-trip.
+        let hit = get_or_compute_comparison_result(&db_path, &baseline, &target, &diff_config)
+            .await
+            .expect("impact comparison hits cache");
+        assert_eq!(hit.source, ComparisonLoadSource::CachedTurso);
+        assert_eq!(hit.result, miss.result);
+    });
 }
