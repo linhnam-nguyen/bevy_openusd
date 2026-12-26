@@ -1,3 +1,4 @@
+mod comparison_cache;
 mod derived_index;
 mod query;
 mod schema;

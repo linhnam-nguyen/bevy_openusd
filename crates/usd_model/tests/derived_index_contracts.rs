@@ -600,6 +600,7 @@ fn derived_semantic_index_round_trips_and_enforces_lookups_provenance_and_collis
             specifier: Some("def".to_owned()),
             type_name: Some("Xform".to_owned()),
             kind: Some("component".to_owned()),
+            authored_prim_children: vec!["BodyMesh".to_owned()],
             fields: BTreeMap::new(),
             signature: digest(10),
         },
@@ -955,6 +956,7 @@ fn derived_semantic_index_deserialization_rejects_duplicate_map_keys() {
         specifier: Some("def".to_owned()),
         type_name: None,
         kind: None,
+        authored_prim_children: Vec::new(),
         fields: BTreeMap::new(),
         signature: digest(1),
     };

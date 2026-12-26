@@ -25,7 +25,7 @@ pub use technical::{
     TechnicalSpecKey, TechnicalSpecKind, TechnicalSpecRecord, TimedValueSample, TypedAuthoredField,
 };
 
-pub(super) fn push_length_prefixed(output: &mut String, segment: &str) {
+pub(crate) fn push_length_prefixed(output: &mut String, segment: &str) {
     use std::fmt::Write;
     let _ = write!(output, "{}:{segment}:", segment.len());
 }

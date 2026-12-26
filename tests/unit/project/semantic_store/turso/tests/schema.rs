@@ -61,6 +61,7 @@ fn schema_migration_creates_durable_snapshot_tables() {
             "derived_occurrences",
             "derived_runtime_occurrence_map",
             "derived_dependencies",
+            "derived_comparisons",
         ] {
             let row = store
                 .connection()
@@ -287,7 +288,7 @@ fn v4_to_v5_migration_preserves_existing_snapshot_rows_and_adds_derived_tables()
         let derived_count = connection
             .query("SELECT COUNT(*) FROM derived_indices", ())
             .await
-            .expect("derived_indices table exists after v4->v5 migration")
+            .expect("derived_indices table exists after migration")
             .next()
             .await
             .expect("derived_indices count reads")
@@ -295,6 +296,18 @@ fn v4_to_v5_migration_preserves_existing_snapshot_rows_and_adds_derived_tables()
             .get::<i64>(0)
             .expect("derived_indices count decodes");
         assert_eq!(derived_count, 0);
+
+        let comparison_count = connection
+            .query("SELECT COUNT(*) FROM derived_comparisons", ())
+            .await
+            .expect("derived_comparisons table exists after migration")
+            .next()
+            .await
+            .expect("derived_comparisons count reads")
+            .expect("derived_comparisons count exists")
+            .get::<i64>(0)
+            .expect("derived_comparisons count decodes");
+        assert_eq!(comparison_count, 0);
     });
 }
 

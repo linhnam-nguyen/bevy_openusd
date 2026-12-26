@@ -1,5 +1,6 @@
 //! Turso implementation of the durable semantic-store contract.
 
+mod comparison;
 mod connection;
 mod derived_index;
 mod entity;

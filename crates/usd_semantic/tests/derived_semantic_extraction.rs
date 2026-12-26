@@ -1893,3 +1893,157 @@ fn normalize_portable_relative_path_handles_unc_and_unix_roots() {
         "scenes/site.usda"
     );
 }
+
+#[test]
+fn authored_prim_children_captures_declaration_order_and_affects_signatures() -> Result<()> {
+    let dir = TempDir::new()?;
+    let usda_order_ab = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World" (
+    variants = {
+        string layout = "default"
+    }
+    prepend variantSets = "layout"
+)
+{
+    def Xform "Alpha"
+    {
+        double custom:height = 2.0
+    }
+    def Xform "Beta"
+    {
+        double custom:height = 3.0
+    }
+
+    variantSet "layout" = {
+        "default" {
+            def Xform "FirstInVariant" {}
+            def Xform "SecondInVariant" {}
+        }
+    }
+}
+
+def Xform "SecondRoot"
+{
+}
+"#;
+    let usda_order_ba = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World" (
+    variants = {
+        string layout = "default"
+    }
+    prepend variantSets = "layout"
+)
+{
+    def Xform "Beta"
+    {
+        double custom:height = 3.0
+    }
+    def Xform "Alpha"
+    {
+        double custom:height = 2.0
+    }
+
+    variantSet "layout" = {
+        "default" {
+            def Xform "FirstInVariant" {}
+            def Xform "SecondInVariant" {}
+        }
+    }
+}
+
+def Xform "SecondRoot"
+{
+}
+"#;
+
+    let path_ab = dir.path().join("model.usda");
+    fs::write(&path_ab, usda_order_ab)?;
+    let stage_ab = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .open(path_ab.to_str().expect("utf8 path"))?;
+
+    let config = SemanticConfig::default();
+    let mut input = base_input(scope("model:order-test"), None);
+    input.logical_root_dir = Some(dir.path().to_path_buf());
+    let index_ab = extract_derived_index(&stage_ab, &input, &config)?;
+
+    let root_spec_ab = index_ab
+        .technical_specs
+        .values()
+        .find(|spec| spec.key.spec_kind() == TechnicalSpecKind::PseudoRoot)
+        .expect("pseudo-root technical spec");
+    assert_eq!(
+        root_spec_ab.authored_prim_children,
+        vec!["World".to_owned(), "SecondRoot".to_owned()]
+    );
+
+    let world_spec_ab = index_ab
+        .technical_specs
+        .values()
+        .find(|spec| {
+            spec.key.spec_kind() == TechnicalSpecKind::Prim && spec.key.spec_path() == "/World"
+        })
+        .expect("/World prim technical spec");
+    assert_eq!(
+        world_spec_ab.authored_prim_children,
+        vec!["Alpha".to_owned(), "Beta".to_owned()]
+    );
+
+    let variant_spec_ab = index_ab
+        .technical_specs
+        .values()
+        .find(|spec| spec.key.spec_kind() == TechnicalSpecKind::Variant)
+        .expect("variant technical spec");
+    assert_eq!(
+        variant_spec_ab.authored_prim_children,
+        vec!["FirstInVariant".to_owned(), "SecondInVariant".to_owned()]
+    );
+
+    let attr_spec_ab = index_ab
+        .technical_specs
+        .values()
+        .find(|spec| spec.key.spec_kind() == TechnicalSpecKind::Attribute)
+        .expect("attribute technical spec");
+    assert!(attr_spec_ab.authored_prim_children.is_empty());
+
+    // Overwrite the exact same logical file path with swapped sibling declaration order.
+    fs::write(&path_ab, usda_order_ba)?;
+    let stage_ba = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .open(path_ab.to_str().expect("utf8 path"))?;
+    let index_ba = extract_derived_index(&stage_ba, &input, &config)?;
+
+    let world_spec_ba = index_ba
+        .technical_specs
+        .values()
+        .find(|spec| {
+            spec.key.spec_kind() == TechnicalSpecKind::Prim && spec.key.spec_path() == "/World"
+        })
+        .expect("/World prim technical spec after reorder");
+    assert_eq!(
+        world_spec_ba.authored_prim_children,
+        vec!["Beta".to_owned(), "Alpha".to_owned()]
+    );
+    assert_ne!(
+        world_spec_ab.signature, world_spec_ba.signature,
+        "swapping sibling declaration order must change parent technical spec signature"
+    );
+    assert_ne!(
+        index_ab.index_id, index_ba.index_id,
+        "swapping sibling declaration order must change derived index_id"
+    );
+
+    Ok(())
+}

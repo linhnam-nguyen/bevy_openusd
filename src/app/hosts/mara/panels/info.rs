@@ -5,6 +5,7 @@ use mara_core::pod::Pod;
 use mara_core::vocab::{Color32 as MaraColor32, Id as MaraId};
 use usd_bevy::{UsdPrimRef, UsdProcedural, UsdSpatialAudio};
 use usd_diff::DiffSummary;
+use usd_model::ComparisonSummary;
 use viewport_protocol::ViewportCommand;
 
 use super::{ActionQueue, PanelAction, push_action};
@@ -37,6 +38,8 @@ pub(super) struct InfoSnapshot {
     has_baseline: bool,
     has_working: bool,
     diff_summary: Option<DiffSummary>,
+    typed_diff_summary: Option<ComparisonSummary>,
+    typed_diff_error: Option<String>,
 }
 
 pub(super) fn snapshot(world: &World) -> InfoSnapshot {
@@ -75,7 +78,11 @@ pub(super) fn snapshot(world: &World) -> InfoSnapshot {
         instance_prims: info.instance_prim_count,
         instance_reuses: info.instance_prototype_reuses,
         animated_prims: info.animated_prim_count,
-        skel: [info.skeleton_count, info.skel_root_count, info.skel_binding_count],
+        skel: [
+            info.skeleton_count,
+            info.skel_root_count,
+            info.skel_binding_count,
+        ],
         render: [
             info.render_settings_count,
             info.render_product_count,
@@ -97,6 +104,8 @@ pub(super) fn snapshot(world: &World) -> InfoSnapshot {
         has_baseline: diff.has_baseline(),
         has_working: diff.has_working_snapshot(),
         diff_summary: diff.summary(),
+        typed_diff_summary: diff.typed_summary().cloned(),
+        typed_diff_error: diff.typed_diff_error().map(str::to_owned),
     }
 }
 
@@ -113,10 +122,8 @@ pub(super) fn render(
         "list",
         vec![
             Pod::new(MaraId::new(("mara.info", "file"))).with_readout("file", &snap.path),
-            Pod::new(MaraId::new(("mara.info", "defaultPrim"))).with_readout(
-                "defaultPrim",
-                snap.default_prim.as_deref().unwrap_or("—"),
-            ),
+            Pod::new(MaraId::new(("mara.info", "defaultPrim")))
+                .with_readout("defaultPrim", snap.default_prim.as_deref().unwrap_or("—")),
             Pod::new(MaraId::new(("mara.info", "counts"))).with_badge_row(
                 "counts",
                 vec![
@@ -155,27 +162,62 @@ pub(super) fn render(
                     .with_readout("status", "Waiting for semantic snapshot"),
             );
         }
-    } else if let Some(sum) = &snap.diff_summary {
-        diff_pods.push(Pod::new(MaraId::new(("mara.info", "diff_counts"))).with_badge_row(
-            "diff",
-            vec![
-                format!("+{}", sum.added),
-                format!("-{}", sum.removed),
-                format!("~{}", sum.changed),
-                format!("={} ", sum.unchanged),
-            ],
-            accent,
-        ));
-        diff_pods.push(Pod::new(MaraId::new(("mara.info", "diff_flags"))).with_badge_row(
-            "flags",
-            vec![
-                format!("{} xform", sum.transform),
-                format!("{} geom", sum.geometry),
-                format!("{} meta", sum.metadata),
-                format!("{} path", sum.path),
-            ],
-            accent,
-        ));
+    } else {
+        if let Some(sum) = &snap.diff_summary {
+            diff_pods.push(
+                Pod::new(MaraId::new(("mara.info", "diff_counts"))).with_badge_row(
+                    "diff",
+                    vec![
+                        format!("+{}", sum.added),
+                        format!("-{}", sum.removed),
+                        format!("~{}", sum.changed),
+                        format!("={} ", sum.unchanged),
+                    ],
+                    accent,
+                ),
+            );
+            diff_pods.push(
+                Pod::new(MaraId::new(("mara.info", "diff_flags"))).with_badge_row(
+                    "flags",
+                    vec![
+                        format!("{} xform", sum.transform),
+                        format!("{} geom", sum.geometry),
+                        format!("{} meta", sum.metadata),
+                        format!("{} path", sum.path),
+                    ],
+                    accent,
+                ),
+            );
+        }
+        if let Some(typed_sum) = &snap.typed_diff_summary {
+            diff_pods.push(
+                Pod::new(MaraId::new(("mara.info", "typed_diff_eng"))).with_badge_row(
+                    "engineering",
+                    vec![
+                        format!(
+                            "inst +{} -{} ~{} ={}",
+                            typed_sum.instances.created,
+                            typed_sum.instances.deleted,
+                            typed_sum.instances.modified,
+                            typed_sum.instances.unchanged,
+                        ),
+                        format!(
+                            "type +{} -{} ~{} ={}",
+                            typed_sum.types.created,
+                            typed_sum.types.deleted,
+                            typed_sum.types.modified,
+                            typed_sum.types.unchanged,
+                        ),
+                    ],
+                    accent,
+                ),
+            );
+        } else if let Some(error) = &snap.typed_diff_error {
+            diff_pods.push(
+                Pod::new(MaraId::new(("mara.info", "typed_diff_err")))
+                    .with_readout("typed diff error", error),
+            );
+        }
         let q_clr = queue.clone();
         diff_pods.push(
             Pod::new(MaraId::new(("mara.info", "diff_clr"))).with_custom_units(1, move |ui| {

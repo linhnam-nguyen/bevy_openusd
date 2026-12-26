@@ -1,6 +1,6 @@
 //! Durable semantic-store schema.
 
-pub(crate) const SCHEMA_VERSION: i64 = 5;
+pub(crate) const SCHEMA_VERSION: i64 = 6;
 
 pub(super) const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -180,4 +180,26 @@ ON derived_dependencies(index_id, source_ref);
 
 CREATE INDEX IF NOT EXISTS idx_derived_dependencies_target
 ON derived_dependencies(index_id, target_ref);
+
+CREATE TABLE IF NOT EXISTS derived_comparisons (
+    comparison_id         TEXT PRIMARY KEY NOT NULL,
+    baseline_index_id     TEXT NOT NULL,
+    target_index_id       TEXT NOT NULL,
+    baseline_revision_id  TEXT NOT NULL,
+    target_revision_id    TEXT NOT NULL,
+    recipe_key            TEXT NOT NULL,
+    engine_recipe_version INTEGER NOT NULL,
+    schema_version        INTEGER NOT NULL,
+    created_at_unix_ms    INTEGER NOT NULL,
+    result_json           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_derived_comparisons_lookup
+ON derived_comparisons(
+    baseline_index_id,
+    target_index_id,
+    recipe_key,
+    engine_recipe_version,
+    schema_version
+);
 "#;

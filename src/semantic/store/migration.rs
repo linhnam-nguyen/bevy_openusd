@@ -10,7 +10,7 @@ use super::schema::{SCHEMA_SQL, SCHEMA_VERSION};
 pub(crate) async fn apply(connection: &mut turso::Connection) -> Result<()> {
     if let Ok(version) = read_current_schema_version(connection).await
         && version >= SCHEMA_VERSION
-        && has_v5_schema_read_only(connection).await
+        && has_current_schema_read_only(connection).await
     {
         return Ok(());
     }
@@ -87,7 +87,7 @@ pub(crate) async fn apply(connection: &mut turso::Connection) -> Result<()> {
     Ok(())
 }
 
-async fn has_v5_schema_read_only(connection: &turso::Connection) -> bool {
+async fn has_current_schema_read_only(connection: &turso::Connection) -> bool {
     let Ok(mut entity_rows) = connection.query("PRAGMA table_info(entities)", ()).await else {
         return false;
     };
@@ -108,6 +108,10 @@ async fn has_v5_schema_read_only(connection: &turso::Connection) -> bool {
         .query("SELECT 1 FROM derived_indices LIMIT 0", ())
         .await
         .is_ok()
+        && connection
+            .query("SELECT 1 FROM derived_comparisons LIMIT 0", ())
+            .await
+            .is_ok()
 }
 
 async fn read_current_schema_version(connection: &turso::Connection) -> Result<i64> {

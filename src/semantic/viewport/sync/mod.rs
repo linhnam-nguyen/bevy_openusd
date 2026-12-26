@@ -416,25 +416,49 @@ fn synchronize_live_stage_inner(world: &mut World) {
             c.semantic_worker_submissions += 1;
         }
         let current_generation = identity::activation_generation(world);
-        let mut state = world.resource_mut::<SemanticSyncState>();
-        state.session_id = Some(session_id);
-        state.revision = Some(live_revision);
-        state.activation_generation = current_generation;
-        match derived_outcome {
-            derived::DerivedSyncOutcome::Updated(derived_index) => {
-                if !state.set_derived_index(derived_index, activation_generation) {
-                    bevy::log::debug!(
-                        target: "semantic_sync",
-                        expected_generation = activation_generation,
-                        current_generation = state.activation_generation(),
-                        "[semantic-sync] rejected derived semantic index due to generation or config mismatch"
+        let derived_for_diff = {
+            let mut state = world.resource_mut::<SemanticSyncState>();
+            state.session_id = Some(session_id);
+            state.revision = Some(live_revision);
+            state.activation_generation = current_generation;
+            match derived_outcome {
+                derived::DerivedSyncOutcome::Updated {
+                    index: derived_index,
+                    cache_database_path,
+                } => {
+                    if state.set_derived_index(Arc::clone(&derived_index), activation_generation) {
+                        Some(Ok((derived_index, cache_database_path)))
+                    } else {
+                        bevy::log::debug!(
+                            target: "semantic_sync",
+                            expected_generation = activation_generation,
+                            current_generation = state.activation_generation(),
+                            "[semantic-sync] rejected derived semantic index due to generation or config mismatch"
+                        );
+                        None
+                    }
+                }
+                derived::DerivedSyncOutcome::Failed => {
+                    state.clear_derived_index();
+                    Some(Err(()))
+                }
+                derived::DerivedSyncOutcome::Unchanged => None,
+            }
+        };
+        if let Some(mut diff_state) = world.get_resource_mut::<SemanticDiffState>() {
+            match derived_for_diff {
+                Some(Ok((derived_index, cache_database_path))) => {
+                    diff_state.update_working_derived(
+                        session_id,
+                        derived_index,
+                        cache_database_path,
                     );
                 }
+                Some(Err(())) => {
+                    diff_state.clear_working_derived();
+                }
+                None => {}
             }
-            derived::DerivedSyncOutcome::Failed => {
-                state.clear_derived_index();
-            }
-            derived::DerivedSyncOutcome::Unchanged => {}
         }
     } else {
         if let Some(mut c) =

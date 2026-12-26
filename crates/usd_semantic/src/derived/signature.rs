@@ -63,6 +63,10 @@ fn compute_technical_spec_signature(
     h.opt_str(record.specifier.as_deref());
     h.opt_str(record.type_name.as_deref());
     h.opt_str(record.kind.as_deref());
+    h.u64(record.authored_prim_children.len() as u64);
+    for child in &record.authored_prim_children {
+        h.str(child);
+    }
     h.u64(record.fields.len() as u64);
     for (field_key, field) in &record.fields {
         h.str(field_key);

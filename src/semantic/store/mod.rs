@@ -19,7 +19,8 @@ use usd_semantic::{SemanticConfig, SemanticExtractor};
 
 pub(crate) use crate::semantic::query::{SemanticQuery, SemanticQueryResult};
 pub(crate) use derived::{
-    DerivedIndexLoadSource, compute_portable_stage_source_proof_hash, get_or_rebuild_derived_index,
+    ComparisonLoadSource, DerivedIndexLoadSource, compute_portable_stage_source_proof_hash,
+    get_or_compute_comparison_result, get_or_rebuild_derived_index,
     match_stage_engineering_profile, resolve_project_layer_source_scopes,
 };
 pub(crate) use turso::{DerivedStoreOpenStatus, TursoSemanticStore};

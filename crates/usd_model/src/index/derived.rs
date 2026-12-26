@@ -15,7 +15,7 @@ use crate::index::{
 pub const DERIVED_INDEX_SCHEMA_VERSION: u32 = 1;
 
 /// Extraction recipe version for deterministic derived semantic indexing.
-pub const DERIVED_EXTRACTION_RECIPE_VERSION: u32 = 1;
+pub const DERIVED_EXTRACTION_RECIPE_VERSION: u32 = 2;
 
 /// Stage-level physical units and temporal framing metadata.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

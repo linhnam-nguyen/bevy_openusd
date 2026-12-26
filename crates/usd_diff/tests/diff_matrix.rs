@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use usd_diff::{DiffConfig, RecreationReason, compare, compare_with_config};
+use usd_diff::{DiffConfig, RecreationReason, TypedDiffConfig, compare, compare_with_config};
 use usd_model::{
     Bounds3, CanonicalValue, ChangeFlags, EntityKey, EntitySnapshot, GeometrySignature, HashDigest,
-    IdentitySource, MeasurementMetadata, QuantizedPoint3, SemanticInfo, SemanticProperty,
-    SemanticSnapshot, SnapshotId, SnapshotSource, TransformSignature,
+    IdentitySource, MeasurementMetadata, PresenceState, QuantizedPoint3, SemanticInfo,
+    SemanticProperty, SemanticSnapshot, SnapshotId, SnapshotSource, TransformSignature,
 };
 
 fn digest(seed: u8) -> HashDigest {
@@ -322,4 +322,89 @@ fn metadata_details_include_measurement_changes() {
         change.new_measurement,
         Some(MeasurementMetadata::new("length", "m", None))
     );
+}
+
+#[test]
+fn one_sided_entities_report_is_changed_for_all_presence_states() {
+    let unchanged_entity = entity("unchanged", "/World/Unchanged");
+    let removed_entity = entity("removed", "/World/Removed");
+    let added_entity = entity("added", "/World/Added");
+
+    let mut modified_after = entity("modified", "/World/Modified");
+    let modified_before = modified_after.clone();
+    modified_after.transform.translation_mm[0] = 500;
+    modified_after.transform.hash = digest(91);
+    let modified_after = changed(modified_after, 92);
+
+    let diff = compare(
+        &snapshot(
+            "base",
+            [unchanged_entity.clone(), removed_entity, modified_before],
+        ),
+        &snapshot("target", [unchanged_entity, added_entity, modified_after]),
+    );
+
+    let added = diff.entity(&EntityKey::from("added")).expect("added");
+    assert!(added.flags.is_empty());
+    assert!(added.is_changed());
+    assert_eq!(added.presence, PresenceState::Added);
+
+    let removed = diff.entity(&EntityKey::from("removed")).expect("removed");
+    assert!(removed.flags.is_empty());
+    assert!(removed.is_changed());
+    assert_eq!(removed.presence, PresenceState::Removed);
+
+    let modified = diff.entity(&EntityKey::from("modified")).expect("modified");
+    assert!(!modified.flags.is_empty());
+    assert!(modified.is_changed());
+    assert_eq!(modified.presence, PresenceState::Existing);
+
+    let unchanged = diff
+        .entity(&EntityKey::from("unchanged"))
+        .expect("unchanged");
+    assert!(unchanged.flags.is_empty());
+    assert!(!unchanged.is_changed());
+    assert_eq!(unchanged.presence, PresenceState::Existing);
+
+    assert_eq!(diff.summary.added, 1);
+    assert_eq!(diff.summary.removed, 1);
+    assert_eq!(diff.summary.changed, 1);
+    assert_eq!(diff.summary.unchanged, 1);
+}
+
+#[test]
+fn mismatched_config_hash_bypasses_full_hash_fast_path() {
+    let base_entity = entity("wall", "/World/Wall");
+    let mut target_entity = base_entity.clone();
+    // Deliberately keep full_hash identical while altering transform under a
+    // different extraction config hash.
+    target_entity.transform.translation_mm[2] = 250;
+    target_entity.transform.hash = digest(77);
+
+    let baseline = snapshot("base", [base_entity]);
+    let mut target = snapshot("target", [target_entity]);
+    target.config_hash = digest(2);
+
+    let diff = compare(&baseline, &target);
+    let wall = diff.entity(&EntityKey::from("wall")).expect("wall diff");
+    assert_eq!(wall.flags, ChangeFlags::TRANSFORM);
+    assert!(wall.is_changed());
+    assert_eq!(wall.presence, PresenceState::Existing);
+    assert_eq!(diff.summary.changed, 1);
+    assert_eq!(diff.summary.unchanged, 0);
+}
+
+#[test]
+fn typed_diff_config_defaults_enable_details_and_representation_order() {
+    let default_typed = TypedDiffConfig::default();
+    assert!(default_typed.collect_field_details);
+    assert!(default_typed.include_representation_order_changes);
+
+    let compact = TypedDiffConfig {
+        collect_field_details: false,
+        ..TypedDiffConfig::default()
+    };
+    assert!(!compact.collect_field_details);
+    assert!(compact.include_representation_order_changes);
+    assert_eq!(compact.geometry, TypedDiffConfig::default().geometry);
 }

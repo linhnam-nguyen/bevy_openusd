@@ -190,6 +190,10 @@ pub struct TechnicalSpecRecord {
     pub specifier: Option<String>,
     pub type_name: Option<String>,
     pub kind: Option<String>,
+    /// Authored direct child prim names in exact declaration order for
+    /// container specs (`PseudoRoot`, `Prim`, `Variant`); empty otherwise.
+    #[serde(default)]
+    pub authored_prim_children: Vec<String>,
     pub fields: BTreeMap<String, TypedAuthoredField>,
     pub signature: HashDigest,
 }

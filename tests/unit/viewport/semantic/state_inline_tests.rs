@@ -13,6 +13,7 @@ use usd_model::{
 use usd_project::SceneId;
 use usd_semantic::SemanticConfig;
 
+use super::super::diff::SemanticDiffState;
 use super::super::sync::synchronize_live_stage;
 use super::super::worker::SemanticWorkingStore;
 use super::SemanticSyncState;
@@ -39,7 +40,7 @@ def Xform "World"
         }
     )
     {
-        double customPressure = 5.0
+        custom double customPressure = 5.0
     }
 }
 "#;
@@ -500,4 +501,118 @@ def Xform "World"
         Some(&usd_model::CanonicalValue::Real(11.25)),
         "dirty derived index must capture the edited sublayer attribute value"
     );
+}
+
+#[test]
+fn semantic_diff_state_tracks_typed_summary_incompatible_errors_and_resets_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir creates");
+    let project_root = dir.path().join("project");
+    fs::create_dir_all(&project_root).expect("project dir creates");
+    let stage_path = project_root.join("scene.usda");
+    fs::write(&stage_path, LIVE_STAGE_USDA).expect("stage writes");
+
+    let live = LiveStage::open_document(&stage_path).expect("live stage opens");
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).add_plugins(LiveStagePlugin);
+    app.insert_resource(SemanticWorkingStore::default());
+    app.insert_resource(SemanticSyncState::default());
+    app.insert_resource(SemanticDiffState::default());
+    app.insert_resource(StageInfo {
+        activation_generation: 1,
+        ..Default::default()
+    });
+    app.insert_resource(SceneCacheOwnershipContext {
+        project_root: project_root.clone(),
+        scene_id: SceneId::new_v4(),
+        config_hash: SemanticConfig::default().hash(),
+    });
+    app.world_mut().insert_non_send(live);
+    app.add_systems(PostUpdate, synchronize_live_stage);
+
+    // 1. Initial sync populates working derived index; capturing baseline produces unchanged typed summary.
+    app.update();
+    assert!(
+        app.world_mut()
+            .resource_mut::<SemanticDiffState>()
+            .capture_baseline()
+    );
+    let initial_summary = app
+        .world()
+        .resource::<SemanticDiffState>()
+        .typed_summary()
+        .cloned()
+        .expect("capturing baseline populates typed comparison summary");
+    assert_eq!(initial_summary.instances.unchanged, 1);
+    assert_eq!(initial_summary.instances.modified, 0);
+    assert!(
+        app.world()
+            .resource::<SemanticDiffState>()
+            .typed_diff_error()
+            .is_none()
+    );
+
+    // 2. Edit the live stage -> typed summary updates to 1 modified engineering instance.
+    {
+        let live = app
+            .world()
+            .get_non_send::<LiveStage>()
+            .expect("live stage exists");
+        let prim = live.stage.prim("/World/Valve").expect("valve prim exists");
+        prim.attribute("customPressure")
+            .set(openusd::vt::Value::Double(12.5))
+            .expect("pressure edit commits");
+    }
+    app.update();
+
+    let edited_summary = app
+        .world()
+        .resource::<SemanticDiffState>()
+        .typed_summary()
+        .cloned()
+        .expect("live edit updates typed comparison summary");
+    assert_eq!(edited_summary.instances.modified, 1);
+    assert_eq!(edited_summary.instance_categories.properties, 1);
+    assert!(
+        app.world()
+            .resource::<SemanticDiffState>()
+            .typed_diff_error()
+            .is_none()
+    );
+
+    // 3. Incompatible profile/config surfaces explicit typed_diff_error and clears typed_summary.
+    let mut diff_state = SemanticDiffState::default();
+    let default_config = SemanticConfig::default();
+    let base_derived = synthetic_derived_index(&default_config, "rev:base");
+    let mut mismatched_config = SemanticConfig::default();
+    mismatched_config.rotation_quantization = 15.0;
+    let incompatible_derived = synthetic_derived_index(&mismatched_config, "rev:incompatible");
+
+    diff_state.update_working_derived(10, Arc::clone(&base_derived), None);
+    assert!(diff_state.capture_baseline());
+    assert!(diff_state.typed_summary().is_some());
+
+    diff_state.update_working_derived(10, incompatible_derived, None);
+    assert!(diff_state.typed_summary().is_none());
+    let error_msg = diff_state
+        .typed_diff_error()
+        .expect("incompatible config must surface typed_diff_error");
+    assert!(
+        error_msg.contains("incompatible semantic config hash"),
+        "unexpected typed_diff_error: {error_msg}"
+    );
+
+    // 4. clear_baseline clears typed diff and error while preserving working state.
+    diff_state.clear_baseline();
+    assert!(!diff_state.has_baseline());
+    assert!(diff_state.typed_summary().is_none());
+    assert!(diff_state.typed_diff_error().is_none());
+
+    // 5. Re-capture and verify reset_for_activation clears everything.
+    diff_state.update_working_derived(10, base_derived, None);
+    assert!(diff_state.capture_baseline());
+    assert!(diff_state.typed_summary().is_some());
+    diff_state.reset_for_activation();
+    assert!(!diff_state.has_baseline());
+    assert!(diff_state.typed_summary().is_none());
+    assert!(diff_state.typed_diff_error().is_none());
 }

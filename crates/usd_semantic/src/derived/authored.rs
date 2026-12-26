@@ -97,6 +97,7 @@ pub(super) fn extract_authored_layers(
             let specifier = read_specifier(data, path)?;
             let type_name = read_token_or_string_field(data, path, FieldKey::TypeName.as_str())?;
             let kind = read_token_or_string_field(data, path, FieldKey::Kind.as_str())?;
+            let authored_prim_children = read_authored_prim_children(data, path, spec_kind)?;
 
             let fields = match spec_kind {
                 TechnicalSpecKind::Attribute => {
@@ -164,6 +165,7 @@ pub(super) fn extract_authored_layers(
                     specifier,
                     type_name,
                     kind,
+                    authored_prim_children,
                     fields,
                     signature: PLACEHOLDER_DIGEST,
                 },
@@ -244,6 +246,33 @@ fn read_token_or_string_field(
     Ok(decode_text_value(&value)
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty()))
+}
+
+fn read_authored_prim_children(
+    data: &dyn AbstractData,
+    path: &SdfPath,
+    spec_kind: TechnicalSpecKind,
+) -> Result<Vec<String>> {
+    if !matches!(
+        spec_kind,
+        TechnicalSpecKind::PseudoRoot | TechnicalSpecKind::Prim | TechnicalSpecKind::Variant
+    ) {
+        return Ok(Vec::new());
+    }
+    let Some(value) = data
+        .try_field(path, ChildrenKey::PrimChildren.as_str())
+        .with_context(|| format!("reading primChildren at '{}'", path.as_str()))?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(match value.as_ref() {
+        Value::TokenVec(tokens) => tokens
+            .iter()
+            .map(|token| token.as_str().to_owned())
+            .collect(),
+        Value::StringVec(names) => names.clone(),
+        _ => Vec::new(),
+    })
 }
 
 fn read_bool_field(data: &dyn AbstractData, path: &SdfPath, field: &str) -> Result<bool> {

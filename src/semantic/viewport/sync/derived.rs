@@ -30,7 +30,10 @@ use crate::viewport::stage::{
 /// Result of synchronizing the live stage's [`DerivedSemanticIndex`].
 pub(super) enum DerivedSyncOutcome {
     Unchanged,
-    Updated(Arc<DerivedSemanticIndex>),
+    Updated {
+        index: Arc<DerivedSemanticIndex>,
+        cache_database_path: Option<PathBuf>,
+    },
     Failed,
 }
 
@@ -57,6 +60,9 @@ pub(super) fn extract_or_load_live_derived_index(
     let existing_derived = state.derived_index.as_deref();
 
     let (project_root, scene_id) = resolve_project_context(world);
+    let cache_database_path = project_root
+        .as_deref()
+        .map(|root| root.join(SEMANTIC_CACHE_RELATIVE_PATH));
     let is_dirty_working = !live.snapshot_persisted_changes().is_empty() || live.has_changes();
     let revision_id = if is_dirty_working {
         format!("working:{session_id}:{}:dirty", live_revision.0)
@@ -131,7 +137,10 @@ pub(super) fn extract_or_load_live_derived_index(
                     index.index_id.to_hex()
                 );
             }
-            DerivedSyncOutcome::Updated(Arc::new(index))
+            DerivedSyncOutcome::Updated {
+                index: Arc::new(index),
+                cache_database_path,
+            }
         }
         Err(error) => {
             bevy::log::warn!(

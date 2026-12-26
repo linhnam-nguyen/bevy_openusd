@@ -5,6 +5,7 @@
 //! produced from a live stage and compared across revisions.
 
 pub mod change;
+pub mod comparison;
 pub mod hash;
 pub mod identity;
 pub mod index;
@@ -15,6 +16,15 @@ pub mod snapshot;
 pub mod value;
 
 pub use change::{ChangeFlags, PresenceState};
+pub use comparison::{
+    COMPARISON_ENGINE_RECIPE_VERSION, COMPARISON_RESULT_SCHEMA_VERSION, CategoryCounts,
+    ChangeCategory, ChangeCategorySet, ChangePresence, ComparisonDiagnostic, ComparisonIdentity,
+    ComparisonRecipe, ComparisonSide, ComparisonSummary, DEFAULT_GEOMETRY_TOLERANCE_NANOMETERS,
+    EngineeringEntityChange, FieldMetadataDelta, GenericTechnicalChange, GeometryComparisonMode,
+    GeometryEquivalenceConfig, PresenceCounts, SemanticComparisonResult, SharedMaterialChange,
+    StageLayerChange, TechnicalChangeKind, TechnicalChangeRecord, TechnicalScopeKind,
+    TemporalChangeDetail, TemporalQualifier,
+};
 pub use hash::{HashDigest, HashDigestError};
 pub use identity::{
     EngineeringEntityKey, EngineeringRole, EntityKey, IdentityScopeError, IdentitySource,

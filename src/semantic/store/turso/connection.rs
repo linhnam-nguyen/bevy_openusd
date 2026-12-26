@@ -8,7 +8,7 @@ use crate::semantic::store::migration;
 use crate::semantic::store::schema::SCHEMA_VERSION;
 
 const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
-const INTEGRITY_TABLES: [&str; 8] = [
+const INTEGRITY_TABLES: [&str; 9] = [
     "snapshots",
     "derived_indices",
     "derived_engineering_entities",
@@ -17,6 +17,7 @@ const INTEGRITY_TABLES: [&str; 8] = [
     "derived_occurrences",
     "derived_runtime_occurrence_map",
     "derived_dependencies",
+    "derived_comparisons",
 ];
 
 /// Outcome of opening a rebuildable on-disk derived semantic Turso database.

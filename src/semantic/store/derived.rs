@@ -10,7 +10,11 @@ use anyhow::{Context, Result, ensure};
 use openusd::sdf::{FieldKey, LayerHandle, Path as SdfPath};
 use openusd::usd::{PrimPredicate, Stage};
 use openusd::vt::Value;
-use usd_model::{DerivedSemanticIndex, HashDigest, SemanticIndexProvenance, SourceDocumentScope};
+use usd_diff::TypedDiffConfig;
+use usd_model::{
+    DerivedSemanticIndex, HashDigest, SemanticComparisonResult, SemanticIndexProvenance,
+    SourceDocumentScope,
+};
 use usd_semantic::{
     ProfileRegistry, ProfileRegistryError, ValidatedEngineeringProfile, normalize_layer_logical_id,
     normalize_portable_relative_path,
@@ -36,6 +40,21 @@ pub(crate) enum DerivedIndexLoadSource {
 pub(crate) struct DerivedIndexLoadOutcome {
     pub(crate) index: DerivedSemanticIndex,
     pub(crate) source: DerivedIndexLoadSource,
+}
+
+/// Source used to produce a [`SemanticComparisonResult`] during cache-backed loading.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ComparisonLoadSource {
+    CachedTurso,
+    ComputedIntoTurso,
+    CanonicalFallback { reason: String },
+}
+
+/// Result of loading or canonically computing a derived semantic comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ComparisonLoadOutcome {
+    pub(crate) result: SemanticComparisonResult,
+    pub(crate) source: ComparisonLoadSource,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,6 +239,179 @@ where
         "rebuilt derived semantic index provenance does not match expected provenance"
     );
     Ok(rebuilt)
+}
+
+/// Loads a cached [`SemanticComparisonResult`] from the rebuildable Turso store
+/// or computes it via [`usd_diff::compare_derived_indices`] on miss, corruption,
+/// or unavailability.
+///
+/// Compatibility between `baseline` and `target` is validated first via
+/// [`usd_diff::comparison_identity`] and fails closed before touching the cache
+/// or falling back. When a comparison row is corrupted inside an otherwise
+/// healthy database file, only that comparison row is surgically purged so
+/// `snapshots` and `derived_indices` remain untouched.
+pub(crate) async fn get_or_compute_comparison_result(
+    database_path: &Path,
+    baseline: &DerivedSemanticIndex,
+    target: &DerivedSemanticIndex,
+    config: &TypedDiffConfig,
+) -> Result<ComparisonLoadOutcome> {
+    let expected_identity = usd_diff::comparison_identity(baseline, target, config)
+        .context("validating derived comparison compatibility")?;
+
+    let mut store = match TursoSemanticStore::open_or_rebuild(database_path).await {
+        Ok((store, status)) => {
+            if status == DerivedStoreOpenStatus::RebuiltAfterCorruption {
+                log::warn!(
+                    "[semantic-store] rebuilt corrupt derived Turso store at {}",
+                    database_path.display()
+                );
+            }
+            store
+        }
+        Err(error) => {
+            let reason = format!(
+                "opening derived Turso store at {} failed: {error:#}",
+                database_path.display()
+            );
+            let computed = usd_diff::compare_derived_indices(baseline, target, config)
+                .context("computing canonical derived comparison")?;
+            return Ok(ComparisonLoadOutcome {
+                result: computed,
+                source: ComparisonLoadSource::CanonicalFallback { reason },
+            });
+        }
+    };
+
+    let repair_mode = match store.get_comparison_result(&expected_identity).await {
+        Ok(Some(result)) => {
+            return Ok(ComparisonLoadOutcome {
+                result,
+                source: ComparisonLoadSource::CachedTurso,
+            });
+        }
+        Ok(None) => DerivedRepairMode::None,
+        Err(read_error) if is_transient_or_access_error(&read_error) => {
+            let reason = format!(
+                "reading derived comparison cache at {} failed with transient/access error: {read_error:#}",
+                database_path.display()
+            );
+            let computed = usd_diff::compare_derived_indices(baseline, target, config)
+                .context("computing canonical derived comparison")?;
+            return Ok(ComparisonLoadOutcome {
+                result: computed,
+                source: ComparisonLoadSource::CanonicalFallback { reason },
+            });
+        }
+        Err(read_error) => match store.verify_integrity().await {
+            Ok(()) => {
+                log::warn!(
+                    "[semantic-store] derived comparison cache entry failed integrity verification at {}: {read_error:#}; surgically purging matching comparison row while preserving snapshots and derived indices",
+                    database_path.display()
+                );
+                DerivedRepairMode::PurgeCorruptDerivedRows
+            }
+            Err(integrity_error) if is_transient_or_access_error(&integrity_error) => {
+                let reason = format!(
+                    "verifying derived Turso store integrity at {} failed with transient/access error: {integrity_error:#}",
+                    database_path.display()
+                );
+                let computed = usd_diff::compare_derived_indices(baseline, target, config)
+                    .context("computing canonical derived comparison")?;
+                return Ok(ComparisonLoadOutcome {
+                    result: computed,
+                    source: ComparisonLoadSource::CanonicalFallback { reason },
+                });
+            }
+            Err(integrity_error) => {
+                log::warn!(
+                    "[semantic-store] derived Turso database file failed integrity verification at {} (read={read_error:#}; integrity={integrity_error:#}); rebuilding corrupt database file",
+                    database_path.display()
+                );
+                DerivedRepairMode::RebuildCorruptFile
+            }
+        },
+    };
+
+    let computed = usd_diff::compare_derived_indices(baseline, target, config)
+        .context("computing canonical derived comparison")?;
+    ensure!(
+        computed.matches_identity(&expected_identity),
+        "computed derived comparison identity does not match expected identity"
+    );
+
+    match repair_mode {
+        DerivedRepairMode::None => {}
+        DerivedRepairMode::PurgeCorruptDerivedRows => {
+            if let Err(purge_error) = store
+                .purge_comparison_results_for_identity(&expected_identity)
+                .await
+            {
+                let reason = format!(
+                    "purging corrupt derived comparison rows at {} failed: {purge_error:#}",
+                    database_path.display()
+                );
+                return Ok(ComparisonLoadOutcome {
+                    result: computed,
+                    source: ComparisonLoadSource::CanonicalFallback { reason },
+                });
+            }
+        }
+        DerivedRepairMode::RebuildCorruptFile => {
+            drop(store);
+            match TursoSemanticStore::rebuild_corrupt_database(database_path).await {
+                Ok(rebuilt_store) => {
+                    store = rebuilt_store;
+                }
+                Err(rebuild_error) => {
+                    let reason = format!(
+                        "rebuilding corrupt derived Turso store at {} failed: {rebuild_error:#}",
+                        database_path.display()
+                    );
+                    return Ok(ComparisonLoadOutcome {
+                        result: computed,
+                        source: ComparisonLoadSource::CanonicalFallback { reason },
+                    });
+                }
+            }
+        }
+    }
+
+    match store.put_comparison_result(&computed).await {
+        Ok(()) => Ok(ComparisonLoadOutcome {
+            result: computed,
+            source: ComparisonLoadSource::ComputedIntoTurso,
+        }),
+        Err(first_write_error) => {
+            let is_conflict = first_write_error
+                .to_string()
+                .contains("conflicting payload");
+            if !is_conflict
+                && !is_transient_or_access_error(&first_write_error)
+                && let Err(integrity_error) = store.verify_integrity().await
+                && !is_transient_or_access_error(&integrity_error)
+            {
+                drop(store);
+                if let Ok(mut fresh_store) =
+                    TursoSemanticStore::rebuild_corrupt_database(database_path).await
+                    && fresh_store.put_comparison_result(&computed).await.is_ok()
+                {
+                    return Ok(ComparisonLoadOutcome {
+                        result: computed,
+                        source: ComparisonLoadSource::ComputedIntoTurso,
+                    });
+                }
+            }
+            let reason = format!(
+                "persisting computed derived comparison at {} failed: {first_write_error:#}",
+                database_path.display()
+            );
+            Ok(ComparisonLoadOutcome {
+                result: computed,
+                source: ComparisonLoadSource::CanonicalFallback { reason },
+            })
+        }
+    }
 }
 
 /// Resolves a unique matching engineering profile for `stage` from `registry`.

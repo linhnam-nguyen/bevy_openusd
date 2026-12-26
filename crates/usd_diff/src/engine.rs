@@ -39,8 +39,10 @@ pub struct EntityDiff {
 }
 
 impl EntityDiff {
+    /// Returns `true` when this entity was added, removed, or modified.
+    #[must_use]
     pub fn is_changed(&self) -> bool {
-        !self.flags.is_empty()
+        self.presence != PresenceState::Existing || !self.flags.is_empty()
     }
 }
 
@@ -104,10 +106,11 @@ pub fn compare_with_config(
                 }
             }
             (Some(old), Some(new)) => {
-                // The full hash is the cheap unchanged fast path. The
-                // extractor includes all semantic dimensions in this hash,
-                // including the prim path and quantized signatures.
-                let flags = if old.full_hash == new.full_hash {
+                // The full hash is the cheap unchanged fast path only when both
+                // snapshots share the same semantic extraction config hash.
+                let flags = if baseline.config_hash == current.config_hash
+                    && old.full_hash == new.full_hash
+                {
                     ChangeFlags::empty()
                 } else {
                     classify_existing(old, new)
