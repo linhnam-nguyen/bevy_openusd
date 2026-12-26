@@ -863,6 +863,14 @@ pub(super) fn apply_viewport_commands(
                     reject_for_origin(&mut outbox, &origin, request_id, error.to_owned());
                 }
             }
+            ViewportCommand::SetComparisonPresentation { .. } => {
+                reject_for_origin(
+                    &mut outbox,
+                    &origin,
+                    request_id,
+                    "Comparison presentation is not enabled on this backend.".to_owned(),
+                );
+            }
             ViewportCommand::SetSectionBox { enabled } => {
                 if !enabled {
                     let view = state.camera_access.p0();

@@ -75,6 +75,9 @@ pub struct ServerCapabilities {
     pub supports_initial_gpu_projection: bool,
     #[serde(default)]
     pub supports_interaction_state: bool,
+    /// The server supports read-only revision comparison presentation intents.
+    #[serde(default)]
+    pub supports_comparison_presentation: bool,
 }
 
 impl Default for ServerCapabilities {
@@ -93,6 +96,7 @@ impl Default for ServerCapabilities {
             supports_dynamic_resolution: true,
             supports_initial_gpu_projection: false,
             supports_interaction_state: false,
+            supports_comparison_presentation: false,
         }
     }
 }

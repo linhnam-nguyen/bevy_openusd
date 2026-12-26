@@ -164,6 +164,11 @@ impl ViewportCommand {
                     text("classification_color.profile", profile)?;
                 }
             }
+            Self::SetComparisonPresentation { intent } => {
+                if let Some(intent) = intent {
+                    intent.validate()?;
+                }
+            }
             Self::DefinePrim {
                 path: value,
                 type_name,

@@ -283,6 +283,9 @@ fn server_event_kind(event: &ServerEvent) -> &'static str {
         ServerEvent::Viewport(ViewportEvent::HierarchySearchResults { .. }) => {
             "viewport.hierarchy_search_results"
         }
+        ServerEvent::Viewport(ViewportEvent::ComparisonPresentationChanged { .. }) => {
+            "viewport.comparison_presentation_changed"
+        }
         ServerEvent::Viewport(ViewportEvent::EditorStageExportChunk { .. }) => {
             "viewport.editor_stage_export_chunk"
         }

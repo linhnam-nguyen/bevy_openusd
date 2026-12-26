@@ -9,6 +9,7 @@ description = "Shared USDHub Project read commands and DTO responses"
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+usd_model.workspace = true
 usd_project.workspace = true
 
 [dev-dependencies]

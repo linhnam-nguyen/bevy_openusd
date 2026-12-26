@@ -7,6 +7,8 @@
 mod activation;
 mod cad_converter;
 mod command;
+mod commit_graph;
+mod commit_scope;
 mod error;
 mod location;
 mod model_preparation;
@@ -25,6 +27,19 @@ pub use cad_converter::{
     CadConverterLicenseDocuments, CadConverterStatus, CadEulaReceipt,
 };
 pub use command::{PROJECT_READ_PROTOCOL_VERSION, ProjectReadCommand, ProjectReadReply};
+pub use commit_graph::{
+    CommitGraphEntry, CommitGraphPagination, CommitGraphParentRef, CommitGraphRef,
+    CommitGraphRefKind, CommitGraphRequest, CommitGraphResponse, ComparisonAvailability,
+    DEFAULT_COMMIT_GRAPH_PAGE_SIZE, MAX_COMMIT_GRAPH_PAGE_SIZE,
+    PROJECT_COMMIT_GRAPH_PROTOCOL_VERSION, RevisionComparisonRequest, RevisionComparisonResponse,
+    RevisionComparisonTarget, WorkingTreeRowSummary, WorkingTreeState,
+};
+pub use commit_scope::{
+    CommitScopeApprovalBinding, CommitScopeChangeStatus, CommitScopeConflict,
+    CommitScopeExpansionReason, CommitScopeFileEntry, CommitScopeFileKind,
+    CommitScopeNodeSelection, CommitScopePreview, CommitScopePreviewRequest,
+    PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION,
+};
 pub use error::{ProjectReadError, ProjectReadErrorCode};
 pub use location::{
     LocalSelectionToken, LocalSelectionView, ProjectDirectoryKind, ProjectDirectoryReconciliation,
@@ -46,6 +61,13 @@ pub use read::{ProjectListItem, ProjectReadRequest, ProjectReadResponse};
 pub use scene_inspection::{
     PROJECT_SCENE_INSPECTION_PROTOCOL_VERSION, ProjectSceneInspectionCommand,
     ProjectSceneInspectionReply, ProjectSceneInspectionRequest, ProjectSceneInspectionResult,
+};
+pub use usd_model::comparison::{
+    ChangeCategory, ChangeCategorySet, ChangePresence, ComparisonDiagnostic, ComparisonIdentity,
+    ComparisonSummary, EngineeringEntityChange, GenericTechnicalChange, GeometryEquivalenceOutcome,
+    GeometryEquivalenceRecord, ImpactCause, ImpactCauseKind, ImpactedOccurrence, PresenceCounts,
+    SemanticComparisonResult, SharedMaterialChange, StageLayerChange, TechnicalChangeRecord,
+    TemporalQualifier, UncertainImpactReason, UncertainImpactRecord,
 };
 pub use write::{
     PROJECT_WRITE_PROTOCOL_VERSION, ProjectAdoptSceneRequest, ProjectBranchSwitchRequest,

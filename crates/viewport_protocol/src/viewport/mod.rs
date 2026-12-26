@@ -7,6 +7,7 @@ pub mod bim;
 #[path = "command_validation.rs"]
 mod command_validation;
 mod commands;
+mod comparison;
 mod constants;
 mod editor;
 mod events;
@@ -25,6 +26,10 @@ pub use hierarchy::{
 };
 
 pub use commands::{ViewportCommand, ViewportCommandEnvelope};
+pub use comparison::{
+    ComparisonLegendRole, ComparisonPresentationFilter, ComparisonPresentationIntent,
+    ComparisonPresentationMode, ComparisonPresentationReadModel,
+};
 pub use constants::{
     DEFAULT_SCENE_PAGE_SIZE, DEFAULT_SCENE_SEARCH_PAGE_SIZE, MAX_CLASSIFICATION_COLOR_ENTRIES,
     MAX_EDITOR_TEXT_BYTES, MAX_HIERARCHY_NODE_ID_BYTES, MAX_HIERARCHY_SEARCH_QUERY_BYTES,
@@ -47,4 +52,7 @@ pub use read_models::{
     SelectionPresentationSettings, SelectionReadModel, StageLoadState, StageReadModel,
     StandardView, TimelinePlaybackReadiness, TimelineReadModel, ViewerEnvironmentSettings,
     ViewerSettingsCapabilities, ViewerSettingsReadModel, ViewportReadModel,
+};
+pub use usd_model::comparison::{
+    ChangeCategory, ChangeCategorySet, ChangePresence, TemporalQualifier,
 };

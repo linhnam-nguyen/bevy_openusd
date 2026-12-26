@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{PROTOCOL_VERSION, RequestId, SessionId};
 
 use super::bim::{BimPropertyMutation, BimSearchQuery, ClassificationRecipe};
+use super::comparison::ComparisonPresentationIntent;
 use super::editor::{EditorValue, RuntimeMutationBatch};
 use super::hierarchy::{
     ClassificationColorIntent, HierarchyGroupSelectionIntent, HierarchyNodeId, HierarchySource,
@@ -77,6 +78,11 @@ pub enum ViewportCommand {
     /// its semantic classification projection.
     SetClassificationColorPlan {
         intent: ClassificationColorIntent,
+    },
+    /// Applies or clears a read-only revision comparison presentation plan.
+    /// Comparison presentation never mutates authored USD or history.
+    SetComparisonPresentation {
+        intent: Option<ComparisonPresentationIntent>,
     },
     ReloadSession,
     SelectTarget {

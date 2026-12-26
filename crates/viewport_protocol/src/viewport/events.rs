@@ -8,6 +8,7 @@ use super::bim::{
     BimPropertyProvenanceReadModel, BimSearchResult,
 };
 use super::commands::ViewportCommandEnvelope;
+use super::comparison::ComparisonPresentationReadModel;
 use super::editor::{EditorOperation, EditorPrimReadModel, EditorStateReadModel};
 use super::hierarchy::{
     HierarchyChildrenPage, HierarchyNodeId, HierarchyNodeVisibility, HierarchySearchMatch,
@@ -118,6 +119,9 @@ pub enum ViewportEvent {
     },
     PresentationChanged {
         presentation: PresentationReadModel,
+    },
+    ComparisonPresentationChanged {
+        state: ComparisonPresentationReadModel,
     },
     ViewerSettingsChanged {
         settings: ViewerSettingsReadModel,
