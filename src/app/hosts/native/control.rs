@@ -558,6 +558,7 @@ impl NativeControl {
                     codecs: Vec::new(),
                     supports_initial_gpu_projection: true,
                     supports_interaction_state: true,
+                    supports_comparison_presentation: true,
                     ..Default::default()
                 };
                 let session = s.session.clone();

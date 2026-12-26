@@ -257,3 +257,203 @@ fn uniform_color_tracks_material_route_changes_before_restoring() {
         replacement
     );
 }
+
+#[test]
+fn deferred_shaded_restore_after_product_override_restores_authored_material() {
+    let (mut app, entity, authored, uniform) = test_app();
+    let override_mat = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgb(0.9, 0.2, 0.2),
+            ..default()
+        });
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(ProjectedSourceMaterial(authored.clone()));
+
+    // 1. Switch to UniformColor -> OriginalRenderMaterial captures authored material.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::UniformColor;
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        uniform
+    );
+    assert!(app.world().get::<OriginalRenderMaterial>(entity).is_some());
+
+    // 2. Product overlay installs ProductMaterialOverride on top of UniformColor.
+    app.world_mut().entity_mut(entity).insert((
+        ProductMaterialOverride(override_mat.clone()),
+        MeshMaterial3d(override_mat.clone()),
+    ));
+    app.update();
+
+    // 3. Switch to Shaded while ProductMaterialOverride is active:
+    // tint must stay intact AND OriginalRenderMaterial must be preserved as deferred restore.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::Shaded;
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        override_mat
+    );
+    assert!(
+        app.world().get::<OriginalRenderMaterial>(entity).is_some(),
+        "OriginalRenderMaterial must remain while ProductMaterialOverride is active"
+    );
+
+    // Idle frame while override is still active must record 0 restore scans.
+    let before_idle = *app.world().resource::<RenderModeProjectionStats>();
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<RenderModeProjectionStats>()
+            .restore_scans,
+        before_idle.restore_scans,
+        "idle frame with only overridden entities must not record restore scans"
+    );
+
+    // 4. Product overlay exits (restores its saved base = uniform, removes override):
+    // apply_render_mode must perform the deferred Shaded restore back to authored material!
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<ProductMaterialOverride>()
+        .insert(MeshMaterial3d(uniform));
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        authored,
+        "deferred restore must return mesh to authored ProjectedSourceMaterial"
+    );
+    assert!(
+        app.world().get::<OriginalRenderMaterial>(entity).is_none(),
+        "OriginalRenderMaterial must be removed after deferred restore"
+    );
+
+    // Steady-state idle frame after restore records 0 restore/incremental scans.
+    let after_restore = *app.world().resource::<RenderModeProjectionStats>();
+    app.update();
+    let after_idle = *app.world().resource::<RenderModeProjectionStats>();
+    assert_eq!(after_idle.restore_scans, after_restore.restore_scans);
+    assert_eq!(
+        after_idle.incremental_scans,
+        after_restore.incremental_scans
+    );
+}
+
+#[test]
+fn uniform_color_applies_to_selected_entity_when_product_override_clears() {
+    let (mut app, entity, authored, uniform) = test_app();
+    let override_mat = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgb(0.2, 0.8, 0.2),
+            ..default()
+        });
+    let selection_mat = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgb(0.1, 0.4, 0.9),
+            ..default()
+        });
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(ProjectedSourceMaterial(authored.clone()));
+
+    // 1. Shaded active -> enter product override + select entity.
+    app.world_mut().entity_mut(entity).insert((
+        ProductMaterialOverride(override_mat.clone()),
+        SelectionBaseMaterial(override_mat.clone()),
+        MeshMaterial3d(selection_mat.clone()),
+    ));
+    app.update();
+
+    // 2. Switch to UniformColor while product override is active -> tint & selection untouched.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::UniformColor;
+    app.update();
+    assert_eq!(
+        app.world().get::<SelectionBaseMaterial>(entity).unwrap().0,
+        override_mat
+    );
+    assert!(app.world().get::<OriginalRenderMaterial>(entity).is_none());
+
+    // 3. Product override exits while entity is still selected (overlay restores
+    // SelectionBaseMaterial = authored without touching MeshMaterial3d):
+    // apply_render_mode must observe RemovedComponents<ProductMaterialOverride>
+    // and rebind SelectionBaseMaterial to UniformColor + attach OriginalRenderMaterial!
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<ProductMaterialOverride>()
+        .insert(SelectionBaseMaterial(authored.clone()));
+    app.update();
+    assert_eq!(
+        app.world().get::<SelectionBaseMaterial>(entity).unwrap().0,
+        uniform,
+        "clearing ProductMaterialOverride in UniformColor must bind uniform variant on SelectionBaseMaterial"
+    );
+    assert!(
+        app.world().get::<OriginalRenderMaterial>(entity).is_some(),
+        "OriginalRenderMaterial must be recorded for later Shaded restore"
+    );
+
+    // 4. Deselect (restore MeshMaterial3d from SelectionBaseMaterial) -> stays UniformColor!
+    let base = app
+        .world()
+        .get::<SelectionBaseMaterial>(entity)
+        .unwrap()
+        .0
+        .clone();
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<SelectionBaseMaterial>()
+        .insert(MeshMaterial3d(base));
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        uniform
+    );
+
+    // 5. Switch back to Shaded -> authored material restored cleanly.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::Shaded;
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0,
+        authored
+    );
+    assert!(app.world().get::<OriginalRenderMaterial>(entity).is_none());
+
+    // Steady-state idle frame records 0 scans.
+    let before_idle = *app.world().resource::<RenderModeProjectionStats>();
+    app.update();
+    let after_idle = *app.world().resource::<RenderModeProjectionStats>();
+    assert_eq!(after_idle.restore_scans, before_idle.restore_scans);
+    assert_eq!(after_idle.incremental_scans, before_idle.incremental_scans);
+}

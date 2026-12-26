@@ -4,9 +4,9 @@ use crate::viewport::rendering::scene::visualization::DisplayToggles;
 use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
 use crate::viewport::stage::{LoaderTuning, StageInfo};
 use viewport_protocol::{
-    CameraOrientationReadModel, CameraSource, CurveTuning as ProtocolCurveTuning, HierarchySource,
-    PROTOCOL_VERSION, PresentationReadModel, RenderMode, SelectionReadModel, StageReadModel,
-    ViewerSettingsReadModel, ViewportReadModel,
+    CameraOrientationReadModel, CameraSource, ComparisonPresentationReadModel,
+    CurveTuning as ProtocolCurveTuning, HierarchySource, PROTOCOL_VERSION, PresentationReadModel,
+    RenderMode, SelectionReadModel, StageReadModel, ViewerSettingsReadModel, ViewportReadModel,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -24,6 +24,7 @@ pub(in crate::api::bridge) fn build_read_model(
     toggles: &DisplayToggles,
     tuning: &LoaderTuning,
     physics_running: bool,
+    comparison_presentation: Option<ComparisonPresentationReadModel>,
 ) -> ViewportReadModel {
     let scene = current_projection
         .filter(|projection| {
@@ -54,6 +55,7 @@ pub(in crate::api::bridge) fn build_read_model(
         timeline: clock.read_model(),
         presentation: presentation_read_model(toggles, tuning),
         physics_running,
+        comparison_presentation,
     }
 }
 

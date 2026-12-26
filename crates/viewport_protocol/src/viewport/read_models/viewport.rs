@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::super::comparison::ComparisonPresentationReadModel;
 use super::camera::CameraOrientationReadModel;
 use super::identity::{CameraSource, GroundGridOrigin};
 use super::scene::{CurveTuning, SceneReadModel, StageReadModel};
@@ -84,6 +85,8 @@ pub struct ViewportReadModel {
     pub timeline: TimelineReadModel,
     pub presentation: PresentationReadModel,
     pub physics_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_presentation: Option<ComparisonPresentationReadModel>,
 }
 
 impl ViewportReadModel {
@@ -131,6 +134,7 @@ impl ViewportReadModel {
                 },
             },
             physics_running: false,
+            comparison_presentation: None,
         }
     }
 }

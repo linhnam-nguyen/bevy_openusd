@@ -21,8 +21,8 @@ pub(crate) use crate::semantic::query::{SemanticQuery, SemanticQueryResult};
 pub(crate) use derived::{
     ComparisonLoadSource, DerivedIndexLoadSource, DerivedIndexMissGuard, DerivedIndexProbeOutcome,
     compute_portable_stage_source_proof_hash, get_or_compute_comparison_result,
-    get_or_rebuild_derived_index, match_stage_engineering_profile, persist_rebuilt_derived_index,
-    probe_derived_index_cache, resolve_project_layer_source_scopes,
+    get_or_rebuild_derived_index, load_cached_comparison_by_key, match_stage_engineering_profile,
+    persist_rebuilt_derived_index, probe_derived_index_cache, resolve_project_layer_source_scopes,
 };
 pub(crate) use turso::{DerivedStoreOpenStatus, TursoSemanticStore};
 

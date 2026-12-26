@@ -15,12 +15,12 @@ use crate::viewport::navigation::section_box::{
     sync_section_box_state,
 };
 use crate::viewport::navigation::selection::{
-    CoarseSelectionProxyState, HoverPickStats, HoveredTarget, SelectedRenderableProjection,
-    SelectionBoundaryFallback, SelectionColorOverrideState, draw_coarse_selection_proxy,
-    init_selection_color_material, register_selection_projection_observers,
-    sync_coarse_selection_proxy, sync_selected_renderable_projection,
-    sync_selection_boundary_fallback, sync_selection_color_overrides,
-    sync_skin_selection_color_overrides, update_hover_target,
+    ClickedOverlayPick, CoarseSelectionProxyState, HoverPickStats, HoveredOverlayPick,
+    HoveredTarget, SelectedRenderableProjection, SelectionBoundaryFallback,
+    SelectionColorOverrideState, draw_coarse_selection_proxy, init_selection_color_material,
+    register_selection_projection_observers, sync_coarse_selection_proxy,
+    sync_selected_renderable_projection, sync_selection_boundary_fallback,
+    sync_selection_color_overrides, sync_skin_selection_color_overrides, update_hover_target,
 };
 use crate::viewport::rendering::scene::SelectionPresentationPolicy;
 
@@ -47,12 +47,20 @@ use shadows::{ShadowProjectionState, apply_shadow_toggle, capture_original_shado
 
 pub(crate) use edge::{EdgeOverlay, EdgeOverlayStats};
 
-/// Neutral visual compatibility flag updated by optional product services
-/// (e.g. classification color or semantic diff overlays) so generic presentation
-/// does not import BIM or semantic modules.
+/// Neutral presentation-only material override installed by optional product
+/// overlays (such as comparison styling) so generic selection, hover, render
+/// mode, and clipping systems preserve the active product tint without
+/// mutating authored `ProjectedSourceMaterial` or importing product modules.
+#[derive(Component, Debug, Clone)]
+pub(crate) struct ProductMaterialOverride(pub(crate) Handle<StandardMaterial>);
+
+/// Neutral visual compatibility flags updated by optional product services
+/// (e.g. classification color or comparison overlays) so generic presentation
+/// and rendering do not import BIM or comparison modules.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PresentationVisualCompatibility {
     pub(crate) block_gpu_instancing: bool,
+    pub(crate) block_solari_ray_tracing: bool,
 }
 
 /// Neutral ordered presentation overlay phases so optional product overlays
@@ -89,6 +97,8 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<SelectionPresentationPolicy>()
             .init_resource::<CoarseSelectionProxyState>()
             .init_resource::<HoveredTarget>()
+            .init_resource::<HoveredOverlayPick>()
+            .init_resource::<ClickedOverlayPick>()
             .init_resource::<crate::viewport::navigation::interaction::InteractionState>()
             .init_resource::<crate::viewport::navigation::section_box::clipping::InspectionTransparency>()
             .init_resource::<bevy_glacial::gizmo::mouse_interact::ExternalGizmoInput>()

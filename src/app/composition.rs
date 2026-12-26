@@ -317,6 +317,7 @@ pub(crate) fn configure_product_services(
     is_s8: bool,
 ) {
     crate::document::stage_project::install(app);
+    crate::comparison::presentation::install_comparison_presentation_resources(app);
     app.insert_resource(crate::api::product_stage_lifecycle_hooks())
         .init_resource::<crate::bim::ClassificationColorPlan>()
         .init_resource::<crate::bim::ClassificationColorDiagnostics>()
@@ -324,6 +325,7 @@ pub(crate) fn configure_product_services(
         .init_resource::<crate::bim::HistoricalGhostState>()
         .init_resource::<crate::viewport::presentation::PresentationVisualCompatibility>();
     if app.is_plugin_added::<OverlaysPlugin>() {
+        crate::comparison::presentation::install_comparison_presentation_systems(app);
         app.add_systems(
             Update,
             sync_product_instancing_compatibility
@@ -337,6 +339,7 @@ pub(crate) fn configure_product_services(
                 crate::bim::sync_classification_color_overrides,
             )
                 .chain()
+                .before(crate::comparison::presentation::ComparisonLiveStyleSet)
                 .in_set(crate::viewport::presentation::PresentationOverlaySet::ProductStyle),
         )
         .add_systems(
@@ -346,6 +349,7 @@ pub(crate) fn configure_product_services(
                 crate::bim::draw_semantic_diff,
             )
                 .chain()
+                .before(crate::comparison::presentation::ComparisonGhostSet)
                 .in_set(crate::viewport::presentation::PresentationOverlaySet::PostOverlay),
         );
     }
@@ -538,6 +542,7 @@ mod tests;
 fn sync_product_instancing_compatibility(
     plan: Option<Res<crate::bim::ClassificationColorPlan>>,
     diff: Option<Res<crate::semantic::viewport::SemanticDiffState>>,
+    comparison: Option<Res<crate::comparison::presentation::ComparisonPresentationState>>,
     mut compat: ResMut<crate::viewport::presentation::PresentationVisualCompatibility>,
 ) {
     let classification_active = plan.as_ref().is_some_and(|plan| {
@@ -548,5 +553,7 @@ fn sync_product_instancing_compatibility(
     let diff_active = diff
         .as_ref()
         .is_some_and(|diff| diff.stage_diff().is_some());
-    compat.block_gpu_instancing = classification_active || diff_active;
+    let comparison_active = comparison.as_ref().is_some_and(|state| state.is_active());
+    compat.block_gpu_instancing = classification_active || diff_active || comparison_active;
+    compat.block_solari_ray_tracing = comparison_active;
 }

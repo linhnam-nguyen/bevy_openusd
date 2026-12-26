@@ -22,7 +22,7 @@ pub(crate) fn select_target(
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
     scene_index: &SceneAnchorIndex,
-) {
+) -> bool {
     match target {
         None => {
             selected_prim.0 = None;
@@ -33,7 +33,7 @@ pub(crate) fn select_target(
         Some(anchor) => {
             if let Err(error) = anchor.validate() {
                 reject_for_origin(outbox, origin, request_id, error.to_string());
-                return;
+                return false;
             }
             if stale_point_target(scene_index, &anchor) {
                 reject_for_origin(
@@ -42,7 +42,7 @@ pub(crate) fn select_target(
                     request_id,
                     "Point instance is no longer in the active scene".to_owned(),
                 );
-                return;
+                return false;
             }
             selected_prim.0 = scene_index.resolve(&anchor);
             selection
@@ -51,6 +51,7 @@ pub(crate) fn select_target(
         }
     }
     emit_selection_delta(request_id, selection, outbox);
+    true
 }
 
 pub(crate) fn replace_selection(
@@ -62,11 +63,11 @@ pub(crate) fn replace_selection(
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
     scene_index: &SceneAnchorIndex,
-) {
+) -> bool {
     let mut next_selection = SelectionReadModel { targets, primary };
     if let Err(error) = next_selection.canonicalize() {
         reject_for_origin(outbox, origin, request_id, error.to_string());
-        return;
+        return false;
     }
     if next_selection
         .targets
@@ -79,7 +80,7 @@ pub(crate) fn replace_selection(
             request_id,
             "Point instance is no longer in the active scene".to_owned(),
         );
-        return;
+        return false;
     }
 
     selected_prim.0 = next_selection
@@ -90,6 +91,7 @@ pub(crate) fn replace_selection(
         .replace(next_selection)
         .expect("validated selection must satisfy the protocol invariant");
     emit_selection_delta(request_id, selection, outbox);
+    true
 }
 
 pub(crate) fn add_selection_target(
@@ -101,7 +103,7 @@ pub(crate) fn add_selection_target(
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
     scene_index: &SceneAnchorIndex,
-) {
+) -> bool {
     add_selection_targets(
         request_id,
         origin,
@@ -111,7 +113,7 @@ pub(crate) fn add_selection_target(
         selected_prim,
         selection,
         scene_index,
-    );
+    )
 }
 
 pub(crate) fn add_selection_targets(
@@ -123,11 +125,11 @@ pub(crate) fn add_selection_targets(
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
     scene_index: &SceneAnchorIndex,
-) {
+) -> bool {
     for target in &targets {
         if let Err(error) = target.validate() {
             reject_for_origin(outbox, origin, request_id, error.to_string());
-            return;
+            return false;
         }
         if stale_point_target(scene_index, target) {
             reject_for_origin(
@@ -136,12 +138,12 @@ pub(crate) fn add_selection_targets(
                 request_id,
                 "Point instance is no longer in the active scene".to_owned(),
             );
-            return;
+            return false;
         }
     }
     if let Err(error) = selection.add_many(targets, primary) {
         reject_for_origin(outbox, origin, request_id, error.to_string());
-        return;
+        return false;
     }
     selected_prim.0 = selection
         .0
@@ -149,6 +151,7 @@ pub(crate) fn add_selection_targets(
         .as_ref()
         .and_then(|primary| scene_index.resolve(primary));
     emit_selection_delta(request_id, selection, outbox);
+    true
 }
 
 pub(crate) fn remove_selection_target(
@@ -159,7 +162,7 @@ pub(crate) fn remove_selection_target(
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
     scene_index: &SceneAnchorIndex,
-) {
+) -> bool {
     remove_selection_targets(
         request_id,
         origin,
@@ -168,7 +171,7 @@ pub(crate) fn remove_selection_target(
         selected_prim,
         selection,
         scene_index,
-    );
+    )
 }
 
 pub(crate) fn remove_selection_targets(
@@ -179,10 +182,10 @@ pub(crate) fn remove_selection_targets(
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
     _scene_index: &SceneAnchorIndex,
-) {
+) -> bool {
     if let Err(error) = selection.remove_many(targets) {
         reject_for_origin(outbox, origin, request_id, error.to_string());
-        return;
+        return false;
     }
     selected_prim.0 = selection
         .0
@@ -190,6 +193,7 @@ pub(crate) fn remove_selection_targets(
         .as_ref()
         .and_then(|primary| _scene_index.resolve(primary));
     emit_selection_delta(request_id, selection, outbox);
+    true
 }
 
 pub(crate) fn clear_selection(
@@ -198,11 +202,12 @@ pub(crate) fn clear_selection(
     outbox: &mut ViewportEventOutbox,
     selected_prim: &mut SelectedPrim,
     selection: &mut SelectedTargets,
-) {
+) -> bool {
     if let Err(error) = selection.clear() {
         reject_for_origin(outbox, origin, request_id, error.to_string());
-        return;
+        return false;
     }
     selected_prim.0 = None;
     emit_selection_delta(request_id, selection, outbox);
+    true
 }

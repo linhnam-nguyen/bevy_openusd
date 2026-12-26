@@ -17,7 +17,7 @@ use usd_model::{DerivedSemanticIndex, SemanticComparisonResult, SemanticIndexPro
 
 use crate::semantic::store::{
     DerivedIndexMissGuard, DerivedIndexProbeOutcome, get_or_compute_comparison_result,
-    persist_rebuilt_derived_index, probe_derived_index_cache,
+    load_cached_comparison_by_key, persist_rebuilt_derived_index, probe_derived_index_cache,
 };
 
 enum ProbeStep {
@@ -46,10 +46,15 @@ enum CacheCommand {
         config: TypedDiffConfig,
         reply: mpsc::SyncSender<Result<SemanticComparisonResult>>,
     },
+    LoadComparisonByKey {
+        database_path: PathBuf,
+        comparison_identity_key: String,
+        reply: mpsc::SyncSender<Result<Option<SemanticComparisonResult>>>,
+    },
 }
 
 /// Session-scoped async executor for rebuildable Turso semantic cache I/O.
-pub(super) struct TursoCacheExecutor {
+pub(crate) struct TursoCacheExecutor {
     backend: ExecutorBackend,
 }
 
@@ -65,7 +70,7 @@ enum ExecutorBackend {
 }
 
 impl TursoCacheExecutor {
-    pub(super) fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         if tokio::runtime::Handle::try_current().is_err() {
             return match build_current_thread_runtime() {
                 Ok(runtime) => Some(Self {
@@ -194,6 +199,45 @@ impl TursoCacheExecutor {
                     Ok(result) => result,
                     Err(_) => usd_diff::compare_derived_indices(baseline, target, config)
                         .map_err(anyhow::Error::from),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_cached_comparison_by_key(
+        &mut self,
+        database_path: &Path,
+        comparison_identity_key: &str,
+    ) -> Result<Option<SemanticComparisonResult>> {
+        match &mut self.backend {
+            ExecutorBackend::Direct {
+                runtime,
+                pending_miss,
+            } => {
+                *pending_miss = None;
+                runtime.block_on(load_cached_comparison_by_key(
+                    database_path,
+                    comparison_identity_key,
+                ))
+            }
+            ExecutorBackend::Worker { tx, .. } => {
+                let Some(sender) = tx.as_ref() else {
+                    bail!("semantic cache worker channel is closed");
+                };
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if sender
+                    .send(CacheCommand::LoadComparisonByKey {
+                        database_path: database_path.to_path_buf(),
+                        comparison_identity_key: comparison_identity_key.to_owned(),
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    bail!("semantic cache worker exited before comparison lookup");
+                }
+                match reply_rx.recv() {
+                    Ok(result) => result,
+                    Err(_) => bail!("semantic cache worker dropped comparison lookup reply"),
                 }
             }
         }
@@ -388,6 +432,18 @@ fn run_cache_worker(rx: mpsc::Receiver<CacheCommand>, ready_tx: mpsc::SyncSender
                         &config,
                     ))
                     .map(|outcome| outcome.result);
+                let _ = reply.send(result);
+            }
+            CacheCommand::LoadComparisonByKey {
+                database_path,
+                comparison_identity_key,
+                reply,
+            } => {
+                pending_miss = None;
+                let result = runtime.block_on(load_cached_comparison_by_key(
+                    &database_path,
+                    &comparison_identity_key,
+                ));
                 let _ = reply.send(result);
             }
         }

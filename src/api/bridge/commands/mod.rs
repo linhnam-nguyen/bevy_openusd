@@ -297,6 +297,7 @@ pub(super) fn apply_viewport_commands(
                         &state.toggles,
                         &state.tuning,
                         false,
+                        None,
                     );
                 }
                 ViewportCommand::SetPlayback { playing } if cached_playback_current => {
@@ -387,22 +388,40 @@ pub(super) fn apply_viewport_commands(
                     let expected_targets = targets.clone();
                     let expected_primary = primary.clone();
                     let mut proof = intent.clone();
+                    let mut selection_accepted = true;
                     if state.selected_targets.0.targets != expected_targets
                         || state.selected_targets.0.primary != expected_primary
                     {
                         let before = state.selected_targets.revision();
-                        let _ = selection_dispatch::apply_selection_command(
-                            command,
-                            request_id.clone(),
-                            &origin,
-                            &mut outbox,
-                            &mut state.selected_prim,
-                            &mut state.selected_targets,
-                            &state.scene_index,
+                        selection_accepted = matches!(
+                            selection_dispatch::apply_selection_command(
+                                command,
+                                request_id.clone(),
+                                &origin,
+                                &mut outbox,
+                                &mut state.selected_prim,
+                                &mut state.selected_targets,
+                                &state.scene_index,
+                            ),
+                            selection_dispatch::SelectionDispatchOutcome::Handled {
+                                accepted: true
+                            }
                         );
                         if state.selected_targets.revision() == before {
+                            if selection_accepted {
+                                clear_historical_selection_if_active(
+                                    state.comparison_presentation.as_deref_mut(),
+                                    &mut outbox,
+                                );
+                            }
                             continue;
                         }
+                    }
+                    if selection_accepted {
+                        clear_historical_selection_if_active(
+                            state.comparison_presentation.as_deref_mut(),
+                            &mut outbox,
+                        );
                     }
                     // The owner must have confirmed the complete selection,
                     // not merely accepted a command envelope.
@@ -449,15 +468,23 @@ pub(super) fn apply_viewport_commands(
                     let expected_targets = targets.clone();
                     let expected_primary = primary.clone();
                     let before = state.selected_targets.revision();
-                    let _ = selection_dispatch::apply_selection_command(
-                        command,
-                        request_id,
-                        &origin,
-                        &mut outbox,
-                        &mut state.selected_prim,
-                        &mut state.selected_targets,
-                        &state.scene_index,
-                    );
+                    if matches!(
+                        selection_dispatch::apply_selection_command(
+                            command,
+                            request_id,
+                            &origin,
+                            &mut outbox,
+                            &mut state.selected_prim,
+                            &mut state.selected_targets,
+                            &state.scene_index,
+                        ),
+                        selection_dispatch::SelectionDispatchOutcome::Handled { accepted: true }
+                    ) {
+                        clear_historical_selection_if_active(
+                            state.comparison_presentation.as_deref_mut(),
+                            &mut outbox,
+                        );
+                    }
                     let selection_revision = state.selected_targets.revision();
                     let scene_revision = state.scene_index.revision();
                     if intent.mode == viewport_protocol::HierarchyGroupSelectionMode::All
@@ -495,7 +522,7 @@ pub(super) fn apply_viewport_commands(
                 }
             }
         }
-        let Some((command, request_id)) = selection_dispatch::apply_selection_command(
+        let (command, request_id) = match selection_dispatch::apply_selection_command(
             envelope.command,
             request_id,
             &origin,
@@ -503,23 +530,34 @@ pub(super) fn apply_viewport_commands(
             &mut state.selected_prim,
             &mut state.selected_targets,
             &state.scene_index,
-        ) else {
-            let selection_revision = state.selected_targets.revision();
-            let scene_revision = state.scene_index.revision();
-            if let Some(prior) = state
-                .tree_commands
-                .cancel_focus_if_stale(selection_revision, scene_revision)
-                && prior.origin != origin
-            {
-                reject_for_origin(
-                    &mut outbox,
-                    &prior.origin,
-                    prior.command.request_id().clone(),
-                    "Focus request was superseded by selection from another command origin"
-                        .to_owned(),
-                );
+        ) {
+            selection_dispatch::SelectionDispatchOutcome::Handled { accepted } => {
+                if accepted {
+                    clear_historical_selection_if_active(
+                        state.comparison_presentation.as_deref_mut(),
+                        &mut outbox,
+                    );
+                }
+                let selection_revision = state.selected_targets.revision();
+                let scene_revision = state.scene_index.revision();
+                if let Some(prior) = state
+                    .tree_commands
+                    .cancel_focus_if_stale(selection_revision, scene_revision)
+                    && prior.origin != origin
+                {
+                    reject_for_origin(
+                        &mut outbox,
+                        &prior.origin,
+                        prior.command.request_id().clone(),
+                        "Focus request was superseded by selection from another command origin"
+                            .to_owned(),
+                    );
+                }
+                continue;
             }
-            continue;
+            selection_dispatch::SelectionDispatchOutcome::Unhandled(command, request_id) => {
+                (command, request_id)
+            }
         };
         match command {
             ViewportCommand::RequestSnapshot => {
@@ -539,6 +577,13 @@ pub(super) fn apply_viewport_commands(
                     &state.toggles,
                     &state.tuning,
                     state.physics.0,
+                    state
+                        .comparison_presentation
+                        .as_deref()
+                        .filter(|comparison| comparison.is_active())
+                        .map(
+                            crate::comparison::presentation::ComparisonPresentationState::read_model,
+                        ),
                 );
                 emit_classification_field_catalogue(
                     &mut outbox,
@@ -587,6 +632,13 @@ pub(super) fn apply_viewport_commands(
                     &state.toggles,
                     &state.tuning,
                     state.physics.0,
+                    state
+                        .comparison_presentation
+                        .as_deref()
+                        .filter(|comparison| comparison.is_active())
+                        .map(
+                            crate::comparison::presentation::ComparisonPresentationState::read_model,
+                        ),
                 );
                 emit_classification_field_catalogue(
                     &mut outbox,
@@ -698,6 +750,13 @@ pub(super) fn apply_viewport_commands(
                     &state.toggles,
                     &state.tuning,
                     state.physics.0,
+                    state
+                        .comparison_presentation
+                        .as_deref()
+                        .filter(|comparison| comparison.is_active())
+                        .map(
+                            crate::comparison::presentation::ComparisonPresentationState::read_model,
+                        ),
                 );
             }
             ViewportCommand::SetCameraSource { source } => {
@@ -863,13 +922,102 @@ pub(super) fn apply_viewport_commands(
                     reject_for_origin(&mut outbox, &origin, request_id, error.to_owned());
                 }
             }
-            ViewportCommand::SetComparisonPresentation { .. } => {
-                reject_for_origin(
-                    &mut outbox,
-                    &origin,
-                    request_id,
-                    "Comparison presentation is not enabled on this backend.".to_owned(),
+            ViewportCommand::SetComparisonPresentation { intent } => {
+                if let Some(intent_ref) = &intent
+                    && let Err(error) = intent_ref.validate()
+                {
+                    reject_for_origin(&mut outbox, &origin, request_id, error.to_string());
+                    continue;
+                }
+                let Some(comparison) = state.comparison_presentation.as_deref_mut() else {
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Comparison presentation is unavailable.".to_owned(),
+                    );
+                    continue;
+                };
+                let project_root = state
+                    .active_project_cache
+                    .as_deref()
+                    .map(|cache| cache.project_root.as_path())
+                    .or_else(|| {
+                        state
+                            .recovery_settings
+                            .as_deref()
+                            .map(|settings| settings.project_root.as_path())
+                    });
+                let stage_relative_path = project_root.and_then(|root| {
+                    state
+                        .stage_handle
+                        .as_deref()
+                        .and_then(|handle| handle.path.strip_prefix(root).ok())
+                        .map(std::path::Path::to_path_buf)
+                });
+                // Translucent comparison ghosts use rasterized AlphaMode::Blend
+                // meshes without Solari ray-traced material support; ray-traced
+                // projection is suspended cleanly while comparison is active.
+                let solari_supported = false;
+                let packed_route_active = state
+                    .gpu_instancing
+                    .as_deref()
+                    .is_some_and(|instancing| instancing.enabled);
+                let read_model = comparison.accept_intent(
+                    intent,
+                    active_generation,
+                    project_root,
+                    stage_relative_path,
+                    solari_supported,
+                    packed_route_active,
+                    state.comparison_acquisition.as_deref(),
                 );
+                outbox.push(viewport_protocol::ViewportEventEnvelope::new(
+                    Some(request_id),
+                    viewport_protocol::ViewportEvent::ComparisonPresentationChanged {
+                        state: read_model,
+                    },
+                ));
+            }
+            ViewportCommand::SelectHistoricalOccurrence {
+                occurrence_key,
+                side,
+            } => {
+                let validation = ViewportCommand::SelectHistoricalOccurrence {
+                    occurrence_key: occurrence_key.clone(),
+                    side,
+                }
+                .validate();
+                if let Err(error) = validation {
+                    reject_for_origin(&mut outbox, &origin, request_id, error.to_string());
+                    continue;
+                }
+                let Some(comparison) = state.comparison_presentation.as_deref_mut() else {
+                    reject_for_origin(
+                        &mut outbox,
+                        &origin,
+                        request_id,
+                        "Comparison presentation is unavailable.".to_owned(),
+                    );
+                    continue;
+                };
+                match comparison.select_historical_occurrence(
+                    occurrence_key,
+                    side,
+                    &state.scene_index,
+                ) {
+                    Ok(read_model) => {
+                        outbox.push(viewport_protocol::ViewportEventEnvelope::new(
+                            Some(request_id),
+                            viewport_protocol::ViewportEvent::ComparisonPresentationChanged {
+                                state: read_model,
+                            },
+                        ));
+                    }
+                    Err(reason) => {
+                        reject_for_origin(&mut outbox, &origin, request_id, reason);
+                    }
+                }
             }
             ViewportCommand::SetSectionBox { enabled } => {
                 if !enabled {
@@ -958,6 +1106,20 @@ pub(super) fn apply_viewport_commands(
                 }
             }
         }
+    }
+}
+
+fn clear_historical_selection_if_active(
+    comparison: Option<&mut crate::comparison::presentation::ComparisonPresentationState>,
+    outbox: &mut ViewportEventOutbox,
+) {
+    if let Some(read_model) =
+        comparison.and_then(|comparison| comparison.clear_historical_selection())
+    {
+        outbox.push(viewport_protocol::ViewportEventEnvelope::new(
+            None,
+            viewport_protocol::ViewportEvent::ComparisonPresentationChanged { state: read_model },
+        ));
     }
 }
 

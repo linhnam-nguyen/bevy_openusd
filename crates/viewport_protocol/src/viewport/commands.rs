@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{PROTOCOL_VERSION, RequestId, SessionId};
 
 use super::bim::{BimPropertyMutation, BimSearchQuery, ClassificationRecipe};
-use super::comparison::ComparisonPresentationIntent;
+use super::comparison::{ComparisonPresentationIntent, ComparisonSide};
 use super::editor::{EditorValue, RuntimeMutationBatch};
 use super::hierarchy::{
     ClassificationColorIntent, HierarchyGroupSelectionIntent, HierarchyNodeId, HierarchySource,
@@ -83,6 +83,12 @@ pub enum ViewportCommand {
     /// Comparison presentation never mutates authored USD or history.
     SetComparisonPresentation {
         intent: Option<ComparisonPresentationIntent>,
+    },
+    /// Selects or clears a historical comparison occurrence for read-only
+    /// inspection. Clearing passes `None` for both `occurrence_key` and `side`.
+    SelectHistoricalOccurrence {
+        occurrence_key: Option<String>,
+        side: Option<ComparisonSide>,
     },
     ReloadSession,
     SelectTarget {

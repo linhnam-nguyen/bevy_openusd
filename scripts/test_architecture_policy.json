@@ -18,6 +18,12 @@
   ],
   "reviewed_path_only_attachments": [
     {
+      "owner_file": "src/comparison/presentation/mod.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/integration/comparison_presentation.rs"
+    },
+    {
       "owner_file": "src/viewport/presentation/lighting.rs",
       "module_path": "",
       "mod_name": "tests",

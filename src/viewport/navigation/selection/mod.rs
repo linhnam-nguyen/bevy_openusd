@@ -26,7 +26,8 @@ pub(crate) use color::{
     sync_selection_color_overrides,
 };
 pub(crate) use hover::{
-    HoverPickStats, HoveredTarget, PointClick, select_point_click, update_hover_target,
+    ClickedOverlayPick, HoverPickStats, HoveredOverlayPick, HoveredTarget, OverlayPickTarget,
+    PointClick, select_point_click, update_hover_target,
 };
 pub(crate) use outline::{
     SelectionBoundaryFallback, SelectionOutline, SelectionOutlinePlugin, SelectionOutlineState,

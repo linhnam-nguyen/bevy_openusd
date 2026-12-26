@@ -49,6 +49,8 @@ pub(super) fn apply_render_mode_counted(
     commands: Commands,
     materials: ResMut<Assets<StandardMaterial>>,
     sources: Query<&ProjectedSourceMaterial>,
+    product_overrides: Query<&ProductMaterialOverride>,
+    removed_product_overrides: RemovedComponents<ProductMaterialOverride>,
     prims: ParamSet<(
         Query<
             (
@@ -95,6 +97,8 @@ pub(super) fn apply_render_mode_counted(
         prims,
         materials,
         sources,
+        product_overrides,
+        removed_product_overrides,
         &mut CountingRenderModeWork(stats),
     );
 }

@@ -55,6 +55,7 @@ impl ViewportProtocolViewportSnapshot {
                     },
                 },
                 physics_running: false,
+                comparison_presentation: None,
             }),
         }
     }

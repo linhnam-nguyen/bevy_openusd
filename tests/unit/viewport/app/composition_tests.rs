@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use bevy::prelude::*;
 use usd_bevy::{LiveStagePlugin, UsdPlugin};
 
 use super::*;
@@ -127,7 +126,10 @@ fn generic_viewport_wires_without_project_git_turso_or_cache_providers() {
         .expect("2nd production open must hit real mesh cache")
         .0
         .clone();
-    assert!(hydrated.hydrated_from_cache, "2nd open must hydrate from cache");
+    assert!(
+        hydrated.hydrated_from_cache,
+        "2nd open must hydrate from cache"
+    );
     assert_eq!(hydrated.meshes, published.meshes);
     assert_eq!(
         second_app
@@ -154,7 +156,10 @@ fn generic_viewport_wires_without_project_git_turso_or_cache_providers() {
             .expect("projected Mesh3d handle must resolve in Assets<Mesh>")
             .count_vertices()
     };
-    assert_eq!(projected_vertices, 3, "projected /Tri mesh must have 3 vertices");
+    assert_eq!(
+        projected_vertices, 3,
+        "projected /Tri mesh must have 3 vertices"
+    );
 
     // Negative (F-02R-SAFE): stale authoring_generation on pending publish must
     // be discarded without publishing, and mutating the USD file on disk must
@@ -246,7 +251,10 @@ fn generic_viewport_wires_without_project_git_turso_or_cache_providers() {
 
     // Same-length / content corruption of the .blob file must invalidate hit.
     let hex = published.meshes[0].blob_id.0.clone();
-    let blob_path = published.blob_root.join(&hex[..2]).join(format!("{hex}.blob"));
+    let blob_path = published
+        .blob_root
+        .join(&hex[..2])
+        .join(format!("{hex}.blob"));
     assert!(blob_path.is_file(), "published NMSH mesh blob must exist");
     let orig_len = std::fs::metadata(&blob_path).expect("blob metadata").len() as usize;
     std::fs::write(&blob_path, vec![b'X'; orig_len]).expect("same-length corrupt blob");
@@ -258,8 +266,7 @@ fn generic_viewport_wires_without_project_git_turso_or_cache_providers() {
     );
 
     // Corrupt descriptor JSON must fall back to miss.
-    std::fs::write(&published.descriptor_path, b"{not-valid-json")
-        .expect("corrupt descriptor");
+    std::fs::write(&published.descriptor_path, b"{not-valid-json").expect("corrupt descriptor");
     assert!(
         store
             .hydrate_meshes(&cache_id)
@@ -309,9 +316,81 @@ fn shared_application_composition_preserves_launch_flags_and_injects_product_ser
     let mut outbox = app.world_mut().resource_mut::<ViewportEventOutbox>();
     let mut saw_ready = false;
     while let Some(envelope) = outbox.pop() {
-        if matches!(envelope.event, viewport_protocol::ViewportEvent::Ready { .. }) {
+        if matches!(
+            envelope.event,
+            viewport_protocol::ViewportEvent::Ready { .. }
+        ) {
             saw_ready = true;
         }
     }
-    assert!(saw_ready, "ViewportBridgePlugin emits protocol Ready on Startup");
+    assert!(
+        saw_ready,
+        "ViewportBridgePlugin emits protocol Ready on Startup"
+    );
+}
+
+#[test]
+fn product_visual_compatibility_blocks_packed_instancing_and_solari_during_comparison() {
+    let mut app = minimal_host_app();
+    app.init_resource::<crate::bim::ClassificationColorPlan>()
+        .init_resource::<crate::semantic::viewport::SemanticDiffState>()
+        .init_resource::<crate::viewport::presentation::PresentationVisualCompatibility>()
+        .init_resource::<crate::viewport::rendering::scene::SceneAnchorIndex>();
+    crate::comparison::presentation::install_comparison_presentation_resources(&mut app);
+    app.add_systems(Update, sync_product_instancing_compatibility);
+
+    app.update();
+    let compat = *app
+        .world()
+        .resource::<crate::viewport::presentation::PresentationVisualCompatibility>();
+    assert!(
+        !compat.block_gpu_instancing,
+        "packed GPU instancing must stay unblocked when comparison is inactive"
+    );
+    assert!(
+        !compat.block_solari_ray_tracing,
+        "Solari ray tracing must stay unblocked when comparison is inactive"
+    );
+
+    let intent = viewport_protocol::ComparisonPresentationIntent {
+        comparison_identity_key: "cmp-id:v1:compat-check".to_owned(),
+        baseline_revision_id: "git:base".to_owned(),
+        target_revision_id: "git:target".to_owned(),
+        mode: viewport_protocol::ComparisonPresentationMode::Overlay,
+        filter: viewport_protocol::ComparisonPresentationFilter::default(),
+        focused_occurrence_key: None,
+    };
+    app.world_mut()
+        .resource_mut::<crate::comparison::presentation::ComparisonPresentationState>()
+        .accept_intent(Some(intent), 1, None, None, false, true, None);
+
+    app.update();
+    let compat = *app
+        .world()
+        .resource::<crate::viewport::presentation::PresentationVisualCompatibility>();
+    assert!(
+        compat.block_gpu_instancing,
+        "active comparison must suspend packed GPU instancing route"
+    );
+    assert!(
+        compat.block_solari_ray_tracing,
+        "active comparison must suspend Solari ray-traced projection cleanly"
+    );
+
+    app.world_mut()
+        .resource_mut::<crate::comparison::presentation::ComparisonPresentationState>()
+        .accept_intent(None, 1, None, None, false, true, None);
+
+    app.update();
+    let compat = *app
+        .world()
+        .resource::<crate::viewport::presentation::PresentationVisualCompatibility>();
+    assert!(
+        !compat.block_gpu_instancing,
+        "exiting comparison must restore packed GPU instancing route"
+    );
+    assert!(
+        !compat.block_solari_ray_tracing,
+        "exiting comparison must restore Solari ray-traced eligibility"
+    );
 }

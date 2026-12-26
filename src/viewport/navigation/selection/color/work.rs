@@ -15,6 +15,7 @@ use super::{
     SelectedRenderableProjection, SelectionBaseMaterial, SelectionColorOverride,
     SelectionColorOverrideState,
 };
+use crate::viewport::presentation::ProductMaterialOverride;
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct ColorRefresh {
@@ -240,6 +241,7 @@ impl SelectionColorOverrideState {
             Option<&SelectionBaseMaterial>,
             Option<&SelectionColorOverride>,
             Option<&ProjectedSourceMaterial>,
+            Option<&ProductMaterialOverride>,
         )>,
         assets: &Assets<StandardMaterial>,
         selection: &Handle<StandardMaterial>,
@@ -253,45 +255,56 @@ impl SelectionColorOverrideState {
                 break;
             };
             self.last_work.audit_examined += 1;
-            let current =
-                meshes
-                    .get(entity)
-                    .ok()
-                    .is_some_and(|(_, binding, base, marker, source)| {
-                        let Some(owner) = self.applied_owners.get(&entity) else {
-                            return false;
-                        };
-                        let template = match owner {
-                            PresentationOwner::Selection => selection,
-                            PresentationOwner::Hover => hover,
-                        };
-                        let source_id = source.map(|source| source.0.id());
-                        if source_id != self.source_routes.get(&entity).copied() {
-                            return false;
-                        }
-                        match source {
-                            Some(source) => {
-                                let Some(base) = base.filter(|_| marker.is_some()) else {
-                                    return false;
-                                };
-                                let base_current = uniform.map_or_else(
-                                    || base.0 == source.0,
+            let current = meshes.get(entity).ok().is_some_and(
+                |(_, binding, base, marker, source, product_override)| {
+                    let Some(owner) = self.applied_owners.get(&entity) else {
+                        return false;
+                    };
+                    let template = match owner {
+                        PresentationOwner::Selection => selection,
+                        PresentationOwner::Hover => hover,
+                    };
+                    let effective_source = product_override
+                        .map(|override_mat| &override_mat.0)
+                        .or_else(|| source.map(|projected| &projected.0));
+                    let source_id = effective_source.map(Handle::id);
+                    if source_id != self.source_routes.get(&entity).copied() {
+                        return false;
+                    }
+                    match effective_source {
+                        Some(source_handle) => {
+                            let Some(base) = base.filter(|_| marker.is_some()) else {
+                                return false;
+                            };
+                            let base_current = if product_override.is_some() {
+                                base.0 == *source_handle
+                            } else {
+                                uniform.map_or_else(
+                                    || base.0 == *source_handle,
                                     |template| {
                                         self.variants.binding_is_current(
-                                            assets, &source.0, template, &base.0,
+                                            assets,
+                                            source_handle,
+                                            template,
+                                            &base.0,
                                         )
                                     },
-                                );
-                                base_current
-                                    && self
-                                        .variants
-                                        .binding_is_current(assets, &source.0, template, &binding.0)
-                            }
-                            // Legacy meshes may already be bound to the template
-                            // without an authored source or restoration marker.
-                            None => binding.0 == *template,
+                                )
+                            };
+                            base_current
+                                && self.variants.binding_is_current(
+                                    assets,
+                                    source_handle,
+                                    template,
+                                    &binding.0,
+                                )
                         }
-                    });
+                        // Legacy meshes may already be bound to the template
+                        // without an authored source or restoration marker.
+                        None => binding.0 == *template,
+                    }
+                },
+            );
             if !current {
                 self.last_work.material_mismatches += 1;
                 self.enqueue(entity);
@@ -303,8 +316,26 @@ impl SelectionColorOverrideState {
 pub(in crate::viewport::navigation::selection) fn register_color_source_observers(app: &mut App) {
     app.add_observer(source_inserted)
         .add_observer(source_removed)
+        .add_observer(product_override_inserted)
+        .add_observer(product_override_removed)
         .add_observer(standard_inserted)
         .add_observer(standard_removed);
+}
+
+fn product_override_inserted(
+    event: On<Insert<ProductMaterialOverride>>,
+    state: Option<ResMut<SelectionColorOverrideState>>,
+    selected: Option<Res<SelectedRenderableProjection>>,
+) {
+    note_source(state, selected.as_deref(), event.entity);
+}
+
+fn product_override_removed(
+    event: On<Remove<ProductMaterialOverride>>,
+    state: Option<ResMut<SelectionColorOverrideState>>,
+    selected: Option<Res<SelectedRenderableProjection>>,
+) {
+    note_source(state, selected.as_deref(), event.entity);
 }
 
 fn source_inserted(

@@ -19,7 +19,7 @@ use usd_bevy::{MeshProjectionConsumers, RenderProjectionDirtySet, UsdPrimRef};
 #[cfg(feature = "solari")]
 use super::SolariCapability;
 #[cfg(feature = "solari")]
-use crate::viewport::presentation::DisplayToggles;
+use crate::viewport::presentation::{DisplayToggles, PresentationVisualCompatibility};
 #[cfg(feature = "solari")]
 use crate::viewport::rendering::scene::projection_work::{
     DirectProjectionWork, ProjectionBatch, ProjectionWork,
@@ -59,6 +59,7 @@ pub(super) struct SolariProjectionEntry {
 pub(super) fn sync_solari_usd_projection(
     capability: ResMut<SolariCapability>,
     toggles: Res<DisplayToggles>,
+    compat: Option<Res<PresentationVisualCompatibility>>,
     meshes: Option<Res<Assets<Mesh>>>,
     state: ResMut<SolariProjectionState>,
     diagnostics: ResMut<SolariProjectionDiagnostics>,
@@ -89,6 +90,7 @@ pub(super) fn sync_solari_usd_projection(
     sync_solari_usd_projection_core(
         capability,
         toggles,
+        compat,
         meshes,
         state,
         diagnostics,
@@ -110,6 +112,7 @@ pub(super) fn sync_solari_usd_projection(
 fn sync_solari_usd_projection_core(
     mut capability: ResMut<SolariCapability>,
     toggles: Res<DisplayToggles>,
+    compat: Option<Res<PresentationVisualCompatibility>>,
     meshes: Option<Res<Assets<Mesh>>>,
     mut state: ResMut<SolariProjectionState>,
     mut diagnostics: ResMut<SolariProjectionDiagnostics>,
@@ -179,8 +182,11 @@ fn sync_solari_usd_projection_core(
         .map(RenderProjectionDirtySet::take)
         .unwrap_or_default();
 
-    let requested_ray_traced =
-        toggles.renderer.render_mode == viewport_protocol::RenderMode::RayTraced;
+    let blocked_by_presentation = compat
+        .as_ref()
+        .is_some_and(|compat| compat.block_solari_ray_tracing);
+    let requested_ray_traced = !blocked_by_presentation
+        && toggles.renderer.render_mode == viewport_protocol::RenderMode::RayTraced;
     if !state.device_supported {
         state.device_supported = true;
         state.initialized = false;

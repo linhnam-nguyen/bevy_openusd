@@ -97,6 +97,11 @@ fn check_group_union_capacity(
 #[path = "../../../../tests/unit/viewport/api/bridge/tests/selection/group_capacity_tests.rs"]
 mod group_capacity_tests;
 
+pub(super) enum SelectionDispatchOutcome {
+    Handled { accepted: bool },
+    Unhandled(ViewportCommand, String),
+}
+
 pub(super) fn apply_selection_command(
     command: ViewportCommand,
     request_id: String,
@@ -105,10 +110,10 @@ pub(super) fn apply_selection_command(
     selected_prim: &mut SelectedPrim,
     selected_targets: &mut SelectedTargets,
     scene_index: &SceneAnchorIndex,
-) -> Option<(ViewportCommand, String)> {
+) -> SelectionDispatchOutcome {
     match command {
-        ViewportCommand::SelectTarget { target } => {
-            selection::select_target(
+        ViewportCommand::SelectTarget { target } => SelectionDispatchOutcome::Handled {
+            accepted: selection::select_target(
                 request_id,
                 origin,
                 target,
@@ -116,27 +121,27 @@ pub(super) fn apply_selection_command(
                 selected_prim,
                 selected_targets,
                 scene_index,
-            );
-            None
-        }
+            ),
+        },
         ViewportCommand::ReplaceSelection { targets, primary } => {
-            selection::replace_selection(
-                request_id,
-                origin,
-                targets,
-                primary,
-                outbox,
-                selected_prim,
-                selected_targets,
-                scene_index,
-            );
-            None
+            SelectionDispatchOutcome::Handled {
+                accepted: selection::replace_selection(
+                    request_id,
+                    origin,
+                    targets,
+                    primary,
+                    outbox,
+                    selected_prim,
+                    selected_targets,
+                    scene_index,
+                ),
+            }
         }
         ViewportCommand::AddSelectionTarget {
             target,
             make_primary,
-        } => {
-            selection::add_selection_target(
+        } => SelectionDispatchOutcome::Handled {
+            accepted: selection::add_selection_target(
                 request_id,
                 origin,
                 target,
@@ -145,24 +150,24 @@ pub(super) fn apply_selection_command(
                 selected_prim,
                 selected_targets,
                 scene_index,
-            );
-            None
-        }
+            ),
+        },
         ViewportCommand::AddSelectionTargets { targets, primary } => {
-            selection::add_selection_targets(
-                request_id,
-                origin,
-                targets,
-                primary,
-                outbox,
-                selected_prim,
-                selected_targets,
-                scene_index,
-            );
-            None
+            SelectionDispatchOutcome::Handled {
+                accepted: selection::add_selection_targets(
+                    request_id,
+                    origin,
+                    targets,
+                    primary,
+                    outbox,
+                    selected_prim,
+                    selected_targets,
+                    scene_index,
+                ),
+            }
         }
-        ViewportCommand::RemoveSelectionTarget { target } => {
-            selection::remove_selection_target(
+        ViewportCommand::RemoveSelectionTarget { target } => SelectionDispatchOutcome::Handled {
+            accepted: selection::remove_selection_target(
                 request_id,
                 origin,
                 target,
@@ -170,11 +175,10 @@ pub(super) fn apply_selection_command(
                 selected_prim,
                 selected_targets,
                 scene_index,
-            );
-            None
-        }
-        ViewportCommand::RemoveSelectionTargets { targets } => {
-            selection::remove_selection_targets(
+            ),
+        },
+        ViewportCommand::RemoveSelectionTargets { targets } => SelectionDispatchOutcome::Handled {
+            accepted: selection::remove_selection_targets(
                 request_id,
                 origin,
                 targets,
@@ -182,13 +186,17 @@ pub(super) fn apply_selection_command(
                 selected_prim,
                 selected_targets,
                 scene_index,
-            );
-            None
-        }
-        ViewportCommand::ClearSelection => {
-            selection::clear_selection(request_id, origin, outbox, selected_prim, selected_targets);
-            None
-        }
-        command => Some((command, request_id)),
+            ),
+        },
+        ViewportCommand::ClearSelection => SelectionDispatchOutcome::Handled {
+            accepted: selection::clear_selection(
+                request_id,
+                origin,
+                outbox,
+                selected_prim,
+                selected_targets,
+            ),
+        },
+        command => SelectionDispatchOutcome::Unhandled(command, request_id),
     }
 }

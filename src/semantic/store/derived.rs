@@ -288,6 +288,25 @@ where
     Ok(rebuilt)
 }
 
+/// Loads a previously persisted [`SemanticComparisonResult`] from the derived
+/// Turso cache using its canonical comparison identity key string.
+///
+/// Fails closed on any schema, recipe-version, or canonical-key mismatch and
+/// returns `Ok(None)` without mutating disk when the cache file or entry does
+/// not exist.
+pub(crate) async fn load_cached_comparison_by_key(
+    database_path: &Path,
+    comparison_identity_key: &str,
+) -> Result<Option<SemanticComparisonResult>> {
+    if !database_path.is_file() {
+        return Ok(None);
+    }
+    let store = TursoSemanticStore::open(database_path).await?;
+    store
+        .get_comparison_result_by_key(comparison_identity_key)
+        .await
+}
+
 /// Loads a cached [`SemanticComparisonResult`] from the rebuildable Turso store
 /// or computes it via [`usd_diff::compare_derived_indices`] on miss, corruption,
 /// or unavailability.

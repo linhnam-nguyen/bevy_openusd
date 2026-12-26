@@ -20,6 +20,7 @@ use crate::document::runtime::authority::ProjectRuntimeLiveSummary;
 use crate::history::commit::scope_paths::is_excluded;
 use crate::project::service::ProjectApplicationService;
 
+pub(crate) use cache_executor::TursoCacheExecutor;
 pub(crate) use compare::compare_revisions;
 pub(crate) use dag::commit_graph;
 

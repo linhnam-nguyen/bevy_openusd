@@ -43,6 +43,12 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub candidate: Option<ResMut<'w, crate::viewport::stage::CandidateReadModel>>,
     pub timeline_interaction: crate::viewport::navigation::input::ViewerInteractionGate<'w>,
     pub classification_color_plan: Option<ResMut<'w, ClassificationColorPlan>>,
+    pub comparison_presentation:
+        Option<ResMut<'w, crate::comparison::presentation::ComparisonPresentationState>>,
+    pub comparison_acquisition:
+        Option<Res<'w, crate::comparison::presentation::ComparisonAcquisitionRuntime>>,
+    pub recovery_settings: Option<Res<'w, crate::document::stages::recovery::RecoverySettings>>,
+    pub gpu_instancing: Option<Res<'w, usd_bevy::route::gpu_instancing::UsdGpuInstancing>>,
     pub viewer_settings: ResMut<'w, super::super::ViewerSettingsState>,
     pub sampling: ResMut<'w, SamplingCoordinatorState>,
     pub dlss: Res<'w, DlssCapability>,

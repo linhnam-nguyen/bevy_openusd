@@ -4,6 +4,8 @@
 //! Shaded restores each mesh's current authored material handle, while
 //! Wireframe continues to use Bevy's native wireframe configuration.
 
+use std::collections::HashSet;
+
 use super::material::SurfaceVariants;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
@@ -12,7 +14,7 @@ use usd_bevy::route::instancer::UsdPrototypePart;
 use usd_bevy::route::material::ProjectedSourceMaterial;
 use viewport_protocol::RenderMode;
 
-use super::DisplayToggles;
+use super::{DisplayToggles, ProductMaterialOverride};
 use crate::viewport::navigation::selection::SelectionBaseMaterial;
 use crate::viewport::rendering::scene::projection_work::{
     DirectProjectionWork, ProjectionBatch, ProjectionWork,
@@ -69,6 +71,8 @@ pub(super) fn apply_render_mode(
     commands: Commands,
     materials: ResMut<Assets<StandardMaterial>>,
     sources: Query<&ProjectedSourceMaterial>,
+    product_overrides: Query<&ProductMaterialOverride>,
+    removed_product_overrides: RemovedComponents<ProductMaterialOverride>,
     prims: ParamSet<(
         Query<
             (
@@ -114,8 +118,29 @@ pub(super) fn apply_render_mode(
         prims,
         materials,
         sources,
+        product_overrides,
+        removed_product_overrides,
         &mut DirectProjectionWork,
     );
+}
+
+fn restore_authored_surface(
+    entity: Entity,
+    mut material: Mut<MeshMaterial3d<StandardMaterial>>,
+    original: &OriginalRenderMaterial,
+    selection_base: Option<Mut<SelectionBaseMaterial>>,
+    source: Option<&ProjectedSourceMaterial>,
+    commands: &mut Commands,
+) {
+    let source = source.map(|source| &source.0).unwrap_or(&original.0);
+    if let Some(mut selection_base) = selection_base {
+        if selection_base.0 != *source {
+            selection_base.0 = source.clone();
+        }
+    } else if material.0 != *source {
+        material.0 = source.clone();
+    }
+    commands.entity(entity).remove::<OriginalRenderMaterial>();
 }
 
 // Keep the borrowed ECS components and asset/command owners explicit: grouping
@@ -204,8 +229,12 @@ fn apply_render_mode_core(
     )>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     sources: Query<&ProjectedSourceMaterial>,
+    product_overrides: Query<&ProductMaterialOverride>,
+    mut removed_product_overrides: RemovedComponents<ProductMaterialOverride>,
     work: &mut impl ProjectionWork,
 ) {
+    // Always drain removals every frame so stale events never accumulate.
+    let removed_overrides: HashSet<Entity> = removed_product_overrides.read().collect();
     let desired = toggles.renderer.render_mode;
     let mode_changed = projection.last_mode != desired;
 
@@ -220,6 +249,9 @@ fn apply_render_mode_core(
                 ProjectionBatch::MaterialTransition,
                 &mut prims,
                 |(entity, material, original, selection_base)| {
+                    if product_overrides.get(entity).is_ok() {
+                        return;
+                    }
                     apply_uniform_surface(
                         entity,
                         material,
@@ -239,22 +271,24 @@ fn apply_render_mode_core(
             // Ray Traced is rejected by the B2 protocol validator and remains
             // a B3 capability. If an internal caller places it in this state,
             // restore the authored material without claiming ray tracing.
+            // Entities still holding ProductMaterialOverride retain their
+            // OriginalRenderMaterial marker so they restore cleanly once the
+            // override clears.
             work.execute(
                 ProjectionBatch::MaterialRestore,
                 &mut prims,
-                |(entity, mut material, original, selection_base)| {
-                    let source = sources
-                        .get(entity)
-                        .map(|source| &source.0)
-                        .unwrap_or(&original.0);
-                    if let Some(mut selection_base) = selection_base {
-                        if selection_base.0 != *source {
-                            selection_base.0 = source.clone();
-                        }
-                    } else if material.0 != *source {
-                        material.0 = source.clone();
+                |(entity, material, original, selection_base)| {
+                    if product_overrides.get(entity).is_ok() {
+                        return;
                     }
-                    commands.entity(entity).remove::<OriginalRenderMaterial>();
+                    restore_authored_surface(
+                        entity,
+                        material,
+                        original,
+                        selection_base,
+                        sources.get(entity).ok(),
+                        &mut commands,
+                    );
                 },
             );
         }
@@ -266,25 +300,87 @@ fn apply_render_mode_core(
         let Some(uniform) = uniform.as_ref() else {
             return;
         };
-        let mut prims = prims.p1();
-        work.execute(
-            ProjectionBatch::MaterialIncremental,
-            &mut prims,
-            |(entity, material, original, selection_base)| {
-                apply_uniform_surface(
-                    entity,
-                    material,
-                    original,
-                    selection_base,
-                    sources.get(entity).ok(),
-                    uniform,
-                    &mut projection.variants,
-                    &mut materials,
-                    &mut commands,
-                );
-            },
-        );
+        let mut applied_entities = HashSet::new();
+        {
+            let mut prims = prims.p1();
+            work.execute(
+                ProjectionBatch::MaterialIncremental,
+                &mut prims,
+                |(entity, material, original, selection_base)| {
+                    if product_overrides.get(entity).is_ok() {
+                        return;
+                    }
+                    applied_entities.insert(entity);
+                    apply_uniform_surface(
+                        entity,
+                        material,
+                        original,
+                        selection_base,
+                        sources.get(entity).ok(),
+                        uniform,
+                        &mut projection.variants,
+                        &mut materials,
+                        &mut commands,
+                    );
+                },
+            );
+        }
+        if !removed_overrides.is_empty() {
+            let mut all_prims = prims.p0();
+            let pending_removed: Vec<Entity> = removed_overrides
+                .into_iter()
+                .filter(|entity| {
+                    !applied_entities.contains(entity) && product_overrides.get(*entity).is_err()
+                })
+                .collect();
+            for entity in pending_removed {
+                if let Ok((entity, material, original, selection_base)) = all_prims.get_mut(entity)
+                {
+                    work.execute(
+                        ProjectionBatch::MaterialIncremental,
+                        [(entity, material, original, selection_base)],
+                        |(entity, material, original, selection_base)| {
+                            apply_uniform_surface(
+                                entity,
+                                material,
+                                original,
+                                selection_base,
+                                sources.get(entity).ok(),
+                                uniform,
+                                &mut projection.variants,
+                                &mut materials,
+                                &mut commands,
+                            );
+                        },
+                    );
+                }
+            }
+        }
         projection.variants.prune();
+    } else {
+        let mut restore_prims = prims.p2();
+        let has_deferred_restore = restore_prims
+            .iter()
+            .any(|(entity, _, _, _)| product_overrides.get(entity).is_err());
+        if has_deferred_restore {
+            work.execute(
+                ProjectionBatch::MaterialRestore,
+                restore_prims
+                    .iter_mut()
+                    .filter(|(entity, _, _, _)| product_overrides.get(*entity).is_err()),
+                |(entity, material, original, selection_base)| {
+                    restore_authored_surface(
+                        entity,
+                        material,
+                        original,
+                        selection_base,
+                        sources.get(entity).ok(),
+                        &mut commands,
+                    );
+                },
+            );
+            projection.variants.prune();
+        }
     }
 }
 

@@ -27,8 +27,10 @@ pub use hierarchy::{
 
 pub use commands::{ViewportCommand, ViewportCommandEnvelope};
 pub use comparison::{
-    ComparisonLegendRole, ComparisonPresentationFilter, ComparisonPresentationIntent,
-    ComparisonPresentationMode, ComparisonPresentationReadModel,
+    ComparisonAvailabilitySummary, ComparisonLegendColorSpec, ComparisonLegendRole,
+    ComparisonPresentationFilter, ComparisonPresentationIntent, ComparisonPresentationMode,
+    ComparisonPresentationReadModel, ComparisonSide, HistoricalBimProperty,
+    HistoricalGeometryAvailabilityStatus, HistoricalSelectionReadModel,
 };
 pub use constants::{
     DEFAULT_SCENE_PAGE_SIZE, DEFAULT_SCENE_SEARCH_PAGE_SIZE, MAX_CLASSIFICATION_COLOR_ENTRIES,

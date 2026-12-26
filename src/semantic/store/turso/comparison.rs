@@ -160,6 +160,67 @@ impl TursoSemanticStore {
         Ok(Some(result))
     }
 
+    /// Looks up a cached [`SemanticComparisonResult`] by its canonical
+    /// comparison identity key string, failing closed on any version or
+    /// canonical-key mismatch.
+    pub(in crate::semantic::store) async fn get_comparison_result_by_key(
+        &self,
+        comparison_identity_key: &str,
+    ) -> Result<Option<SemanticComparisonResult>> {
+        let comparison_id = comparison_id_hex_from_key(comparison_identity_key);
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT engine_recipe_version, schema_version, result_json
+                   FROM derived_comparisons
+                  WHERE comparison_id = ?1",
+                turso::params![comparison_id.clone()],
+            )
+            .await
+            .with_context(|| format!("querying derived comparison {comparison_id} by key"))?;
+        let Some(row) = rows
+            .next()
+            .await
+            .with_context(|| format!("reading derived comparison row {comparison_id}"))?
+        else {
+            return Ok(None);
+        };
+
+        let engine_recipe_version: i64 = row
+            .get(0)
+            .context("decoding derived comparison engine_recipe_version column")?;
+        let schema_version: i64 = row
+            .get(1)
+            .context("decoding derived comparison schema_version column")?;
+        let result_json: String = row
+            .get(2)
+            .context("decoding derived comparison result_json column")?;
+
+        ensure!(
+            engine_recipe_version == i64::from(COMPARISON_ENGINE_RECIPE_VERSION)
+                && schema_version == i64::from(COMPARISON_RESULT_SCHEMA_VERSION),
+            "derived comparison {comparison_id} indexed versions do not match supported versions"
+        );
+
+        let result: SemanticComparisonResult = serde_json::from_str(&result_json)
+            .with_context(|| format!("deserializing derived comparison {comparison_id}"))?;
+        ensure!(
+            result.identity.recipe.schema_version == COMPARISON_RESULT_SCHEMA_VERSION,
+            "derived comparison {comparison_id} payload schema version {} is unsupported",
+            result.identity.recipe.schema_version
+        );
+        ensure!(
+            result.identity.recipe.engine_recipe_version == COMPARISON_ENGINE_RECIPE_VERSION,
+            "derived comparison {comparison_id} payload engine recipe version {} is unsupported",
+            result.identity.recipe.engine_recipe_version
+        );
+        ensure!(
+            result.identity.to_canonical_key() == comparison_identity_key,
+            "derived comparison {comparison_id} payload canonical key does not match requested key"
+        );
+        Ok(Some(result))
+    }
+
     /// Surgically deletes cached comparison rows matching `expected` in a single
     /// transaction, leaving `snapshots` and `derived_indices` untouched.
     pub(in crate::semantic::store) async fn purge_comparison_results_for_identity(
@@ -190,9 +251,13 @@ impl TursoSemanticStore {
 }
 
 fn comparison_id_hex(identity: &ComparisonIdentity) -> String {
+    comparison_id_hex_from_key(&identity.to_canonical_key())
+}
+
+fn comparison_id_hex_from_key(canonical_key: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(COMPARISON_ID_DOMAIN);
-    hasher.update(identity.to_canonical_key().as_bytes());
+    hasher.update(canonical_key.as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 

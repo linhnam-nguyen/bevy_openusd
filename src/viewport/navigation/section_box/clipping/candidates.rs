@@ -15,7 +15,8 @@ use usd_bevy::{UsdLocalExtent, UsdPrimRef};
 
 use super::super::SectionBoxState;
 use super::mesh_bounds::{MAX_BOUND_VERTICES_PER_UPDATE, MeshBoundsSources};
-use super::{SectionClipDiagnostics, SectionClipProjectionState};
+use super::{OverlayClipCandidate, SectionClipDiagnostics, SectionClipProjectionState};
+use crate::viewport::presentation::ProductMaterialOverride;
 use crate::viewport::rendering::residency::GeneratedLodSource;
 
 type ProjectedMesh = With<Mesh3d>;
@@ -33,6 +34,7 @@ pub(super) struct CropGeometry<'w, 's> {
             Has<GeneratedLodSource>,
             Has<UsdPrimRef>,
             Has<UsdPrototypePart>,
+            Has<OverlayClipCandidate>,
             Has<SkinnedMesh>,
             Has<MeshMorphWeights>,
         ),
@@ -70,6 +72,7 @@ pub(super) struct CropGeometry<'w, 's> {
                 Changed<Aabb>,
                 Changed<UsdLocalExtent>,
                 Changed<ProjectedSourceMaterial>,
+                Changed<ProductMaterialOverride>,
                 Changed<SkinnedMesh>,
                 Changed<MeshMorphWeights>,
                 Changed<MeshMaterial3d<StandardMaterial>>,
@@ -77,6 +80,7 @@ pub(super) struct CropGeometry<'w, 's> {
                 Changed<GeneratedLodSource>,
                 Added<UsdPrimRef>,
                 Added<UsdPrototypePart>,
+                Added<OverlayClipCandidate>,
             )>,
         ),
     >,
@@ -87,10 +91,12 @@ pub(super) struct CropGeometry<'w, 's> {
     removed_aabb: RemovedComponents<'w, 's, Aabb>,
     removed_extent: RemovedComponents<'w, 's, UsdLocalExtent>,
     removed_source: RemovedComponents<'w, 's, ProjectedSourceMaterial>,
+    removed_product_override: RemovedComponents<'w, 's, ProductMaterialOverride>,
     removed_lod: RemovedComponents<'w, 's, GeneratedLodSource>,
     removed_layers: RemovedComponents<'w, 's, RenderLayers>,
     removed_prim: RemovedComponents<'w, 's, UsdPrimRef>,
     removed_part: RemovedComponents<'w, 's, UsdPrototypePart>,
+    removed_overlay_clip: RemovedComponents<'w, 's, OverlayClipCandidate>,
     layers: Query<'w, 's, Option<&'static RenderLayers>>,
 }
 
@@ -212,10 +218,12 @@ pub(super) fn reconcile(
     geometric_dirty.extend(geometry.removed_lod.read());
     geometric_dirty.extend(geometry.removed_prim.read());
     geometric_dirty.extend(geometry.removed_part.read());
+    geometric_dirty.extend(geometry.removed_overlay_clip.read());
     dirty.extend(geometric_dirty.iter().copied());
     dirty.extend(geometry.removed_standard.read());
     dirty.extend(geometry.removed_clip.read());
     dirty.extend(geometry.removed_source.read());
+    dirty.extend(geometry.removed_product_override.read());
     dirty.extend(geometry.removed_layers.read());
     projection.crop_planes = crop.map(|pose| pose.clip_planes.planes);
     projection.section_planes = section.map(|pose| pose.clip_planes.planes);
@@ -241,8 +249,8 @@ pub(super) fn reconcile(
     // Otherwise only changed/removed occurrences and actual asset users enter.
     for &entity in &dirty {
         let id = geometry.all.get(entity).ok().and_then(
-            |(_, mesh, _, _, lod, prim, part, skin, morph)| {
-                let required = (crop.is_some() && (prim || part))
+            |(_, mesh, _, _, lod, prim, part, overlay_clip, skin, morph)| {
+                let required = (crop.is_some() && (prim || part || overlay_clip))
                     || (section.is_some() && projection.section_meshes.contains(&entity));
                 (required && !lod && !skin && !morph).then_some(mesh.0.id())
             },
@@ -266,10 +274,10 @@ pub(super) fn reconcile(
         let old_geometry = projection.requires_geometry(entity);
         let old_outside = projection.is_outside(entity);
         let was_pending = projection.geometry_pending.contains(&entity);
-        if let Ok((_, mesh, global, layers, lod, prim, part, skin, morph)) =
+        if let Ok((_, mesh, global, layers, lod, prim, part, overlay_clip, skin, morph)) =
             geometry.all.get(entity)
         {
-            let crop = crop.filter(|_| prim || part || lod);
+            let crop = crop.filter(|_| prim || part || lod || overlay_clip);
             let section = section.filter(|_| projection.section_meshes.contains(&entity));
             // Neither reduced LOD bounds nor rest-pose bounds qualify the
             // original/deformed geometry. Keep these on the exact clip path.

@@ -6,6 +6,8 @@ use bevy::prelude::*;
 
 use super::SolariCapability;
 use crate::viewport::presentation::DisplayToggles;
+#[cfg(feature = "solari")]
+use crate::viewport::presentation::PresentationVisualCompatibility;
 use viewport_protocol::RenderMode;
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,13 +36,25 @@ pub(super) fn activate_proof_mode(
 }
 
 #[cfg(feature = "solari")]
+fn solari_presentation_enabled(
+    capability: &SolariCapability,
+    toggles: &DisplayToggles,
+    compat: Option<&PresentationVisualCompatibility>,
+) -> bool {
+    !compat.is_some_and(|compat| compat.block_solari_ray_tracing)
+        && capability.supported()
+        && toggles.renderer.render_mode == RenderMode::RayTraced
+}
+
+#[cfg(feature = "solari")]
 pub(super) fn sync_solari_camera(
     capability: Res<SolariCapability>,
     toggles: Res<DisplayToggles>,
+    compat: Option<Res<PresentationVisualCompatibility>>,
     mut commands: Commands,
     cameras: Query<(Entity, Option<&bevy::solari::prelude::SolariLighting>), With<Camera3d>>,
 ) {
-    let enabled = capability.supported() && toggles.renderer.render_mode == RenderMode::RayTraced;
+    let enabled = solari_presentation_enabled(&capability, &toggles, compat.as_deref());
     for (entity, lighting) in &cameras {
         match (enabled, lighting.is_some()) {
             (true, false) => {
@@ -70,6 +84,7 @@ pub(super) fn sync_solari_camera() {}
 pub(super) fn sync_solari_proof_meshes(
     capability: Res<SolariCapability>,
     toggles: Res<DisplayToggles>,
+    compat: Option<Res<PresentationVisualCompatibility>>,
     mut commands: Commands,
     meshes: Query<
         (
@@ -83,7 +98,7 @@ pub(super) fn sync_solari_proof_meshes(
         ),
     >,
 ) {
-    let enabled = capability.supported() && toggles.renderer.render_mode == RenderMode::RayTraced;
+    let enabled = solari_presentation_enabled(&capability, &toggles, compat.as_deref());
     for (entity, mesh, raytracing_mesh) in &meshes {
         if enabled && raytracing_mesh.is_none() {
             commands

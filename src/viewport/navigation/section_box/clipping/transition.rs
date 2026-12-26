@@ -21,8 +21,8 @@ use super::{
     SectionClipPresentationKey, SectionClipProjectionState, SectionClipUnderlyingMaterial,
     SurfaceVariantKey,
 };
-use crate::viewport::presentation::ViewerSettingsState;
 use crate::viewport::presentation::material::{PreparedOrdinaryVariant, matches_material_snapshot};
+use crate::viewport::presentation::{ProductMaterialOverride, ViewerSettingsState};
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::visualization::{DisplayToggles, OriginalRenderMaterial};
 use crate::viewport::stage::StageInfo;
@@ -130,6 +130,7 @@ pub(super) struct SurfaceBindingSnapshot {
     // Bitwise identity keeps the existing Eq contract even for nonfinite poses.
     world_transform: Option<[u32; 16]>,
     source: Option<AssetId<StandardMaterial>>,
+    product_override: Option<AssetId<StandardMaterial>>,
     standard: Option<AssetId<StandardMaterial>>,
     wrapper: Option<AssetId<SectionClipMaterial>>,
     underlying: Option<AssetId<StandardMaterial>>,
@@ -154,6 +155,9 @@ impl SurfaceBindingSnapshot {
             source: entity
                 .get::<ProjectedSourceMaterial>()
                 .map(|source| source.0.id()),
+            product_override: entity
+                .get::<ProductMaterialOverride>()
+                .map(|override_mat| override_mat.0.id()),
             standard: entity
                 .get::<MeshMaterial3d<StandardMaterial>>()
                 .map(|material| material.0.id()),

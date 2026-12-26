@@ -533,7 +533,12 @@ impl ViewportReadModelState {
                 }
             }
             // Comparison presentation is read-only and never mutates stage state.
-            ViewportEvent::ComparisonPresentationChanged { .. } => {}
+            ViewportEvent::ComparisonPresentationChanged { state } => {
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.comparison_presentation =
+                        state.active.is_some().then(|| state.clone());
+                }
+            }
             ViewportEvent::ViewerSettingsChanged { settings } => {
                 if let Some(snapshot) = &mut self.snapshot {
                     snapshot.viewer_settings = settings.clone();

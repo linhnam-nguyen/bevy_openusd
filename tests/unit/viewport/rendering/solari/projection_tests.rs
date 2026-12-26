@@ -339,3 +339,153 @@ fn unchanged_large_scene_processes_zero_projection_entities_on_idle() {
         0
     );
 }
+
+#[cfg(feature = "solari")]
+#[test]
+fn presentation_visual_compatibility_suspends_and_restores_solari_projection_and_camera() {
+    use crate::viewport::presentation::PresentationVisualCompatibility;
+    use bevy::core_pipeline::prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass};
+
+    let mut app = App::new();
+    app.add_message::<bevy::asset::AssetEvent<Mesh>>();
+    app.init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>();
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(
+        Sphere::new(0.5)
+            .mesh()
+            .build()
+            .with_generated_tangents()
+            .expect("test sphere must provide generated tangents"),
+    );
+    let material = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let usd_entity = app
+        .world_mut()
+        .spawn((
+            UsdPrimRef::new("/World/Supported"),
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+        ))
+        .id();
+    let proof_entity = app
+        .world_mut()
+        .spawn((
+            proof::SolariProofMesh,
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+        ))
+        .id();
+    let camera_entity = app.world_mut().spawn(Camera3d::default()).id();
+
+    app.insert_resource(SolariCapability {
+        compiled: true,
+        device_supported: true,
+        scene_eligible: true,
+    })
+    .init_resource::<SolariProjectionState>()
+    .init_resource::<SolariProjectionDiagnostics>()
+    .init_resource::<PresentationVisualCompatibility>()
+    .insert_resource(DisplayToggles {
+        renderer: viewport_protocol::RendererConfiguration {
+            render_mode: viewport_protocol::RenderMode::RayTraced,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .add_systems(
+        Update,
+        (
+            sync_solari_usd_projection,
+            sync_solari_proof_meshes,
+            sync_solari_camera,
+        )
+            .chain(),
+    );
+
+    // 1. Active RayTraced without presentation block -> Solari markers and lighting attached.
+    app.update();
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::RaytracingMesh3d>(usd_entity)
+            .is_some(),
+        "eligible USD mesh must receive RaytracingMesh3d when unblocked"
+    );
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::RaytracingMesh3d>(proof_entity)
+            .is_some(),
+        "Solari proof mesh must receive RaytracingMesh3d when unblocked"
+    );
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::SolariLighting>(camera_entity)
+            .is_some(),
+        "Camera3d must receive SolariLighting when unblocked"
+    );
+
+    // 2. Blocking Solari via PresentationVisualCompatibility removes RaytracingMesh3d
+    // and SolariLighting (+ prepasses) without mutating DisplayToggles.render_mode.
+    app.world_mut()
+        .resource_mut::<PresentationVisualCompatibility>()
+        .block_solari_ray_tracing = true;
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<DisplayToggles>()
+            .renderer
+            .render_mode,
+        viewport_protocol::RenderMode::RayTraced,
+        "blocking Solari must preserve the user's configured render mode"
+    );
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::RaytracingMesh3d>(usd_entity)
+            .is_none(),
+        "USD mesh RaytracingMesh3d must be removed while Solari is blocked"
+    );
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::RaytracingMesh3d>(proof_entity)
+            .is_none(),
+        "proof mesh RaytracingMesh3d must be removed while Solari is blocked"
+    );
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::SolariLighting>(camera_entity)
+            .is_none(),
+        "Camera3d SolariLighting must be removed while Solari is blocked"
+    );
+    assert!(app.world().get::<DeferredPrepass>(camera_entity).is_none());
+    assert!(app.world().get::<DepthPrepass>(camera_entity).is_none());
+    assert!(
+        app.world()
+            .get::<MotionVectorPrepass>(camera_entity)
+            .is_none()
+    );
+
+    // 3. Clearing block_solari_ray_tracing restores both RaytracingMesh3d and SolariLighting.
+    app.world_mut()
+        .resource_mut::<PresentationVisualCompatibility>()
+        .block_solari_ray_tracing = false;
+    app.update();
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::RaytracingMesh3d>(usd_entity)
+            .is_some(),
+        "USD mesh RaytracingMesh3d must be restored after clearing block"
+    );
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::RaytracingMesh3d>(proof_entity)
+            .is_some(),
+        "proof mesh RaytracingMesh3d must be restored after clearing block"
+    );
+    assert!(
+        app.world()
+            .get::<bevy::solari::prelude::SolariLighting>(camera_entity)
+            .is_some(),
+        "Camera3d SolariLighting must be restored after clearing block"
+    );
+}

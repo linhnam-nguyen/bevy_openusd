@@ -819,6 +819,7 @@ fn audit_material_routes(
         diagnostics,
         renderables,
         sources,
+        product_overrides,
         standard_materials,
         ..
     } = params;
@@ -832,10 +833,11 @@ fn audit_material_routes(
             projection.pending.extend([entity]);
             continue;
         };
-        let current = sources
+        let current = product_overrides
             .get(entity)
             .ok()
-            .map(|source| source.0.id())
+            .map(|override_mat| override_mat.0.id())
+            .or_else(|| sources.get(entity).ok().map(|source| source.0.id()))
             .or_else(|| original.map(|material| material.0.id()))
             .or_else(|| base.map(|material| material.0.id()))
             .or_else(|| standard.map(|material| material.0.id()))
@@ -897,6 +899,7 @@ fn reconcile_surfaces(
         clip_materials,
         renderables,
         sources,
+        product_overrides,
         parents,
         ..
     } = params;
@@ -1002,10 +1005,12 @@ fn reconcile_surfaces(
         if diagnostics.foreign_owned_entities.remove(&entity) {
             diagnostics.unsupported_entities.remove(&entity);
         }
+        let product_override = product_overrides.get(entity).ok();
         let source = sources.get(entity).ok();
+        let has_effective_source = product_override.is_some() || source.is_some();
         // A live authored source can recover the standard route even after
         // a competing owner has released its explicit claim.
-        if standard.is_none() && clip.is_none() && underlying.is_none() && source.is_none() {
+        if standard.is_none() && clip.is_none() && underlying.is_none() && !has_effective_source {
             if desired {
                 diagnostics.unsupported_entities.insert(entity);
             }
@@ -1017,8 +1022,9 @@ fn reconcile_surfaces(
             ));
             continue;
         }
-        let Some(current) = source
-            .map(|source| source.0.clone())
+        let Some(current) = product_override
+            .map(|override_mat| override_mat.0.clone())
+            .or_else(|| source.map(|source| source.0.clone()))
             .or_else(|| standard.map(|material| material.0.clone()))
             .or_else(|| underlying.map(|material| material.0.clone()))
         else {
@@ -1069,20 +1075,24 @@ fn reconcile_surfaces(
         };
         let composed = compose_clipped_route(
             current,
-            if source.is_some() { None } else { original },
-            if source.is_some() {
+            if has_effective_source { None } else { original },
+            if has_effective_source {
                 None
             } else {
                 selection_base
             },
-            source.is_none() && selection_override.is_some(),
+            !has_effective_source && selection_override.is_some(),
             selection.color_change_enabled || force_color(entity),
             selection_handle,
             selected,
             selection.hover_color_change_enabled,
             hover_handle,
             hovered,
-            mode,
+            if product_override.is_some() {
+                RenderMode::Shaded
+            } else {
+                mode
+            },
             uniform_handle,
         );
         let requested_key = surface_variant_key(&composed, entity_uniform, entity_opacity);

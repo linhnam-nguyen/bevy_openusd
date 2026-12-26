@@ -10,8 +10,9 @@ use crate::viewport::rendering::scene::{
 };
 use crate::viewport::stage::{LoaderTuning, Spawned, StageInfo};
 use viewport_protocol::{
-    CameraOrientationReadModel, EditorOperation, RuntimeMutationBatch, SelectionReadModel,
-    ViewerSettingsReadModel, ViewportEvent, ViewportEventEnvelope,
+    CameraOrientationReadModel, ComparisonPresentationReadModel, EditorOperation,
+    RuntimeMutationBatch, SelectionReadModel, ViewerSettingsReadModel, ViewportEvent,
+    ViewportEventEnvelope,
 };
 
 /// Publishes the authoritative net selection change without repeating the
@@ -56,6 +57,7 @@ pub(in crate::api::bridge) fn emit_snapshot(
     toggles: &DisplayToggles,
     tuning: &LoaderTuning,
     physics_running: bool,
+    comparison_presentation: Option<ComparisonPresentationReadModel>,
 ) {
     outbox.push(ViewportEventEnvelope::new(
         Some(request_id),
@@ -74,6 +76,7 @@ pub(in crate::api::bridge) fn emit_snapshot(
                 toggles,
                 tuning,
                 physics_running,
+                comparison_presentation,
             )),
         },
     ));

@@ -54,6 +54,7 @@ impl Plugin for ViewportBridgePlugin {
             .init_resource::<BimClassificationFieldCatalogueState>()
             .init_resource::<SelectedTargets>()
             .init_resource::<ClassificationColorPlan>()
+            .init_resource::<crate::comparison::presentation::ComparisonPresentationState>()
             .init_resource::<ViewerSettingsState>()
             .init_resource::<SemanticWorkingStore>()
             .init_resource::<RuntimeDeliveryRuntime>()
@@ -244,6 +245,11 @@ pub(crate) fn product_stage_lifecycle_hooks() -> crate::viewport::stage::Product
             {
                 diff.reset_for_activation();
             }
+            if let Some(mut comparison) =
+                world.get_resource_mut::<crate::comparison::presentation::ComparisonPresentationState>()
+            {
+                comparison.reset_for_activation(activation_generation);
+            }
             if let Some(mut catalogue) =
                 world.get_resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
             {
@@ -260,6 +266,11 @@ pub(crate) fn product_stage_lifecycle_hooks() -> crate::viewport::stage::Product
                 world.get_resource_mut::<crate::semantic::viewport::SemanticDiffState>()
             {
                 diff.reset_for_activation();
+            }
+            if let Some(mut comparison) =
+                world.get_resource_mut::<crate::comparison::presentation::ComparisonPresentationState>()
+            {
+                comparison.reset_for_activation(activation_generation);
             }
             if let Some(mut catalogue) =
                 world.get_resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()

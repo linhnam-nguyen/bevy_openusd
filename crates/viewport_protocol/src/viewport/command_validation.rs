@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use super::bim::validate_bim_mutation_batch;
 use super::commands::ViewportCommand;
+use super::comparison::validate_historical_occurrence_selection;
 use super::constants::MAX_EDITOR_TEXT_BYTES;
 use super::hierarchy::HierarchyNodeId;
 use super::read_models::{SceneAnchor, SelectionReadModel};
@@ -168,6 +169,12 @@ impl ViewportCommand {
                 if let Some(intent) = intent {
                     intent.validate()?;
                 }
+            }
+            Self::SelectHistoricalOccurrence {
+                occurrence_key,
+                side,
+            } => {
+                validate_historical_occurrence_selection(occurrence_key.as_deref(), *side)?;
             }
             Self::DefinePrim {
                 path: value,

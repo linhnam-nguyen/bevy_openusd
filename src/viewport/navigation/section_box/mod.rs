@@ -33,7 +33,7 @@ mod visualization;
 
 pub(crate) use bounds::aggregate_selection_bounds;
 pub(crate) use clipping::{
-    SectionClipDiagnostics, SectionClipMaterial, SectionClipProjectionState,
+    OverlayClipCandidate, SectionClipDiagnostics, SectionClipMaterial, SectionClipProjectionState,
     SectionClipUnderlyingMaterial, register_embedded_shaders, sync_section_box_clipping,
 };
 pub(crate) use face::{SectionBoxFace, SectionBoxFaceDrag, resize_section_box_face};

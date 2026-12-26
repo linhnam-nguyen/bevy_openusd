@@ -32,6 +32,94 @@ use crate::viewport::presentation::queues::CommandOrigin;
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use viewport_protocol::viewport::interaction::{InteractionStamp, RectangleSelectionIntent};
 
+/// Neutral marker allowing presentation overlays (such as historical comparison
+/// ghosts) to participate in exact ray picking without importing product
+/// modules into generic viewport selection.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub(crate) struct OverlayPickTarget;
+
+/// Nearest hovered presentation overlay resolved during exact ray picking.
+#[derive(Resource, Default, Debug, Clone)]
+pub(crate) struct HoveredOverlayPick {
+    entity: Option<Entity>,
+    world_point: Option<[f32; 3]>,
+}
+
+/// One completed click targeting a presentation overlay rather than a live
+/// editable scene anchor.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayPickEvent {
+    pub(crate) entity: Entity,
+    pub(crate) world_point: [f32; 3],
+    pub(crate) origin: CommandOrigin,
+}
+
+/// Single-slot handoff from generic click resolution to the active overlay owner.
+#[derive(Resource, Default, Debug, Clone)]
+pub(crate) struct ClickedOverlayPick {
+    pending: Option<OverlayPickEvent>,
+}
+
+impl ClickedOverlayPick {
+    pub(crate) fn take(&mut self) -> Option<OverlayPickEvent> {
+        self.pending.take()
+    }
+}
+
+fn clear_hovered_overlay(hovered: Option<&mut HoveredOverlayPick>) {
+    if let Some(hovered) = hovered {
+        hovered.entity = None;
+        hovered.world_point = None;
+    }
+}
+
+fn set_hovered_overlay(
+    hovered: Option<&mut HoveredOverlayPick>,
+    entity: Entity,
+    world_point: [f32; 3],
+) {
+    if let Some(hovered) = hovered {
+        hovered.entity = Some(entity);
+        hovered.world_point = Some(world_point);
+    }
+}
+
+fn pick_nearest_overlay(
+    targets: &Query<
+        (Entity, &Mesh3d, &GlobalTransform, &InheritedVisibility),
+        With<OverlayPickTarget>,
+    >,
+    ray: Ray3d,
+    meshes: &Assets<Mesh>,
+    section_clip: Option<&SectionClipProjectionState>,
+    clipped: &Query<&MeshMaterial3d<SectionClipMaterial>>,
+    clip_materials: Option<&Assets<SectionClipMaterial>>,
+) -> Option<(Entity, f32)> {
+    let mut nearest: Option<(Entity, f32)> = None;
+    for (entity, mesh3d, transform, visibility) in targets {
+        if !visibility.get() || section_clip.is_some_and(|clip| clip.is_excluded(entity)) {
+            continue;
+        }
+        let Some(mesh) = meshes.get(&mesh3d.0) else {
+            continue;
+        };
+        let clipped_mat = clipped
+            .get(entity)
+            .ok()
+            .and_then(|handle| clip_materials.and_then(|assets| assets.get(&handle.0)));
+        let hit = nearest_section_clip_triangle(ray, mesh, transform, None, |point| {
+            section_clip.is_none_or(|clip| clip.keeps_occurrence_point(entity, point))
+                && clipped_mat.is_none_or(|mat| mat.extension.keeps_world_point(point))
+        });
+        if let Ok(Some(distance)) = hit
+            && nearest.is_none_or(|(_, best)| distance < best)
+        {
+            nearest = Some((entity, distance));
+        }
+    }
+    nearest
+}
+
 /// Current renderer-local hover target and the inputs used for its last pick.
 ///
 /// The cache fields are deliberately renderer-local. Only `anchor` is read by
@@ -345,9 +433,11 @@ pub(crate) fn select_point_click(
         Option<
             Res<crate::viewport::navigation::section_box::clipping::caps::SectionCapQualification>,
         >,
+        Option<Res<HoveredOverlayPick>>,
+        Option<ResMut<ClickedOverlayPick>>,
     ),
 ) {
-    let (hierarchy, caps) = hierarchy_and_caps;
+    let (hierarchy, caps, hovered_overlay, mut clicked_overlay) = hierarchy_and_caps;
     let (rectangle_sources, visibility, frame_sources, frame_tick, mut outbox) = rectangle;
     let head = click
         .pending
@@ -842,6 +932,19 @@ pub(crate) fn select_point_click(
         }
         return;
     }
+    if raw_hit.is_none()
+        && let Some(overlay) = hovered_overlay.as_deref()
+        && let (Some(entity), Some(world_point)) = (overlay.entity, overlay.world_point)
+    {
+        if let Some(clicked_overlay) = clicked_overlay.as_deref_mut() {
+            clicked_overlay.pending = Some(OverlayPickEvent {
+                entity,
+                world_point,
+                origin: next.origin,
+            });
+        }
+        return;
+    }
     if let Some(hit) = raw_hit
         && let Some(provider) = hierarchy.as_deref()
         && let Some(group) = hovered.hierarchy_focus.group_id()
@@ -930,11 +1033,37 @@ pub(crate) struct HoverPickStats {
 /// intersects the actual mesh triangles. The filter excludes non-projected
 /// meshes, while `anchor_for_hit` maps projected mesh children back to the
 /// owning stable scene anchor.
+#[allow(clippy::type_complexity)]
 pub(crate) fn update_hover_target(
     input: Res<ViewportNavigationInput>,
     scene_index: Res<SceneAnchorIndex>,
     live: Option<NonSend<usd_bevy::LiveStage>>,
-    mut hovered: ResMut<HoveredTarget>,
+    (
+        mut hovered,
+        (mut hovered_overlay, overlay_targets, overlay_changed_query, mut overlay_removed),
+    ): (
+        ResMut<HoveredTarget>,
+        (
+            Option<ResMut<HoveredOverlayPick>>,
+            Query<
+                (Entity, &Mesh3d, &GlobalTransform, &InheritedVisibility),
+                With<OverlayPickTarget>,
+            >,
+            Query<
+                Entity,
+                (
+                    With<OverlayPickTarget>,
+                    Or<(
+                        Added<OverlayPickTarget>,
+                        Changed<Mesh3d>,
+                        Changed<GlobalTransform>,
+                        Changed<InheritedVisibility>,
+                    )>,
+                ),
+            >,
+            RemovedComponents<OverlayPickTarget>,
+        ),
+    ),
     mut stats: ResMut<HoverPickStats>,
     cameras: Query<
         (
@@ -977,7 +1106,10 @@ pub(crate) fn update_hover_target(
     clicks: Res<PointClick>,
     gate: ViewerInteractionGate,
 ) {
+    let overlay_changed =
+        overlay_removed.read().next().is_some() || !overlay_changed_query.is_empty();
     if gate.locked() {
+        clear_hovered_overlay(hovered_overlay.as_deref_mut());
         hovered.pick_valid = false;
         hovered.raw_hit = None;
         hovered.surface_normal = None;
@@ -995,6 +1127,7 @@ pub(crate) fn update_hover_target(
     let (generated_meshes, meshes) = generated_source;
     let Ok((camera_entity, camera, camera_global, camera_local, projection)) = cameras.single()
     else {
+        clear_hovered_overlay(hovered_overlay.as_deref_mut());
         hovered.pick_valid = false;
         hovered.raw_hit = None;
         hovered.surface_normal = None;
@@ -1010,6 +1143,7 @@ pub(crate) fn update_hover_target(
     let camera_global_transform = camera_global.compute_transform();
     let clip_from_view = camera.clip_from_view();
     let Some(camera_viewport_size) = camera.logical_viewport_size() else {
+        clear_hovered_overlay(hovered_overlay.as_deref_mut());
         hovered.pick_valid = false;
         hovered.raw_hit = None;
         hovered.surface_normal = None;
@@ -1051,6 +1185,7 @@ pub(crate) fn update_hover_target(
             .as_ref()
             .is_some_and(|clip| clip.active_volumes())
     {
+        clear_hovered_overlay(hovered_overlay.as_deref_mut());
         hovered.pick_valid = false;
         hovered.raw_hit = None;
         hovered.surface_normal = None;
@@ -1109,6 +1244,7 @@ pub(crate) fn update_hover_target(
         && !gpu_changed
         && !section_clip_changed
         && !click_changed
+        && !overlay_changed
     {
         if let Some((sequence, entity_depth)) = hovered.pending_gpu_point_pick
             && let Some(result) = gpu_picker
@@ -1128,6 +1264,7 @@ pub(crate) fn update_hover_target(
                         if let Some(anchor) =
                             scene_index.point_anchor(&hit.instancer, hit.logical_id)
                         {
+                            clear_hovered_overlay(hovered_overlay.as_deref_mut());
                             hovered.raw_hit = hovered.pick_ray.map(|ray| {
                                 viewport_protocol::viewport::interaction::GeometricHit {
                                     anchor: anchor.clone(),
@@ -1176,6 +1313,7 @@ pub(crate) fn update_hover_target(
     hovered.surface_entity = None;
     hovered.pick_ray = None;
     hovered.pick_valid = false;
+    clear_hovered_overlay(hovered_overlay.as_deref_mut());
 
     let next = if !pick_focused {
         None
@@ -1274,18 +1412,48 @@ pub(crate) fn update_hover_target(
                         }
                     }
                 }
-                if let Some(picker) = gpu_picker.as_deref().filter(|_| section_clip.as_ref().is_none_or(|clip| !clip.active_volumes())) {
-                    let depth = hit.as_ref().map_or(f32::INFINITY, |(_, depth, _, _)| *depth);
-                    hovered.pending_gpu_point_pick = Some((picker.request(ray), depth));
+                let overlay_hit = pick_nearest_overlay(
+                    &overlay_targets,
+                    ray,
+                    &meshes,
+                    section_clip.as_deref(),
+                    &clipped,
+                    clip_materials.as_deref(),
+                );
+                let live_depth = hit.as_ref().map_or(f32::INFINITY, |(_, depth, _, _)| *depth);
+                if let Some((ghost_entity, overlay_depth)) = overlay_hit
+                    && overlay_depth < live_depth
+                {
+                    set_hovered_overlay(
+                        hovered_overlay.as_deref_mut(),
+                        ghost_entity,
+                        ray.get_point(overlay_depth).to_array(),
+                    );
+                    if let Some(picker) = gpu_picker
+                        .as_deref()
+                        .filter(|_| section_clip.as_ref().is_none_or(|clip| !clip.active_volumes()))
+                    {
+                        hovered.pending_gpu_point_pick = Some((picker.request(ray), overlay_depth));
+                    }
+                    None
+                } else {
+                    if let Some(picker) = gpu_picker
+                        .as_deref()
+                        .filter(|_| section_clip.as_ref().is_none_or(|clip| !clip.active_volumes()))
+                    {
+                        hovered.pending_gpu_point_pick = Some((picker.request(ray), live_depth));
+                    }
+                    hit.map(|(anchor, depth, normal, entity)| {
+                        hovered.surface_normal = normal;
+                        hovered.surface_entity = normal.and(entity);
+                        hovered.raw_hit =
+                            Some(viewport_protocol::viewport::interaction::GeometricHit {
+                                anchor: anchor.clone(),
+                                world_point: ray.get_point(depth).to_array(),
+                            });
+                        anchor
+                    })
                 }
-                hit.map(|(anchor, depth, normal, entity)| {
-                    hovered.surface_normal = normal;
-                    hovered.surface_entity = normal.and(entity);
-                    hovered.raw_hit = Some(viewport_protocol::viewport::interaction::GeometricHit {
-                        anchor: anchor.clone(), world_point: ray.get_point(depth).to_array(),
-                    });
-                    anchor
-                })
             })
     } else {
         None

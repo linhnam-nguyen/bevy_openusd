@@ -5,6 +5,7 @@
 //! label/path.
 
 pub(super) mod ghost;
+pub(crate) mod presentation;
 pub(super) mod visualization;
 
 use std::collections::{BTreeMap, HashSet};

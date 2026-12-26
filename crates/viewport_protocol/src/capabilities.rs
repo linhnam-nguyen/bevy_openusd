@@ -107,6 +107,7 @@ impl ServerCapabilities {
         Self {
             codecs: vec![codec],
             supports_interaction_state: true,
+            supports_comparison_presentation: true,
             ..Self::default()
         }
     }

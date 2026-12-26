@@ -63,6 +63,7 @@ pub use scene_inspection::{
     PROJECT_SCENE_INSPECTION_PROTOCOL_VERSION, ProjectSceneInspectionCommand,
     ProjectSceneInspectionReply, ProjectSceneInspectionRequest, ProjectSceneInspectionResult,
 };
+pub use usd_model::PhysicalOccurrenceKey;
 pub use usd_model::comparison::{
     ChangeCategory, ChangeCategorySet, ChangePresence, ComparisonDiagnostic, ComparisonIdentity,
     ComparisonSummary, EngineeringEntityChange, GenericTechnicalChange, GeometryEquivalenceOutcome,

@@ -13,6 +13,7 @@ use usd_bevy::route::material::{MaterialBindingOverride, ProjectedSourceMaterial
 use super::{
     SectionClipMaterial, SectionClipProjectionState, SurfacePresentationUniform, SurfaceVariantKey,
 };
+use crate::viewport::presentation::ProductMaterialOverride;
 
 type MaterialId = AssetId<StandardMaterial>;
 
@@ -312,11 +313,27 @@ impl SectionClipProjectionState {
 pub(crate) fn register_surface_observers(app: &mut App) {
     app.add_observer(source_inserted)
         .add_observer(source_removed)
+        .add_observer(product_override_inserted)
+        .add_observer(product_override_removed)
         .add_observer(standard_inserted)
         .add_observer(standard_removed)
         .add_observer(claim_inserted)
         .add_observer(claim_removed)
         .add_observer(mesh_inserted);
+}
+
+fn product_override_inserted(
+    event: On<Insert<ProductMaterialOverride>>,
+    mut projection: ResMut<SectionClipProjectionState>,
+) {
+    enqueue_relevant(&mut projection, event.entity);
+}
+
+fn product_override_removed(
+    event: On<Remove<ProductMaterialOverride>>,
+    mut projection: ResMut<SectionClipProjectionState>,
+) {
+    enqueue_relevant(&mut projection, event.entity);
 }
 
 fn enqueue_relevant(projection: &mut SectionClipProjectionState, entity: Entity) {

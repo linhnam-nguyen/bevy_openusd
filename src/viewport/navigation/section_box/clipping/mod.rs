@@ -1,5 +1,6 @@
 //! Renderer-only six-plane clipping through a compositional Extended StandardMaterial.
 
+use crate::viewport::presentation::ProductMaterialOverride;
 use crate::viewport::presentation::material::SurfaceVariants;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use usd_bevy::route::material::ProjectedSourceMaterial;
@@ -181,6 +182,12 @@ impl MaterialExtension for SectionClipExtension {
         Ok(())
     }
 }
+
+/// Neutral marker allowing presentation overlays to participate in viewport
+/// crop-box clipping without reverse imports from generic viewport modules into
+/// product modules.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub(crate) struct OverlayClipCandidate;
 
 /// The ordinary material route retained below the composed presentation wrapper.
 /// It owns restoration when temporary clipping or inspection ends.
@@ -372,6 +379,7 @@ pub(crate) struct SectionClipSystemParam<'w, 's> {
     diagnostics: ResMut<'w, SectionClipDiagnostics>,
     standard_materials: ResMut<'w, Assets<StandardMaterial>>,
     sources: Query<'w, 's, &'static ProjectedSourceMaterial>,
+    product_overrides: Query<'w, 's, &'static ProductMaterialOverride>,
     clip_materials: ResMut<'w, Assets<SectionClipMaterial>>,
     mesh_hierarchy: Query<'w, 's, (Option<&'static Mesh3d>, Option<&'static Children>)>,
     renderables: Query<

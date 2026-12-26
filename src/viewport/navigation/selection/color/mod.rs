@@ -17,7 +17,9 @@ use crate::viewport::navigation::selection::{
     SelectedRenderableProjection, SelectedTargets, SelectionPresentationPolicy,
 };
 use crate::viewport::presentation::material::SurfaceVariants;
-use crate::viewport::presentation::{UniformRenderMaterial, ViewerSettingsState};
+use crate::viewport::presentation::{
+    ProductMaterialOverride, UniformRenderMaterial, ViewerSettingsState,
+};
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
 use crate::viewport::stage::StageInfo;
@@ -235,6 +237,7 @@ pub(crate) fn sync_selection_color_overrides(
         Option<&SelectionBaseMaterial>,
         Option<&SelectionColorOverride>,
         Option<&ProjectedSourceMaterial>,
+        Option<&ProductMaterialOverride>,
     )>,
 ) {
     let (Some(color_material), Some(hover_material)) = (color_material, hover_material) else {

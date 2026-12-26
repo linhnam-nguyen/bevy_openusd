@@ -54,6 +54,7 @@ impl ProjectionWork for CountingSolariWork<'_> {
 pub(in crate::viewport::rendering::solari) fn sync_solari_usd_projection_counted(
     capability: ResMut<SolariCapability>,
     toggles: Res<DisplayToggles>,
+    compat: Option<Res<PresentationVisualCompatibility>>,
     meshes: Option<Res<Assets<Mesh>>>,
     state: ResMut<SolariProjectionState>,
     diagnostics: ResMut<SolariProjectionDiagnostics>,
@@ -85,6 +86,7 @@ pub(in crate::viewport::rendering::solari) fn sync_solari_usd_projection_counted
     sync_solari_usd_projection_core(
         capability,
         toggles,
+        compat,
         meshes,
         state,
         diagnostics,

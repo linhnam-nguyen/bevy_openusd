@@ -85,10 +85,11 @@ pub(crate) fn publish_stage_load_state(
     stage_info: Res<StageInfo>,
     selection: Res<SelectedTargets>,
     viewer_settings: Res<ViewerSettingsState>,
-    (scene_index, current_projection, candidate): (
+    (scene_index, current_projection, candidate, comparison_presentation): (
         Res<SceneAnchorIndex>,
         Option<Res<CurrentHierarchyProjection>>,
         Option<Res<crate::viewport::stage::CandidateReadModel>>,
+        Option<Res<crate::comparison::presentation::ComparisonPresentationState>>,
     ),
     camera_mount: Res<CameraMount>,
     camera_orientation: Res<CameraOrientationState>,
@@ -222,6 +223,10 @@ pub(crate) fn publish_stage_load_state(
             &toggles,
             &tuning,
             physics.0,
+            comparison_presentation
+                .as_deref()
+                .filter(|comparison| comparison.is_active())
+                .map(crate::comparison::presentation::ComparisonPresentationState::read_model),
         );
         info!(
             "[viewport-scene] publishing {:?} snapshot: generation={} source={:?} hierarchy_rev={} scene_rev={} total_prims={} total_roots={} payload_prims={}",
