@@ -22,9 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use openusd::sdf::{FieldKey, Layer};
 use openusd::usd::Stage;
-use openusd::vt::Value;
 use project_protocol::{
     PROJECT_REIMPORT_PROTOCOL_VERSION, ProjectWriteError, ProjectWriteErrorCode,
     ReimportApprovalBinding,
@@ -43,6 +41,7 @@ use usd_semantic::{
 
 use crate::project::catalog::manifest_store::{ManifestStore, manifest_path};
 use crate::project::models::cad;
+use crate::project::models::closure_staging::resolve_model_entrypoint_optional;
 use crate::project::models::import::{ModelImporter as _, UsdModelImporter};
 use crate::project::models::wrapper::{
     closure_directory_fingerprint, stage_and_enrich_native_usd_closure,
@@ -164,7 +163,10 @@ pub(super) fn capture_reimport_context(
         closure_directory_fingerprint(&ours_dir).map_err(|_| ProjectWriteError::Failed {
             code: ProjectWriteErrorCode::FilesystemFailure,
         })?;
-    let ours_entrypoint = resolve_model_entrypoint(&project_root, &model_entry, &ours_dir)
+    let ours_entrypoint = resolve_model_entrypoint_optional(&project_root, &model_entry, &ours_dir)
+        .and_then(|entrypoint| {
+            entrypoint.context("canonical Model import directory has no USD entrypoint")
+        })
         .map_err(|_| ProjectWriteError::Failed {
             code: ProjectWriteErrorCode::FilesystemFailure,
         })?;
@@ -194,81 +196,6 @@ pub(super) fn capture_reimport_context(
         index_has_conflicts,
         repository,
     })
-}
-
-pub(super) fn resolve_model_entrypoint(
-    project_root: &Path,
-    model_entry: &ModelManifestEntry,
-    ours_dir: &Path,
-) -> Result<String> {
-    let layout = ProjectStorageLayout::new(project_root);
-    let wrapper_path = layout.canonical_model_wrapper_path(model_entry);
-    if wrapper_path.is_file()
-        && let Some(wrapper_str) = wrapper_path.to_str()
-        && let Ok(layer) = Layer::open(wrapper_str)
-        && let Some(entrypoint) = extract_entrypoint_from_wrapper(&layer, &wrapper_path, ours_dir)
-    {
-        return Ok(entrypoint);
-    }
-
-    if ours_dir.join("model.usda").is_file() {
-        return Ok("model.usda".to_owned());
-    }
-    let mut entries: Vec<String> = fs::read_dir(ours_dir)
-        .with_context(|| format!("read canonical Model import dir {}", ours_dir.display()))?
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().is_file())
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .filter(|name| {
-            Path::new(name)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("usda")
-                        || ext.eq_ignore_ascii_case("usd")
-                        || ext.eq_ignore_ascii_case("usdc")
-                        || ext.eq_ignore_ascii_case("usdz")
-                })
-        })
-        .collect();
-    entries.sort();
-    entries
-        .into_iter()
-        .next()
-        .context("canonical Model import directory has no USD entrypoint")
-}
-
-fn extract_entrypoint_from_wrapper(
-    layer: &Layer,
-    wrapper_path: &Path,
-    ours_dir: &Path,
-) -> Option<String> {
-    let data = layer.data();
-    let wrapper_dir = wrapper_path.parent()?;
-    let canonical_ours = fs::canonicalize(ours_dir).ok()?;
-    for spec_path in data.spec_paths() {
-        let Ok(Some(value)) = data.try_field(&spec_path, FieldKey::References.as_str()) else {
-            continue;
-        };
-        let Value::ReferenceListOp(list_op) = value.as_ref() else {
-            continue;
-        };
-        for reference in list_op.iter() {
-            if reference.asset_path.is_empty() {
-                continue;
-            }
-            let resolved = wrapper_dir.join(&reference.asset_path);
-            let Ok(canonical_target) = fs::canonicalize(&resolved) else {
-                continue;
-            };
-            if let Ok(relative) = canonical_target.strip_prefix(&canonical_ours)
-                && let Some(rel_str) = relative.to_str()
-            {
-                return Some(rel_str.replace('\\', "/"));
-            }
-        }
-    }
-    None
 }
 
 pub(super) fn prepare_theirs_closure(

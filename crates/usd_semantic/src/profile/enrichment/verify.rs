@@ -17,23 +17,23 @@ use usd_model::{EngineeringEntityKey, EngineeringRole, EntityKey, SourceDocument
 use crate::profile::enrichment::confinement::{OwnedLayerTarget, open_owned_layer};
 use crate::profile::enrichment::{EnrichmentError, NEMETON_CUSTOM_DATA_KEY};
 
-pub(super) struct ExpectedEnrichedPrim {
-    pub(super) prim_path: SdfPath,
-    pub(super) expected_nemeton: Dictionary,
-    pub(super) expected_unrelated_custom_data: HashMap<String, Value>,
-    pub(super) expected_entity_key: EntityKey,
+pub(crate) struct ExpectedEnrichedPrim {
+    pub(crate) prim_path: SdfPath,
+    pub(crate) expected_nemeton: Dictionary,
+    pub(crate) expected_unrelated_custom_data: HashMap<String, Value>,
+    pub(crate) expected_entity_key: EntityKey,
 }
 
-pub(super) struct LayerPlan {
-    pub(super) baseline_data: Option<Data>,
-    pub(super) expected_prim_children: BTreeMap<SdfPath, Vec<Token>>,
-    pub(super) planned_prim_children_edits: Vec<(SdfPath, Vec<Token>)>,
-    pub(super) planned_custom_data_edits: Vec<(SdfPath, Dictionary)>,
-    pub(super) expected_prims: Vec<ExpectedEnrichedPrim>,
+pub(crate) struct LayerPlan {
+    pub(crate) baseline_data: Option<Data>,
+    pub(crate) expected_prim_children: BTreeMap<SdfPath, Vec<Token>>,
+    pub(crate) planned_prim_children_edits: Vec<(SdfPath, Vec<Token>)>,
+    pub(crate) planned_custom_data_edits: Vec<(SdfPath, Dictionary)>,
+    pub(crate) expected_prims: Vec<ExpectedEnrichedPrim>,
 }
 
 impl LayerPlan {
-    pub(super) fn has_edits(&self) -> bool {
+    pub(crate) fn has_edits(&self) -> bool {
         !self.planned_prim_children_edits.is_empty() || !self.planned_custom_data_edits.is_empty()
     }
 }

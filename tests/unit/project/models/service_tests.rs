@@ -7,6 +7,8 @@ use usd_project::SceneMemberTarget;
 use super::*;
 use crate::project::service::test_support::service_with_project;
 
+#[path = "generic_adoption_tests.rs"]
+mod generic_adoption_tests;
 #[path = "reimport_tests.rs"]
 mod reimport_tests;
 

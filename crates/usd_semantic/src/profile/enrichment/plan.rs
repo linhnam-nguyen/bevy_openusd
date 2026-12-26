@@ -316,7 +316,7 @@ pub(super) fn plan_layer_canonicalization(
     })
 }
 
-fn collect_class_subtrees(
+pub(crate) fn collect_class_subtrees(
     target: &OwnedLayerTarget,
     data: &dyn AbstractData,
     prim_paths: &[SdfPath],
@@ -330,7 +330,7 @@ fn collect_class_subtrees(
     Ok(class_subtrees)
 }
 
-fn collect_internal_prototype_prefixes(
+pub(crate) fn collect_internal_prototype_prefixes(
     target: &OwnedLayerTarget,
     data: &dyn AbstractData,
     prim_paths: &[SdfPath],
@@ -433,7 +433,7 @@ pub(super) fn is_excluded_prim(
     false
 }
 
-pub(super) fn read_prim_specifier(
+pub(crate) fn read_prim_specifier(
     target: &OwnedLayerTarget,
     data: &dyn AbstractData,
     prim_path: &SdfPath,
@@ -510,13 +510,13 @@ fn matches_boundary(
     Ok(true)
 }
 
-pub(super) fn has_ancestor_in_set(prim_path: &SdfPath, ancestors: &BTreeSet<SdfPath>) -> bool {
+pub(crate) fn has_ancestor_in_set(prim_path: &SdfPath, ancestors: &BTreeSet<SdfPath>) -> bool {
     prim_path
         .strict_ancestors_below_root()
         .any(|ancestor| ancestors.contains(&ancestor))
 }
 
-pub(super) fn value_as_token_or_string(value: Option<&Value>) -> Option<&str> {
+pub(crate) fn value_as_token_or_string(value: Option<&Value>) -> Option<&str> {
     match value {
         Some(Value::Token(token)) => Some(token.as_str()),
         Some(Value::String(text)) => Some(text.as_str()),

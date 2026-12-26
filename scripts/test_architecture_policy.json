@@ -498,6 +498,12 @@
       "target": "crates/usd_semantic/tests/unit/profile_verification_tests.rs"
     },
     {
+      "owner_file": "crates/usd_semantic/src/adoption/selector.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_semantic/tests/unit/adoption_selector_tests.rs"
+    },
+    {
       "owner_file": "crates/viewport_protocol/src/stream.rs",
       "module_path": "",
       "mod_name": "tests",

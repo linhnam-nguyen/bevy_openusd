@@ -2,10 +2,10 @@
 //! enrichment engine with fail-closed validation, atomic rollback, and full
 //! post-export round-trip verification.
 
-mod confinement;
+pub(crate) mod confinement;
 mod normalize;
-mod plan;
-mod verify;
+pub(crate) mod plan;
+pub(crate) mod verify;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -241,6 +241,33 @@ pub fn enrich_canonical_closure(
         });
     }
 
+    apply_and_verify_layer_plans(owned_root, &mut opened_layers, &layer_plans, source_scope)?;
+
+    Ok(EnrichmentOutcome::Enriched(EnrichmentReport {
+        profile_id: profile.profile_id.clone(),
+        profile_version: profile.profile_version.clone(),
+        profile_hash: selected.profile_hash(),
+        normalization_recipe_hash,
+        source_system: profile.source_system.clone(),
+        enriched_prims: acc.enriched_prims,
+        derived_types: acc.derived_types.into_values().collect(),
+        unqualified_diagnostics: acc.unqualified_diagnostics,
+        normalized_parents: acc.normalized_parents,
+        normalization_diagnostics: acc.normalization_diagnostics,
+        generic_prim_count: acc.generic_prim_count,
+        already_enriched_count: acc.already_enriched_count,
+    }))
+}
+
+/// Applies planned owned-layer edits atomically as `.usda`, verifies full
+/// authored-field and composed-stage round-trip equivalence, and rolls back
+/// all exported files to their pre-edit bytes on any error.
+pub(crate) fn apply_and_verify_layer_plans(
+    owned_root: &Path,
+    opened_layers: &mut [(OwnedLayerTarget, Layer)],
+    layer_plans: &[LayerPlan],
+    source_scope: &SourceDocumentScope,
+) -> Result<(), EnrichmentError> {
     let any_edits = layer_plans.iter().any(LayerPlan::has_edits);
     let baseline_stage = if any_edits {
         match opened_layers.first() {
@@ -255,7 +282,7 @@ pub fn enrich_canonical_closure(
 
     let mut pre_edit_bytes: Vec<Option<Vec<u8>>> = Vec::with_capacity(opened_layers.len());
     if any_edits {
-        for ((target, _), plan) in opened_layers.iter().zip(&layer_plans) {
+        for ((target, _), plan) in opened_layers.iter().zip(layer_plans) {
             if plan.has_edits() {
                 let bytes = fs::read(&target.path).map_err(|err| EnrichmentError::LayerIo {
                     path: target.path.clone(),
@@ -271,7 +298,7 @@ pub fn enrich_canonical_closure(
     let mut exported_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let apply_and_verify = (|| -> Result<(), EnrichmentError> {
         for (index, ((target, layer), plan)) in
-            opened_layers.iter_mut().zip(&layer_plans).enumerate()
+            opened_layers.iter_mut().zip(layer_plans).enumerate()
         {
             if !plan.has_edits() {
                 continue;
@@ -311,7 +338,7 @@ pub fn enrich_canonical_closure(
         }
 
         let mut verified_keys: BTreeSet<EntityKey> = BTreeSet::new();
-        for ((target, layer), plan) in opened_layers.iter().zip(&layer_plans) {
+        for ((target, layer), plan) in opened_layers.iter().zip(layer_plans) {
             if plan.has_edits() {
                 verify_layer_round_trip(target, plan, source_scope, &mut verified_keys)?;
             } else {
@@ -338,20 +365,7 @@ pub fn enrich_canonical_closure(
         return Err(rollback_exported_layers(&exported_backups, err));
     }
 
-    Ok(EnrichmentOutcome::Enriched(EnrichmentReport {
-        profile_id: profile.profile_id.clone(),
-        profile_version: profile.profile_version.clone(),
-        profile_hash: selected.profile_hash(),
-        normalization_recipe_hash,
-        source_system: profile.source_system.clone(),
-        enriched_prims: acc.enriched_prims,
-        derived_types: acc.derived_types.into_values().collect(),
-        unqualified_diagnostics: acc.unqualified_diagnostics,
-        normalized_parents: acc.normalized_parents,
-        normalization_diagnostics: acc.normalization_diagnostics,
-        generic_prim_count: acc.generic_prim_count,
-        already_enriched_count: acc.already_enriched_count,
-    }))
+    Ok(())
 }
 
 fn rollback_exported_layers(

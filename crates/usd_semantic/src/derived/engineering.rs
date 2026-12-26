@@ -19,6 +19,8 @@ use crate::derived::{DerivedExtractionInput, PLACEHOLDER_DIGEST, ParticipatingLa
 
 const SUBTREE_OWNERSHIP_RULE: &str = "authored_subtree_ownership";
 const AUTHORED_TYPE_PRIM_RULE: &str = "authored_type_prim";
+const AUTHORED_NEMETON_TYPE_ID_ATTRIBUTE: &str = "customData.nemeton.type_id";
+const AUTHORED_NEMETON_TYPE_ID_RULE: &str = "authored_nemeton_type_id";
 const CONFIG_TYPE_MAPPING_RULE: &str = "config_type_id_property";
 
 pub(super) struct EngineeringExtraction {
@@ -202,6 +204,19 @@ pub(super) fn extract_engineering_records(
                 &rule,
                 &mut sink,
             )?;
+            continue;
+        }
+
+        if let Some(authored_type_id) = origin.type_id.as_deref() {
+            register_verified_metadata_type(
+                &instance_key,
+                &origin,
+                authored_type_id,
+                None,
+                AUTHORED_NEMETON_TYPE_ID_ATTRIBUTE,
+                AUTHORED_NEMETON_TYPE_ID_RULE,
+                &mut sink,
+            );
             continue;
         }
 
@@ -490,23 +505,6 @@ fn attribute_from_metadata(
         return Ok(());
     };
 
-    let type_key = match EngineeringEntityKey::try_new(
-        instance_key.source_scope().clone(),
-        instance_key.source_system(),
-        EngineeringRole::Type,
-        type_id.as_str(),
-    ) {
-        Ok(key) => key,
-        Err(err) => {
-            let reason = format!(
-                "attribute '{}' on '{}' produced invalid type key: {err}",
-                meta_rule.type_id_attribute, origin.prim_path
-            );
-            mark_unknown_type(instance_key, &origin.prim_path, reason, sink);
-            return Ok(());
-        }
-    };
-
     let type_name = match meta_rule.type_name_attribute {
         Some(attr) => read_attr_text(
             ctx.stage,
@@ -519,6 +517,45 @@ fn attribute_from_metadata(
         None => None,
     };
 
+    register_verified_metadata_type(
+        instance_key,
+        origin,
+        type_id.as_str(),
+        type_name,
+        meta_rule.type_id_attribute,
+        meta_rule.rule,
+        sink,
+    );
+
+    Ok(())
+}
+
+fn register_verified_metadata_type(
+    instance_key: &EngineeringEntityKey,
+    origin: &AuthoredIdentityOrigin,
+    type_id: &str,
+    type_name: Option<String>,
+    attribute_label: &str,
+    rule: &str,
+    sink: &mut TypeAttributionSink<'_>,
+) {
+    let type_key = match EngineeringEntityKey::try_new(
+        instance_key.source_scope().clone(),
+        instance_key.source_system(),
+        EngineeringRole::Type,
+        type_id,
+    ) {
+        Ok(key) => key,
+        Err(err) => {
+            let reason = format!(
+                "attribute '{attribute_label}' on '{}' produced invalid type key: {err}",
+                origin.prim_path
+            );
+            mark_unknown_type(instance_key, &origin.prim_path, reason, sink);
+            return;
+        }
+    };
+
     let attribution = if let Some(existing) = sink.engineering_types.get_mut(&type_key) {
         if existing.type_name.is_none() {
             existing.type_name = type_name;
@@ -527,7 +564,7 @@ fn attribute_from_metadata(
         existing.attribution.clone()
     } else {
         let metadata_attribution = TypeAttributionStatus::VerifiedInstanceMetadata {
-            attribute: meta_rule.type_id_attribute.to_owned(),
+            attribute: attribute_label.to_owned(),
         };
         sink.engineering_types.insert(
             type_key.clone(),
@@ -555,11 +592,9 @@ fn attribute_from_metadata(
         },
         kind: DependencyEdgeKind::TypeToInstance,
         provenance: EdgeProvenance::Derived {
-            rule: meta_rule.rule.to_owned(),
+            rule: rule.to_owned(),
         },
     });
-
-    Ok(())
 }
 
 fn mark_unknown_type(

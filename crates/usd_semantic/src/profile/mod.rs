@@ -1,6 +1,6 @@
 //! Declarative engineering import profiles and owned-layer enrichment.
 
-mod enrichment;
+pub(crate) mod enrichment;
 mod registry;
 mod schema;
 

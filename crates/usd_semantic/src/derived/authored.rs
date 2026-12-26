@@ -27,6 +27,7 @@ pub(super) struct AuthoredIdentityOrigin {
     pub(super) layer_id: String,
     pub(super) prim_path: String,
     pub(super) display_name: Option<String>,
+    pub(super) type_id: Option<String>,
 }
 
 pub(super) struct AuthoredExtraction {
@@ -550,7 +551,7 @@ fn inspect_nemeton_custom_data(
     };
 
     let layer_scope = input.scope_for_layer(layer_id);
-    let (eng_key, display_name) = match parse_nemeton_identity(nemeton_raw, layer_scope) {
+    let (eng_key, display_name, type_id) = match parse_nemeton_identity(nemeton_raw, layer_scope) {
         Ok(parsed) => parsed,
         Err(reason) => {
             diagnostics.push(ExtractionDiagnostic::InvalidNemetonCustomData {
@@ -589,6 +590,7 @@ fn inspect_nemeton_custom_data(
                 layer_id: layer_id.to_owned(),
                 prim_path,
                 display_name,
+                type_id,
             },
         );
     }
@@ -599,7 +601,7 @@ fn inspect_nemeton_custom_data(
 fn parse_nemeton_identity(
     raw: &Value,
     source_scope: &SourceDocumentScope,
-) -> std::result::Result<(EngineeringEntityKey, Option<String>), String> {
+) -> std::result::Result<(EngineeringEntityKey, Option<String>, Option<String>), String> {
     let Value::Dictionary(nemeton) = raw else {
         return Err("customData.nemeton must be a dictionary".to_owned());
     };
@@ -617,9 +619,15 @@ fn parse_nemeton_identity(
             "customData.nemeton.name must be a non-empty string or token".to_owned()
         })?),
     };
+    let type_id = match nemeton.get("type_id") {
+        None => None,
+        Some(value) => Some(read_nemeton_string_or_token(value).ok_or_else(|| {
+            "customData.nemeton.type_id must be a non-empty string or token".to_owned()
+        })?),
+    };
     let eng_key = EngineeringEntityKey::try_new(source_scope.clone(), source, role, id)
         .map_err(|err| err.to_string())?;
-    Ok((eng_key, display_name))
+    Ok((eng_key, display_name, type_id))
 }
 
 fn read_required_nemeton_text(dict: &HashMap<String, Value>, key: &str) -> Option<String> {

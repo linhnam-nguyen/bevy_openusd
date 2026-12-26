@@ -15,7 +15,6 @@ use usd_diff::{TypedDiffConfig, compare_derived_indices};
 use usd_git::{GitRepository as _, RevisionId};
 use usd_project::SourceBaselineAssociation;
 use usd_semantic::{ProfileRegistry, SemanticConfig};
-use uuid::Uuid;
 
 use super::merge_layer::{
     analyze_three_way_closures, apply_three_way_merge, compute_changed_relative_paths,
@@ -27,13 +26,11 @@ use super::{
 };
 use crate::cache::ProjectCacheTarget;
 use crate::project::catalog::manifest_store::{ManifestStore, manifest_path};
+use crate::project::models::closure_staging::{copy_dir_recursive, transaction_dir};
 use crate::project::models::wrapper::closure_directory_fingerprint;
 use crate::project::scene::timeline::{restore_timeline_preimage, sync_file_durable};
 use crate::project::service::{ProjectApplicationService, inspection};
 use crate::project::storage::ProjectStorageLayout;
-
-const PROJECT_METADATA_DIRECTORY: &str = ".usdhub";
-const TRANSACTIONS_DIRECTORY: &str = ".transactions";
 
 /// Validates approval bindings under the Project publication lock, applies
 /// resolved three-way edits (or explicit initial re-baseline), retains unmerged
@@ -111,14 +108,7 @@ pub(crate) fn confirm_model_reimport(
         });
     }
 
-    let transaction_dir = context
-        .project_root
-        .join(PROJECT_METADATA_DIRECTORY)
-        .join(TRANSACTIONS_DIRECTORY)
-        .join(format!("reimport-{}", Uuid::new_v4()));
-    let _cleanup_guard = TransactionCleanupGuard {
-        path: transaction_dir.clone(),
-    };
+    let (transaction_dir, _cleanup_guard) = transaction_dir(&context.project_root, "reimport");
     let base_dir = transaction_dir.join("base");
     let verified_baseline = match context.model_entry.source_baseline.clone() {
         None => None,
@@ -645,38 +635,4 @@ fn publish_merged_closure_and_manifest(
     }
 
     Ok(())
-}
-
-fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
-    fs::create_dir_all(destination)?;
-    let mut entries = fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let src_path = entry.path();
-        let dst_path = destination.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_path)?;
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "refusing to copy symlink '{}'",
-            src_path.display()
-        );
-        if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if meta.is_file() {
-            fs::copy(&src_path, &dst_path)?;
-        }
-    }
-    Ok(())
-}
-
-struct TransactionCleanupGuard {
-    path: std::path::PathBuf,
-}
-
-impl Drop for TransactionCleanupGuard {
-    fn drop(&mut self) {
-        if self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 }

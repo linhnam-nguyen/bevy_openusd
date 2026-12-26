@@ -11,6 +11,7 @@ mod command;
 mod commit_graph;
 mod commit_scope;
 mod error;
+mod generic_adoption;
 mod location;
 mod model_preparation;
 mod placement;
@@ -50,6 +51,16 @@ pub use commit_scope::{
     PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION, ScopedCommitOutcome, ScopedCommitRequest,
 };
 pub use error::{ProjectReadError, ProjectReadErrorCode};
+pub use generic_adoption::{
+    AdoptionBoundaryProposal, AdoptionConflictItem, AdoptionConflictKind, AdoptionDiagnostic,
+    AdoptionDiagnosticSeverity, AdoptionMatchedPrim, AdoptionPatternSelector,
+    AdoptionPrimWriteStatus, AdoptionPropertyDescriptor, AdoptionPropertySource,
+    AdoptionProposalConfidence, AdoptionSubtreeSummary, AdoptionTargetRole,
+    GenericAdoptionApplyOutcome, GenericAdoptionApplyRequest, GenericAdoptionInspectRequest,
+    GenericAdoptionInspection, GenericAdoptionPreview, GenericAdoptionPreviewBinding,
+    GenericAdoptionPreviewRequest, GenericAdoptionPreviewStatus, GenericAdoptionSourceGeneration,
+    PROJECT_GENERIC_ADOPTION_PROTOCOL_VERSION,
+};
 pub use location::{
     LocalSelectionToken, LocalSelectionView, ProjectDirectoryKind, ProjectDirectoryReconciliation,
     ProjectDirectoryRequest, ProjectDirectorySelection, ProjectLocationKind, ProjectLocationResult,

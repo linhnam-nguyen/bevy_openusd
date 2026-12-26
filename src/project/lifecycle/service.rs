@@ -352,6 +352,27 @@ impl ProjectApplicationService {
         crate::project::models::reimport::confirm_model_reimport(self, request, source)
     }
 
+    pub fn inspect_generic_adoption(
+        &self,
+        request: project_protocol::GenericAdoptionInspectRequest,
+    ) -> Result<project_protocol::GenericAdoptionInspection, ProjectWriteError> {
+        crate::project::models::adoption::inspect_generic_adoption(self, request)
+    }
+
+    pub fn preview_generic_adoption(
+        &self,
+        request: project_protocol::GenericAdoptionPreviewRequest,
+    ) -> Result<project_protocol::GenericAdoptionPreview, ProjectWriteError> {
+        crate::project::models::adoption::preview_generic_adoption(self, request)
+    }
+
+    pub fn apply_generic_adoption(
+        &mut self,
+        request: project_protocol::GenericAdoptionApplyRequest,
+    ) -> Result<project_protocol::GenericAdoptionApplyOutcome, ProjectWriteError> {
+        crate::project::models::adoption::apply_generic_adoption(self, request)
+    }
+
     /// Inspect a Project's current working tree read-only for legacy wrappers
     /// or composed Scenes missing playback timeline metadata.
     pub fn inspect_timeline_repairs(

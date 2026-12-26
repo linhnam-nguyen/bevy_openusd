@@ -9,13 +9,13 @@ use openusd::sdf::Layer;
 
 use crate::profile::enrichment::EnrichmentError;
 
-pub(super) struct OwnedLayerTarget {
-    pub(super) path: PathBuf,
-    pub(super) path_str: String,
-    pub(super) rel_posix: String,
+pub(crate) struct OwnedLayerTarget {
+    pub(crate) path: PathBuf,
+    pub(crate) path_str: String,
+    pub(crate) rel_posix: String,
 }
 
-pub(super) fn validate_owned_layers(
+pub(crate) fn validate_owned_layers(
     owned_root: &Path,
     owned_layers: &[PathBuf],
 ) -> Result<Vec<OwnedLayerTarget>, EnrichmentError> {
@@ -108,7 +108,7 @@ pub(super) fn validate_owned_layers(
     Ok(deduped)
 }
 
-pub(super) fn open_owned_layer(target: &OwnedLayerTarget) -> Result<Layer, EnrichmentError> {
+pub(crate) fn open_owned_layer(target: &OwnedLayerTarget) -> Result<Layer, EnrichmentError> {
     Layer::open(&target.path_str).map_err(|err| EnrichmentError::LayerIo {
         path: target.path.clone(),
         message: err.to_string(),

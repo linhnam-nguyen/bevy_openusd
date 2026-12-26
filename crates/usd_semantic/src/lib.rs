@@ -4,6 +4,7 @@
 //! returns renderer-neutral [`usd_model`] snapshots. It deliberately does not
 //! depend on Bevy or on the viewer's projection layer.
 
+mod adoption;
 mod config;
 mod derived;
 mod extractor;
@@ -15,6 +16,14 @@ mod profile;
 mod transform;
 pub mod units;
 
+pub use adoption::{
+    AdoptionApplyError, AdoptionConflict, AdoptionConflictKind, AdoptionDiagnostic,
+    AdoptionDiagnosticSeverity, AdoptionPropertySource, AdoptionSelectorInput, BoundaryProposal,
+    GenericAdoptionInspectionReport, MatchedAdoptionPrim, PreparedSelectiveAdoption,
+    PrimWriteStatus, PropertyDescriptor, ProposalConfidence, SelectiveAdoptionApplyReport,
+    SelectiveAdoptionPreview, SelectiveAdoptionSpec, SubtreeSummary, adoption_stability_warnings,
+    inspect_generic_adoption_closure, prepare_selective_adoption, preview_selective_adoption,
+};
 pub use config::{IdentityConfig, SemanticConfig};
 pub use derived::{
     DerivedExtractionInput, build_empty_derived_index, compute_derived_provenance,

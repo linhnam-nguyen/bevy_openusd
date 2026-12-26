@@ -107,6 +107,9 @@ pub enum ProjectWriteErrorCode {
     MergeConflict,
     MergeValidationFailed,
     MergeUnrelatedHistories,
+    ReadOnlyPermissionDenied,
+    AdoptionConflict,
+    AdoptionSelectorInvalid,
 }
 
 /// Typed write failures safe to return through the native host.

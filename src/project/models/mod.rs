@@ -1,6 +1,8 @@
-//! Imported project models, wrappers, preparation, reimport, and source links.
+//! Imported project models, wrappers, preparation, reimport, adoption, and source links.
 
+pub(crate) mod adoption;
 mod cad;
+mod closure_staging;
 pub(crate) mod import;
 pub(crate) mod link;
 pub(crate) mod preparation;
