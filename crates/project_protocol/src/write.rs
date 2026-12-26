@@ -67,6 +67,8 @@ pub enum ProjectWriteErrorCode {
     FilesystemFailure,
     InvalidBranchName,
     BranchNotFound,
+    BranchAlreadyExists,
+    CannotDeleteCurrentBranch,
     DirtyWorkingTree,
     BranchProjectInvalid,
     BranchSwitchFailed,
@@ -85,6 +87,10 @@ pub enum ProjectWriteErrorCode {
     CommitMessageInvalid,
     NothingToCommit,
     CommitFailed,
+    ConflictedIndex,
+    StaleApproval,
+    UnapprovedScopeExpansion,
+    ScopeBlocked,
     ExportDestinationInvalid,
     ExportFailed,
     SourceChanged,
@@ -228,6 +234,25 @@ pub struct ProjectBranchSwitchResponse {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProjectBranchCreateRequest {
+    pub project_id: ProjectId,
+    pub branch_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProjectBranchDeleteRequest {
+    pub project_id: ProjectId,
+    pub branch_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProjectBranchMutationResponse {
+    pub project_id: ProjectId,
+    pub branch_name: String,
+    pub repository: RepositorySummary,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProjectLifecycleRequest {
     pub project_id: ProjectId,
 }
@@ -319,6 +344,8 @@ pub enum ProjectWriteRequest {
     SyncLinkedScene(ProjectSyncLinkedSceneRequest),
     ImportModel(ProjectImportModelRequest),
     SwitchBranch(ProjectBranchSwitchRequest),
+    CreateBranch(ProjectBranchCreateRequest),
+    DeleteBranch(ProjectBranchDeleteRequest),
     RemoveProject(ProjectLifecycleRequest),
     DeleteProject(ProjectLifecycleRequest),
     DeleteScene(ProjectDeleteSceneRequest),
@@ -339,6 +366,8 @@ pub enum ProjectWriteResponse {
     SceneLinkSynced(ProjectSceneAdoptionResponse),
     ModelImported(ProjectModelWriteResponse),
     BranchSwitched(ProjectBranchSwitchResponse),
+    BranchCreated(ProjectBranchMutationResponse),
+    BranchDeleted(ProjectBranchMutationResponse),
     ProjectRemoved(ProjectLifecycleResponse),
     ProjectDeleted(ProjectLifecycleResponse),
     SceneDeleted(ProjectSceneLifecycleResponse),

@@ -414,6 +414,153 @@ fn service_branch_switch_reports_typed_invalid_and_missing_branch_failures() {
     ));
 }
 
+#[test]
+fn service_creates_and_deletes_local_branches_with_typed_error_mapping() {
+    let directory = tempdir().unwrap();
+    let parent = directory.path().join("projects");
+    fs::create_dir(&parent).unwrap();
+    let registry_path = directory.path().join("workspace.json");
+    let mut service = ProjectApplicationService::open(&registry_path).unwrap();
+    let project = service.create_project(&parent, "Branch Lifecycle").unwrap();
+    let project_root = parent.join("Branch Lifecycle");
+
+    // Unborn HEAD cannot create a branch yet.
+    assert!(matches!(
+        service.create_branch(project.id, "feature"),
+        Err(ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::RepositoryUnavailable
+        })
+    ));
+
+    service
+        .commit(project_protocol::ProjectCommitRequest {
+            project_id: project.id,
+            target: project_protocol::ProjectCommitTarget::Project,
+            message: "Initial baseline".to_owned(),
+        })
+        .unwrap();
+    let active_branch = usd_git::Repository::open(&project_root)
+        .unwrap()
+        .current_branch()
+        .unwrap()
+        .expect("committed project has active branch");
+
+    assert!(matches!(
+        service.create_branch(project.id, "../unsafe"),
+        Err(ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::InvalidBranchName
+        })
+    ));
+
+    let created = service
+        .create_branch(project.id, "feature/scoped")
+        .expect("create_branch should succeed after initial commit");
+    assert_eq!(created.project_id, project.id);
+    assert_eq!(created.branch_name, "feature/scoped");
+    assert_eq!(
+        created.repository.active_branch.as_deref(),
+        Some(active_branch.as_str()),
+        "create_branch must not check out the newly created branch"
+    );
+    assert!(
+        created
+            .repository
+            .branches
+            .iter()
+            .any(|branch| branch.name == "feature/scoped")
+    );
+
+    assert!(matches!(
+        service.create_branch(project.id, "feature/scoped"),
+        Err(ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::BranchAlreadyExists
+        })
+    ));
+
+    assert!(matches!(
+        service.delete_branch(project.id, &active_branch),
+        Err(ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::CannotDeleteCurrentBranch
+        })
+    ));
+    assert!(matches!(
+        service.delete_branch(project.id, "does-not-exist"),
+        Err(ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::BranchNotFound
+        })
+    ));
+
+    let deleted = service
+        .delete_branch(project.id, "feature/scoped")
+        .expect("delete_branch should delete non-current branch");
+    assert_eq!(deleted.project_id, project.id);
+    assert_eq!(deleted.branch_name, "feature/scoped");
+    assert!(
+        !deleted
+            .repository
+            .branches
+            .iter()
+            .any(|branch| branch.name == "feature/scoped")
+    );
+}
+
+#[test]
+fn service_switch_branch_rejects_conflicted_index() {
+    let directory = tempdir().unwrap();
+    let repository = directory.path().join("project");
+    fs::create_dir_all(&repository).unwrap();
+    run_git(&repository, &["init", "-b", "main"]);
+    run_git(&repository, &["config", "user.name", "USDHub Test"]);
+    run_git(
+        &repository,
+        &["config", "user.email", "test@usdhub.invalid"],
+    );
+
+    let project_id = ProjectId::new_v4();
+    let base_manifest = ProjectManifestV1::new(
+        project_id,
+        "Conflict Branch Project",
+        ProjectRoot::Empty,
+        Vec::new(),
+        Vec::new(),
+    );
+    let manifest = crate::project::scene::root::ensure_protected_root_scene_atomic(
+        &repository,
+        &base_manifest,
+    )
+    .unwrap();
+    ManifestStore::write_manifest_atomic(&repository, &manifest).unwrap();
+    fs::write(repository.join("conflict.txt"), b"base\n").unwrap();
+    run_git(&repository, &["add", "."]);
+    run_git(&repository, &["commit", "-m", "base"]);
+    run_git(&repository, &["branch", "side"]);
+    fs::write(repository.join("conflict.txt"), b"main\n").unwrap();
+    run_git(&repository, &["add", "conflict.txt"]);
+    run_git(&repository, &["commit", "-m", "main edit"]);
+    run_git(&repository, &["checkout", "side"]);
+    fs::write(repository.join("conflict.txt"), b"side\n").unwrap();
+    run_git(&repository, &["add", "conflict.txt"]);
+    run_git(&repository, &["commit", "-m", "side edit"]);
+    let merge = std::process::Command::new("git")
+        .current_dir(&repository)
+        .args(["merge", "main"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "merge should produce conflict");
+
+    let registry_path = directory.path().join("workspace.json");
+    let mut registry = WorkspaceRegistry::load(&registry_path).unwrap();
+    registry.register(project_id, &repository, None).unwrap();
+    let mut service = ProjectApplicationService::open(registry_path).unwrap();
+
+    assert!(matches!(
+        service.switch_branch(project_id, "main"),
+        Err(ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::ConflictedIndex
+        })
+    ));
+}
+
 fn write_legacy_scene_layer(repository: &Path, scene_id: usd_project::SceneId) {
     let path = crate::project::scene::authoring::scene_path(repository, scene_id);
     crate::project::scene::authoring::author_scene_atomic(repository, scene_id).unwrap();

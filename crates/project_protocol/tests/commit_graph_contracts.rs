@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use project_protocol::{
     ChangeCategory, ChangeCategorySet, ChangePresence, CommitGraphEntry, CommitGraphPagination,
     CommitGraphParentRef, CommitGraphRef, CommitGraphRefKind, CommitGraphRequest,
@@ -6,8 +8,11 @@ use project_protocol::{
     CommitScopeNodeSelection, CommitScopePreview, CommitScopePreviewRequest,
     ComparisonAvailability, ComparisonIdentity, ComparisonSummary, DEFAULT_COMMIT_GRAPH_PAGE_SIZE,
     MAX_COMMIT_GRAPH_PAGE_SIZE, PROJECT_COMMIT_GRAPH_PROTOCOL_VERSION,
-    PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION, PresenceCounts, RevisionComparisonRequest,
-    RevisionComparisonResponse, RevisionComparisonTarget, SemanticComparisonResult,
+    PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION, PROJECT_WRITE_PROTOCOL_VERSION, PresenceCounts,
+    ProjectBranchCreateRequest, ProjectBranchDeleteRequest, ProjectBranchMutationResponse,
+    ProjectWriteCommand, ProjectWriteErrorCode, ProjectWriteReply, ProjectWriteRequest,
+    ProjectWriteResponse, RevisionComparisonRequest, RevisionComparisonResponse,
+    RevisionComparisonTarget, ScopedCommitOutcome, ScopedCommitRequest, SemanticComparisonResult,
     WorkingTreeRowSummary, WorkingTreeState,
 };
 use usd_model::{
@@ -15,7 +20,11 @@ use usd_model::{
     DERIVED_EXTRACTION_RECIPE_VERSION, DERIVED_INDEX_SCHEMA_VERSION, GeometryEquivalenceConfig,
     HashDigest,
 };
-use usd_project::{ModelId, ProjectId, SceneId, SceneMemberId};
+use usd_project::{
+    BranchSummary, CommitSummary, ModelId, ProjectCapabilities, ProjectContentCounts, ProjectId,
+    ProjectIssueSummary, ProjectPeopleSummary, ProjectRoot, ProjectSummary, RepositorySummary,
+    RevisionSummary, SceneId, SceneMemberId,
+};
 
 #[test]
 fn commit_graph_request_and_response_round_trip_with_working_tree_and_unloaded_parents() {
@@ -297,6 +306,11 @@ fn commit_scope_preview_request_and_response_round_trip() {
             index_fingerprint: "idx:abc123".to_owned(),
             scope_fingerprint: "scope:def456".to_owned(),
             manifest_generation: 12,
+            live_revisions: BTreeMap::from([(scene_id.to_string(), 7)]),
+            file_hashes: BTreeMap::from([
+                ("scenes/main.usda".to_owned(), "0123456789abcdef".to_owned()),
+                ("models/removed.usdc".to_owned(), "deleted".to_owned()),
+            ]),
         },
         can_publish: false,
         blocked_reason: Some("Resolve explicit scope expansion conflict first".to_owned()),
@@ -310,4 +324,271 @@ fn commit_scope_preview_request_and_response_round_trip() {
     let decoded_preview: CommitScopePreview =
         serde_json::from_str(&encoded_preview).expect("deserialize commit scope preview");
     assert_eq!(decoded_preview, preview);
+}
+
+fn sample_repository_summary(branch_name: &str, head_id: &str) -> RepositorySummary {
+    let revision = RevisionSummary {
+        id: head_id.to_owned(),
+    };
+    RepositorySummary {
+        active_branch: Some(branch_name.to_owned()),
+        branches: vec![BranchSummary {
+            name: branch_name.to_owned(),
+            tip: revision.clone(),
+            is_current: true,
+        }],
+        dirty: false,
+        head: Some(revision.clone()),
+        latest_commit: Some(CommitSummary {
+            revision,
+            subject: "Commit scoped scene update".to_owned(),
+            author: "Alex Rivera".to_owned(),
+            authored_at_seconds: 1_775_038_500,
+        }),
+    }
+}
+
+fn sample_project_summary(project_id: ProjectId, repository: RepositorySummary) -> ProjectSummary {
+    ProjectSummary {
+        id: project_id,
+        name: "Structural Campus".to_owned(),
+        root: ProjectRoot::Empty,
+        repository,
+        counts: ProjectContentCounts::default(),
+        issues: ProjectIssueSummary::default(),
+        people: ProjectPeopleSummary::default(),
+        capabilities: ProjectCapabilities::default(),
+    }
+}
+
+#[test]
+fn commit_scope_approval_binding_defaults_optional_maps_when_omitted_from_json() {
+    let project_id = ProjectId::new_v4();
+    let legacy_json = serde_json::json!({
+        "project_id": project_id,
+        "branch": "main",
+        "head_commit_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "index_fingerprint": "idx:legacy",
+        "scope_fingerprint": "scope:legacy",
+        "manifest_generation": 4
+    });
+
+    let decoded: CommitScopeApprovalBinding =
+        serde_json::from_value(legacy_json).expect("deserialize legacy approval binding");
+    assert_eq!(decoded.project_id, project_id);
+    assert_eq!(decoded.branch.as_deref(), Some("main"));
+    assert_eq!(
+        decoded.head_commit_id.as_deref(),
+        Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    );
+    assert_eq!(decoded.index_fingerprint, "idx:legacy");
+    assert_eq!(decoded.scope_fingerprint, "scope:legacy");
+    assert_eq!(decoded.manifest_generation, 4);
+    assert!(decoded.live_revisions.is_empty());
+    assert!(decoded.file_hashes.is_empty());
+}
+
+#[test]
+fn scoped_commit_request_and_outcomes_round_trip() {
+    assert_eq!(PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION, 1);
+
+    let project_id = ProjectId::new_v4();
+    let scene_id = SceneId::new_v4();
+    let request = ScopedCommitRequest {
+        protocol_version: PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION,
+        project_id,
+        selected_nodes: vec![CommitScopeNodeSelection::Scene { scene_id }],
+        approved_paths: vec![
+            "project.usdhub.json".to_owned(),
+            "scenes/main.usda".to_owned(),
+        ],
+        accepted_expansion_reasons: vec![
+            CommitScopeExpansionReason::ManifestSynchronization,
+            CommitScopeExpansionReason::UnsavedLiveEdits,
+        ],
+        approval_binding: CommitScopeApprovalBinding {
+            project_id,
+            branch: Some("main".to_owned()),
+            head_commit_id: Some("1111111111111111111111111111111111111111".to_owned()),
+            index_fingerprint: "idx:001".to_owned(),
+            scope_fingerprint: "scope:001".to_owned(),
+            manifest_generation: 8,
+            live_revisions: BTreeMap::from([(scene_id.to_string(), 3)]),
+            file_hashes: BTreeMap::from([
+                ("project.usdhub.json".to_owned(), "aaaa1111".to_owned()),
+                ("scenes/main.usda".to_owned(), "bbbb2222".to_owned()),
+            ]),
+        },
+        message: "Publish structural framing edits".to_owned(),
+    };
+
+    let encoded_request = serde_json::to_string(&request).expect("serialize scoped commit request");
+    let decoded_request: ScopedCommitRequest =
+        serde_json::from_str(&encoded_request).expect("deserialize scoped commit request");
+    assert_eq!(decoded_request, request);
+
+    let revision = RevisionSummary {
+        id: "2222222222222222222222222222222222222222".to_owned(),
+    };
+    let repository = sample_repository_summary("main", &revision.id);
+    let project = sample_project_summary(project_id, repository.clone());
+
+    let completed = ScopedCommitOutcome::Completed {
+        project: project.clone(),
+        repository: repository.clone(),
+        revision: revision.clone(),
+        changed_paths: vec!["scenes/main.usda".to_owned()],
+        auto_saved_paths: vec!["scenes/main.usda".to_owned()],
+        remaining_dirty: true,
+    };
+    let encoded_completed =
+        serde_json::to_string(&completed).expect("serialize completed scoped commit outcome");
+    assert!(encoded_completed.contains("\"kind\":\"completed\""));
+    let decoded_completed: ScopedCommitOutcome = serde_json::from_str(&encoded_completed)
+        .expect("deserialize completed scoped commit outcome");
+    assert_eq!(decoded_completed, completed);
+
+    let blocked = ScopedCommitOutcome::Blocked {
+        code: ProjectWriteErrorCode::StaleApproval,
+        reason: "Working tree changed since scope preview".to_owned(),
+        saved_paths: vec!["scenes/main.usda".to_owned()],
+    };
+    let encoded_blocked =
+        serde_json::to_string(&blocked).expect("serialize blocked scoped commit outcome");
+    assert!(encoded_blocked.contains("\"kind\":\"blocked\""));
+    assert!(encoded_blocked.contains("\"stale_approval\""));
+    let decoded_blocked: ScopedCommitOutcome =
+        serde_json::from_str(&encoded_blocked).expect("deserialize blocked scoped commit outcome");
+    assert_eq!(decoded_blocked, blocked);
+
+    let incomplete_with_summaries = ScopedCommitOutcome::CommittedIncomplete {
+        revision: revision.clone(),
+        changed_paths: vec!["scenes/main.usda".to_owned()],
+        auto_saved_paths: vec!["scenes/main.usda".to_owned()],
+        recovery_reason: "Post-commit live state reconciliation failed".to_owned(),
+        project: Some(project),
+        repository: Some(repository),
+    };
+    let encoded_incomplete = serde_json::to_string(&incomplete_with_summaries)
+        .expect("serialize committed incomplete outcome with summaries");
+    assert!(encoded_incomplete.contains("\"kind\":\"committed_incomplete\""));
+    let decoded_incomplete: ScopedCommitOutcome = serde_json::from_str(&encoded_incomplete)
+        .expect("deserialize committed incomplete outcome with summaries");
+    assert_eq!(decoded_incomplete, incomplete_with_summaries);
+
+    let incomplete_without_summaries = ScopedCommitOutcome::CommittedIncomplete {
+        revision,
+        changed_paths: vec!["scenes/main.usda".to_owned()],
+        auto_saved_paths: Vec::new(),
+        recovery_reason: "Repository summary refresh unavailable".to_owned(),
+        project: None,
+        repository: None,
+    };
+    let encoded_minimal = serde_json::to_string(&incomplete_without_summaries)
+        .expect("serialize committed incomplete outcome without summaries");
+    assert!(encoded_minimal.contains("\"kind\":\"committed_incomplete\""));
+    let decoded_minimal: ScopedCommitOutcome = serde_json::from_str(&encoded_minimal)
+        .expect("deserialize committed incomplete outcome without summaries");
+    assert_eq!(decoded_minimal, incomplete_without_summaries);
+
+    let scoped_error_codes = [
+        (
+            ProjectWriteErrorCode::ConflictedIndex,
+            "\"conflicted_index\"",
+        ),
+        (ProjectWriteErrorCode::StaleApproval, "\"stale_approval\""),
+        (
+            ProjectWriteErrorCode::UnapprovedScopeExpansion,
+            "\"unapproved_scope_expansion\"",
+        ),
+        (ProjectWriteErrorCode::ScopeBlocked, "\"scope_blocked\""),
+    ];
+    for (code, expected_wire) in scoped_error_codes {
+        let encoded_code = serde_json::to_string(&code).expect("serialize scoped error code");
+        assert_eq!(encoded_code, expected_wire);
+        let decoded_code: ProjectWriteErrorCode =
+            serde_json::from_str(&encoded_code).expect("deserialize scoped error code");
+        assert_eq!(decoded_code, code);
+    }
+}
+
+#[test]
+fn local_branch_create_and_delete_write_contracts_round_trip() {
+    assert_eq!(PROJECT_WRITE_PROTOCOL_VERSION, 7);
+
+    let project_id = ProjectId::new_v4();
+    let create_command = ProjectWriteCommand::new(ProjectWriteRequest::CreateBranch(
+        ProjectBranchCreateRequest {
+            project_id,
+            branch_name: "feature/framing".to_owned(),
+        },
+    ));
+    create_command
+        .validate()
+        .expect("create branch command should match write protocol version");
+    let encoded_create =
+        serde_json::to_string(&create_command).expect("serialize create branch command");
+    let decoded_create: ProjectWriteCommand =
+        serde_json::from_str(&encoded_create).expect("deserialize create branch command");
+    assert_eq!(decoded_create, create_command);
+
+    let delete_command = ProjectWriteCommand::new(ProjectWriteRequest::DeleteBranch(
+        ProjectBranchDeleteRequest {
+            project_id,
+            branch_name: "feature/framing".to_owned(),
+        },
+    ));
+    delete_command
+        .validate()
+        .expect("delete branch command should match write protocol version");
+    let encoded_delete =
+        serde_json::to_string(&delete_command).expect("serialize delete branch command");
+    let decoded_delete: ProjectWriteCommand =
+        serde_json::from_str(&encoded_delete).expect("deserialize delete branch command");
+    assert_eq!(decoded_delete, delete_command);
+
+    let repository = sample_repository_summary("main", "3333333333333333333333333333333333333333");
+    let created_reply = ProjectWriteReply::success(ProjectWriteResponse::BranchCreated(
+        ProjectBranchMutationResponse {
+            project_id,
+            branch_name: "feature/framing".to_owned(),
+            repository: repository.clone(),
+        },
+    ));
+    let encoded_created =
+        serde_json::to_string(&created_reply).expect("serialize branch created reply");
+    let decoded_created: ProjectWriteReply =
+        serde_json::from_str(&encoded_created).expect("deserialize branch created reply");
+    assert_eq!(decoded_created, created_reply);
+
+    let deleted_reply = ProjectWriteReply::success(ProjectWriteResponse::BranchDeleted(
+        ProjectBranchMutationResponse {
+            project_id,
+            branch_name: "feature/framing".to_owned(),
+            repository,
+        },
+    ));
+    let encoded_deleted =
+        serde_json::to_string(&deleted_reply).expect("serialize branch deleted reply");
+    let decoded_deleted: ProjectWriteReply =
+        serde_json::from_str(&encoded_deleted).expect("deserialize branch deleted reply");
+    assert_eq!(decoded_deleted, deleted_reply);
+
+    let branch_error_codes = [
+        (
+            ProjectWriteErrorCode::BranchAlreadyExists,
+            "\"branch_already_exists\"",
+        ),
+        (
+            ProjectWriteErrorCode::CannotDeleteCurrentBranch,
+            "\"cannot_delete_current_branch\"",
+        ),
+    ];
+    for (code, expected_wire) in branch_error_codes {
+        let encoded_code = serde_json::to_string(&code).expect("serialize branch error code");
+        assert_eq!(encoded_code, expected_wire);
+        let decoded_code: ProjectWriteErrorCode =
+            serde_json::from_str(&encoded_code).expect("deserialize branch error code");
+        assert_eq!(decoded_code, code);
+    }
 }

@@ -6,6 +6,9 @@ use usd_git::GitRepository;
 
 use super::ProjectApplicationService;
 
+#[path = "scoped_commit_tests.rs"]
+mod scoped_commit_tests;
+
 #[test]
 fn project_commit_publishes_revision_and_clears_authoritative_worktree() {
     let directory = tempdir().unwrap();

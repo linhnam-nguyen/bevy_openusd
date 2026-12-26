@@ -27,6 +27,10 @@ impl ProjectRuntimeEnvelope {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) enum ProjectRuntimeRequest {
+    InspectLiveState {
+        request_id: String,
+        project_id: ProjectId,
+    },
     BeginCommit {
         request_id: String,
         project_id: ProjectId,
@@ -66,7 +70,8 @@ pub(crate) enum ProjectRuntimeRequest {
 impl ProjectRuntimeRequest {
     pub(crate) fn request_id(&self) -> &str {
         match self {
-            Self::BeginCommit { request_id, .. }
+            Self::InspectLiveState { request_id, .. }
+            | Self::BeginCommit { request_id, .. }
             | Self::FinishCommit { request_id, .. }
             | Self::ValidateCommit { request_id, .. }
             | Self::AbortCommit { request_id, .. }
@@ -77,7 +82,8 @@ impl ProjectRuntimeRequest {
 
     pub(crate) fn project_id(&self) -> ProjectId {
         match self {
-            Self::BeginCommit { project_id, .. }
+            Self::InspectLiveState { project_id, .. }
+            | Self::BeginCommit { project_id, .. }
             | Self::FinishCommit { project_id, .. }
             | Self::ValidateCommit { project_id, .. }
             | Self::AbortCommit { project_id, .. }
@@ -89,6 +95,13 @@ impl ProjectRuntimeRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) enum ProjectRuntimeResponse {
+    LiveState {
+        request_id: String,
+        scene_id: SceneId,
+        live_revision: u64,
+        has_unsaved_edits: bool,
+        root_layer_digest: [u8; 32],
+    },
     Ready {
         request_id: String,
         lease_id: String,

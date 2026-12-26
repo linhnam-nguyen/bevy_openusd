@@ -103,6 +103,35 @@ impl LiveWorktreePublication {
     }
 }
 
+/// Verify that a scoped commit's active scene still resolves canonically to a
+/// regular non-symlink file inside `project_root` whose bytes match the
+/// preview-bound BLAKE3 hash captured before auto-save.
+pub(super) fn verify_scoped_scene_disk_preimage(
+    project_root: &Path,
+    manifest: &ValidatedProjectManifest,
+    scene_id: SceneId,
+    expected_blake3_hex: Option<&str>,
+) -> Result<(), ProjectWriteError> {
+    let root = project_root.canonicalize().map_err(|_| conflict())?;
+    let scene = manifest.scene(scene_id).ok_or_else(conflict)?;
+    let path = scene_path_for_entry(
+        &root,
+        scene,
+        manifest.raw().root == ProjectRoot::Scene(scene_id),
+    );
+    if ProjectStorageLayout::new(&root).readable_scene_path(manifest.raw(), scene) != path {
+        return Err(conflict());
+    }
+    let original = read_scene(&root, &path)?;
+    if let Some(expected) = expected_blake3_hex {
+        let actual = blake3::hash(&original).to_hex();
+        if actual.as_str() != expected {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
 fn read_scene(root: &Path, path: &Path) -> Result<Vec<u8>, ProjectWriteError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| conflict())?;
     if !path.starts_with(root)

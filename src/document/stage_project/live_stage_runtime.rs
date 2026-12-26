@@ -7,11 +7,11 @@ use project_protocol::ProjectCommitTarget;
 use usd_project::{ProjectId, SceneId};
 
 use crate::{
+    document::runtime::authority::ProjectRuntimeResponse,
     project::{
         catalog::manifest_store::ManifestStore,
         service::{ProjectRuntimeAuthorityQueue, ProjectStageMutationQueue},
     },
-    document::runtime::authority::ProjectRuntimeResponse,
     viewport::stage::StageHandle,
 };
 
@@ -53,8 +53,12 @@ impl Default for ProjectRuntimeAuthorityRuntime {
 
 pub(super) fn install(app: &mut App) {
     let mut authority = ProjectRuntimeAuthorityRuntime::default();
-    if let Some(registry) = app.world().get_resource::<crate::app::hosts::owner::HostProjectRegistry>() {
-        authority.queue = ProjectRuntimeAuthorityQueue::with_workspace_registry_path(registry.0.clone());
+    if let Some(registry) = app
+        .world()
+        .get_resource::<crate::app::hosts::owner::HostProjectRegistry>()
+    {
+        authority.queue =
+            ProjectRuntimeAuthorityQueue::with_workspace_registry_path(registry.0.clone());
     }
     app.insert_resource(ProjectStageMutationRuntime::default())
         .insert_resource(authority)
@@ -116,6 +120,7 @@ pub(super) fn runtime_finish_response(
 ) -> ProjectRuntimeResponse {
     match runtime_revision_response(world, request_id, project_id, lease_id, expected_revision) {
         ProjectRuntimeResponse::Validated { .. } => {
+            crate::api::mark_owner_document_saved(world);
             clear_runtime_lease(world, project_id, lease_id);
             ProjectRuntimeResponse::Finished {
                 request_id: request_id.to_owned(),

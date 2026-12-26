@@ -36,7 +36,10 @@ pub(super) fn consume_terminal_project_runtime_authority(world: &mut World) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AuthorityAdmission { Normal, ExistingLeaseOnly }
+enum AuthorityAdmission {
+    Normal,
+    ExistingLeaseOnly,
+}
 
 fn consume_authority(world: &mut World, admission: AuthorityAdmission) {
     expire_runtime_lease(world);
@@ -81,13 +84,26 @@ fn consume_authority(world: &mut World, admission: AuthorityAdmission) {
             let scene_id = manifest_scene_for_stage(stage_path, &project_root, &manifest)?;
             Some((scene_id, manifest))
         });
-        let new_lease = matches!(&request, ProjectRuntimeRequest::BeginCommit { .. } | ProjectRuntimeRequest::ExportScene { .. });
-        let response = if expired || cancelled || (admission == AuthorityAdmission::ExistingLeaseOnly && new_lease) {
+        let new_lease = matches!(
+            &request,
+            ProjectRuntimeRequest::BeginCommit { .. } | ProjectRuntimeRequest::ExportScene { .. }
+        );
+        let response = if expired
+            || cancelled
+            || (admission == AuthorityAdmission::ExistingLeaseOnly && new_lease)
+        {
             runtime_failed(&request_id, project_protocol::ProjectWriteErrorCode::Busy)
         } else if let Some((active_scene_id, manifest)) = active_request {
             let project_id = &registered_project_id;
             let manifest = &manifest;
             match request {
+                ProjectRuntimeRequest::InspectLiveState { .. } => inspect_live_state_response(
+                    world,
+                    &request_id,
+                    &project_root,
+                    manifest,
+                    active_scene_id,
+                ),
                 ProjectRuntimeRequest::BeginCommit { target, .. } => {
                     if runtime_scene_is_allowed(&project_root, manifest, active_scene_id, &target) {
                         runtime_snapshot_response(
@@ -177,6 +193,41 @@ fn consume_authority(world: &mut World, admission: AuthorityAdmission) {
         } else if !response_is_ready {
             queue.clear_request_state(&project_root, &request_id);
         }
+    }
+}
+
+fn inspect_live_state_response(
+    world: &World,
+    request_id: &str,
+    project_root: &Path,
+    manifest: &ValidatedProjectManifest,
+    active_scene_id: SceneId,
+) -> ProjectRuntimeResponse {
+    let Some(live) = world.get_non_send::<usd_bevy::LiveStage>() else {
+        return ProjectRuntimeResponse::Inactive {
+            request_id: request_id.to_owned(),
+        };
+    };
+    let Ok(root_layer) = live.stage.root_layer().export_to_string() else {
+        return runtime_failed(
+            request_id,
+            project_protocol::ProjectWriteErrorCode::ExportFailed,
+        );
+    };
+    let root_bytes = root_layer.as_bytes();
+    let root_layer_digest = *blake3::hash(root_bytes).as_bytes();
+    let disk_differs = manifest.scene(active_scene_id).is_some_and(|scene| {
+        let path =
+            ProjectStorageLayout::new(project_root).readable_scene_path(manifest.raw(), scene);
+        std::fs::read(path).is_ok_and(|disk| disk != root_bytes)
+    });
+    let has_unsaved_edits = disk_differs || crate::api::owner_document_is_dirty(world);
+    ProjectRuntimeResponse::LiveState {
+        request_id: request_id.to_owned(),
+        scene_id: active_scene_id,
+        live_revision: live.authoring_generation().0,
+        has_unsaved_edits,
+        root_layer_digest,
     }
 }
 

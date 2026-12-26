@@ -1,7 +1,10 @@
 use std::{fs, path::Path};
 
 use anyhow::Context;
-use project_protocol::{ProjectBranchSwitchResponse, ProjectWriteError, ProjectWriteErrorCode};
+use project_protocol::{
+    ProjectBranchMutationResponse, ProjectBranchSwitchResponse, ProjectWriteError,
+    ProjectWriteErrorCode,
+};
 use usd_git::GitRepository;
 use usd_project::ProjectId;
 
@@ -20,6 +23,134 @@ impl ProjectApplicationService {
     ) -> Result<ProjectBranchSwitchResponse, ProjectWriteError> {
         switch_branch(self, project_id, branch_name)
     }
+
+    /// Create a new local branch at the Project's current `HEAD` commit without
+    /// checking it out.
+    pub fn create_branch(
+        &mut self,
+        project_id: ProjectId,
+        branch_name: &str,
+    ) -> Result<ProjectBranchMutationResponse, ProjectWriteError> {
+        create_branch(self, project_id, branch_name)
+    }
+
+    /// Delete an existing local branch that is not currently checked out.
+    pub fn delete_branch(
+        &mut self,
+        project_id: ProjectId,
+        branch_name: &str,
+    ) -> Result<ProjectBranchMutationResponse, ProjectWriteError> {
+        delete_branch(self, project_id, branch_name)
+    }
+}
+
+fn create_branch(
+    service: &mut ProjectApplicationService,
+    project_id: ProjectId,
+    branch_name: &str,
+) -> Result<ProjectBranchMutationResponse, ProjectWriteError> {
+    let branch = usd_git::BranchName::new(branch_name.to_owned()).map_err(|_| {
+        ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::InvalidBranchName,
+        }
+    })?;
+    let entry = service
+        .registry
+        .get(project_id)
+        .ok_or(ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::ProjectNotFound,
+        })?;
+    let project_root = entry.repository_locator().to_owned();
+    let publisher = service.publication_coordinator.publisher(project_id);
+    let _guard = publisher.lock().map_err(|_| ProjectWriteError::Failed {
+        code: ProjectWriteErrorCode::Busy,
+    })?;
+
+    let mut repository =
+        usd_git::Repository::open(&project_root).map_err(|_| ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::RepositoryUnavailable,
+        })?;
+    let created = repository
+        .create_branch(&branch)
+        .map_err(|error| match error {
+            usd_git::Error::BranchAlreadyExists(_) => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::BranchAlreadyExists,
+            },
+            usd_git::Error::InvalidBranchName(_) => ProjectWriteError::Invalid {
+                code: ProjectWriteErrorCode::InvalidBranchName,
+            },
+            usd_git::Error::UnbornHead => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::RepositoryUnavailable,
+            },
+            _ => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::RepositoryUnavailable,
+            },
+        })?;
+    let repository =
+        repository_summary(project_id, &project_root).map_err(|_| ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::RepositoryUnavailable,
+        })?;
+    Ok(ProjectBranchMutationResponse {
+        project_id,
+        branch_name: created.name,
+        repository,
+    })
+}
+
+fn delete_branch(
+    service: &mut ProjectApplicationService,
+    project_id: ProjectId,
+    branch_name: &str,
+) -> Result<ProjectBranchMutationResponse, ProjectWriteError> {
+    let branch = usd_git::BranchName::new(branch_name.to_owned()).map_err(|_| {
+        ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::InvalidBranchName,
+        }
+    })?;
+    let entry = service
+        .registry
+        .get(project_id)
+        .ok_or(ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::ProjectNotFound,
+        })?;
+    let project_root = entry.repository_locator().to_owned();
+    let publisher = service.publication_coordinator.publisher(project_id);
+    let _guard = publisher.lock().map_err(|_| ProjectWriteError::Failed {
+        code: ProjectWriteErrorCode::Busy,
+    })?;
+
+    let mut repository =
+        usd_git::Repository::open(&project_root).map_err(|_| ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::RepositoryUnavailable,
+        })?;
+    repository
+        .delete_branch(&branch)
+        .map_err(|error| match error {
+            usd_git::Error::CannotDeleteCurrentBranch(_) => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::CannotDeleteCurrentBranch,
+            },
+            usd_git::Error::BranchNotFound(_) => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::BranchNotFound,
+            },
+            usd_git::Error::InvalidBranchName(_) => ProjectWriteError::Invalid {
+                code: ProjectWriteErrorCode::InvalidBranchName,
+            },
+            usd_git::Error::UnbornHead => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::RepositoryUnavailable,
+            },
+            _ => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::RepositoryUnavailable,
+            },
+        })?;
+    let repository =
+        repository_summary(project_id, &project_root).map_err(|_| ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::RepositoryUnavailable,
+        })?;
+    Ok(ProjectBranchMutationResponse {
+        project_id,
+        branch_name: branch.as_str().to_owned(),
+        repository,
+    })
 }
 fn switch_branch(
     service: &mut ProjectApplicationService,
@@ -47,31 +178,30 @@ fn switch_branch(
         usd_git::Repository::open(&project_root).map_err(|_| ProjectWriteError::Failed {
             code: ProjectWriteErrorCode::RepositoryUnavailable,
         })?;
-    if repository
-        .working_tree_status()
-        .map_err(|_| ProjectWriteError::Failed {
-            code: ProjectWriteErrorCode::RepositoryUnavailable,
-        })?
-        .dirty
-    {
-        return Err(ProjectWriteError::Invalid {
-            code: ProjectWriteErrorCode::DirtyWorkingTree,
-        });
-    }
     let previous_manifest = validated_branch_manifest(project_id, &project_root).ok();
     let previous_revision = repository.head().map_err(|_| ProjectWriteError::Failed {
         code: ProjectWriteErrorCode::RepositoryUnavailable,
     })?;
 
-    let outcome = repository.switch_branch(&branch).map_err(|error| {
-        let code = match error {
-            usd_git::Error::BranchNotFound(_) => ProjectWriteErrorCode::BranchNotFound,
-            usd_git::Error::InvalidBranchName(_) => ProjectWriteErrorCode::InvalidBranchName,
-            usd_git::Error::DirtyWorkingTree => ProjectWriteErrorCode::DirtyWorkingTree,
-            _ => ProjectWriteErrorCode::BranchSwitchFailed,
-        };
-        ProjectWriteError::Failed { code }
-    })?;
+    let outcome = repository
+        .switch_branch(&branch)
+        .map_err(|error| match error {
+            usd_git::Error::DirtyWorkingTree => ProjectWriteError::Invalid {
+                code: ProjectWriteErrorCode::DirtyWorkingTree,
+            },
+            usd_git::Error::InvalidBranchName(_) => ProjectWriteError::Invalid {
+                code: ProjectWriteErrorCode::InvalidBranchName,
+            },
+            usd_git::Error::BranchNotFound(_) => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::BranchNotFound,
+            },
+            usd_git::Error::ConflictedIndex(_) => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::ConflictedIndex,
+            },
+            _ => ProjectWriteError::Failed {
+                code: ProjectWriteErrorCode::BranchSwitchFailed,
+            },
+        })?;
     let switched = matches!(outcome, usd_git::BranchSwitchOutcome::Switched { .. });
 
     let result = post_switch_projection(
@@ -140,21 +270,17 @@ fn post_switch_projection(
     }
     let mut cache_targets = vec![crate::cache::ProjectCacheTarget::ProjectRoot];
     if let Some(previous_manifest) = previous_manifest {
-        cache_targets.extend(
-            crate::cache::warming::cache_targets_for_changed_paths(
-                project_root,
-                previous_manifest,
-                &changed_paths,
-            ),
-        );
-    }
-    cache_targets.extend(
-        crate::cache::warming::cache_targets_for_changed_paths(
+        cache_targets.extend(crate::cache::warming::cache_targets_for_changed_paths(
             project_root,
-            &manifest,
+            previous_manifest,
             &changed_paths,
-        ),
-    );
+        ));
+    }
+    cache_targets.extend(crate::cache::warming::cache_targets_for_changed_paths(
+        project_root,
+        &manifest,
+        &changed_paths,
+    ));
     let mut cache_targets =
         crate::cache::warming::expand_affected_targets(project_root, cache_targets);
     cache_targets.retain(|target| match target {
@@ -280,10 +406,10 @@ fn invalidate_previous_branch_cache(
             );
         }
     }
-    if !service.cache_warm.remove_target_descriptors(
-        project_root,
-        &crate::cache::ProjectCacheTarget::ProjectRoot,
-    ) {
+    if !service
+        .cache_warm
+        .remove_target_descriptors(project_root, &crate::cache::ProjectCacheTarget::ProjectRoot)
+    {
         log::error!(
             "Project-root cache removal failed during previous-branch error recovery for {}",
             project_root.display()

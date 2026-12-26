@@ -1,4 +1,8 @@
-use std::{fmt, io, path::PathBuf};
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use crate::RevisionId;
 
 /// Errors returned by the Git history and commit boundary.
 #[derive(Debug)]
@@ -8,15 +12,32 @@ pub enum Error {
     InvalidRevisionSpec(String),
     InvalidPath(PathBuf),
     DestinationNotEmpty(PathBuf),
-    UnsupportedEntry { path: PathBuf, kind: String },
+    UnsupportedEntry {
+        path: PathBuf,
+        kind: String,
+    },
     InvalidSourceDirectory(PathBuf),
-    UnsupportedSourceEntry { path: PathBuf, kind: String },
+    UnsupportedSourceEntry {
+        path: PathBuf,
+        kind: String,
+    },
     InvalidBranchName(String),
     BranchNotFound(String),
     DirtyWorkingTree,
     MissingWorktree,
     Checkout(String),
     ReadOnly,
+    ConflictedIndex(Vec<PathBuf>),
+    ConcurrentChange(String),
+    NothingToCommit,
+    ScopeViolation(Vec<PathBuf>),
+    PostCommitIndexReconcileFailed {
+        revision: RevisionId,
+        detail: String,
+    },
+    BranchAlreadyExists(String),
+    CannotDeleteCurrentBranch(String),
+    UnbornHead,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -76,8 +97,46 @@ impl fmt::Display for Error {
             Self::MissingWorktree => formatter.write_str("Git repository has no working tree"),
             Self::Checkout(error) => write!(formatter, "branch checkout failed: {error}"),
             Self::ReadOnly => formatter.write_str("Git repository backend is read-only"),
+            Self::ConflictedIndex(paths) => write!(
+                formatter,
+                "Git index has unresolved conflicts at {}",
+                format_paths(paths)
+            ),
+            Self::ConcurrentChange(detail) => {
+                write!(formatter, "concurrent repository change detected: {detail}")
+            }
+            Self::NothingToCommit => formatter.write_str("no changes to commit"),
+            Self::ScopeViolation(paths) => write!(
+                formatter,
+                "candidate commit modified paths outside the requested scope: {}",
+                format_paths(paths)
+            ),
+            Self::PostCommitIndexReconcileFailed { revision, detail } => write!(
+                formatter,
+                "commit {revision} was published, but Git index reconciliation failed: {detail}"
+            ),
+            Self::BranchAlreadyExists(name) => {
+                write!(formatter, "local branch already exists: {name:?}")
+            }
+            Self::CannotDeleteCurrentBranch(name) => {
+                write!(
+                    formatter,
+                    "cannot delete the currently checked out branch: {name:?}"
+                )
+            }
+            Self::UnbornHead => {
+                formatter.write_str("Git repository HEAD is unborn and has no commit")
+            }
         }
     }
+}
+
+fn format_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl std::error::Error for Error {

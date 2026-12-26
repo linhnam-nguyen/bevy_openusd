@@ -12,8 +12,9 @@ use usd_project::{ProjectId, SceneId};
 use uuid::Uuid;
 
 use super::{
-    ProjectRuntimeAuthority, ProjectRuntimeEnvelope, ProjectRuntimeRequest, ProjectRuntimeResponse,
-    ProjectRuntimeSnapshot, runtime_error, unix_time_ms,
+    ProjectRuntimeAuthority, ProjectRuntimeEnvelope, ProjectRuntimeLiveSummary,
+    ProjectRuntimeRequest, ProjectRuntimeResponse, ProjectRuntimeSnapshot, runtime_error,
+    unix_time_ms,
 };
 
 use super::queue_storage::{
@@ -171,6 +172,39 @@ impl ProjectRuntimeAuthorityQueue {
 }
 
 impl ProjectRuntimeAuthority for ProjectRuntimeAuthorityQueue {
+    fn inspect_live_state(
+        &self,
+        project_root: &Path,
+        project_id: ProjectId,
+    ) -> Result<Option<ProjectRuntimeLiveSummary>, ProjectWriteError> {
+        let request_id = Uuid::new_v4().to_string();
+        match self.submit_and_wait(
+            project_root,
+            ProjectRuntimeRequest::InspectLiveState {
+                request_id,
+                project_id,
+            },
+        )? {
+            Some(ProjectRuntimeResponse::LiveState {
+                scene_id,
+                live_revision,
+                has_unsaved_edits,
+                root_layer_digest,
+                ..
+            }) => Ok(Some(ProjectRuntimeLiveSummary {
+                scene_id,
+                live_revision: LiveRevision(live_revision),
+                has_unsaved_edits,
+                root_layer_digest,
+            })),
+            Some(ProjectRuntimeResponse::Inactive { .. }) => Ok(None),
+            Some(ProjectRuntimeResponse::Failed { code, .. }) => {
+                Err(ProjectWriteError::Failed { code })
+            }
+            Some(_) | None => Err(runtime_error()),
+        }
+    }
+
     fn begin_commit(
         &self,
         project_root: &Path,

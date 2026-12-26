@@ -2,12 +2,14 @@
 
 mod pipeline;
 pub(crate) mod runtime;
+mod scope;
+mod scope_candidates;
+mod scope_paths;
+pub(crate) mod scoped_service;
 pub(crate) mod service;
+mod staging;
 mod state;
 mod worktree;
-
-pub(crate) use pipeline::commit_live_stage;
-pub(crate) use state::{CommitLease, CommitState};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/project/versioning/commit/tests.rs"]

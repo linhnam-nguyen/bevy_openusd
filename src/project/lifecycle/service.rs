@@ -23,6 +23,20 @@ impl ProjectApplicationService {
         crate::history::commit::service::commit(self, request)
     }
 
+    pub fn preview_commit_scope(
+        &self,
+        request: project_protocol::CommitScopePreviewRequest,
+    ) -> Result<project_protocol::CommitScopePreview, ProjectWriteError> {
+        crate::history::commit::scoped_service::preview_commit_scope(self, request)
+    }
+
+    pub fn commit_scoped(
+        &mut self,
+        request: project_protocol::ScopedCommitRequest,
+    ) -> Result<project_protocol::ScopedCommitOutcome, ProjectWriteError> {
+        crate::history::commit::scoped_service::commit_scoped(self, request)
+    }
+
     pub fn export_scene(
         &mut self,
         request: ProjectExportSceneRequest,

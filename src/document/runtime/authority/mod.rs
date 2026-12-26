@@ -29,7 +29,26 @@ pub struct ProjectRuntimeSnapshot {
     pub root_layer: Vec<u8>,
 }
 
+/// Lightweight read-only summary of an active live authoring session for a Project.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectRuntimeLiveSummary {
+    pub scene_id: SceneId,
+    pub live_revision: LiveRevision,
+    pub has_unsaved_edits: bool,
+    pub root_layer_digest: [u8; 32],
+}
+
 pub trait ProjectRuntimeAuthority: Send + Sync {
+    /// Inspect the active live session without acquiring a commit lease or
+    /// freezing viewport authoring.
+    fn inspect_live_state(
+        &self,
+        _project_root: &Path,
+        _project_id: ProjectId,
+    ) -> Result<Option<ProjectRuntimeLiveSummary>, ProjectWriteError> {
+        Ok(None)
+    }
+
     fn begin_commit(
         &self,
         project_root: &Path,

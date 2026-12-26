@@ -8,7 +8,8 @@ use usd_git::{GitRepository, Repository};
 use usd_model::SemanticSnapshot;
 use usd_semantic::SemanticConfig;
 
-use super::*;
+use super::pipeline::commit_live_stage;
+use super::state::CommitState;
 use crate::semantic::store::{SemanticStore, TursoSemanticStore};
 
 fn create_repository() -> tempfile::TempDir {

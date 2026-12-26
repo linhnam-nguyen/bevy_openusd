@@ -19,7 +19,8 @@ pub(crate) use bridge::{
     ViewerSettingsState, ViewportBridgePlugin, ViewportBridgeSet, reset_document_edit_state,
 };
 pub(crate) use bridge::{
-    editor_value_to_usd, owner_document_is_dirty, owner_document_revision, save_owner_document,
+    editor_value_to_usd, mark_owner_document_saved, owner_document_is_dirty,
+    owner_document_revision, save_owner_document,
 };
 pub(crate) use interface::RenderServerInterface;
 pub(crate) use query::LatestMailbox;

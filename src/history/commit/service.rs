@@ -1,22 +1,27 @@
 //! Git-authoritative Project and Scene commit transactions.
 
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use project_protocol::{
     ProjectCommitRequest, ProjectCommitResponse, ProjectCommitTarget, ProjectReadError,
     ProjectWriteError, ProjectWriteErrorCode,
 };
-use usd_git::{CommitRequest, GitRepository, Repository};
-use usd_project::{ProjectManifestV1, SceneId};
+use usd_git::{CommitRequest, GitRepository, Repository, ScopedCommitRequest};
+use usd_project::{ProjectManifestV1, ProjectRoot, SceneId};
 
 use super::runtime::{RuntimeLeaseGuard, overlay_runtime_snapshot, persist_semantic_snapshot};
+use super::scope_paths::{
+    MANIFEST_RELATIVE_PATH, is_excluded, project_manifest_for_scope, to_slash_path,
+};
 use super::worktree::LiveWorktreePublication;
 use crate::cache::ProjectCacheTarget;
 use crate::project::service::{
     ProjectApplicationService, inspection, project_tree, repository_summary,
 };
-
-const MANIFEST_RELATIVE_PATH: &str = "project.json";
 
 pub(crate) fn commit(
     service: &mut ProjectApplicationService,
@@ -48,6 +53,14 @@ pub(crate) fn commit(
         runtime_snapshot.as_ref(),
     );
     let mut repository = Repository::open(&project_root).map_err(|_| repository_error())?;
+    let index_snapshot = repository
+        .index_snapshot()
+        .map_err(|_| repository_error())?;
+    if index_snapshot.has_conflicts() {
+        return Err(ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::ConflictedIndex,
+        });
+    }
     if !repository
         .working_tree_status()
         .map_err(|_| repository_error())?
@@ -59,6 +72,9 @@ pub(crate) fn commit(
         });
     }
 
+    let current_branch = repository
+        .current_branch()
+        .map_err(|_| repository_error())?;
     let previous_revision = repository.head().map_err(|_| repository_error())?;
     let staging = tempfile::tempdir().map_err(|_| commit_error())?;
     if let Some(head) = previous_revision.as_ref() {
@@ -85,12 +101,22 @@ pub(crate) fn commit(
         // protected root are available before applying the closure overlay.
         synchronize_tree(&project_root, staging.path(), Path::new(""))?;
     }
+    let mut scoped_committed_paths = BTreeSet::new();
     match request.target {
         ProjectCommitTarget::Project => {
             synchronize_tree(&project_root, staging.path(), Path::new(""))?;
         }
         ProjectCommitTarget::Scene(scene_id) => {
-            synchronize_scene_scope(&project_root, staging.path(), &manifest, scene_id)?;
+            synchronize_scene_scope(
+                &project_root,
+                staging.path(),
+                &manifest,
+                scene_id,
+                &mut scoped_committed_paths,
+            )?;
+            if previous_revision.is_none() {
+                collect_staged_files(staging.path(), Path::new(""), &mut scoped_committed_paths)?;
+            }
         }
     }
     if let Some(snapshot) = runtime_snapshot.as_ref() {
@@ -107,13 +133,36 @@ pub(crate) fn commit(
             &request.target,
             snapshot,
         )?;
+        if let Some(scene) = manifest.scene(snapshot.scene_id) {
+            let scene_path = crate::project::scene::authoring::scene_path_for_entry(
+                &project_root,
+                scene,
+                manifest.raw().root == ProjectRoot::Scene(snapshot.scene_id),
+            );
+            if let Ok(rel) = scene_path.strip_prefix(&project_root) {
+                scoped_committed_paths.insert(PathBuf::from(to_slash_path(rel)));
+            }
+        }
     }
     if let Some(publication) = &live_publication {
         publication.verify_original()?;
     }
-    let revision = repository
-        .create_commit(CommitRequest::new(request.message.trim(), staging.path()))
-        .map_err(|_| commit_error())?;
+    let revision = match request.target {
+        ProjectCommitTarget::Project => repository
+            .create_commit(CommitRequest::new(request.message.trim(), staging.path()))
+            .map_err(|error| map_git_commit_error(service, &project_root, error))?,
+        ProjectCommitTarget::Scene(_) => repository
+            .create_scoped_commit(ScopedCommitRequest {
+                message: request.message.trim().to_owned(),
+                source_directory: staging.path().to_path_buf(),
+                committed_paths: scoped_committed_paths,
+                expected_head: previous_revision.as_ref().map(|head| head.id().clone()),
+                expected_branch: current_branch,
+                expected_index_fingerprint: index_snapshot.fingerprint,
+            })
+            .map(|result| result.revision)
+            .map_err(|error| map_git_commit_error(service, &project_root, error))?,
+    };
     let changed_paths = match previous_revision
         .as_ref()
         .map(|previous| repository.changed_paths_between(previous.id(), &revision))
@@ -289,11 +338,41 @@ fn validate_target(
     }
 }
 
+fn map_git_commit_error(
+    service: &ProjectApplicationService,
+    project_root: &Path,
+    error: usd_git::Error,
+) -> ProjectWriteError {
+    match error {
+        usd_git::Error::NothingToCommit => ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::NothingToCommit,
+        },
+        usd_git::Error::ConflictedIndex(_) => ProjectWriteError::Invalid {
+            code: ProjectWriteErrorCode::ConflictedIndex,
+        },
+        usd_git::Error::ConcurrentChange(_) => ProjectWriteError::Failed {
+            code: ProjectWriteErrorCode::ConcurrentChange,
+        },
+        usd_git::Error::PostCommitIndexReconcileFailed { revision, detail } => {
+            log::warn!(
+                "Project commit {revision} was published, but Git index reconciliation failed: {detail}"
+            );
+            let _ = crate::cache::warming::enqueue_project_targets_fail_closed(
+                &service.cache_warm,
+                project_root,
+            );
+            live_commit_incomplete(&revision)
+        }
+        _ => commit_error(),
+    }
+}
+
 fn synchronize_scene_scope(
     project_root: &Path,
     staging: &Path,
     manifest: &usd_project::ValidatedProjectManifest,
     root_scene: SceneId,
+    committed_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<(), ProjectWriteError> {
     let (scenes, models) = crate::project::assets::closure::scene_service::scene_commit_closure(
         project_root,
@@ -302,21 +381,28 @@ fn synchronize_scene_scope(
     )
     .map_err(|_| commit_error())?;
 
-    synchronize_manifest_scope(staging, manifest, &scenes, &models)?;
+    if synchronize_manifest_scope(staging, manifest, &scenes, &models)? {
+        committed_paths.insert(PathBuf::from(MANIFEST_RELATIVE_PATH));
+    }
     for scene_id in scenes {
         let scene_path = crate::project::scene::authoring::scene_path(project_root, scene_id);
-        synchronize_absolute_path(project_root, staging, &scene_path)?;
+        synchronize_absolute_path(project_root, staging, &scene_path, Some(committed_paths))?;
         let imports = crate::project::storage::ProjectStorageLayout::new(project_root)
             .readable_scene_import_dir(scene_id);
-        synchronize_absolute_path(project_root, staging, &imports)?;
+        synchronize_absolute_path(project_root, staging, &imports, Some(committed_paths))?;
     }
     for model_id in models {
         let wrapper = crate::project::models::wrapper::model_wrapper_path(project_root, model_id);
         let model_directory = wrapper.parent().ok_or_else(commit_error)?;
-        synchronize_absolute_path(project_root, staging, model_directory)?;
+        synchronize_absolute_path(
+            project_root,
+            staging,
+            model_directory,
+            Some(committed_paths),
+        )?;
         let imports = crate::project::storage::ProjectStorageLayout::new(project_root)
             .readable_model_import_dir(model_id);
-        synchronize_absolute_path(project_root, staging, &imports)?;
+        synchronize_absolute_path(project_root, staging, &imports, Some(committed_paths))?;
     }
     Ok(())
 }
@@ -325,11 +411,12 @@ fn synchronize_absolute_path(
     source_root: &Path,
     destination_root: &Path,
     absolute: &Path,
+    tracked_paths: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<(), ProjectWriteError> {
     let relative = absolute
         .strip_prefix(source_root)
         .map_err(|_| commit_error())?;
-    synchronize_path(source_root, destination_root, relative)
+    synchronize_path(source_root, destination_root, relative, tracked_paths)
 }
 
 fn synchronize_manifest_scope(
@@ -337,39 +424,16 @@ fn synchronize_manifest_scope(
     manifest: &usd_project::ValidatedProjectManifest,
     scenes: &HashSet<SceneId>,
     models: &HashSet<usd_project::ModelId>,
-) -> Result<(), ProjectWriteError> {
+) -> Result<bool, ProjectWriteError> {
     let manifest_path = staging.join(MANIFEST_RELATIVE_PATH);
     let bytes = fs::read(&manifest_path).map_err(|_| commit_error())?;
-    let mut staged: ProjectManifestV1 =
-        serde_json::from_slice(&bytes).map_err(|_| commit_error())?;
-    let current = manifest.raw();
-
-    for scene in current
-        .scenes
-        .iter()
-        .filter(|scene| scenes.contains(&scene.id))
-    {
-        if let Some(staged_scene) = staged.scenes.iter_mut().find(|entry| entry.id == scene.id) {
-            *staged_scene = scene.clone();
-        } else {
-            staged.scenes.push(scene.clone());
-        }
+    let staged: ProjectManifestV1 = serde_json::from_slice(&bytes).map_err(|_| commit_error())?;
+    let encoded = project_manifest_for_scope(&staged, manifest.raw(), scenes, models)?;
+    if encoded == bytes {
+        return Ok(false);
     }
-    for model in current
-        .models
-        .iter()
-        .filter(|model| models.contains(&model.id))
-    {
-        if let Some(staged_model) = staged.models.iter_mut().find(|entry| entry.id == model.id) {
-            *staged_model = model.clone();
-        } else {
-            staged.models.push(model.clone());
-        }
-    }
-    staged.validate().map_err(|_| commit_error())?;
-    let encoded = serde_json::to_vec_pretty(&staged.canonicalized()).map_err(|_| commit_error())?;
     fs::write(&manifest_path, encoded).map_err(|_| commit_error())?;
-    Ok(())
+    Ok(true)
 }
 
 fn synchronize_tree(
@@ -377,13 +441,14 @@ fn synchronize_tree(
     destination_root: &Path,
     relative: &Path,
 ) -> Result<(), ProjectWriteError> {
-    synchronize_path(source_root, destination_root, relative)
+    synchronize_path(source_root, destination_root, relative, None)
 }
 
 fn synchronize_path(
     source_root: &Path,
     destination_root: &Path,
     relative: &Path,
+    mut tracked_paths: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<(), ProjectWriteError> {
     if is_excluded(relative) {
         return Ok(());
@@ -392,6 +457,9 @@ fn synchronize_path(
     let destination = destination_root.join(relative);
     if !source.exists() {
         if destination.exists() {
+            if let Some(tracked) = tracked_paths.as_deref_mut() {
+                collect_staged_files(destination_root, relative, tracked)?;
+            }
             remove_path(&destination)?;
         }
         return Ok(());
@@ -399,19 +467,30 @@ fn synchronize_path(
     let metadata = fs::symlink_metadata(&source).map_err(|_| commit_error())?;
     if metadata.is_dir() {
         if destination.exists() && !destination.is_dir() {
+            if let Some(tracked) = tracked_paths.as_deref_mut() {
+                tracked.insert(PathBuf::from(to_slash_path(relative)));
+            }
             remove_path(&destination)?;
         }
         fs::create_dir_all(&destination).map_err(|_| commit_error())?;
         for entry in fs::read_dir(&source).map_err(|_| commit_error())? {
             let entry = entry.map_err(|_| commit_error())?;
             let child = relative.join(entry.file_name());
-            synchronize_path(source_root, destination_root, &child)?;
+            synchronize_path(
+                source_root,
+                destination_root,
+                &child,
+                tracked_paths.as_deref_mut(),
+            )?;
         }
         for entry in fs::read_dir(&destination).map_err(|_| commit_error())? {
             let entry = entry.map_err(|_| commit_error())?;
             let child = relative.join(entry.file_name());
             if is_excluded(&child) || source_root.join(&child).exists() {
                 continue;
+            }
+            if let Some(tracked) = tracked_paths.as_deref_mut() {
+                collect_staged_files(destination_root, &child, tracked)?;
             }
             remove_path(&entry.path())?;
         }
@@ -423,18 +502,42 @@ fn synchronize_path(
             remove_path(&destination)?;
         }
         fs::copy(source, destination).map_err(|_| commit_error())?;
+        if let Some(tracked) = tracked_paths.as_deref_mut() {
+            tracked.insert(PathBuf::from(to_slash_path(relative)));
+        }
     } else {
         return Err(commit_error());
     }
     Ok(())
 }
 
-fn is_excluded(relative: &Path) -> bool {
-    relative == Path::new(".git")
-        || relative.starts_with(Path::new(".usdhub/cache"))
-        || relative.starts_with(Path::new(".usdhub/recovery"))
-        || relative.starts_with(Path::new(".usdhub/links"))
-        || relative.starts_with(Path::new(".usdhub/.transactions"))
+fn collect_staged_files(
+    root: &Path,
+    relative: &Path,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<(), ProjectWriteError> {
+    if !relative.as_os_str().is_empty() && is_excluded(relative) {
+        return Ok(());
+    }
+    let full = if relative.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let metadata = match fs::symlink_metadata(&full) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(commit_error()),
+    };
+    if metadata.is_dir() {
+        for entry in fs::read_dir(&full).map_err(|_| commit_error())? {
+            let entry = entry.map_err(|_| commit_error())?;
+            collect_staged_files(root, &relative.join(entry.file_name()), out)?;
+        }
+    } else if metadata.is_file() && !relative.as_os_str().is_empty() {
+        out.insert(PathBuf::from(to_slash_path(relative)));
+    }
+    Ok(())
 }
 
 fn remove_path(path: &Path) -> Result<(), ProjectWriteError> {

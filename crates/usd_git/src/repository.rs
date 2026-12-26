@@ -1,19 +1,32 @@
-use std::{
-    fs,
-    path::{Component, Path, PathBuf},
-};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
 
-use crate::{
-    BranchInfo, CommitInfo, CommitRequest, CommitSignature, Error, MaterializedRevision, Result,
-    Revision, RevisionId, RevisionSpec,
-};
 use gix::bstr::ByteSlice;
 use gix::object::tree::EntryKind;
 
-#[path = "branch.rs"]
-mod branch;
-
-pub use branch::{BranchName, BranchSwitchOutcome, WorkingTreeStatus};
+use crate::BranchInfo;
+use crate::BranchName;
+use crate::BranchSwitchOutcome;
+use crate::CommitInfo;
+use crate::CommitRequest;
+use crate::CommitSignature;
+use crate::Error;
+use crate::IndexSnapshot;
+use crate::MaterializedRevision;
+use crate::Result;
+use crate::Revision;
+use crate::RevisionId;
+use crate::RevisionSpec;
+use crate::ScopedCommitRequest;
+use crate::ScopedCommitResult;
+use crate::TreeEntrySnapshot;
+use crate::WorkingTreeStatus;
+use crate::WorktreePathState;
+use crate::branch;
+use crate::commit;
+use crate::index;
 
 /// The Git boundary used by the rest of USDHub.
 pub trait GitRepository {
@@ -33,6 +46,35 @@ pub trait GitRepository {
     /// Return authoritative working-tree state, including non-ignored
     /// untracked files.
     fn working_tree_status(&self) -> Result<WorkingTreeStatus>;
+
+    /// Return a deterministic snapshot of the live `.git/index`, including
+    /// any unmerged conflict paths.
+    fn index_snapshot(&self) -> Result<IndexSnapshot>;
+
+    /// Return all blob, executable, and symlink entries in the `HEAD` tree,
+    /// or an empty map when `HEAD` is unborn. Fails closed on submodules.
+    fn head_tree_entries(&self) -> Result<BTreeMap<PathBuf, TreeEntrySnapshot>>;
+
+    /// Compute the Git blob object ID for `bytes` using the repository's object hash.
+    fn blob_id_for_bytes(&self, bytes: &[u8]) -> Result<RevisionId>;
+
+    /// Read the raw blob bytes at `relative_path` in `revision`, or return `Ok(None)`
+    /// when the path does not exist as a blob in that tree.
+    fn read_blob_at_revision(
+        &self,
+        revision: &RevisionId,
+        relative_path: &Path,
+    ) -> Result<Option<Vec<u8>>>;
+
+    /// Enumerate staged, unstaged, non-ignored untracked, and conflicted paths.
+    fn worktree_path_state(&self) -> Result<WorktreePathState>;
+
+    /// Create a new local branch at the current `HEAD` commit without checking
+    /// it out.
+    fn create_branch(&mut self, name: &BranchName) -> Result<BranchInfo>;
+
+    /// Delete an existing local branch that is not currently checked out.
+    fn delete_branch(&mut self, name: &BranchName) -> Result<()>;
 
     /// Switch to an existing local branch without fetching, creating,
     /// stashing, discarding, or force-overwriting user work.
@@ -61,11 +103,16 @@ pub trait GitRepository {
     ) -> Result<MaterializedRevision>;
 
     fn create_commit(&mut self, request: CommitRequest) -> Result<RevisionId>;
+
+    /// Publish a scoped commit with optimistic concurrency validation and
+    /// selective `.git/index` reconciliation that leaves unrelated index
+    /// entries untouched.
+    fn create_scoped_commit(&mut self, request: ScopedCommitRequest) -> Result<ScopedCommitResult>;
 }
 
 /// A repository opened through the private `gix` implementation.
 pub struct Repository {
-    inner: gix::Repository,
+    pub(crate) inner: gix::Repository,
 }
 
 impl Repository {
@@ -92,7 +139,7 @@ impl Repository {
         self.inner.find_commit(id.detach()).map_err(Error::git)
     }
 
-    fn commit_for_id(&self, id: &RevisionId) -> Result<gix::Commit<'_>> {
+    pub(crate) fn commit_for_id(&self, id: &RevisionId) -> Result<gix::Commit<'_>> {
         self.commit_for_spec(id.as_str())
     }
 
@@ -183,6 +230,7 @@ impl GitRepository for Repository {
                 is_current,
             });
         }
+        branches.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(branches)
     }
 
@@ -194,14 +242,71 @@ impl GitRepository for Repository {
         branch::working_tree_status(self)
     }
 
+    fn index_snapshot(&self) -> Result<IndexSnapshot> {
+        index::index_snapshot(self)
+    }
+
+    fn head_tree_entries(&self) -> Result<BTreeMap<PathBuf, TreeEntrySnapshot>> {
+        index::head_tree_entries(self)
+    }
+
+    fn blob_id_for_bytes(&self, bytes: &[u8]) -> Result<RevisionId> {
+        let oid = gix::objs::compute_hash(self.inner.object_hash(), gix::objs::Kind::Blob, bytes)
+            .map_err(Error::git)?;
+        Ok(RevisionId::new(oid.to_string()))
+    }
+
+    fn read_blob_at_revision(
+        &self,
+        revision: &RevisionId,
+        relative_path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let normalized = index::normalize_relative_path(relative_path)?;
+        let commit = self.commit_for_id(revision)?;
+        let tree = commit.tree().map_err(Error::git)?;
+        let Some(entry) = tree
+            .lookup_entry_by_path(Path::new(&normalized))
+            .map_err(Error::git)?
+        else {
+            return Ok(None);
+        };
+        match entry.mode().kind() {
+            EntryKind::Blob | EntryKind::BlobExecutable => {
+                let blob = entry.object().map_err(Error::git)?.into_blob();
+                Ok(Some(blob.detach().data))
+            }
+            EntryKind::Tree => Ok(None),
+            EntryKind::Link => Err(Error::UnsupportedEntry {
+                path: PathBuf::from(normalized),
+                kind: "symlink".to_owned(),
+            }),
+            EntryKind::Commit => Err(Error::UnsupportedEntry {
+                path: PathBuf::from(normalized),
+                kind: "submodule".to_owned(),
+            }),
+        }
+    }
+
+    fn worktree_path_state(&self) -> Result<WorktreePathState> {
+        index::worktree_path_state(self)
+    }
+
+    fn create_branch(&mut self, name: &BranchName) -> Result<BranchInfo> {
+        branch::create_branch(self, name)
+    }
+
+    fn delete_branch(&mut self, name: &BranchName) -> Result<()> {
+        branch::delete_branch(self, name)
+    }
+
     fn switch_branch(&mut self, name: &BranchName) -> Result<BranchSwitchOutcome> {
         branch::switch_branch(self, name)
     }
 
     fn has_tracked_path_prefix(&self, prefix: &str) -> Result<bool> {
         let prefix = format!("{}/", prefix.trim_end_matches('/'));
-        let index = self.inner.index_or_empty().map_err(Error::git)?;
-        Ok(index
+        let live_index = index::open_live_index(&self.inner)?;
+        Ok(live_index
             .entries_with_paths_by_filter_map(|path, _| {
                 path.as_bytes().starts_with(prefix.as_bytes()).then_some(())
             })
@@ -257,72 +362,12 @@ impl GitRepository for Repository {
     }
 
     fn create_commit(&mut self, request: CommitRequest) -> Result<RevisionId> {
-        if request.message.trim().is_empty() {
-            return Err(Error::Git("commit message must not be empty".to_owned()));
-        }
-        if !request.source_directory.is_dir() {
-            return Err(Error::InvalidSourceDirectory(request.source_directory));
-        }
-
-        let message = if request.message.ends_with('\n') {
-            request.message
-        } else {
-            format!("{}\n", request.message)
-        };
-        let tree_id = write_source_tree(&self.inner, &request.source_directory)?;
-        let parent = self
-            .inner
-            .head_commit()
-            .ok()
-            .map(|commit| commit.id().detach());
-        let parents = parent.into_iter();
-        let commit_id = self
-            .inner
-            .commit("HEAD", message, tree_id, parents)
-            .map_err(Error::git)?;
-        let mut index = self.inner.index_from_tree(&tree_id).map_err(Error::git)?;
-        index
-            .write(gix::index::write::Options::default())
-            .map_err(Error::git)?;
-        Ok(RevisionId::new(commit_id.to_string()))
+        commit::create_commit(self, request)
     }
-}
 
-fn write_source_tree(repository: &gix::Repository, source: &Path) -> Result<gix::hash::ObjectId> {
-    let mut entries = fs::read_dir(source)
-        .map_err(Error::from)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-
-    let mut editor = repository.empty_tree().edit().map_err(Error::git)?;
-    for entry in entries {
-        let name = entry.file_name();
-        if name == ".git" {
-            continue;
-        }
-        let relative = PathBuf::from(name.clone());
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(Error::from)?;
-        let (kind, object_id) = if file_type.is_dir() {
-            (EntryKind::Tree, write_source_tree(repository, &path)?)
-        } else if file_type.is_file() {
-            let data = fs::read(&path).map_err(Error::from)?;
-            (
-                EntryKind::Blob,
-                repository.write_blob(data).map_err(Error::git)?.detach(),
-            )
-        } else {
-            return Err(Error::UnsupportedSourceEntry {
-                path,
-                kind: "non-regular file".to_owned(),
-            });
-        };
-        let name = name
-            .to_str()
-            .ok_or_else(|| Error::InvalidPath(relative.clone()))?;
-        editor.upsert(name, kind, object_id).map_err(Error::git)?;
+    fn create_scoped_commit(&mut self, request: ScopedCommitRequest) -> Result<ScopedCommitResult> {
+        commit::create_scoped_commit(self, request)
     }
-    Ok(editor.write().map_err(Error::git)?.detach())
 }
 
 fn ensure_destination_is_empty(destination: &Path) -> Result<()> {
@@ -349,7 +394,7 @@ fn materialize_tree(
         let filename = std::str::from_utf8(filename.as_ref())
             .map_err(|_| Error::InvalidPath(relative.join("<non-utf8>")))?;
         let relative_path = relative.join(filename);
-        validate_relative_path(&relative_path)?;
+        let _ = index::normalize_relative_path(&relative_path)?;
 
         match entry.kind() {
             EntryKind::Tree => {
@@ -374,17 +419,6 @@ fn materialize_tree(
                 });
             }
         }
-    }
-    Ok(())
-}
-
-fn validate_relative_path(path: &Path) -> Result<()> {
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(Error::InvalidPath(path.to_path_buf()));
     }
     Ok(())
 }

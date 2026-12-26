@@ -38,7 +38,7 @@ pub use commit_scope::{
     CommitScopeApprovalBinding, CommitScopeChangeStatus, CommitScopeConflict,
     CommitScopeExpansionReason, CommitScopeFileEntry, CommitScopeFileKind,
     CommitScopeNodeSelection, CommitScopePreview, CommitScopePreviewRequest,
-    PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION,
+    PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION, ScopedCommitOutcome, ScopedCommitRequest,
 };
 pub use error::{ProjectReadError, ProjectReadErrorCode};
 pub use location::{
@@ -70,7 +70,8 @@ pub use usd_model::comparison::{
     TemporalQualifier, UncertainImpactReason, UncertainImpactRecord,
 };
 pub use write::{
-    PROJECT_WRITE_PROTOCOL_VERSION, ProjectAdoptSceneRequest, ProjectBranchSwitchRequest,
+    PROJECT_WRITE_PROTOCOL_VERSION, ProjectAdoptSceneRequest, ProjectBranchCreateRequest,
+    ProjectBranchDeleteRequest, ProjectBranchMutationResponse, ProjectBranchSwitchRequest,
     ProjectBranchSwitchResponse, ProjectCommitRequest, ProjectCommitResponse, ProjectCommitTarget,
     ProjectCreateRequest, ProjectCreateSceneRequest, ProjectDeleteModelRequest,
     ProjectDeleteSceneRequest, ProjectExportSceneRequest, ProjectImportModelRequest,

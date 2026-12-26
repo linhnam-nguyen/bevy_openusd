@@ -1,7 +1,13 @@
-//! Shared commit-scope preview DTO contracts for scoped commit workflows.
+//! Shared commit-scope preview and execution DTO contracts for scoped commit workflows.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use usd_project::{ModelId, ProjectId, SceneId, SceneMemberId};
+use usd_project::{
+    ModelId, ProjectId, ProjectSummary, RepositorySummary, RevisionSummary, SceneId, SceneMemberId,
+};
+
+use crate::ProjectWriteErrorCode;
 
 /// Protocol version for commit-scope preview requests and responses.
 pub const PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION: u32 = 1;
@@ -86,6 +92,10 @@ pub struct CommitScopeApprovalBinding {
     pub index_fingerprint: String,
     pub scope_fingerprint: String,
     pub manifest_generation: u64,
+    #[serde(default)]
+    pub live_revisions: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub file_hashes: BTreeMap<String, String>,
 }
 
 /// Request to resolve the exact file set and conflicts for a node-scoped commit.
@@ -110,4 +120,43 @@ pub struct CommitScopePreview {
     pub approval_binding: CommitScopeApprovalBinding,
     pub can_publish: bool,
     pub blocked_reason: Option<String>,
+}
+
+/// Request to execute an approved node-scoped commit against a verified repository binding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScopedCommitRequest {
+    pub protocol_version: u32,
+    pub project_id: ProjectId,
+    pub selected_nodes: Vec<CommitScopeNodeSelection>,
+    pub approved_paths: Vec<String>,
+    pub accepted_expansion_reasons: Vec<CommitScopeExpansionReason>,
+    pub approval_binding: CommitScopeApprovalBinding,
+    pub message: String,
+}
+
+/// Result of executing a node-scoped commit workflow.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScopedCommitOutcome {
+    Completed {
+        project: ProjectSummary,
+        repository: RepositorySummary,
+        revision: RevisionSummary,
+        changed_paths: Vec<String>,
+        auto_saved_paths: Vec<String>,
+        remaining_dirty: bool,
+    },
+    Blocked {
+        code: ProjectWriteErrorCode,
+        reason: String,
+        saved_paths: Vec<String>,
+    },
+    CommittedIncomplete {
+        revision: RevisionSummary,
+        changed_paths: Vec<String>,
+        auto_saved_paths: Vec<String>,
+        recovery_reason: String,
+        project: Option<ProjectSummary>,
+        repository: Option<RepositorySummary>,
+    },
 }

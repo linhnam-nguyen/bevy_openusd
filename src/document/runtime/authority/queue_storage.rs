@@ -248,7 +248,8 @@ pub(super) fn publish_response(
     response: &ProjectRuntimeResponse,
 ) -> Result<(), project_protocol::ProjectWriteError> {
     let request_id = match response {
-        ProjectRuntimeResponse::Ready { request_id, .. }
+        ProjectRuntimeResponse::LiveState { request_id, .. }
+        | ProjectRuntimeResponse::Ready { request_id, .. }
         | ProjectRuntimeResponse::Finished { request_id }
         | ProjectRuntimeResponse::Validated { request_id }
         | ProjectRuntimeResponse::Renewed { request_id }

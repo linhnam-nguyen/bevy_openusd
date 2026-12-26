@@ -1,21 +1,36 @@
-//! Git history and revision materialization for USDHub.
+//! Git history, branch, index inspection, and commit primitives for USDHub.
 //!
-//! The crate intentionally exposes a small Git-neutral API.  `gix` remains an
+//! The crate intentionally exposes a small Git-neutral API. `gix` remains an
 //! implementation detail so the rest of USDHub does not need to depend on its
 //! repository, object, or tree types.
 
+mod branch;
 mod commit;
 mod error;
 mod history;
+mod index;
 mod materialize;
 mod repository;
 mod revision;
 
+pub use branch::BranchName;
+pub use branch::BranchSwitchOutcome;
+pub use branch::WorkingTreeStatus;
 pub use commit::CommitRequest;
-pub use error::{Error, Result};
-pub use history::{BranchInfo, CommitInfo, CommitSignature};
+pub use commit::ScopedCommitRequest;
+pub use commit::ScopedCommitResult;
+pub use error::Error;
+pub use error::Result;
+pub use history::BranchInfo;
+pub use history::CommitInfo;
+pub use history::CommitSignature;
+pub use index::IndexEntrySnapshot;
+pub use index::IndexSnapshot;
+pub use index::TreeEntrySnapshot;
+pub use index::WorktreePathState;
 pub use materialize::MaterializedRevision;
-pub use repository::{
-    BranchName, BranchSwitchOutcome, GitRepository, Repository, WorkingTreeStatus,
-};
-pub use revision::{Revision, RevisionId, RevisionSpec};
+pub use repository::GitRepository;
+pub use repository::Repository;
+pub use revision::Revision;
+pub use revision::RevisionId;
+pub use revision::RevisionSpec;

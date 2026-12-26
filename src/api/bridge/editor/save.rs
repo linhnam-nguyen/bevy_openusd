@@ -130,6 +130,19 @@ pub(crate) fn owner_document_is_dirty(world: &bevy::prelude::World) -> bool {
         .is_some_and(|history| history.is_dirty)
 }
 
+/// Mark the active owner document as saved after an authoritative commit
+/// transaction persisted its edited root layer to disk.
+pub(crate) fn mark_owner_document_saved(world: &mut bevy::prelude::World) {
+    if let Some(live) = world.get_non_send::<LiveStage>()
+        && !live.snapshot_persisted_changes().is_empty()
+    {
+        live.complete_persisted_save(None);
+    }
+    if let Some(mut history) = world.get_resource_mut::<EditorHistories>() {
+        history.mark_saved();
+    }
+}
+
 /// Independent editor-history revision qualifies document decision stamps.
 pub(crate) fn owner_document_revision(world: &bevy::prelude::World) -> u64 {
     world
