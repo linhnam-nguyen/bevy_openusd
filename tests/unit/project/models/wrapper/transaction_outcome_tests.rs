@@ -99,7 +99,7 @@ fn published_model_with_deferred_cleanup_preserves_canonical_state_and_residue()
             .iter()
             .any(|entry| entry.id == prepared.id)
     );
-    assert!(outcome.published.wrapper_path.is_file());
+    assert!(model_wrapper_path(project.path(), outcome.published.id).is_file());
     let manifest_path = crate::project::catalog::manifest_store::manifest_path(project.path());
     let written: ProjectManifestV1 = serde_json::from_slice(&fs::read(&manifest_path)?)?;
     assert!(written.models.iter().any(|entry| entry.id == prepared.id));

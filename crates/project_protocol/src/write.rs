@@ -99,6 +99,14 @@ pub enum ProjectWriteErrorCode {
     CompositionValidationFailed,
     ParentSceneUnavailable,
     ScenePublicationFailed,
+    MissingSourceBaseline,
+    SourceBaselineUnavailable,
+    ReimportConflict,
+    ReimportStalePlan,
+    SourceDocumentMismatch,
+    MergeConflict,
+    MergeValidationFailed,
+    MergeUnrelatedHistories,
 }
 
 /// Typed write failures safe to return through the native host.

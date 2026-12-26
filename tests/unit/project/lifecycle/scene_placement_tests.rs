@@ -214,6 +214,7 @@ fn create_scene_rejects_model_root_and_invalid_names_without_mutation() {
         storage_key: usd_project::StorageKey::new("model").unwrap(),
         display_name: "Model".to_owned(),
         engineering_profile: None,
+        source_baseline: None,
     });
     model_root.root = usd_project::ProjectRoot::Model(model_id);
     ManifestStore::write_manifest_atomic(&project_root, &model_root).unwrap();

@@ -7,6 +7,9 @@ use usd_project::SceneMemberTarget;
 use super::*;
 use crate::project::service::test_support::service_with_project;
 
+#[path = "reimport_tests.rs"]
+mod reimport_tests;
+
 fn model_source(directory: &std::path::Path) -> std::path::PathBuf {
     let source = directory.join("asset.usda");
     fs::write(

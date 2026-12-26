@@ -4,15 +4,15 @@
 //! reference. It does not turn composed source dependencies into additional
 //! Project Models or flatten the source Stage.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use usd_project::{
-    EngineeringProfileProvenance, ModelManifestEntry, ProjectManifestV1, ProjectRoot, SceneId,
-    SceneMember, SceneMemberTarget, ScenePlacementTransform, StorageKey,
+    EngineeringProfileProvenance, ModelId, ModelManifestEntry, ProjectManifestV1, ProjectRoot,
+    SceneId, SceneMember, SceneMemberTarget, ScenePlacementTransform, SourceBaselineAssociation,
+    StorageKey,
 };
 use uuid::Uuid;
 
@@ -62,7 +62,7 @@ pub(crate) fn model_wrapper_path(project_root: &Path, model_id: usd_project::Mod
 }
 
 /// Inputs for publishing one stable Model wrapper.
-pub(crate) struct ModelWrapperRequest<'a> {
+pub(super) struct ModelWrapperRequest<'a> {
     pub project_root: &'a Path,
     pub base_manifest: &'a ProjectManifestV1,
     pub prepared: &'a super::import::PreparedModel,
@@ -71,17 +71,16 @@ pub(crate) struct ModelWrapperRequest<'a> {
 }
 
 /// Existing authored Scene layer that receives a new Model placement.
-pub(crate) struct ModelPlacement<'a> {
+pub(super) struct ModelPlacement<'a> {
     pub parent_scene_id: SceneId,
     pub parent_members: &'a [SceneMember],
     pub transform: ScenePlacementTransform,
 }
 
-/// Published Model identity and canonical wrapper location.
+/// Published Model identity and manifest state.
 #[derive(Clone, Debug)]
-pub(crate) struct PublishedModel {
+pub(super) struct PublishedModel {
     pub id: usd_project::ModelId,
-    pub wrapper_path: PathBuf,
     pub placement: Option<SceneMember>,
     pub manifest: ProjectManifestV1,
     pub updated_ancestors: Vec<SceneId>,
@@ -114,17 +113,187 @@ pub(super) struct CanonicalPublicationOutcome {
     pub cleanup: TransactionCleanup,
 }
 
-pub(crate) fn publish_model_wrapper_atomic(
-    request: ModelWrapperRequest<'_>,
-) -> Result<PublishedModel> {
-    let outcome =
-        publish_model_wrapper_with_provenance(request, None).map_err(|failure| failure.error)?;
-    if outcome.cleanup == TransactionCleanup::Pending {
-        return Err(anyhow::anyhow!(
-            "Model published but transaction cleanup failed"
-        ));
+/// Staged and optionally profile-enriched native USD source closure.
+pub(in crate::project::models) struct StagedNativeUsdClosure {
+    pub entrypoint_name: String,
+    pub engineering_profile: Option<EngineeringProfileProvenance>,
+}
+
+/// Computes a deterministic 64-character lowercase hex BLAKE3 digest over all
+/// regular files in `directory`, ordered by normalized relative POSIX path.
+///
+/// Fails closed if any symlink or non-regular filesystem entry is encountered.
+pub(in crate::project::models) fn closure_directory_fingerprint(
+    directory: &Path,
+) -> Result<String> {
+    let mut files = Vec::new();
+    collect_closure_files(directory, directory, &mut files)?;
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"nemeton-source-closure-v1\0");
+    let mut buffer = [0_u8; 64 * 1024];
+    for (relative, path) in files {
+        let metadata = fs::metadata(&path)
+            .with_context(|| format!("read closure file metadata {}", path.display()))?;
+        hasher.update(&(relative.len() as u64).to_le_bytes());
+        hasher.update(relative.as_bytes());
+        hasher.update(&metadata.len().to_le_bytes());
+        let mut file = fs::File::open(&path)
+            .with_context(|| format!("open closure file {}", path.display()))?;
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .with_context(|| format!("read closure file {}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
     }
-    Ok(outcome.published)
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn collect_closure_files(
+    root: &Path,
+    current: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let mut entries = fs::read_dir(current)
+        .with_context(|| format!("read source closure directory {}", current.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspect closure entry {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!(
+                "source closure must not contain symlinks: {}",
+                path.display()
+            );
+        }
+        if metadata.is_dir() {
+            collect_closure_files(root, &path, files)?;
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .with_context(|| format!("relativize closure path {}", path.display()))?
+                .to_str()
+                .context("source closure relative path must be valid UTF-8")?
+                .replace('\\', "/");
+            files.push((relative, path));
+        } else {
+            bail!(
+                "source closure contains unsupported filesystem entry: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Materializes and, when matched against an installed engineering profile,
+/// canonically normalizes and enriches a native USD source closure into
+/// `destination`.
+pub(in crate::project::models) fn stage_and_enrich_native_usd_closure(
+    source: &Path,
+    destination: &Path,
+    model_id: ModelId,
+    has_dependencies: bool,
+    preferred_standalone_name: Option<&str>,
+    profiles: &usd_semantic::ProfileRegistry,
+) -> Result<StagedNativeUsdClosure> {
+    let source_extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    let source_is_usdz = source_extension.as_deref() == Some("usdz");
+
+    let matched_profile = if !source_is_usdz {
+        profiles
+            .matches_layer_file(source, source_extension.as_deref())
+            .context("match engineering import profile for USD Model source")?
+    } else {
+        None
+    };
+
+    let (mut entrypoint_name, engineering_profile) = if matched_profile
+        .is_some_and(usd_semantic::ValidatedEngineeringProfile::supports_engineering_identity)
+    {
+        let name = materialize_canonical_source_closure_with_default_resolver(source, destination)?;
+        let localized_root = destination.join(&name);
+        let owned_layers = collect_owned_usda_layers(destination, &localized_root)?;
+        let source_scope = usd_model::SourceDocumentScope::try_new(format!("model:{model_id}"))
+            .context("construct Model source document scope")?;
+        let enrichment = usd_semantic::enrich_canonical_closure(
+            destination,
+            &owned_layers,
+            &source_scope,
+            source_extension.as_deref(),
+            profiles,
+        )
+        .context("enrich canonical USD Model closure")?;
+        let engineering_profile = match enrichment {
+            usd_semantic::EnrichmentOutcome::Enriched(report) => {
+                if let Some(first) = report.unqualified_diagnostics.first() {
+                    log::warn!(
+                        "native USD engineering identity enrichment for profile '{}' skipped {} unqualified attribute(s); first: {:?}",
+                        report.profile_id,
+                        report.unqualified_diagnostics.len(),
+                        first,
+                    );
+                }
+                if !report.normalized_parents.is_empty()
+                    || !report.normalization_diagnostics.is_empty()
+                {
+                    log::debug!(
+                        "native USD canonical normalization for profile '{}' reordered {} parent(s) and preserved {} skipped parent(s)",
+                        report.profile_id,
+                        report.normalized_parents.len(),
+                        report.normalization_diagnostics.len(),
+                    );
+                }
+                Some(EngineeringProfileProvenance {
+                    profile_id: report.profile_id,
+                    profile_version: report.profile_version,
+                    profile_hash: report.profile_hash.to_hex(),
+                    source_system: report.source_system,
+                    enriched_instance_count: report.enriched_prims.len() as u64,
+                    derived_type_count: report.derived_types.len() as u64,
+                    normalization_recipe_hash: Some(report.normalization_recipe_hash.to_hex()),
+                })
+            }
+            usd_semantic::EnrichmentOutcome::GenericUnmatched => {
+                bail!(
+                    "matched engineering import profile produced no enrichment for canonical closure"
+                );
+            }
+        };
+        (name, engineering_profile)
+    } else {
+        (materialize_source_closure(source, destination)?, None)
+    };
+
+    let target_standalone = preferred_standalone_name.unwrap_or("model.usda");
+    if !has_dependencies
+        && entrypoint_name != target_standalone
+        && !Path::new(&entrypoint_name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("usdz"))
+    {
+        fs::rename(
+            destination.join(&entrypoint_name),
+            destination.join(target_standalone),
+        )
+        .context("normalize controlled Model source filename")?;
+        entrypoint_name = target_standalone.to_owned();
+    }
+
+    Ok(StagedNativeUsdClosure {
+        entrypoint_name,
+        engineering_profile,
+    })
 }
 
 pub(super) fn publish_model_wrapper_with_provenance(
@@ -239,13 +408,6 @@ fn publish_model_wrapper_inner(
     } else {
         None
     };
-    let source_extension = request
-        .prepared
-        .source
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    let source_is_usdz = source_extension.as_deref() == Some("usdz");
 
     let source_prims = authoring::source_entrypoint_prims(&request.prepared.source)?;
     let model_directory = ProjectStorageLayout::new(request.project_root)
@@ -297,7 +459,6 @@ fn publish_model_wrapper_inner(
         .join("imports")
         .join(MODELS_DIRECTORY)
         .join(request.prepared.id.to_string());
-    let temporary_source_path = temporary_source_directory.join("model.usda");
     let temporary_wrapper_path = temporary_model_directory.join("model.usda");
     let source_directory = ProjectStorageLayout::new(request.project_root)
         .canonical_model_import_dir(request.prepared.id);
@@ -340,97 +501,31 @@ fn publish_model_wrapper_inner(
     let mut recovery_required = false;
     *outcome = TransactionFailure::Unknown;
     let result = (|| -> Result<(ProjectManifestV1, Vec<SceneId>)> {
-        let (mut source_name, final_provenance, engineering_profile) = if let Some(provenance) =
-            provenance
-        {
-            let (name, record) = provenance
-                .stage_canonical(&request.prepared.source, &temporary_source_directory)?;
-            let engineering_profile = record.engineering_profile().cloned();
-            (name, Some(record), engineering_profile)
-        } else {
-            let profiles = native_profiles
-                .as_ref()
-                .expect("native USD import loads engineering profile registry");
-            let matched_profile = if !source_is_usdz {
-                profiles
-                    .matches_layer_file(&request.prepared.source, source_extension.as_deref())
-                    .context("match engineering import profile for USD Model source")?
+        let (source_name, final_provenance, engineering_profile) =
+            if let Some(provenance) = provenance {
+                let (name, record) = provenance
+                    .stage_canonical(&request.prepared.source, &temporary_source_directory)?;
+                let engineering_profile = record.engineering_profile().cloned();
+                (name, Some(record), engineering_profile)
             } else {
-                None
-            };
-            if matched_profile.is_some_and(
-                usd_semantic::ValidatedEngineeringProfile::supports_engineering_identity,
-            ) {
-                let name = materialize_canonical_source_closure_with_default_resolver(
+                let profiles = native_profiles
+                    .as_ref()
+                    .expect("native USD import loads engineering profile registry");
+                let staged = stage_and_enrich_native_usd_closure(
                     &request.prepared.source,
                     &temporary_source_directory,
-                )?;
-                let localized_root = temporary_source_directory.join(&name);
-                let owned_layers =
-                    collect_owned_usda_layers(&temporary_source_directory, &localized_root)?;
-                let source_scope = usd_model::SourceDocumentScope::try_new(format!(
-                    "model:{}",
-                    request.prepared.id
-                ))
-                .context("construct Model source document scope")?;
-                let enrichment = usd_semantic::enrich_canonical_closure(
-                    &temporary_source_directory,
-                    &owned_layers,
-                    &source_scope,
-                    source_extension.as_deref(),
+                    request.prepared.id,
+                    !request
+                        .prepared
+                        .inspection
+                        .composition
+                        .dependencies
+                        .is_empty(),
+                    Some("model.usda"),
                     profiles,
-                )
-                .context("enrich canonical USD Model closure")?;
-                let engineering_profile = match enrichment {
-                    usd_semantic::EnrichmentOutcome::Enriched(report) => {
-                        if let Some(first) = report.unqualified_diagnostics.first() {
-                            log::warn!(
-                                "native USD engineering identity enrichment for profile '{}' skipped {} unqualified attribute(s); first: {:?}",
-                                report.profile_id,
-                                report.unqualified_diagnostics.len(),
-                                first,
-                            );
-                        }
-                        if !report.normalized_parents.is_empty()
-                            || !report.normalization_diagnostics.is_empty()
-                        {
-                            log::debug!(
-                                "native USD canonical normalization for profile '{}' reordered {} parent(s) and preserved {} skipped parent(s)",
-                                report.profile_id,
-                                report.normalized_parents.len(),
-                                report.normalization_diagnostics.len(),
-                            );
-                        }
-                        Some(EngineeringProfileProvenance {
-                            profile_id: report.profile_id,
-                            profile_version: report.profile_version,
-                            profile_hash: report.profile_hash.to_hex(),
-                            source_system: report.source_system,
-                            enriched_instance_count: report.enriched_prims.len() as u64,
-                            derived_type_count: report.derived_types.len() as u64,
-                            normalization_recipe_hash: Some(
-                                report.normalization_recipe_hash.to_hex(),
-                            ),
-                        })
-                    }
-                    usd_semantic::EnrichmentOutcome::GenericUnmatched => {
-                        anyhow::bail!(
-                            "matched engineering import profile produced no enrichment for canonical closure"
-                        );
-                    }
-                };
-                (name, None, engineering_profile)
-            } else {
-                (
-                    materialize_source_closure(
-                        &request.prepared.source,
-                        &temporary_source_directory,
-                    )?,
-                    None,
-                    None,
-                )
-            }
-        };
+                )?;
+                (staged.entrypoint_name, None, staged.engineering_profile)
+            };
         if let Some(provenance) = final_provenance.as_ref() {
             use std::io::Write;
             let mut file = fs::OpenOptions::new()
@@ -441,25 +536,6 @@ fn publish_model_wrapper_inner(
             serde_json::to_writer_pretty(&mut file, provenance)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
-        }
-        if provenance.is_none()
-            && request
-                .prepared
-                .inspection
-                .composition
-                .dependencies
-                .is_empty()
-            && source_name != "model.usda"
-            && !Path::new(&source_name)
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("usdz"))
-        {
-            fs::rename(
-                temporary_source_directory.join(&source_name),
-                &temporary_source_path,
-            )
-            .context("normalize controlled Model source filename")?;
-            source_name = "model.usda".to_owned();
         }
         authoring::author_model_wrapper(
             &temporary_wrapper_path,
@@ -508,6 +584,39 @@ fn publish_model_wrapper_inner(
             )?;
         }
 
+        let source_fingerprint = closure_directory_fingerprint(&temporary_source_directory)
+            .context("fingerprint staged Model source closure")?;
+        let source_baseline = if request.project_root.join(".git").exists() {
+            use usd_git::GitRepository as _;
+            let mut repository = usd_git::Repository::open(request.project_root)
+                .context("open Project Git repository for source baseline retention")?;
+            let provenance_message = format!(
+                "Initial source baseline for model {} ({})",
+                request.prepared.id, model_name
+            );
+            let snapshot = repository
+                .create_source_snapshot(
+                    &request.prepared.id.to_string(),
+                    &temporary_source_directory,
+                    &provenance_message,
+                )
+                .context("create immutable Git source baseline snapshot")?;
+            Some(SourceBaselineAssociation {
+                snapshot_id: snapshot.snapshot_id.as_str().to_owned(),
+                ref_name: snapshot.ref_name,
+                source_fingerprint,
+                profile_hash: engineering_profile
+                    .as_ref()
+                    .map(|profile| profile.profile_hash.clone()),
+                normalization_recipe_hash: engineering_profile
+                    .as_ref()
+                    .and_then(|profile| profile.normalization_recipe_hash.clone()),
+                source_document_scope: format!("model:{}", request.prepared.id),
+            })
+        } else {
+            None
+        };
+
         let mut manifest_candidate = request.base_manifest.clone();
         manifest_candidate.models.push(ModelManifestEntry {
             id: request.prepared.id,
@@ -515,6 +624,7 @@ fn publish_model_wrapper_inner(
             storage_key,
             display_name: model_name.clone(),
             engineering_profile,
+            source_baseline,
         });
         if request.set_as_root {
             manifest_candidate.root = ProjectRoot::Model(request.prepared.id);
@@ -588,7 +698,6 @@ fn publish_model_wrapper_inner(
     let final_result = match result {
         Ok((manifest_candidate, updated_ancestors)) => Ok(PublishedModel {
             id: request.prepared.id,
-            wrapper_path: model_directory.join("model.usda"),
             placement,
             manifest: manifest_candidate,
             updated_ancestors,

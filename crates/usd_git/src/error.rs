@@ -38,6 +38,15 @@ pub enum Error {
     BranchAlreadyExists(String),
     CannotDeleteCurrentBranch(String),
     UnbornHead,
+    InvalidSourceSnapshotRef(String),
+    SourceSnapshotNotFound(String),
+    SourceSnapshotMismatch {
+        expected: RevisionId,
+        actual: RevisionId,
+    },
+    DetachedHead,
+    CannotMergeCurrentBranch(String),
+    UnrelatedHistories,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -127,6 +136,28 @@ impl fmt::Display for Error {
             Self::UnbornHead => {
                 formatter.write_str("Git repository HEAD is unborn and has no commit")
             }
+            Self::InvalidSourceSnapshotRef(reference) => {
+                write!(
+                    formatter,
+                    "invalid source snapshot reference: {reference:?}"
+                )
+            }
+            Self::SourceSnapshotNotFound(reference) => {
+                write!(
+                    formatter,
+                    "source snapshot reference not found: {reference:?}"
+                )
+            }
+            Self::SourceSnapshotMismatch { expected, actual } => write!(
+                formatter,
+                "source snapshot mismatch: expected {expected}, found {actual}"
+            ),
+            Self::DetachedHead => formatter.write_str("Git repository HEAD is detached"),
+            Self::CannotMergeCurrentBranch(name) => write!(
+                formatter,
+                "cannot merge the currently checked out branch into itself: {name:?}"
+            ),
+            Self::UnrelatedHistories => formatter.write_str("branches have no common merge base"),
         }
     }
 }

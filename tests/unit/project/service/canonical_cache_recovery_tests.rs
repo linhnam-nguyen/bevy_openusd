@@ -280,7 +280,10 @@ fn canonical_publication_cache_corruption_recovery_and_reopen_preserve_source_an
             ProjectContentNode::Model {
                 model_id,
                 name,
-                source: ModelSourceSummary { kind: ModelSourceKind::Usd },
+                source: ModelSourceSummary {
+                    kind: ModelSourceKind::Usd,
+                    ..
+                },
             } if *model_id == model.model_id && name == &model_entry.display_name
         )),
         "initial ProjectTree must contain the published USD Model node",
@@ -614,7 +617,10 @@ fn default_disabled_cad_importer_keeps_native_usd_publication_functional() {
             node,
             ProjectContentNode::Model {
                 model_id,
-                source: ModelSourceSummary { kind: ModelSourceKind::Usd },
+                source: ModelSourceSummary {
+                    kind: ModelSourceKind::Usd,
+                    ..
+                },
                 ..
             } if *model_id == published.model_id
         )),

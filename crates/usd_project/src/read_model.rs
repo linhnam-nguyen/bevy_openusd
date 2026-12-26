@@ -127,6 +127,8 @@ pub enum ProjectContentNode {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelSourceSummary {
     pub kind: ModelSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_baseline_id: Option<String>,
 }
 
 #[cfg(test)]

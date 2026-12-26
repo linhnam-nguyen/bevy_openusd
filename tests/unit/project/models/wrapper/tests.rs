@@ -16,6 +16,16 @@ use crate::project::{
     models::import::{ModelImportRequest, ModelImporter, UsdModelImporter},
 };
 
+fn publish_wrapper_for_test(request: ModelWrapperRequest<'_>) -> Result<PublishedModel> {
+    let outcome =
+        publish_model_wrapper_with_provenance(request, None).map_err(|failure| failure.error)?;
+    anyhow::ensure!(
+        outcome.cleanup == TransactionCleanup::Complete,
+        "Model published but transaction cleanup remained pending"
+    );
+    Ok(outcome.published)
+}
+
 fn source(directory: &Path, name: &str) -> PathBuf {
     let path = directory.join(name);
     fs::write(
@@ -54,7 +64,7 @@ fn stable_wrapper_survives_original_source_rename() -> Result<()> {
         inspection,
     })?;
     let model_id = prepared.id;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -69,8 +79,9 @@ fn stable_wrapper_survives_original_source_rename() -> Result<()> {
         published.manifest.models[0].storage_key.as_str(),
         "original"
     );
-    assert!(published.wrapper_path.exists());
-    let wrapper = Stage::open(&published.wrapper_path.to_string_lossy())?;
+    let wrapper_path = model_wrapper_path(project.path(), published.id);
+    assert!(wrapper_path.exists());
+    let wrapper = Stage::open(&wrapper_path.to_string_lossy())?;
     assert!(wrapper.prim("/ModelRoot/Source")?.is_defined()?);
     assert!(
         project
@@ -121,7 +132,7 @@ fn composed_model_source_remains_one_opaque_product_model() -> Result<()> {
         source: original,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -158,7 +169,7 @@ fn multi_root_source_without_default_prim_can_be_wrapped_as_one_model() -> Resul
         source: original,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -166,7 +177,8 @@ fn multi_root_source_without_default_prim_can_be_wrapped_as_one_model() -> Resul
         placement: None,
     })?;
 
-    let stage = Stage::open(&published.wrapper_path.to_string_lossy())?;
+    let wrapper_path = model_wrapper_path(project.path(), published.id);
+    let stage = Stage::open(&wrapper_path.to_string_lossy())?;
     assert!(stage.prim("/ModelRoot/Source/Root_0")?.is_defined()?);
     assert!(stage.prim("/ModelRoot/Source/Root_1")?.is_defined()?);
     Ok(())
@@ -191,14 +203,14 @@ fn packaged_instance_source_can_be_wrapped_as_one_model() -> Result<()> {
         inspection,
     })?;
 
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
         set_as_root: true,
         placement: None,
     })?;
-    assert!(published.wrapper_path.is_file());
+    assert!(model_wrapper_path(project.path(), published.id).is_file());
     Ok(())
 }
 
@@ -241,7 +253,7 @@ def SkelRoot "Bird" (
         inspection,
     })?;
 
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -256,7 +268,8 @@ def SkelRoot "Bird" (
         .placement
         .expect("placed SkelRoot model should return a parent placement");
 
-    let wrapper_stage = Stage::open(&published.wrapper_path.to_string_lossy())?;
+    let wrapper_path = model_wrapper_path(project.path(), published.id);
+    let wrapper_stage = Stage::open(&wrapper_path.to_string_lossy())?;
     assert_eq!(
         wrapper_stage
             .prim("/ModelRoot/Source")?
@@ -396,7 +409,7 @@ fn native_usd_revit_hoops_cad_import_enriches_canonical_layer_and_records_proven
         source: source_path,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -560,7 +573,7 @@ fn native_usd_revit_omni_plugin_binary_usdc_import_materializes_and_enriches_usd
         source: usdc_source,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -597,7 +610,8 @@ fn native_usd_revit_omni_plugin_binary_usdc_import_materializes_and_enriches_usd
     assert!(!canonical_dir.join("revit_omni_plugin_203_v1.usdc").exists());
     assert!(fs::read_to_string(&canonical_model_path)?.starts_with("#usda"));
 
-    let wrapper_stage = Stage::open(published.wrapper_path.to_str().expect("UTF-8 wrapper path"))?;
+    let wrapper_path = model_wrapper_path(project.path(), published.id);
+    let wrapper_stage = Stage::open(wrapper_path.to_str().expect("UTF-8 wrapper path"))?;
     assert_eq!(
         read_stage_nemeton_id(
             &wrapper_stage,
@@ -697,7 +711,7 @@ fn duplicate_id_conflict_fails_closed_without_mutating_project_manifest_or_direc
         source: conflict_source,
         inspection,
     })?;
-    let result = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let result = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -747,7 +761,7 @@ fn single_enriched_revit_model_placed_twice_in_one_scene_shares_canonical_identi
         source: source_path,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -861,7 +875,7 @@ fn legacy_unqualified_usd_import_publishes_without_profile_and_preserves_custom_
         source: source_path,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -991,7 +1005,7 @@ def Scope "Looks"
         source: root_usdc,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -1093,7 +1107,8 @@ def Scope "Looks"
         assert_eq!(nemeton.get("id").map(String::as_str), Some(expected_guid));
     }
 
-    let wrapper_stage = Stage::open(published.wrapper_path.to_str().expect("UTF-8 wrapper path"))?;
+    let wrapper_path = model_wrapper_path(project.path(), published.id);
+    let wrapper_stage = Stage::open(wrapper_path.to_str().expect("UTF-8 wrapper path"))?;
     assert!(
         wrapper_stage.composition_errors().is_empty(),
         "published wrapper stage must compose cleanly without errors: {:?}",
@@ -1175,7 +1190,7 @@ fn native_usd_revit_omni_plugin_missing_required_sublayer_fails_closed() -> Resu
         "unexpected error: {direct_err:#}"
     );
 
-    let publish_result = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let publish_result = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,
@@ -1227,7 +1242,7 @@ def Xform "SceneRoot"
         source: source_path,
         inspection,
     })?;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
+    let published = publish_wrapper_for_test(ModelWrapperRequest {
         project_root: project.path(),
         base_manifest: &base,
         prepared: &prepared,

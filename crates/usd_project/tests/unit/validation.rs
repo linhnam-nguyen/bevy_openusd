@@ -2,7 +2,8 @@
 mod tests {
     use crate::{
         ModelId, ModelManifestEntry, ModelSourceKind, ProjectId, ProjectManifestError,
-        ProjectManifestV1, ProjectRoot, SceneId, SceneManifestEntry, SceneMemberId, StorageKey,
+        ProjectManifestV1, ProjectRoot, SceneId, SceneManifestEntry, SceneMemberId,
+        SourceBaselineAssociation, StorageKey, source_baseline_ref_name,
     };
 
     fn storage_key(value: &str) -> StorageKey {
@@ -92,6 +93,7 @@ mod tests {
                 storage_key: shared_key,
                 display_name: "Model".to_owned(),
                 engineering_profile: None,
+                source_baseline: None,
             }],
         );
         assert!(matches!(
@@ -147,6 +149,7 @@ mod tests {
                 storage_key: storage_key("model"),
                 display_name: "Model".to_owned(),
                 engineering_profile: None,
+                source_baseline: None,
             }],
         );
 
@@ -158,5 +161,65 @@ mod tests {
         assert!(validated.model(ModelId::new_v4()).is_none());
         assert_eq!(validated.scenes().len(), 1);
         assert_eq!(validated.models().len(), 1);
+    }
+
+    #[test]
+    fn manifest_validation_indexes_valid_source_baseline_and_rejects_mismatched_ref() {
+        let model_id = ModelId::new_v4();
+        let snapshot_id = "0123456789abcdef0123456789abcdef01234567";
+        let valid_baseline = SourceBaselineAssociation {
+            snapshot_id: snapshot_id.to_owned(),
+            ref_name: source_baseline_ref_name(model_id, snapshot_id),
+            source_fingerprint: "0123456789abcdef".repeat(4),
+            profile_hash: None,
+            normalization_recipe_hash: None,
+            source_document_scope: "ifc:building-model".to_owned(),
+        };
+
+        let valid_manifest = ProjectManifestV1::new(
+            ProjectId::new_v4(),
+            "Project",
+            ProjectRoot::Model(model_id),
+            Vec::new(),
+            vec![ModelManifestEntry {
+                id: model_id,
+                source_kind: ModelSourceKind::Usd,
+                storage_key: storage_key("model"),
+                display_name: "Model".to_owned(),
+                engineering_profile: None,
+                source_baseline: Some(valid_baseline.clone()),
+            }],
+        );
+        let validated = valid_manifest.validate_and_index().unwrap();
+        assert_eq!(
+            validated.model(model_id).unwrap().source_baseline,
+            Some(valid_baseline)
+        );
+
+        let mismatched_manifest = ProjectManifestV1::new(
+            ProjectId::new_v4(),
+            "Project",
+            ProjectRoot::Model(model_id),
+            Vec::new(),
+            vec![ModelManifestEntry {
+                id: model_id,
+                source_kind: ModelSourceKind::Usd,
+                storage_key: storage_key("model"),
+                display_name: "Model".to_owned(),
+                engineering_profile: None,
+                source_baseline: Some(SourceBaselineAssociation {
+                    snapshot_id: snapshot_id.to_owned(),
+                    ref_name: source_baseline_ref_name(ModelId::new_v4(), snapshot_id),
+                    source_fingerprint: "0123456789abcdef".repeat(4),
+                    profile_hash: None,
+                    normalization_recipe_hash: None,
+                    source_document_scope: "ifc:building-model".to_owned(),
+                }),
+            }],
+        );
+        assert_eq!(
+            mismatched_manifest.validate(),
+            Err(ProjectManifestError::InvalidSourceBaseline { id: model_id })
+        );
     }
 }

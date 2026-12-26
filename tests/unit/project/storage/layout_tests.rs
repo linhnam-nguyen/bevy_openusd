@@ -18,6 +18,7 @@ fn storage_v2_paths_are_keyed_by_stable_storage_identity() {
         storage_key: StorageKey::new("Chair").unwrap(),
         display_name: "Chair".to_owned(),
         engineering_profile: None,
+        source_baseline: None,
     };
 
     assert_eq!(

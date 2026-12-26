@@ -11,6 +11,8 @@ use usd_project::{
 use super::{ManifestStore, ProjectApplicationService, WorkspaceRegistry};
 use project_support::run_git;
 
+#[path = "branch_merge_tests.rs"]
+mod branch_merge_tests;
 #[path = "branch_repository_truth_tests.rs"]
 mod repository_truth;
 

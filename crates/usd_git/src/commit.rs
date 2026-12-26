@@ -82,9 +82,11 @@ pub(crate) fn create_commit(
         &repository.inner,
         &request.source_directory,
         "",
-        None,
-        &snapshot,
-        &base_records,
+        SourceTreeBlobMode::Commit {
+            committed_scope: None,
+            snapshot: &snapshot,
+            base_records: &base_records,
+        },
         &mut candidate_records,
     )?;
 
@@ -166,9 +168,11 @@ pub(crate) fn create_scoped_commit(
         &repository.inner,
         &request.source_directory,
         "",
-        Some(&committed_paths),
-        &snapshot,
-        &base_records,
+        SourceTreeBlobMode::Commit {
+            committed_scope: Some(&committed_paths),
+            snapshot: &snapshot,
+            base_records: &base_records,
+        },
         &mut candidate_records,
     )?;
 
@@ -218,7 +222,17 @@ pub(crate) fn create_scoped_commit(
     })
 }
 
-fn validate_and_normalize_message(message: String) -> Result<String> {
+#[derive(Clone, Copy)]
+pub(crate) enum SourceTreeBlobMode<'a> {
+    Commit {
+        committed_scope: Option<&'a BTreeSet<String>>,
+        snapshot: &'a IndexSnapshot,
+        base_records: &'a BTreeMap<String, TreeEntryRecord>,
+    },
+    RegularBlobOnly,
+}
+
+pub(crate) fn validate_and_normalize_message(message: String) -> Result<String> {
     if message.trim().is_empty() {
         return Err(Error::Git("commit message must not be empty".to_owned()));
     }
@@ -236,6 +250,30 @@ fn publish_commit_ref(
     expected_head: Option<&RevisionId>,
     expected_branch: Option<&str>,
 ) -> Result<RevisionId> {
+    let expected_head_oid = expected_head
+        .map(|id| gix::ObjectId::from_hex(id.as_str().as_bytes()).map_err(Error::git))
+        .transpose()?;
+    let parents: Vec<gix::ObjectId> = expected_head_oid.into_iter().collect();
+    publish_commit_ref_with_parents(
+        repository,
+        message,
+        tree_id,
+        &parents,
+        expected_head,
+        expected_branch,
+        "commit",
+    )
+}
+
+pub(crate) fn publish_commit_ref_with_parents(
+    repository: &Repository,
+    message: &str,
+    tree_id: gix::ObjectId,
+    parents: &[gix::ObjectId],
+    expected_head: Option<&RevisionId>,
+    expected_branch: Option<&str>,
+    reflog_action: &str,
+) -> Result<RevisionId> {
     let author = repository
         .inner
         .author()
@@ -251,23 +289,9 @@ fn publish_commit_ref(
         .map(|id| gix::ObjectId::from_hex(id.as_str().as_bytes()).map_err(Error::git))
         .transpose()?;
 
-    if let Some(branch) = expected_branch {
-        let full_name = format!("refs/heads/{branch}");
-        let _ = FullName::try_from(full_name.as_str())
-            .map_err(|_| Error::InvalidBranchName(branch.to_owned()))?;
-    } else if expected_head_oid.is_none() {
-        return Err(Error::UnbornHead);
-    }
-
-    let expected_previous = match expected_head_oid {
-        Some(head_oid) => PreviousValue::MustExistAndMatch(Target::Object(head_oid)),
-        None => PreviousValue::MustNotExist,
-    };
-
-    let parents = expected_head_oid.into_iter().collect();
     let commit = Commit {
         tree: tree_id,
-        parents,
+        parents: parents.iter().copied().collect(),
         author: author.into(),
         committer: committer.into(),
         encoding: None,
@@ -282,7 +306,38 @@ fn publish_commit_ref(
         .detach();
 
     let log_message =
-        gix::reference::log::message("commit", message.as_bytes().as_bstr(), parent_count);
+        gix::reference::log::message(reflog_action, message.as_bytes().as_bstr(), parent_count);
+    update_head_ref_checked(
+        repository,
+        commit_id,
+        expected_head_oid,
+        expected_branch,
+        log_message,
+        committer,
+    )
+}
+
+pub(crate) fn update_head_ref_checked(
+    repository: &Repository,
+    new_commit_id: gix::ObjectId,
+    expected_head_oid: Option<gix::ObjectId>,
+    expected_branch: Option<&str>,
+    log_message: gix::bstr::BString,
+    committer: gix::actor::SignatureRef<'_>,
+) -> Result<RevisionId> {
+    if let Some(branch) = expected_branch {
+        let full_name = format!("refs/heads/{branch}");
+        let _ = FullName::try_from(full_name.as_str())
+            .map_err(|_| Error::InvalidBranchName(branch.to_owned()))?;
+    } else if expected_head_oid.is_none() {
+        return Err(Error::UnbornHead);
+    }
+
+    let expected_previous = match expected_head_oid {
+        Some(head_oid) => PreviousValue::MustExistAndMatch(Target::Object(head_oid)),
+        None => PreviousValue::MustNotExist,
+    };
+
     let head_name = FullName::try_from("HEAD").expect("HEAD is a valid reference name");
     let ref_edit = RefEdit {
         change: Change::Update {
@@ -292,7 +347,7 @@ fn publish_commit_ref(
                 message: log_message,
             },
             expected: expected_previous,
-            new: Target::Object(commit_id),
+            new: Target::Object(new_commit_id),
         },
         name: head_name,
         deref: expected_branch.is_some(),
@@ -324,16 +379,14 @@ fn publish_commit_ref(
         .commit(Some(committer))
         .map_err(|error| Error::ConcurrentChange(error.to_string()))?;
 
-    Ok(RevisionId::new(commit_id.to_string()))
+    Ok(RevisionId::new(new_commit_id.to_string()))
 }
 
-fn write_source_tree(
+pub(crate) fn write_source_tree(
     repository: &gix::Repository,
     source: &Path,
     prefix: &str,
-    committed_scope: Option<&BTreeSet<String>>,
-    snapshot: &IndexSnapshot,
-    base_records: &BTreeMap<String, TreeEntryRecord>,
+    blob_mode: SourceTreeBlobMode<'_>,
     written_entries: &mut BTreeMap<String, TreeEntryRecord>,
 ) -> Result<gix::ObjectId> {
     let mut entries = fs::read_dir(source)
@@ -361,15 +414,8 @@ fn write_source_tree(
         let file_type = entry.file_type().map_err(Error::from)?;
         if file_type.is_dir() {
             let child_before = written_entries.len();
-            let child_tree_id = write_source_tree(
-                repository,
-                &path,
-                &normalized,
-                committed_scope,
-                snapshot,
-                base_records,
-                written_entries,
-            )?;
+            let child_tree_id =
+                write_source_tree(repository, &path, &normalized, blob_mode, written_entries)?;
             if written_entries.len() > child_before {
                 editor
                     .upsert(name_str, EntryKind::Tree, child_tree_id)
@@ -378,8 +424,16 @@ fn write_source_tree(
         } else if file_type.is_file() {
             let data = fs::read(&path).map_err(Error::from)?;
             let blob_id = repository.write_blob(data).map_err(Error::git)?.detach();
-            let kind =
-                resolve_blob_kind(&normalized, &path, committed_scope, snapshot, base_records)?;
+            let kind = match blob_mode {
+                SourceTreeBlobMode::Commit {
+                    committed_scope,
+                    snapshot,
+                    base_records,
+                } => {
+                    resolve_blob_kind(&normalized, &path, committed_scope, snapshot, base_records)?
+                }
+                SourceTreeBlobMode::RegularBlobOnly => EntryKind::Blob,
+            };
             written_entries.insert(
                 normalized,
                 TreeEntryRecord {

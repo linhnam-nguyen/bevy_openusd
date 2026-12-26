@@ -7,9 +7,19 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{ModelId, ModelSourceKind, ProjectRoot, SceneId};
 
-pub const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 3;
 
+/// Git ref namespace prefix for immutable per-model source-baseline snapshots.
+pub const SOURCE_BASELINE_REF_PREFIX: &str = "refs/nemeton/sources/";
+
+const SNAPSHOT_SHA1_HEX_LEN: usize = 40;
 const PROFILE_HASH_HEX_LEN: usize = 64;
+
+/// Builds the canonical hidden Git reference name for a Model source-baseline
+/// snapshot.
+pub fn source_baseline_ref_name(model_id: ModelId, snapshot_id: &str) -> String {
+    format!("{SOURCE_BASELINE_REF_PREFIX}{model_id}/{snapshot_id}")
+}
 
 /// Errors raised by the versioned Project manifest contract.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -36,6 +46,8 @@ pub enum ProjectManifestError {
     MissingRootModel { id: ModelId },
     #[error("invalid engineering profile provenance in Project manifest for Model {id}")]
     InvalidEngineeringProfileProvenance { id: ModelId },
+    #[error("invalid source baseline association in Project manifest for Model {id}")]
+    InvalidSourceBaseline { id: ModelId },
 }
 
 /// A validated one-component token used for Git-tracked Project storage.
@@ -129,22 +141,30 @@ impl ProjectManifestV1 {
         Ok(())
     }
 
-    /// Upgrades the pre-display-name manifest without changing stable IDs or
-    /// storage keys. Legacy storage keys were the only human label available,
-    /// so they are the deterministic migration source.
+    /// Upgrades legacy Project manifests (v1 and v2) to the current schema
+    /// version without changing stable IDs or storage keys. Legacy v1 storage
+    /// keys were the only human label available, so they backfill missing
+    /// display names deterministically. Legacy v2 manifests preserve absent
+    /// `source_baseline` entries rather than fabricating a baseline.
     pub fn migrate_legacy(mut self) -> Result<Self, ProjectManifestError> {
-        if self.schema_version == 1 {
-            for scene in &mut self.scenes {
-                if scene.display_name.trim().is_empty() {
-                    scene.display_name = scene.storage_key.to_string();
+        match self.schema_version {
+            1 => {
+                for scene in &mut self.scenes {
+                    if scene.display_name.trim().is_empty() {
+                        scene.display_name = scene.storage_key.to_string();
+                    }
                 }
-            }
-            for model in &mut self.models {
-                if model.display_name.trim().is_empty() {
-                    model.display_name = model.storage_key.to_string();
+                for model in &mut self.models {
+                    if model.display_name.trim().is_empty() {
+                        model.display_name = model.storage_key.to_string();
+                    }
                 }
+                self.schema_version = PROJECT_MANIFEST_SCHEMA_VERSION;
             }
-            self.schema_version = PROJECT_MANIFEST_SCHEMA_VERSION;
+            2 => {
+                self.schema_version = PROJECT_MANIFEST_SCHEMA_VERSION;
+            }
+            _ => {}
         }
         self.validate_schema_version()?;
         Ok(self)
@@ -205,6 +225,13 @@ impl ProjectManifestV1 {
                 return Err(ProjectManifestError::InvalidEngineeringProfileProvenance {
                     id: model.id,
                 });
+            }
+            if model
+                .source_baseline
+                .as_ref()
+                .is_some_and(|baseline| !is_valid_source_baseline(model.id, baseline))
+            {
+                return Err(ProjectManifestError::InvalidSourceBaseline { id: model.id });
             }
         }
 
@@ -307,6 +334,20 @@ pub struct EngineeringProfileProvenance {
     pub normalization_recipe_hash: Option<String>,
 }
 
+/// Association between a canonical Project Model and its retained immutable
+/// source-baseline snapshot stored under `refs/nemeton/sources/`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SourceBaselineAssociation {
+    pub snapshot_id: String,
+    pub ref_name: String,
+    pub source_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalization_recipe_hash: Option<String>,
+    pub source_document_scope: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelManifestEntry {
     pub id: ModelId,
@@ -316,28 +357,54 @@ pub struct ModelManifestEntry {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engineering_profile: Option<EngineeringProfileProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_baseline: Option<SourceBaselineAssociation>,
 }
 
 fn is_valid_provenance_token(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
 }
 
-fn is_valid_profile_hash(value: &str) -> bool {
-    value.len() == PROFILE_HASH_HEX_LEN
+fn is_lowercase_hex_with_len(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    is_lowercase_hex_with_len(value, PROFILE_HASH_HEX_LEN)
+}
+
+fn is_valid_snapshot_id(value: &str) -> bool {
+    is_lowercase_hex_with_len(value, SNAPSHOT_SHA1_HEX_LEN)
+        || is_lowercase_hex_with_len(value, PROFILE_HASH_HEX_LEN)
 }
 
 fn is_valid_engineering_profile_provenance(provenance: &EngineeringProfileProvenance) -> bool {
     is_valid_provenance_token(&provenance.profile_id)
         && is_valid_provenance_token(&provenance.profile_version)
         && is_valid_provenance_token(&provenance.source_system)
-        && is_valid_profile_hash(&provenance.profile_hash)
+        && is_valid_sha256_hex(&provenance.profile_hash)
         && provenance
             .normalization_recipe_hash
             .as_deref()
-            .is_none_or(is_valid_profile_hash)
+            .is_none_or(is_valid_sha256_hex)
+}
+
+fn is_valid_source_baseline(model_id: ModelId, baseline: &SourceBaselineAssociation) -> bool {
+    is_valid_snapshot_id(&baseline.snapshot_id)
+        && baseline.ref_name == source_baseline_ref_name(model_id, &baseline.snapshot_id)
+        && is_valid_sha256_hex(&baseline.source_fingerprint)
+        && baseline
+            .profile_hash
+            .as_deref()
+            .is_none_or(is_valid_sha256_hex)
+        && baseline
+            .normalization_recipe_hash
+            .as_deref()
+            .is_none_or(is_valid_sha256_hex)
+        && is_valid_provenance_token(&baseline.source_document_scope)
 }
 
 #[cfg(test)]

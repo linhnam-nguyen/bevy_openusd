@@ -273,8 +273,8 @@ fn create_git_fixture_repo() -> TempDir {
 #[test]
 fn manifest_validates_storage_keys_cross_table_uniqueness_and_canonical_order() {
     assert_eq!(
-        PROJECT_MANIFEST_SCHEMA_VERSION, 2,
-        "manifest schema version must match canonical storage v2 contract"
+        PROJECT_MANIFEST_SCHEMA_VERSION, 3,
+        "manifest schema version must match canonical storage v3 contract"
     );
 
     for invalid_key in ["", ".", "..", "a/b", "a\\b", "a\0b", "C:drive"] {
@@ -308,6 +308,7 @@ fn manifest_validates_storage_keys_cross_table_uniqueness_and_canonical_order() 
             storage_key: StorageKey::new("SharedKey").expect("valid storage key"),
             display_name: "Pump Model".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     assert_eq!(
@@ -364,6 +365,7 @@ fn manifest_validates_storage_keys_cross_table_uniqueness_and_canonical_order() 
             storage_key: StorageKey::new("SharedPump").expect("valid storage key"),
             display_name: "Shared Pump".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     let canonical = unordered.canonicalized();
@@ -422,6 +424,7 @@ fn shared_model_multi_scene_ownership_separates_scene_layers_and_flags_shared_co
                 storage_key: StorageKey::new("SharedPump").expect("valid key"),
                 display_name: "Shared Pump".to_owned(),
                 engineering_profile: None,
+                source_baseline: None,
             },
             ModelManifestEntry {
                 id: local_model_id,
@@ -429,6 +432,7 @@ fn shared_model_multi_scene_ownership_separates_scene_layers_and_flags_shared_co
                 storage_key: StorageKey::new("LocalWall").expect("valid key"),
                 display_name: "Local Wall".to_owned(),
                 engineering_profile: None,
+                source_baseline: None,
             },
         ],
     )

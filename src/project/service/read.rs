@@ -76,12 +76,18 @@ pub(crate) fn project_tree(
             }),
         }
     }));
-    nodes.extend(models.iter().map(|model| ProjectContentNode::Model {
-        model_id: model.id,
-        name: model.display_name.clone(),
-        source: ModelSourceSummary {
-            kind: model.source_kind.clone(),
-        },
+    nodes.extend(models.iter().map(|model| {
+        ProjectContentNode::Model {
+            model_id: model.id,
+            name: model.display_name.clone(),
+            source: ModelSourceSummary {
+                kind: model.source_kind.clone(),
+                source_baseline_id: model
+                    .source_baseline
+                    .as_ref()
+                    .map(|baseline| baseline.snapshot_id.clone()),
+            },
+        }
     }));
 
     for scene in scenes {

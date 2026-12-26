@@ -34,6 +34,7 @@ fn manifest() -> ProjectManifestV1 {
             storage_key: storage_key("model"),
             display_name: "Model".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     )
 }
@@ -66,7 +67,7 @@ fn invalid_manifest_does_not_replace_existing_file() {
     let before = fs::read(&path).unwrap();
 
     let mut invalid = valid;
-    invalid.schema_version = 3;
+    invalid.schema_version = usd_project::PROJECT_MANIFEST_SCHEMA_VERSION + 1;
     assert!(ManifestStore::write_manifest_atomic(directory.path(), &invalid).is_err());
 
     assert_eq!(fs::read(&path).unwrap(), before);

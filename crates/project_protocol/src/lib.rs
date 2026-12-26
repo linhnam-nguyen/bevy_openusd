@@ -5,6 +5,7 @@
 //! renderer state.
 
 mod activation;
+mod branch_merge;
 mod cad_converter;
 mod command;
 mod commit_graph;
@@ -15,12 +16,19 @@ mod model_preparation;
 mod placement;
 mod progress;
 mod read;
+mod reimport;
 mod scene_inspection;
 mod write;
 
 pub use activation::{
     PROJECT_ACTIVATION_PROTOCOL_VERSION, ProjectActivationCommand, ProjectActivationError,
     ProjectActivationReply, ProjectActivationResult, ProjectStageTarget,
+};
+pub use branch_merge::{
+    BranchMergeBinding, BranchMergeConfirmRequest, BranchMergeConflictChoice,
+    BranchMergeConflictItem, BranchMergeConflictKind, BranchMergeConflictResolution,
+    BranchMergeOutcome, BranchMergePreview, BranchMergePreviewRequest, BranchMergePreviewStatus,
+    PROJECT_BRANCH_MERGE_PROTOCOL_VERSION,
 };
 pub use cad_converter::{
     CadConverterInstallPhase, CadConverterInstallRequest, CadConverterInstallState,
@@ -59,6 +67,11 @@ pub use progress::{
     ProjectImportProgressCommand, ProjectImportProgressReply, ProjectImportProgressRequest,
 };
 pub use read::{ProjectListItem, ProjectReadRequest, ProjectReadResponse};
+pub use reimport::{
+    PROJECT_REIMPORT_PROTOCOL_VERSION, ReimportApprovalBinding, ReimportConfirmOutcome,
+    ReimportConfirmRequest, ReimportConflictChoice, ReimportConflictItem, ReimportConflictKind,
+    ReimportConflictResolution, ReimportPlan, ReimportPlanRequest, ReimportPlanStatus,
+};
 pub use scene_inspection::{
     PROJECT_SCENE_INSPECTION_PROTOCOL_VERSION, ProjectSceneInspectionCommand,
     ProjectSceneInspectionReply, ProjectSceneInspectionRequest, ProjectSceneInspectionResult,

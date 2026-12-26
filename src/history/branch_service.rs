@@ -218,7 +218,7 @@ fn switch_branch(
     result
 }
 
-fn post_switch_projection(
+pub(super) fn post_switch_projection(
     service: &mut ProjectApplicationService,
     project_id: ProjectId,
     project_root: &Path,
@@ -435,7 +435,7 @@ fn branch_project_invalid(project_id: ProjectId, project_root: &Path) -> Project
     }
 }
 
-fn validated_branch_manifest(
+pub(super) fn validated_branch_manifest(
     project_id: ProjectId,
     project_root: &Path,
 ) -> Result<usd_project::ValidatedProjectManifest, ProjectWriteError> {

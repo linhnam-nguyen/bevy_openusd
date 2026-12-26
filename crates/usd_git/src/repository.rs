@@ -8,6 +8,7 @@ use gix::object::tree::EntryKind;
 use gix::revision::walk::{CommitTimeOrder, Sorting};
 
 use crate::BranchInfo;
+use crate::BranchMergeCandidate;
 use crate::BranchName;
 use crate::BranchSwitchOutcome;
 use crate::CommitInfo;
@@ -17,12 +18,17 @@ use crate::DagPage;
 use crate::Error;
 use crate::IndexSnapshot;
 use crate::MaterializedRevision;
+use crate::MergeConflictChoice;
+use crate::PublishBranchMergeRequest;
+use crate::PublishBranchMergeResult;
 use crate::Result;
 use crate::Revision;
 use crate::RevisionId;
 use crate::RevisionSpec;
 use crate::ScopedCommitRequest;
 use crate::ScopedCommitResult;
+use crate::SourceSnapshotRef;
+use crate::SourceSnapshotVerification;
 use crate::TagInfo;
 use crate::TreeEntrySnapshot;
 use crate::WorkingTreeStatus;
@@ -30,6 +36,8 @@ use crate::WorktreePathState;
 use crate::branch;
 use crate::commit;
 use crate::index;
+use crate::merge;
+use crate::source_snapshot;
 
 /// The Git boundary used by the rest of USDHub.
 pub trait GitRepository {
@@ -123,6 +131,51 @@ pub trait GitRepository {
     /// selective `.git/index` reconciliation that leaves unrelated index
     /// entries untouched.
     fn create_scoped_commit(&mut self, request: ScopedCommitRequest) -> Result<ScopedCommitResult>;
+
+    /// Create an immutable orphan commit and protected source snapshot reference
+    /// under `refs/nemeton/sources/<model_id>/<snapshot_id>` without modifying
+    /// `HEAD`, local branches, `.git/index`, or the working tree.
+    fn create_source_snapshot(
+        &mut self,
+        model_id: &str,
+        source_directory: &Path,
+        provenance_message: &str,
+    ) -> Result<SourceSnapshotRef>;
+
+    /// Verify that a protected source snapshot reference exists, resolves to
+    /// `expected_snapshot_id`, and has a complete readable tree in the object database.
+    fn verify_source_snapshot(
+        &self,
+        ref_name: &str,
+        expected_snapshot_id: &RevisionId,
+    ) -> Result<SourceSnapshotVerification>;
+
+    /// Verify and materialize a protected source snapshot tree read-only into an
+    /// empty destination directory in a single object-database pass.
+    fn materialize_source_snapshot(
+        &self,
+        ref_name: &str,
+        expected_snapshot_id: &RevisionId,
+        destination: &Path,
+    ) -> Result<MaterializedRevision>;
+
+    /// Plan a local branch merge of `source_branch` into the currently checked out
+    /// branch and materialize the candidate into `destination` when clean or fully
+    /// resolved, in a single in-memory merge pass without mutating `HEAD`, `.git/index`,
+    /// the working tree, or on-disk objects.
+    fn prepare_branch_merge_candidate(
+        &self,
+        source_branch: &BranchName,
+        resolutions: Option<&BTreeMap<PathBuf, MergeConflictChoice>>,
+        destination: &Path,
+    ) -> Result<BranchMergeCandidate>;
+
+    /// Atomically publish a planned local branch merge (fast-forward or 2-parent merge commit)
+    /// and synchronize the working tree and `.git/index`.
+    fn publish_branch_merge(
+        &mut self,
+        request: PublishBranchMergeRequest,
+    ) -> Result<PublishBranchMergeResult>;
 }
 
 /// A repository opened through the private `gix` implementation.
@@ -546,9 +599,61 @@ impl GitRepository for Repository {
     fn create_scoped_commit(&mut self, request: ScopedCommitRequest) -> Result<ScopedCommitResult> {
         commit::create_scoped_commit(self, request)
     }
+
+    fn create_source_snapshot(
+        &mut self,
+        model_id: &str,
+        source_directory: &Path,
+        provenance_message: &str,
+    ) -> Result<SourceSnapshotRef> {
+        source_snapshot::create_source_snapshot(
+            self,
+            model_id,
+            source_directory,
+            provenance_message,
+        )
+    }
+
+    fn verify_source_snapshot(
+        &self,
+        ref_name: &str,
+        expected_snapshot_id: &RevisionId,
+    ) -> Result<SourceSnapshotVerification> {
+        source_snapshot::verify_source_snapshot(self, ref_name, expected_snapshot_id)
+    }
+
+    fn materialize_source_snapshot(
+        &self,
+        ref_name: &str,
+        expected_snapshot_id: &RevisionId,
+        destination: &Path,
+    ) -> Result<MaterializedRevision> {
+        source_snapshot::materialize_source_snapshot(
+            self,
+            ref_name,
+            expected_snapshot_id,
+            destination,
+        )
+    }
+
+    fn prepare_branch_merge_candidate(
+        &self,
+        source_branch: &BranchName,
+        resolutions: Option<&BTreeMap<PathBuf, MergeConflictChoice>>,
+        destination: &Path,
+    ) -> Result<BranchMergeCandidate> {
+        merge::prepare_branch_merge_candidate(self, source_branch, resolutions, destination)
+    }
+
+    fn publish_branch_merge(
+        &mut self,
+        request: PublishBranchMergeRequest,
+    ) -> Result<PublishBranchMergeResult> {
+        merge::publish_branch_merge(self, request)
+    }
 }
 
-fn ensure_destination_is_empty(destination: &Path) -> Result<()> {
+pub(crate) fn ensure_destination_is_empty(destination: &Path) -> Result<()> {
     if !destination.exists() {
         return Ok(());
     }
@@ -560,7 +665,7 @@ fn ensure_destination_is_empty(destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn materialize_tree(
+pub(crate) fn materialize_tree(
     tree: &gix::Tree<'_>,
     destination: &Path,
     relative: &Path,

@@ -190,6 +190,7 @@ fn activation_preparation_returns_fallback_when_runtime_warm_fails() -> Result<(
             storage_key: StorageKey::new("model")?,
             display_name: "Model".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     ManifestStore::write_manifest_atomic(directory.path(), &manifest)?;

@@ -92,6 +92,7 @@ fn migrated_legacy_model_composes_content_and_is_idempotent() -> anyhow::Result<
             storage_key: StorageKey::new("Existing Model")?,
             display_name: "Existing Model".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     let wrapper = model_wrapper_path(directory.path(), model_id);

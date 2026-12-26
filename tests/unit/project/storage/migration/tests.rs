@@ -95,6 +95,7 @@ fn legacy_fixture() -> LegacyFixture {
             storage_key: StorageKey::new("Chair").unwrap(),
             display_name: "Chair".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     let layout = ProjectStorageLayout::new(directory.path());

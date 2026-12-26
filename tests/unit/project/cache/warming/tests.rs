@@ -7,10 +7,7 @@ use usd_project::{ProjectId, ProjectManifestV1, ProjectRoot, SceneId};
 use super::preparation::wait_for;
 use super::*;
 use crate::project::catalog::manifest_store::ManifestStore;
-use crate::project::models::import::{ModelImportRequest, ModelImporter, UsdModelImporter};
-use crate::project::models::wrapper::{
-    ModelPlacement, ModelWrapperRequest, publish_model_wrapper_atomic,
-};
+use crate::project::service::{ProjectApplicationService, ProjectModelPreparationQueue};
 #[test]
 fn empty_project_is_warmed_without_a_stage_open_failure() -> Result<()> {
     let directory = tempdir()?;
@@ -77,21 +74,14 @@ fn failed_scene_warm_reports_error_and_terminalizes_current_generation() -> Resu
 #[test]
 fn fresh_project_import_warms_root_scene_and_model_to_ready() -> Result<()> {
     let directory = tempdir()?;
-    usd_git::Repository::init(directory.path())?;
-    let scene_id = usd_project::SceneId::new_v4();
-    let manifest = ProjectManifestV1::new(
-        ProjectId::new_v4(),
-        "Warm Project",
-        ProjectRoot::Scene(scene_id),
-        vec![usd_project::SceneManifestEntry {
-            id: scene_id,
-            storage_key: usd_project::StorageKey::new("scene").unwrap(),
-            display_name: "Scene".to_owned(),
-        }],
-        Vec::new(),
-    );
-    ManifestStore::write_manifest_atomic(directory.path(), &manifest)?;
-    crate::project::scene::authoring::author_scene_atomic(directory.path(), scene_id)?;
+    let projects_parent = directory.path().join("projects");
+    fs::create_dir(&projects_parent)?;
+    let mut service = ProjectApplicationService::open(directory.path().join("workspace.json"))?;
+    let project = service.create_project(&projects_parent, "Warm Project")?;
+    let project_root = projects_parent.join("Warm Project");
+    let ProjectRoot::Scene(scene_id) = project.root else {
+        anyhow::bail!("created Project must start with a protected root Scene");
+    };
 
     let texture_path = directory.path().join("diffuse.png");
     RgbaImage::from_pixel(1, 1, image::Rgba([32, 160, 224, 255])).save(&texture_path)?;
@@ -136,24 +126,27 @@ def Xform "World"
             texture_path = texture_path.display(),
         ),
     )?;
-    let importer = UsdModelImporter;
-    let inspection = importer.inspect(&source)?;
-    let prepared = importer.prepare(ModelImportRequest { source, inspection })?;
-    let model_id = prepared.id;
-    let published = publish_model_wrapper_atomic(ModelWrapperRequest {
-        project_root: directory.path(),
-        base_manifest: &manifest,
-        prepared: &prepared,
-        set_as_root: false,
-        placement: Some(ModelPlacement {
-            parent_scene_id: scene_id,
-            parent_members: &[],
-            transform: Default::default(),
-        }),
-    })?;
+    let prep_queue = ProjectModelPreparationQueue::default();
+    let prepared = prep_queue.prepare("warm-model".to_owned(), 1, source.clone());
+    assert!(prepared.inspection.is_ok());
+    let published = service.publish_model(
+        &prep_queue,
+        project.id,
+        project_protocol::ProjectWriteTarget::Project(project.id),
+        &source,
+        "warm-model".to_owned(),
+        1,
+        project_protocol::PlacementSpec::Default,
+    )?;
+    let model_id = published.model_id;
+    assert!(service.wait_for_cache_idle(&project_root));
+    let cache_dir = project_root.join(".usdhub/cache");
+    if cache_dir.exists() {
+        fs::remove_dir_all(&cache_dir)?;
+    }
 
     let queue = ProjectCacheWarmQueue::default();
-    assert!(queue.enqueue_project_targets(directory.path()));
+    assert!(queue.enqueue_project_targets(&project_root));
     for target in [
         ProjectCacheTarget::ProjectRoot,
         ProjectCacheTarget::Scene {
@@ -165,10 +158,8 @@ def Xform "World"
     ] {
         if let ProjectCacheTarget::Scene { id } = &target {
             let scene_id = SceneId::parse(id)?;
-            assert!(
-                queue.wait_for_project_idle(directory.path(), std::time::Duration::from_secs(15))
-            );
-            let scene_store = SceneCacheStore::new(directory.path());
+            assert!(queue.wait_for_project_idle(&project_root, std::time::Duration::from_secs(15)));
+            let scene_store = SceneCacheStore::new(&project_root);
             let activation = scene_store.load_activation(scene_id)?;
             assert!(
                 activation.is_some(),
@@ -182,8 +173,8 @@ def Xform "World"
             ));
             continue;
         }
-        let descriptor = wait_for(&queue, directory.path(), &target)?
-            .expect("fresh Project target warm completes");
+        let descriptor =
+            wait_for(&queue, &project_root, &target)?.expect("fresh Project target warm completes");
         assert_eq!(descriptor.state, ProjectCacheState::Ready);
         let runtime = descriptor.runtime.expect("Ready runtime manifest");
         assert!(!runtime.hierarchy.blob_id.is_empty());
@@ -197,7 +188,7 @@ def Xform "World"
             "texture payload must be warmed"
         );
     }
-    assert_eq!(published.manifest.root, ProjectRoot::Scene(scene_id));
+    assert_eq!(published.project.root, ProjectRoot::Scene(scene_id));
     Ok(())
 }
 
@@ -426,6 +417,7 @@ fn scene_owned_identity_does_not_import_child_model_payload() -> Result<()> {
             storage_key: StorageKey::new("ChildModel")?,
             display_name: "Child Model".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     ManifestStore::write_manifest_atomic(directory.path(), &manifest)?;

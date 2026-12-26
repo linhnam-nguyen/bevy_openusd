@@ -336,6 +336,22 @@ impl ProjectApplicationService {
         super::deletion::delete_model(self, request)
     }
 
+    pub fn plan_model_reimport(
+        &self,
+        request: project_protocol::ReimportPlanRequest,
+        source: &Path,
+    ) -> Result<project_protocol::ReimportPlan, ProjectWriteError> {
+        crate::project::models::reimport::plan_model_reimport(self, request, source)
+    }
+
+    pub fn confirm_model_reimport(
+        &mut self,
+        request: project_protocol::ReimportConfirmRequest,
+        source: &Path,
+    ) -> Result<project_protocol::ReimportConfirmOutcome, ProjectWriteError> {
+        crate::project::models::reimport::confirm_model_reimport(self, request, source)
+    }
+
     /// Inspect a Project's current working tree read-only for legacy wrappers
     /// or composed Scenes missing playback timeline metadata.
     pub fn inspect_timeline_repairs(

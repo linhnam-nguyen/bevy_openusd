@@ -23,6 +23,7 @@ fn canonical_json_is_independent_of_insertion_order() {
         storage_key: storage_key("model-a"),
         display_name: "Model A".to_owned(),
         engineering_profile: None,
+        source_baseline: None,
     };
     let left = ProjectManifestV1::new(
         ProjectId::new_v4(),
@@ -73,16 +74,17 @@ fn schema_version_must_be_exactly_current() {
         Vec::new(),
         Vec::new(),
     );
-    manifest.schema_version = 3;
+    let unsupported = PROJECT_MANIFEST_SCHEMA_VERSION + 1;
+    manifest.schema_version = unsupported;
 
     assert!(matches!(
         manifest.validate_schema_version(),
-        Err(ProjectManifestError::UnsupportedSchemaVersion { actual: 3, .. })
+        Err(ProjectManifestError::UnsupportedSchemaVersion { actual, .. }) if actual == unsupported
     ));
 }
 
 #[test]
-fn legacy_manifest_migration_derives_names_without_changing_identity() {
+fn legacy_v1_manifest_migration_derives_names_and_upgrades_to_v3() {
     let scene_id = SceneId::new_v4();
     let model_id = ModelId::new_v4();
     let mut legacy = ProjectManifestV1::new(
@@ -100,6 +102,7 @@ fn legacy_manifest_migration_derives_names_without_changing_identity() {
             storage_key: storage_key("legacy-model"),
             display_name: String::new(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     legacy.schema_version = 1;
@@ -107,10 +110,49 @@ fn legacy_manifest_migration_derives_names_without_changing_identity() {
     let migrated = legacy.migrate_legacy().unwrap();
 
     assert_eq!(migrated.schema_version, PROJECT_MANIFEST_SCHEMA_VERSION);
+    assert_eq!(migrated.validate(), Ok(()));
     assert_eq!(migrated.scenes[0].id, scene_id);
     assert_eq!(migrated.scenes[0].display_name, "legacy-scene");
     assert_eq!(migrated.models[0].id, model_id);
     assert_eq!(migrated.models[0].display_name, "legacy-model");
+    assert_eq!(migrated.models[0].source_baseline, None);
+}
+
+#[test]
+fn legacy_v2_manifest_migration_upgrades_to_v3_without_fabricating_baseline() {
+    let project_id = ProjectId::new_v4();
+    let model_id = ModelId::new_v4();
+    let legacy_v2_json = serde_json::json!({
+        "schema_version": 2,
+        "project_id": project_id,
+        "name": "Legacy V2 Project",
+        "root": { "Model": model_id },
+        "scenes": [],
+        "models": [{
+            "id": model_id,
+            "source_kind": "Usd",
+            "storage_key": "model-a",
+            "display_name": "Model A"
+        }]
+    });
+
+    let decoded: ProjectManifestV1 = serde_json::from_value(legacy_v2_json).unwrap();
+    assert_eq!(decoded.schema_version, 2);
+    assert_eq!(decoded.models[0].source_baseline, None);
+
+    let migrated = decoded.migrate_legacy().unwrap();
+    assert_eq!(migrated.schema_version, PROJECT_MANIFEST_SCHEMA_VERSION);
+    assert_eq!(migrated.validate(), Ok(()));
+    assert_eq!(migrated.models[0].id, model_id);
+    assert_eq!(migrated.models[0].display_name, "Model A");
+    assert_eq!(migrated.models[0].source_baseline, None);
+
+    let reserialized = serde_json::to_value(&migrated).unwrap();
+    let model_object = reserialized["models"][0].as_object().unwrap();
+    assert!(
+        !model_object.contains_key("source_baseline"),
+        "None source_baseline must be omitted on serialization"
+    );
 }
 
 fn valid_provenance() -> EngineeringProfileProvenance {
@@ -214,6 +256,7 @@ fn valid_engineering_profile_provenance_validates_and_round_trips() {
             storage_key: storage_key("model-a"),
             display_name: "Model A".to_owned(),
             engineering_profile: Some(provenance.clone()),
+            source_baseline: None,
         }],
     );
 
@@ -280,11 +323,195 @@ fn invalid_engineering_profile_provenance_is_rejected() {
                 storage_key: storage_key("model-a"),
                 display_name: "Model A".to_owned(),
                 engineering_profile: Some(provenance),
+                source_baseline: None,
             }],
         );
         assert_eq!(
             manifest.validate(),
             Err(ProjectManifestError::InvalidEngineeringProfileProvenance { id: model_id }),
+            "invalid {field} must fail manifest validation"
+        );
+    }
+}
+
+fn valid_source_baseline(model_id: ModelId, snapshot_id: &str) -> SourceBaselineAssociation {
+    SourceBaselineAssociation {
+        snapshot_id: snapshot_id.to_owned(),
+        ref_name: source_baseline_ref_name(model_id, snapshot_id),
+        source_fingerprint: "0123456789abcdef".repeat(4),
+        profile_hash: Some("fedcba9876543210".repeat(4)),
+        normalization_recipe_hash: Some("abcdef0123456789".repeat(4)),
+        source_document_scope: "revit:doc:building-a".to_owned(),
+    }
+}
+
+#[test]
+fn valid_source_baseline_association_validates_and_round_trips() {
+    let model_id = ModelId::new_v4();
+    let sha1_snapshot_id = "0123456789abcdef0123456789abcdef01234567";
+    let sha256_snapshot_id = "0123456789abcdef".repeat(4);
+
+    for snapshot_id in [sha1_snapshot_id, sha256_snapshot_id.as_str()] {
+        let baseline = valid_source_baseline(model_id, snapshot_id);
+        assert_eq!(
+            baseline.ref_name,
+            format!("{SOURCE_BASELINE_REF_PREFIX}{model_id}/{snapshot_id}")
+        );
+
+        let manifest = ProjectManifestV1::new(
+            ProjectId::new_v4(),
+            "Baseline Project",
+            ProjectRoot::Model(model_id),
+            Vec::new(),
+            vec![ModelManifestEntry {
+                id: model_id,
+                source_kind: ModelSourceKind::Usd,
+                storage_key: storage_key("model-a"),
+                display_name: "Model A".to_owned(),
+                engineering_profile: None,
+                source_baseline: Some(baseline.clone()),
+            }],
+        );
+
+        assert_eq!(manifest.validate(), Ok(()));
+
+        let encoded = serde_json::to_string_pretty(&manifest).unwrap();
+        let decoded: ProjectManifestV1 = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+        assert_eq!(decoded.models[0].source_baseline, Some(baseline));
+    }
+}
+
+#[test]
+fn source_baseline_omits_none_optional_hashes_and_defaults_on_decode() {
+    let project_id = ProjectId::new_v4();
+    let model_id = ModelId::new_v4();
+    let snapshot_id = "abcdef0123456789abcdef0123456789abcdef01";
+    let ref_name = source_baseline_ref_name(model_id, snapshot_id);
+    let json = serde_json::json!({
+        "schema_version": PROJECT_MANIFEST_SCHEMA_VERSION,
+        "project_id": project_id,
+        "name": "Minimal Baseline Project",
+        "root": { "Model": model_id },
+        "scenes": [],
+        "models": [{
+            "id": model_id,
+            "source_kind": "Usd",
+            "storage_key": "model-a",
+            "display_name": "Model A",
+            "source_baseline": {
+                "snapshot_id": snapshot_id,
+                "ref_name": ref_name,
+                "source_fingerprint": "0123456789abcdef".repeat(4),
+                "source_document_scope": "usd:native"
+            }
+        }]
+    });
+
+    let decoded: ProjectManifestV1 = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.validate(), Ok(()));
+    let baseline = decoded.models[0]
+        .source_baseline
+        .as_ref()
+        .expect("source_baseline must deserialize");
+    assert_eq!(baseline.profile_hash, None);
+    assert_eq!(baseline.normalization_recipe_hash, None);
+
+    let reserialized = serde_json::to_value(&decoded).unwrap();
+    let baseline_obj = reserialized["models"][0]["source_baseline"]
+        .as_object()
+        .unwrap();
+    assert!(!baseline_obj.contains_key("profile_hash"));
+    assert!(!baseline_obj.contains_key("normalization_recipe_hash"));
+}
+
+#[test]
+fn invalid_source_baseline_association_is_rejected() {
+    let model_id = ModelId::new_v4();
+    let other_model_id = ModelId::new_v4();
+    let valid_snapshot = "0123456789abcdef0123456789abcdef01234567";
+    let mut invalid_cases = Vec::new();
+
+    for bad_ref in [
+        String::new(),
+        format!("refs/heads/{model_id}/{valid_snapshot}"),
+        source_baseline_ref_name(other_model_id, valid_snapshot),
+        source_baseline_ref_name(model_id, "ffffffffffffffffffffffffffffffffffffffff"),
+    ] {
+        let mut baseline = valid_source_baseline(model_id, valid_snapshot);
+        baseline.ref_name = bad_ref;
+        invalid_cases.push(("ref_name", baseline));
+    }
+
+    for bad_snapshot in [
+        String::new(),
+        "a".repeat(39),
+        "a".repeat(41),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(40),
+        "A".repeat(64),
+        format!("{}g", "0".repeat(39)),
+        format!("{}z", "0".repeat(63)),
+    ] {
+        let mut baseline = valid_source_baseline(model_id, valid_snapshot);
+        baseline.snapshot_id = bad_snapshot.clone();
+        baseline.ref_name = source_baseline_ref_name(model_id, &bad_snapshot);
+        invalid_cases.push(("snapshot_id", baseline));
+    }
+
+    for bad_hash in [
+        String::new(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        format!("{}g", "0".repeat(63)),
+        format!("{} ", "0".repeat(63)),
+    ] {
+        let mut bad_fingerprint = valid_source_baseline(model_id, valid_snapshot);
+        bad_fingerprint.source_fingerprint = bad_hash.clone();
+        invalid_cases.push(("source_fingerprint", bad_fingerprint));
+
+        let mut bad_profile = valid_source_baseline(model_id, valid_snapshot);
+        bad_profile.profile_hash = Some(bad_hash.clone());
+        invalid_cases.push(("profile_hash", bad_profile));
+
+        let mut bad_recipe = valid_source_baseline(model_id, valid_snapshot);
+        bad_recipe.normalization_recipe_hash = Some(bad_hash);
+        invalid_cases.push(("normalization_recipe_hash", bad_recipe));
+    }
+
+    for bad_scope in [
+        "",
+        "   ",
+        " leading",
+        "trailing ",
+        "with\nnewline",
+        "with\0nul",
+    ] {
+        let mut baseline = valid_source_baseline(model_id, valid_snapshot);
+        baseline.source_document_scope = bad_scope.to_owned();
+        invalid_cases.push(("source_document_scope", baseline));
+    }
+
+    for (field, baseline) in invalid_cases {
+        let manifest = ProjectManifestV1::new(
+            ProjectId::new_v4(),
+            "Baseline Project",
+            ProjectRoot::Model(model_id),
+            Vec::new(),
+            vec![ModelManifestEntry {
+                id: model_id,
+                source_kind: ModelSourceKind::Usd,
+                storage_key: storage_key("model-a"),
+                display_name: "Model A".to_owned(),
+                engineering_profile: None,
+                source_baseline: Some(baseline),
+            }],
+        );
+        assert_eq!(
+            manifest.validate(),
+            Err(ProjectManifestError::InvalidSourceBaseline { id: model_id }),
             "invalid {field} must fail manifest validation"
         );
     }

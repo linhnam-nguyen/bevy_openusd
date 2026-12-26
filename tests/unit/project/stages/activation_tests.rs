@@ -23,6 +23,7 @@ fn stage_activation_resolves_a_registered_model_to_its_canonical_wrapper() {
             storage_key: StorageKey::new("model").unwrap(),
             display_name: "Model".to_owned(),
             engineering_profile: None,
+            source_baseline: None,
         }],
     );
     ManifestStore::write_manifest_atomic(&repository, &manifest).unwrap();

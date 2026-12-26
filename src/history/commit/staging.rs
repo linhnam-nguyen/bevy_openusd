@@ -196,7 +196,7 @@ pub(super) fn stage_approved_paths(
     Ok(())
 }
 
-pub(super) fn validate_staged_candidate(
+pub(in crate::history) fn validate_staged_candidate(
     staging_root: &Path,
     scoped_paths: &BTreeSet<String>,
 ) -> Result<()> {

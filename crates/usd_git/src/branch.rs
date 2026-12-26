@@ -256,6 +256,11 @@ pub(crate) fn switch_branch(
         .inner
         .checkout_options(gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping)
         .map_err(Error::git)?;
+    options.filters = gix::filter::plumbing::Pipeline::new(
+        Default::default(),
+        repository.inner.object_hash(),
+        Default::default(),
+    );
     options.overwrite_existing = false;
     options.keep_going = false;
     let outcome = gix::worktree::state::checkout(

@@ -452,6 +452,7 @@ fn shared_model_referenced_by_unselected_scene_requires_explicit_expansion_appro
         storage_key: StorageKey::new("shared_beam").unwrap(),
         display_name: "Shared Beam".to_owned(),
         engineering_profile: None,
+        source_baseline: None,
     };
     manifest.models.push(model_entry.clone());
     ManifestStore::write_manifest_atomic(&project_root, &manifest).unwrap();

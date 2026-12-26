@@ -24,8 +24,8 @@ pub use error::ProjectDomainError;
 pub use id::{ModelId, ProjectId, SceneId, SceneMemberId};
 pub use manifest::{
     EngineeringProfileProvenance, ModelManifestEntry, PROJECT_MANIFEST_SCHEMA_VERSION,
-    ProjectManifestError, ProjectManifestV1, SceneManifestEntry, StorageKey,
-    ValidatedProjectManifest,
+    ProjectManifestError, ProjectManifestV1, SOURCE_BASELINE_REF_PREFIX, SceneManifestEntry,
+    SourceBaselineAssociation, StorageKey, ValidatedProjectManifest, source_baseline_ref_name,
 };
 pub use read_model::{
     BranchSummary, CommitSummary, ModelSourceSummary, ProjectContentCounts, ProjectContentNode,
