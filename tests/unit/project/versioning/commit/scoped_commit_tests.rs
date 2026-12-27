@@ -1602,3 +1602,91 @@ fn unborn_head_full_project_selection_includes_unborn_initial_tree_expansion_rea
         "unborn HEAD full-Project preview must require explicit UnbornInitialTree approval"
     );
 }
+
+#[test]
+fn external_modification_between_activation_and_preview_blocks_scoped_commit_as_concurrent_change()
+{
+    let (_dir, registry_path, project_root, _service, project_id, _root_id, scene_a, _) =
+        setup_two_scene_project("External Edit Before Preview");
+
+    let path_a_rel = rel_scene_path(&project_root, scene_a);
+    let path_a_abs = project_root.join(&path_a_rel);
+
+    // Live session opens scene_a and authors an unsaved edit, capturing the
+    // activation canonical digest BEFORE any external edit occurs.
+    let (live_a_bytes, activation_digest) =
+        build_live_scene_bytes(&project_root, scene_a, "UnsavedViewportEdit");
+
+    // An external tool modifies scene_a on disk BEFORE commit preview runs.
+    add_scene_marker(&project_root, scene_a, "ExternalDiskEditBeforePreview");
+    let external_disk_bytes = fs::read(&path_a_abs).unwrap();
+    assert_ne!(
+        *blake3::hash(&external_disk_bytes).as_bytes(),
+        activation_digest
+    );
+
+    let authority = Arc::new(ConfigurableRuntimeAuthority::new(Some(LiveSessionState {
+        scene_id: scene_a,
+        live_revision: LiveRevision(3),
+        has_unsaved_edits: true,
+        opened_root_digest: Some(activation_digest),
+        root_layer: live_a_bytes,
+    })));
+    let coordinator = ProjectPublicationCoordinator::with_runtime_authority(authority);
+    let mut service =
+        ProjectApplicationService::open_with_publication_coordinator(&registry_path, coordinator)
+            .unwrap();
+    let repo = usd_git::Repository::open(&project_root).unwrap();
+    let head_before = repo.head().unwrap().unwrap();
+
+    // Preview runs AFTER the external disk edit, so approval_binding.file_hashes
+    // reflects the externally modified disk bytes.
+    let preview = service
+        .preview_commit_scope(preview_request(
+            project_id,
+            vec![CommitScopeNodeSelection::Scene { scene_id: scene_a }],
+        ))
+        .unwrap();
+    assert!(preview.can_publish);
+
+    // Commit execution must still detect that disk drifted from the live
+    // session's canonical baseline (`opened_root_digest`) and block with
+    // ConcurrentChange without overwriting external bytes or publishing a commit.
+    let outcome = service
+        .commit_scoped(ScopedCommitRequest {
+            protocol_version: PROJECT_COMMIT_SCOPE_PROTOCOL_VERSION,
+            project_id,
+            selected_nodes: preview.selected_nodes.clone(),
+            approved_paths: preview
+                .files
+                .iter()
+                .map(|file| file.relative_path.clone())
+                .collect(),
+            accepted_expansion_reasons: preview.expansion_reasons.clone(),
+            approval_binding: preview.approval_binding.clone(),
+            message: "Attempt commit over externally modified scene".to_owned(),
+        })
+        .unwrap();
+
+    let ScopedCommitOutcome::Blocked {
+        code, saved_paths, ..
+    } = outcome
+    else {
+        panic!("expected Blocked(ConcurrentChange), got {outcome:?}");
+    };
+    assert_eq!(code, ProjectWriteErrorCode::ConcurrentChange);
+    assert!(
+        saved_paths.is_empty(),
+        "blocked commit must not auto-save over externally modified canonical file"
+    );
+    assert_eq!(
+        fs::read(&path_a_abs).unwrap(),
+        external_disk_bytes,
+        "external disk bytes must remain intact"
+    );
+    assert_eq!(
+        repo.head().unwrap().unwrap(),
+        head_before,
+        "blocked commit must not advance Git HEAD"
+    );
+}

@@ -1,9 +1,13 @@
 //! Authoritative local persistence for the working USD stage.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use usd_bevy::LiveStage;
+use uuid::Uuid;
 use viewport_protocol::EditorOperation;
 
 use super::super::helpers::{emit_editor_completed, reject};
@@ -11,6 +15,10 @@ use super::super::state::EditorHistories;
 use crate::api::ViewportEventOutbox;
 use crate::cache::{
     ProjectCacheTarget, hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue,
+};
+use crate::project::scene::timeline::{
+    CanonicalPreimageConflict, capture_canonical_file_digest, publish_staged_file_atomic_checked,
+    sync_file_durable, verify_canonical_file_preimage,
 };
 use crate::project::{catalog::manifest_store::ManifestStore, storage::ProjectStorageLayout};
 use crate::viewport::stage::SceneCacheOwnershipContext;
@@ -133,10 +141,31 @@ pub(crate) fn owner_document_is_dirty(world: &bevy::prelude::World) -> bool {
 /// Mark the active owner document as saved after an authoritative commit
 /// transaction persisted its edited root layer to disk.
 pub(crate) fn mark_owner_document_saved(world: &mut bevy::prelude::World) {
-    if let Some(live) = world.get_non_send::<LiveStage>()
-        && !live.snapshot_persisted_changes().is_empty()
-    {
-        live.complete_persisted_save(None);
+    let was_dirty = owner_document_is_dirty(world)
+        || world
+            .get_non_send::<LiveStage>()
+            .is_some_and(|live| !live.snapshot_persisted_changes().is_empty());
+    let candidate_path = world
+        .get_resource::<crate::viewport::stage::StageHandle>()
+        .filter(|handle| handle.error.is_none())
+        .map(|handle| handle.path.clone());
+    if let Some(live) = world.get_non_send::<LiveStage>() {
+        if was_dirty {
+            let baseline_path = live
+                .canonical_root_baseline()
+                .map(|(path, _)| path)
+                .or_else(|| live.opened_source_path())
+                .or(candidate_path);
+            if let Some(path) = baseline_path
+                && let Ok(canonical_path) = fs::canonicalize(&path)
+                && let Ok(digest) = capture_canonical_file_digest(&canonical_path)
+            {
+                live.record_canonical_root_baseline(canonical_path, digest);
+            }
+        }
+        if !live.snapshot_persisted_changes().is_empty() {
+            live.complete_persisted_save(None);
+        }
     }
     if let Some(mut history) = world.get_resource_mut::<EditorHistories>() {
         history.mark_saved();
@@ -208,9 +237,9 @@ fn persist_with_owned_timelines(
     } else if let Some(context) = active_project_cache {
         (context.project_root.clone(), None)
     } else {
-        // Any write error propagates so callers unfreeze authoring without
-        // calling `complete_persisted_save` or `history.mark_saved()`.
-        return usd_bevy::authoring::save_stage_as(&stage.stage, filename);
+        // Any write error or canonical conflict propagates so callers unfreeze
+        // authoring without calling `complete_persisted_save` or `history.mark_saved()`.
+        return save_standalone_checked(stage, destination, operation);
     };
     let canonical_root = fs::canonicalize(&project_root)?;
     let lexical_destination = normalize_lexical_absolute(destination)?;
@@ -238,6 +267,13 @@ fn persist_with_owned_timelines(
                     .ok_or_else(|| anyhow::anyhow!("save destination has no filename"))?,
             )
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CanonicalPreimageConflict {
+                path: destination.to_path_buf(),
+                detail: "expected canonical file is missing on disk".to_owned(),
+            }
+            .into());
+        }
         Err(error) => return Err(error.into()),
     };
     let parent = destination
@@ -257,7 +293,7 @@ fn persist_with_owned_timelines(
             matches!(operation, EditorOperation::SaveStageAs) || expected_scene_id.is_none(),
             "managed Scene Save must target its canonical Project layer"
         );
-        return usd_bevy::authoring::save_stage_as(&stage.stage, filename);
+        return save_standalone_checked(stage, destination, operation);
     }
     let manifest = ManifestStore::read_validated(&project_root)?;
     let layout = ProjectStorageLayout::new(&project_root);
@@ -277,6 +313,11 @@ fn persist_with_owned_timelines(
                 destination.display()
             )
         })?;
+    let readable_scene_path = layout.readable_scene_path(manifest.raw(), scene);
+    // Mandatory canonical conflict detection is strictly independent of
+    // optional cache-delta baseline state.
+    let expected_preimage_digest = resolve_managed_scene_baseline(stage, &canonical_destination)?;
+    verify_canonical_file_preimage(&readable_scene_path, expected_preimage_digest)?;
     let delta_base =
         crate::cache::changes::capture_scene_delta_base(&project_root, scene.id, stage);
     let updated = crate::project::scene::timeline::save_scene_with_timelines_atomic(
@@ -284,8 +325,13 @@ fn persist_with_owned_timelines(
         &project_root,
         manifest.raw(),
         scene.id,
-        &layout.readable_scene_path(manifest.raw(), scene),
+        &readable_scene_path,
+        expected_preimage_digest,
     )?;
+    // Refresh the cache-independent canonical root baseline ONLY after
+    // verified canonical persistence succeeds.
+    let new_digest = capture_canonical_file_digest(&canonical_destination)?;
+    stage.record_canonical_root_baseline(canonical_destination, new_digest);
     // A failed canonical save returns above without clearing the notice chain.
     // Capture the actual persisted result, including generated timeline changes.
     let delta_hint = crate::cache::changes::complete_scene_delta_save(
@@ -323,6 +369,146 @@ fn persist_with_owned_timelines(
         );
     }
     Ok(())
+}
+
+struct TempFileCleanup(PathBuf);
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn canonicalize_or_normalize_parent(path: &Path) -> Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    if let Some(file_name) = path.file_name() {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+            return Ok(canonical_parent.join(file_name));
+        }
+    }
+    normalize_lexical_absolute(path)
+}
+
+fn same_canonical_target(baseline_path: &Path, destination: &Path) -> bool {
+    canonicalize_or_normalize_parent(baseline_path)
+        .ok()
+        .zip(canonicalize_or_normalize_parent(destination).ok())
+        .is_some_and(|(left, right)| left == right)
+}
+
+fn resolve_managed_scene_baseline(
+    stage: &LiveStage,
+    canonical_destination: &Path,
+) -> Result<[u8; 32]> {
+    let Some((baseline_path, expected_digest)) = stage.canonical_root_baseline() else {
+        return Err(CanonicalPreimageConflict {
+            path: canonical_destination.to_path_buf(),
+            detail: "active stage has no verified canonical file baseline".to_owned(),
+        }
+        .into());
+    };
+    if !same_canonical_target(&baseline_path, canonical_destination) {
+        return Err(CanonicalPreimageConflict {
+            path: canonical_destination.to_path_buf(),
+            detail: "active stage baseline does not match the target canonical layer".to_owned(),
+        }
+        .into());
+    }
+    Ok(expected_digest)
+}
+
+fn sibling_save_temp_path(destination: &Path) -> PathBuf {
+    let stem = destination
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("stage");
+    let extension = destination
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or("usda");
+    destination.with_file_name(format!(".{stem}.save-{}.{extension}", Uuid::new_v4()))
+}
+
+fn save_standalone_checked(
+    stage: &LiveStage,
+    destination: &Path,
+    operation: &EditorOperation,
+) -> Result<()> {
+    match stage.canonical_root_baseline() {
+        Some((baseline_path, expected_digest))
+            if same_canonical_target(&baseline_path, destination) =>
+        {
+            verify_canonical_file_preimage(destination, expected_digest)?;
+            let temp_path = sibling_save_temp_path(destination);
+            let _cleanup = TempFileCleanup(temp_path.clone());
+            usd_bevy::authoring::save_stage_as(&stage.stage, temp_path.to_string_lossy().as_ref())?;
+            let new_digest =
+                publish_staged_file_atomic_checked(&temp_path, destination, expected_digest)?;
+            let canonical_dest =
+                fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+            stage.record_canonical_root_baseline(canonical_dest, new_digest);
+            Ok(())
+        }
+        Some(_) => {
+            if matches!(operation, EditorOperation::SaveStageAs) {
+                return usd_bevy::authoring::save_stage_as(
+                    &stage.stage,
+                    destination.to_string_lossy().as_ref(),
+                );
+            }
+            Err(CanonicalPreimageConflict {
+                path: destination.to_path_buf(),
+                detail: "active stage baseline does not match the save destination".to_owned(),
+            }
+            .into())
+        }
+        None => {
+            if matches!(operation, EditorOperation::SaveStageAs) {
+                return usd_bevy::authoring::save_stage_as(
+                    &stage.stage,
+                    destination.to_string_lossy().as_ref(),
+                );
+            }
+            if fs::symlink_metadata(destination).is_ok() {
+                return Err(CanonicalPreimageConflict {
+                    path: destination.to_path_buf(),
+                    detail: "destination already exists on disk and active stage has no verified canonical baseline".to_owned(),
+                }
+                .into());
+            }
+            let temp_path = sibling_save_temp_path(destination);
+            let _cleanup = TempFileCleanup(temp_path.clone());
+            usd_bevy::authoring::save_stage_as(&stage.stage, temp_path.to_string_lossy().as_ref())?;
+            sync_file_durable(&temp_path)?;
+            let new_digest = capture_canonical_file_digest(&temp_path)?;
+            if fs::symlink_metadata(destination).is_ok() {
+                return Err(CanonicalPreimageConflict {
+                    path: destination.to_path_buf(),
+                    detail: "destination appeared on disk before initial save completed".to_owned(),
+                }
+                .into());
+            }
+            fs::rename(&temp_path, destination)
+                .with_context(|| format!("publish initial stage save {}", destination.display()))?;
+            if let Some(parent) = destination.parent()
+                && let Ok(directory) = fs::File::open(parent)
+            {
+                let _ = directory.sync_all();
+            }
+            let canonical_dest =
+                fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+            stage.record_canonical_root_baseline(canonical_dest, new_digest);
+            Ok(())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

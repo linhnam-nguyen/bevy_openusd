@@ -1,11 +1,7 @@
 //! Read-only legacy timeline inspection and explicit non-destructive
 //! transactional repair for Model wrappers, adopted Scenes, and composed parents.
 
-use std::{
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use openusd::{
@@ -20,11 +16,11 @@ use super::domain::{
     recompute_scene_stage_timeline, resolve_wrapper_source_path,
 };
 use super::propagation::{all_scenes_child_first, read_all_scene_members};
-use super::publication::publish_staged_layers_atomic;
 use super::{
     MODEL_ROOT_PRIM, PROJECT_METADATA_DIRECTORY, ProjectTimelineRepairPlan,
-    ProjectTimelineRepairReport, TRANSACTIONS_DIRECTORY, TimelineRepairEntry,
-    TimelineRepairTarget, TimelineStageOverrides,
+    ProjectTimelineRepairReport, StagedLayerWrite, TRANSACTIONS_DIRECTORY, TimelineRepairEntry,
+    TimelineRepairTarget, TimelineStageOverrides, capture_canonical_file_digest,
+    publish_staged_layers_atomic,
 };
 use crate::document::stages::metadata::{
     StageTimeMetadata, TimeCodeRange, inspect_source_time_metadata, inspect_stage_time_metadata,
@@ -139,12 +135,8 @@ pub(crate) fn inspect_project_timeline_repairs(
             &overrides,
             |member| {
                 match member.target {
-                    SceneMemberTarget::Scene(child_id) => {
-                        projected_scenes.get(&child_id).copied()
-                    }
-                    SceneMemberTarget::Model(child_id) => {
-                        projected_models.get(&child_id).copied()
-                    }
+                    SceneMemberTarget::Scene(child_id) => projected_scenes.get(&child_id).copied(),
+                    SceneMemberTarget::Model(child_id) => projected_models.get(&child_id).copied(),
                 }
                 .with_context(|| {
                     format!("unknown projected playback domain for member {}", member.id)
@@ -158,9 +150,9 @@ pub(crate) fn inspect_project_timeline_repairs(
         };
         let needs_update = current.range != aggregated;
         if needs_update
-            || entry
-                .as_ref()
-                .is_some_and(|fields| fields.repair_time_codes_per_second || fields.repair_frames_per_second)
+            || entry.as_ref().is_some_and(|fields| {
+                fields.repair_time_codes_per_second || fields.repair_frames_per_second
+            })
         {
             let mut fields = entry.unwrap_or_else(|| TimelineRepairEntry {
                 target: TimelineRepairTarget::Scene(scene_id),
@@ -209,15 +201,15 @@ pub(crate) fn repair_project_timelines_atomic(
         .join(PROJECT_METADATA_DIRECTORY)
         .join(TRANSACTIONS_DIRECTORY)
         .join(format!("timeline-repair-{}", Uuid::new_v4()));
-    fs::create_dir_all(&transaction_dir)
-        .context("create timeline repair transaction directory")?;
+    fs::create_dir_all(&transaction_dir).context("create timeline repair transaction directory")?;
 
     let mut staged_overrides = TimelineStageOverrides::default();
     staged_overrides.populate_manifest_targets(project_root, manifest);
-    let mut staged_files: Vec<(TimelineRepairTarget, PathBuf, PathBuf)> = Vec::new();
+    let mut staged_files: Vec<StagedLayerWrite<TimelineRepairTarget>> = Vec::new();
 
     let prepare_result = (|| -> Result<()> {
         for (index, entry) in plan.entries.iter().enumerate() {
+            let expected_preimage_digest = capture_canonical_file_digest(&entry.layer_path)?;
             match entry.target {
                 TimelineRepairTarget::Model(model_id) => {
                     let stage = Stage::builder()
@@ -231,7 +223,12 @@ pub(crate) fn repair_project_timelines_atomic(
                         .export(temp_path.to_string_lossy().as_ref())
                         .with_context(|| format!("export repaired Model wrapper {model_id}"))?;
                     staged_overrides.models.insert(model_id, temp_path.clone());
-                    staged_files.push((entry.target, temp_path, entry.layer_path.clone()));
+                    staged_files.push(StagedLayerWrite {
+                        key: entry.target,
+                        temp_path,
+                        final_path: entry.layer_path.clone(),
+                        expected_preimage_digest,
+                    });
                 }
                 TimelineRepairTarget::Scene(scene_id) => {
                     let stage = Stage::open(entry.layer_path.to_string_lossy().as_ref())
@@ -260,7 +257,12 @@ pub(crate) fn repair_project_timelines_atomic(
                         .with_context(|| format!("export repaired Scene {scene_id}"))?;
                     validate_scene_file(&temp_path, scene_id, members)?;
                     staged_overrides.scenes.insert(scene_id, temp_path.clone());
-                    staged_files.push((entry.target, temp_path, entry.layer_path.clone()));
+                    staged_files.push(StagedLayerWrite {
+                        key: entry.target,
+                        temp_path,
+                        final_path: entry.layer_path.clone(),
+                        expected_preimage_digest,
+                    });
                 }
             }
         }
@@ -272,17 +274,12 @@ pub(crate) fn repair_project_timelines_atomic(
         return Err(error);
     }
 
-    let publish_pairs: Vec<(usize, PathBuf, PathBuf)> = staged_files
-        .iter()
-        .enumerate()
-        .map(|(i, (_, temp, final_path))| (i, temp.clone(), final_path.clone()))
-        .collect();
-    publish_staged_layers_atomic(&transaction_dir, &publish_pairs)?;
+    publish_staged_layers_atomic(&transaction_dir, &staged_files)?;
     let _ = fs::remove_dir_all(&transaction_dir);
 
     let mut report = ProjectTimelineRepairReport::default();
-    for (target, _, _) in staged_files {
-        match target {
+    for staged in staged_files {
+        match staged.key {
             TimelineRepairTarget::Model(model_id) => report.repaired_models.push(model_id),
             TimelineRepairTarget::Scene(scene_id) => report.repaired_scenes.push(scene_id),
         }
@@ -303,10 +300,10 @@ fn plan_wrapper_metadata_repair(
     let has_end = wrapper.has_authored_stage_metadata(sdf::FieldKey::EndTimeCode.as_str())?;
     // Partially authored ranges are ambiguous, not permission to overwrite.
     let repair_range = !has_start && !has_end && source.range.is_some();
-    let repair_rate =
-        !wrapper.has_authored_stage_metadata(sdf::FieldKey::TimeCodesPerSecond.as_str())?
-            && ((!has_start && !has_end)
-                || current.time_codes_per_second == source.time_codes_per_second);
+    let repair_rate = !wrapper
+        .has_authored_stage_metadata(sdf::FieldKey::TimeCodesPerSecond.as_str())?
+        && ((!has_start && !has_end)
+            || current.time_codes_per_second == source.time_codes_per_second);
     let repair_fps = current.frames_per_second.is_none() && source.frames_per_second.is_some();
     if !repair_range && !repair_rate && !repair_fps {
         return Ok(None);

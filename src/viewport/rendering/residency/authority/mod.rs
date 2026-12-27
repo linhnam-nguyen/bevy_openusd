@@ -174,6 +174,12 @@ impl ResidencyAuthority {
         self.budgets = budgets;
         self.evict_to_budget();
     }
+
+    /// Updates only the per-frame upload throughput throttle without altering
+    /// hard CPU/GPU residency ceilings or triggering eviction thrashing.
+    pub(crate) fn set_upload_bytes_per_frame(&mut self, upload_bytes_per_frame: usize) {
+        self.budgets.upload_bytes_per_frame = upload_bytes_per_frame.max(1);
+    }
     pub(crate) fn request_reason(
         &mut self,
         key: ScenePayloadKey,

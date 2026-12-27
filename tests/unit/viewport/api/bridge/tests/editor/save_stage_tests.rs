@@ -256,15 +256,14 @@ mod tests {
             config,
         )
         .unwrap();
-        let stage = Stage::open(path.to_string_lossy().as_ref()).unwrap();
-        stage
+        let live = usd_bevy::LiveStage::open_document(&path).unwrap();
+        live.stage
             .define_prim("/SceneRoot/SavedChange")
             .unwrap()
             .set_type_name("Xform")
             .unwrap();
         let mut app = command_test_app();
-        app.world_mut()
-            .insert_non_send(usd_bevy::LiveStage::new(stage));
+        app.world_mut().insert_non_send(live);
         app.world_mut().insert_resource(StageHandle {
             path: path.clone(),
             error: None,
@@ -345,13 +344,12 @@ mod tests {
         drop(app);
         let store = SceneCacheStore::new(directory.path());
         let before = store.load_descriptor(scene_id).unwrap().unwrap().generation;
-        let stage = Stage::open(path.to_string_lossy().as_ref()).unwrap();
-        stage
+        let live = usd_bevy::LiveStage::open_document(&path).unwrap();
+        live.stage
             .define_prim("/SceneRoot/BackpressureSave")
             .unwrap()
             .set_type_name("Xform")
             .unwrap();
-        let live = usd_bevy::LiveStage::new(stage);
         let queue = ProjectCacheWarmQueue::default();
         queue.shutdown_without_waiting();
         let mut outbox = ViewportEventOutbox::default();
@@ -552,15 +550,14 @@ mod tests {
             config,
         )
         .unwrap();
-        let stage = Stage::open(canonical.to_string_lossy().as_ref()).unwrap();
-        stage
+        let live = usd_bevy::LiveStage::open_document(&canonical).unwrap();
+        live.stage
             .define_prim("/SceneRoot/UnicodeChange")
             .unwrap()
             .set_type_name("Xform")
             .unwrap();
         let mut app = command_test_app();
-        app.world_mut()
-            .insert_non_send(usd_bevy::LiveStage::new(stage));
+        app.world_mut().insert_non_send(live);
         app.world_mut().insert_resource(StageHandle {
             path: canonical.clone(),
             error: None,
@@ -773,5 +770,360 @@ mod tests {
             live.persisted_source_root_bytes().is_none(),
             "standalone SaveStage must invalidate incremental baseline instead of inventing one"
         );
+    }
+
+    #[test]
+    fn managed_save_and_save_as_reject_external_disk_edit_preserving_dirty_and_cache() {
+        let (directory, mut app, scene_id, _, canonical) = project_scene_app();
+        let store = SceneCacheStore::new(directory.path());
+        let before_gen = store.load_descriptor(scene_id).unwrap().unwrap().generation;
+
+        // Apply a real undoable authoring command so `EditorHistories::authoring`,
+        // `EditorHistories::undo_domains`, and `is_dirty` are all populated before save.
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::DefinePrim {
+                path: "/SceneRoot/AuthoredUndoableEdit".to_owned(),
+                type_name: "Xform".to_owned(),
+            });
+        app.update();
+        let define_event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("DefinePrim publishes completion event");
+        assert!(matches!(
+            define_event.event,
+            ViewportEvent::EditorCommandCompleted {
+                operation: EditorOperation::DefinePrim,
+                ..
+            }
+        ));
+        {
+            let histories = app.world().resource::<EditorHistories>();
+            assert!(histories.is_dirty);
+            assert!(histories.state().can_undo);
+            assert!(histories.authoring.can_undo());
+        }
+        let initial_changes = app
+            .world()
+            .get_non_send::<usd_bevy::LiveStage>()
+            .unwrap()
+            .snapshot_persisted_changes();
+        assert!(!initial_changes.is_empty());
+
+        // External writer modifies the canonical scene on disk after open.
+        let external_stage = Stage::open(canonical.to_string_lossy().as_ref()).unwrap();
+        external_stage
+            .define_prim("/SceneRoot/ExternalDiskEdit")
+            .unwrap()
+            .set_type_name("Xform")
+            .unwrap();
+        external_stage
+            .root_layer()
+            .export(canonical.to_string_lossy().as_ref())
+            .unwrap();
+        let external_bytes = std::fs::read(&canonical).unwrap();
+
+        // 1. Managed SaveStage rejects without overwriting disk or advancing cache generation.
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStage);
+        app.update();
+        let event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("SaveStage conflict rejection");
+        assert!(matches!(
+            event.event,
+            ViewportEvent::CommandRejected { ref reason, .. } if reason.contains("canonical layer conflict")
+        ));
+        assert_eq!(std::fs::read(&canonical).unwrap(), external_bytes);
+        assert_eq!(
+            store.load_descriptor(scene_id).unwrap().unwrap().generation,
+            before_gen,
+            "rejected canonical save must not advance cache generation or trigger rebuild"
+        );
+        {
+            let histories = app.world().resource::<EditorHistories>();
+            assert!(histories.is_dirty);
+            assert!(histories.state().can_undo);
+            assert!(histories.authoring.can_undo());
+        }
+        let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
+        assert!(!live.snapshot_persisted_changes().is_empty());
+        assert!(
+            live.stage
+                .prim(openusd::sdf::path("/SceneRoot/SavedChange").unwrap())
+                .unwrap()
+                .type_name()
+                .unwrap()
+                .is_some(),
+            "unsaved in-memory edit must survive rejected save"
+        );
+        assert!(
+            live.stage
+                .prim(openusd::sdf::path("/SceneRoot/AuthoredUndoableEdit").unwrap())
+                .unwrap()
+                .type_name()
+                .unwrap()
+                .is_some(),
+            "authored undoable prim must survive rejected save"
+        );
+
+        // 2. Managed SaveStageAs targeting canonical scene path also rejects cleanly.
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStageAs {
+                filename: canonical.to_string_lossy().into_owned(),
+            });
+        app.update();
+        let event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("SaveStageAs canonical conflict rejection");
+        assert!(matches!(
+            event.event,
+            ViewportEvent::CommandRejected { ref reason, .. } if reason.contains("canonical layer conflict")
+        ));
+        assert_eq!(std::fs::read(&canonical).unwrap(), external_bytes);
+        assert_eq!(
+            store.load_descriptor(scene_id).unwrap().unwrap().generation,
+            before_gen
+        );
+        {
+            let histories = app.world().resource::<EditorHistories>();
+            assert!(histories.is_dirty);
+            assert!(histories.state().can_undo);
+            assert!(histories.authoring.can_undo());
+        }
+        assert!(
+            !app.world()
+                .get_non_send::<usd_bevy::LiveStage>()
+                .unwrap()
+                .snapshot_persisted_changes()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn managed_save_rejects_external_edit_after_prior_save_with_cleared_cache_delta_baseline() {
+        let (directory, mut app, scene_id, _, canonical) = project_scene_app();
+        let store = SceneCacheStore::new(directory.path());
+
+        // First canonical save succeeds and updates `canonical_root_baseline`.
+        app.world_mut()
+            .resource_mut::<EditorHistories>()
+            .record(EditorHistoryDomain::Authoring);
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStage);
+        app.update();
+        assert!(matches!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .unwrap()
+                .event,
+            ViewportEvent::EditorCommandCompleted {
+                operation: EditorOperation::SaveStage,
+                ..
+            }
+        ));
+
+        // Explicitly clear the optional cache-delta baseline (`complete_persisted_save(None)`).
+        // Canonical conflict protection must remain active independently.
+        {
+            let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
+            live.complete_persisted_save(None);
+            assert!(live.persisted_source_root_bytes().is_none());
+            assert!(live.canonical_root_baseline().is_some());
+            live.stage
+                .define_prim("/SceneRoot/SecondEdit")
+                .unwrap()
+                .set_type_name("Xform")
+                .unwrap();
+        }
+        app.world_mut()
+            .resource_mut::<EditorHistories>()
+            .record(EditorHistoryDomain::Authoring);
+
+        let before_gen = store.load_descriptor(scene_id).unwrap().unwrap().generation;
+
+        // External edit modifies the canonical file after the first save.
+        let external = Stage::open(canonical.to_string_lossy().as_ref()).unwrap();
+        external
+            .define_prim("/SceneRoot/ExternalAfterFirstSave")
+            .unwrap()
+            .set_type_name("Xform")
+            .unwrap();
+        external
+            .root_layer()
+            .export(canonical.to_string_lossy().as_ref())
+            .unwrap();
+        let external_bytes = std::fs::read(&canonical).unwrap();
+
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStage);
+        app.update();
+        let event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("second save conflict rejection");
+        assert!(matches!(
+            event.event,
+            ViewportEvent::CommandRejected { ref reason, .. } if reason.contains("canonical layer conflict")
+        ));
+        assert_eq!(std::fs::read(&canonical).unwrap(), external_bytes);
+        assert_eq!(
+            store.load_descriptor(scene_id).unwrap().unwrap().generation,
+            before_gen
+        );
+        assert!(app.world().resource::<EditorHistories>().is_dirty);
+        assert!(
+            !app.world()
+                .get_non_send::<usd_bevy::LiveStage>()
+                .unwrap()
+                .snapshot_persisted_changes()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn standalone_save_and_save_as_reject_external_disk_edit_while_allowing_external_export() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory creates");
+        let opened_path = temp_dir.path().join("standalone.usda");
+        let export_path = temp_dir.path().join("external_copy.usda");
+        stage_with_saved_prim()
+            .root_layer()
+            .export(opened_path.to_str().expect("utf8 path"))
+            .expect("export initial standalone file");
+
+        let live = usd_bevy::LiveStage::open_document(&opened_path).expect("open standalone file");
+        let original_baseline = live
+            .canonical_root_baseline()
+            .expect("opened standalone file has canonical baseline");
+        live.stage
+            .define_prim("/World/LocalEdit")
+            .unwrap()
+            .set_type_name("Xform")
+            .unwrap();
+
+        let mut app = command_test_app();
+        app.world_mut().insert_non_send(live);
+        app.world_mut().insert_resource(StageHandle {
+            path: opened_path.clone(),
+            error: None,
+        });
+        app.world_mut()
+            .resource_mut::<EditorHistories>()
+            .record(EditorHistoryDomain::Authoring);
+
+        // External edit modifies standalone.usda on disk.
+        let external = Stage::open(opened_path.to_str().expect("utf8 path")).unwrap();
+        external
+            .define_prim("/World/ExternalStandaloneEdit")
+            .unwrap()
+            .set_type_name("Xform")
+            .unwrap();
+        external
+            .root_layer()
+            .export(opened_path.to_str().expect("utf8 path"))
+            .unwrap();
+        let external_bytes = std::fs::read(&opened_path).unwrap();
+
+        // 1. Standalone SaveStage rejects external edit.
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStage);
+        app.update();
+        assert!(matches!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .unwrap()
+                .event,
+            ViewportEvent::CommandRejected { ref reason, .. } if reason.contains("canonical layer conflict")
+        ));
+        assert_eq!(std::fs::read(&opened_path).unwrap(), external_bytes);
+        assert!(app.world().resource::<EditorHistories>().is_dirty);
+
+        // 2. Standalone SaveStageAs targeting the opened canonical path also rejects.
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStageAs {
+                filename: opened_path.to_string_lossy().into_owned(),
+            });
+        app.update();
+        assert!(matches!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .unwrap()
+                .event,
+            ViewportEvent::CommandRejected { ref reason, .. } if reason.contains("canonical layer conflict")
+        ));
+        assert_eq!(std::fs::read(&opened_path).unwrap(), external_bytes);
+
+        // 3. Genuine external SaveStageAs to a different path still succeeds and
+        //    leaves `canonical_root_baseline` untouched.
+        app.world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStageAs {
+                filename: export_path.to_string_lossy().into_owned(),
+            });
+        app.update();
+        assert!(matches!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .unwrap()
+                .event,
+            ViewportEvent::EditorCommandCompleted {
+                operation: EditorOperation::SaveStageAs,
+                ..
+            }
+        ));
+        assert!(export_path.is_file());
+        assert_eq!(
+            app.world()
+                .get_non_send::<usd_bevy::LiveStage>()
+                .unwrap()
+                .canonical_root_baseline(),
+            Some(original_baseline)
+        );
+        assert_eq!(std::fs::read(&opened_path).unwrap(), external_bytes);
+
+        // 4. Fresh in-memory stage rejects SaveStage onto an already-existing file.
+        let existing_path = temp_dir.path().join("preexisting.usda");
+        let preexisting_bytes = b"#usda 1.0\n# preexisting file\n";
+        std::fs::write(&existing_path, preexisting_bytes).unwrap();
+        let mut fresh_app = command_test_app();
+        fresh_app
+            .world_mut()
+            .insert_non_send(usd_bevy::LiveStage::new(stage_with_saved_prim()));
+        fresh_app.world_mut().insert_resource(StageHandle {
+            path: existing_path.clone(),
+            error: None,
+        });
+        fresh_app
+            .world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::SaveStage);
+        fresh_app.update();
+        assert!(matches!(
+            fresh_app
+                .world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .unwrap()
+                .event,
+            ViewportEvent::CommandRejected { ref reason, .. } if reason.contains("canonical layer conflict")
+        ));
+        assert_eq!(std::fs::read(&existing_path).unwrap(), preexisting_bytes);
     }
 }

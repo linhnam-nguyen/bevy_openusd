@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use viewport_streaming::FrameTransportSnapshot;
 
+use super::counters::CounterMeasurementStatus;
 use super::sample::{BenchmarkIdentity, FrameSample, RenderConfiguration};
 use super::scenario::SteadyStateExpectations;
 
@@ -120,6 +121,8 @@ pub struct FrameTimingAggregate {
     pub measured_frames: u64,
     pub median_frame_ms: f64,
     pub p95_frame_ms: f64,
+    #[serde(default)]
+    pub p99_frame_ms: f64,
     pub min_frame_ms: f64,
     pub max_frame_ms: f64,
     pub actual_renderer_fps: f64,
@@ -127,8 +130,12 @@ pub struct FrameTimingAggregate {
     pub p95_fps_equivalent: f64,
     pub wall_median_ms: f64,
     pub wall_p95_ms: f64,
+    #[serde(default)]
+    pub wall_p99_ms: f64,
     pub gpu_median_frame_ms: Option<f64>,
     pub gpu_p95_frame_ms: Option<f64>,
+    #[serde(default)]
+    pub gpu_p99_frame_ms: Option<f64>,
 }
 
 /// Breakdown of stage projection and mesh generation phases.
@@ -160,6 +167,32 @@ pub struct CacheSnapshot {
     pub rendered_entities: u64,
     #[serde(default)]
     pub rendered_triangles: u64,
+    #[serde(default)]
+    pub submitted_draw_batches: Option<u64>,
+    #[serde(default)]
+    pub main_pass_draw_batches: Option<u64>,
+    #[serde(default)]
+    pub shadow_draw_batches: Option<u64>,
+    #[serde(default)]
+    pub indirect_draw_batches: Option<u64>,
+    #[serde(default)]
+    pub submitted_render_entities: Option<u64>,
+    #[serde(default)]
+    pub submitted_triangles: Option<u64>,
+    #[serde(default)]
+    pub includes_gpu_indirect_culling: bool,
+    #[serde(default)]
+    pub draw_counter_status: CounterMeasurementStatus,
+    #[serde(default)]
+    pub estimated_visible_mesh_entities: u64,
+    #[serde(default)]
+    pub estimated_visible_triangles: u64,
+    #[serde(default)]
+    pub entity_scan_capped: bool,
+    #[serde(default)]
+    pub entity_scan_frame_age: u64,
+    #[serde(default)]
+    pub entity_scan_status: CounterMeasurementStatus,
     #[serde(default)]
     pub edge_segments: u64,
     #[serde(default)]
@@ -231,6 +264,7 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
             measured_frames: 0,
             median_frame_ms: 0.0,
             p95_frame_ms: 0.0,
+            p99_frame_ms: 0.0,
             min_frame_ms: 0.0,
             max_frame_ms: 0.0,
             actual_renderer_fps: 0.0,
@@ -238,8 +272,10 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
             p95_fps_equivalent: 0.0,
             wall_median_ms: 0.0,
             wall_p95_ms: 0.0,
+            wall_p99_ms: 0.0,
             gpu_median_frame_ms: None,
             gpu_p95_frame_ms: None,
+            gpu_p99_frame_ms: None,
         };
     }
 
@@ -258,12 +294,13 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
         .filter(|value| value.is_finite() && *value >= 0.0)
         .collect();
     gpu_times.sort_by(f64::total_cmp);
-    let (gpu_median_frame_ms, gpu_p95_frame_ms) = if gpu_times.is_empty() {
-        (None, None)
+    let (gpu_median_frame_ms, gpu_p95_frame_ms, gpu_p99_frame_ms) = if gpu_times.is_empty() {
+        (None, None, None)
     } else {
         (
             Some(calculate_percentile(&gpu_times, 0.50)),
             Some(calculate_percentile(&gpu_times, 0.95)),
+            Some(calculate_percentile(&gpu_times, 0.99)),
         )
     };
 
@@ -271,9 +308,11 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
     let max_frame_ms = *cpu_times.last().unwrap_or(&0.0);
     let median_frame_ms = calculate_percentile(&cpu_times, 0.50);
     let p95_frame_ms = calculate_percentile(&cpu_times, 0.95);
+    let p99_frame_ms = calculate_percentile(&cpu_times, 0.99);
 
     let wall_median_ms = calculate_percentile(&wall_intervals, 0.50);
     let wall_p95_ms = calculate_percentile(&wall_intervals, 0.95);
+    let wall_p99_ms = calculate_percentile(&wall_intervals, 0.99);
 
     let actual_renderer_fps = if wall_median_ms > 0.0 {
         1000.0 / wall_median_ms
@@ -299,6 +338,7 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
         measured_frames: measured_samples.len() as u64,
         median_frame_ms,
         p95_frame_ms,
+        p99_frame_ms,
         min_frame_ms,
         max_frame_ms,
         actual_renderer_fps,
@@ -306,8 +346,10 @@ pub fn aggregate_frames(samples: &[FrameSample], warmup_count: usize) -> FrameTi
         p95_fps_equivalent,
         wall_median_ms,
         wall_p95_ms,
+        wall_p99_ms,
         gpu_median_frame_ms,
         gpu_p95_frame_ms,
+        gpu_p99_frame_ms,
     }
 }
 

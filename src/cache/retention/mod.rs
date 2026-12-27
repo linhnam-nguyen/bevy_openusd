@@ -25,7 +25,7 @@ use crate::project::storage::ProjectStorageLayout;
 mod binary_mirrors;
 mod pins;
 
-pub(crate) use binary_mirrors::OptionalMirrorRootAttachment;
+pub(crate) use binary_mirrors::{OptionalMirrorRootAttachment, PreverifiedBinaryMirrorBlobs};
 pub(crate) use pins::{CachePinGuard, load_active_pins};
 
 const RETAINED_REVISION_SCHEMA_VERSION: u16 = 1;
@@ -213,18 +213,52 @@ impl ImmutableRevisionStore {
         source_store: &FilesystemBlobStore,
         own_pin_ids: &[&str],
         binary_mirror_blobs: &[BlobId],
+        preverified_mirrors: Option<&PreverifiedBinaryMirrorBlobs>,
     ) -> Result<OptionalMirrorRootAttachment> {
-        with_cache_lock(self.layout.root(), "revision", || {
+        let mut temp_pin = None;
+        let local_preverified = if preverified_mirrors.is_none() && !binary_mirror_blobs.is_empty()
+        {
+            let valid_pin_blobs: Vec<BlobId> = binary_mirror_blobs
+                .iter()
+                .filter(|id| super::is_valid_lower_hex_64(&id.0))
+                .cloned()
+                .collect();
+            if !valid_pin_blobs.is_empty() {
+                temp_pin =
+                    CachePinGuard::acquire(self.layout.root(), Vec::new(), valid_pin_blobs).ok();
+            }
+            self.preverify_binary_mirror_blobs(binary_mirror_blobs)
+                .map_err(|error| {
+                    log::warn!(
+                        "[project-cache] optional binary mirror pre-verification unavailable: {error:#}"
+                    )
+                })
+                .ok()
+        } else {
+            None
+        };
+        let effective_preverified = preverified_mirrors.or(local_preverified.as_ref());
+        let mut combined_pins: Vec<&str> = own_pin_ids.to_vec();
+        if let Some(pin) = temp_pin.as_ref() {
+            combined_pins.push(pin.pin_id());
+        }
+        let result = with_cache_lock(self.layout.root(), "revision", || {
             let record = self.ensure_verified_base_revision_locked(
                 identity,
                 descriptor,
                 index,
                 spatial,
                 source_store,
-                own_pin_ids,
+                &combined_pins,
             )?;
-            self.attach_optional_binary_mirror_roots_locked(&record, binary_mirror_blobs)
-        })
+            self.attach_optional_binary_mirror_roots_locked(
+                &record,
+                binary_mirror_blobs,
+                effective_preverified,
+            )
+        });
+        drop(temp_pin);
+        result
     }
 
     fn ensure_verified_base_revision_locked(

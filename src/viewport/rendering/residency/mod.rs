@@ -23,7 +23,7 @@ mod visual_policy;
 mod worker;
 
 use bevy::asset::Assets;
-use bevy::camera::{Camera, CameraProjection, Projection};
+use bevy::camera::{Camera, Projection};
 use bevy::mesh::Mesh;
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssetBytesPerFrame;
@@ -31,6 +31,7 @@ use bevy::render::render_asset::RenderAssetBytesPerFrame;
 use crate::cache::contract::{SceneCacheAddress, SceneCacheOccurrence};
 use crate::cache::hydration::ActiveProjectCacheContext;
 use crate::viewport::ViewportFrameSet;
+use crate::viewport::rendering::governor::ViewQualityGovernor;
 use crate::viewport::rendering::scene::{SceneAnchorIndex, SectionBoxState};
 use crate::viewport::stage::{SceneCacheOwnershipContext, SceneCachePresentation};
 
@@ -99,6 +100,7 @@ impl Plugin for ResidencyPlugin {
                     process_targeted_residency_repairs,
                     dispatch_source_meshes,
                     dispatch_cached_residency_loads,
+                    sync_adaptive_upload_budgets,
                     pump_residency_uploads,
                     generated_lod::synchronize_generated_lod,
                 )
@@ -447,6 +449,66 @@ pub(crate) fn active_cache_project_root(
     scene_owner
         .map(|owner| owner.project_root.clone())
         .or_else(|| legacy_cache.map(|context| context.project_root.clone()))
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct AdaptiveUploadBudgetState {
+    baseline_authority_bytes: Option<usize>,
+    applied_authority_bytes: Option<usize>,
+    baseline_render_bytes: Option<Option<usize>>,
+    applied_render_bytes: Option<Option<usize>>,
+}
+
+fn scaled_upload_bytes(baseline: usize, scale: f32) -> usize {
+    if !scale.is_finite() || (scale - 1.0).abs() <= f32::EPSILON {
+        return baseline;
+    }
+    let scaled = ((baseline as f64) * f64::from(scale.clamp(0.0, 1.0))).round() as usize;
+    scaled.clamp(1, baseline.max(1))
+}
+
+fn sync_adaptive_upload_budgets(
+    governor: Option<Res<ViewQualityGovernor>>,
+    mut authority: ResMut<ResidencyAuthority>,
+    mut render_budget: Option<ResMut<RenderAssetBytesPerFrame>>,
+    mut state: Local<AdaptiveUploadBudgetState>,
+) {
+    let scale = governor
+        .as_deref()
+        .map_or(1.0, |governor| governor.directives().upload_budget_scale);
+
+    let current_authority = authority.budgets().upload_bytes_per_frame;
+    let baseline_authority = match (
+        state.baseline_authority_bytes,
+        state.applied_authority_bytes,
+    ) {
+        (Some(baseline), Some(applied)) if applied == current_authority => baseline,
+        _ => {
+            state.baseline_authority_bytes = Some(current_authority);
+            current_authority
+        }
+    };
+    let desired_authority = scaled_upload_bytes(baseline_authority, scale);
+    if current_authority != desired_authority {
+        authority.set_upload_bytes_per_frame(desired_authority);
+    }
+    state.applied_authority_bytes = Some(authority.budgets().upload_bytes_per_frame);
+
+    if let Some(render_budget) = render_budget.as_deref_mut() {
+        let current_render = render_budget.max_bytes;
+        let baseline_render = match (state.baseline_render_bytes, state.applied_render_bytes) {
+            (Some(baseline), Some(applied)) if applied == current_render => baseline,
+            _ => {
+                state.baseline_render_bytes = Some(current_render);
+                current_render
+            }
+        };
+        let desired_render = baseline_render.map(|bytes| scaled_upload_bytes(bytes, scale));
+        if render_budget.max_bytes != desired_render {
+            render_budget.max_bytes = desired_render;
+        }
+        state.applied_render_bytes = Some(render_budget.max_bytes);
+    }
 }
 
 fn pump_residency_uploads(

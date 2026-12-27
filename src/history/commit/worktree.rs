@@ -103,33 +103,59 @@ impl LiveWorktreePublication {
     }
 }
 
+/// Classification of a canonical Scene disk preimage mismatch before scoped
+/// commit auto-save.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ScopedDiskPreimageError {
+    /// Disk file changed relative to the preview approval binding (or became invalid/aliased).
+    StaleApproval,
+    /// Disk file changed relative to the live session's opened or last-saved
+    /// canonical baseline (for example, an external edit before commit preview).
+    ConcurrentChange,
+}
+
 /// Verify that a scoped commit's active scene still resolves canonically to a
-/// regular non-symlink file inside `project_root` whose bytes match the
-/// preview-bound BLAKE3 hash captured before auto-save.
+/// regular non-symlink file inside `project_root` whose bytes match BOTH the
+/// preview-bound BLAKE3 hash AND the live session's canonical root baseline,
+/// returning the verified `[u8; 32]` preimage digest for atomic publication.
 pub(super) fn verify_scoped_scene_disk_preimage(
     project_root: &Path,
     manifest: &ValidatedProjectManifest,
     scene_id: SceneId,
-    expected_blake3_hex: Option<&str>,
-) -> Result<(), ProjectWriteError> {
-    let root = project_root.canonicalize().map_err(|_| conflict())?;
-    let scene = manifest.scene(scene_id).ok_or_else(conflict)?;
+    expected_preview_blake3_hex: Option<&str>,
+    expected_opened_root_digest: Option<[u8; 32]>,
+    snapshot_root_layer: &[u8],
+) -> Result<[u8; 32], ScopedDiskPreimageError> {
+    let root = project_root
+        .canonicalize()
+        .map_err(|_| ScopedDiskPreimageError::StaleApproval)?;
+    let scene = manifest
+        .scene(scene_id)
+        .ok_or(ScopedDiskPreimageError::StaleApproval)?;
     let path = scene_path_for_entry(
         &root,
         scene,
         manifest.raw().root == ProjectRoot::Scene(scene_id),
     );
     if ProjectStorageLayout::new(&root).readable_scene_path(manifest.raw(), scene) != path {
-        return Err(conflict());
+        return Err(ScopedDiskPreimageError::StaleApproval);
     }
-    let original = read_scene(&root, &path)?;
-    if let Some(expected) = expected_blake3_hex {
-        let actual = blake3::hash(&original).to_hex();
-        if actual.as_str() != expected {
-            return Err(conflict());
+    let original = read_scene(&root, &path).map_err(|_| ScopedDiskPreimageError::StaleApproval)?;
+    let actual_hash = blake3::hash(&original);
+    if let Some(expected) = expected_preview_blake3_hex
+        && actual_hash.to_hex().as_str() != expected
+    {
+        return Err(ScopedDiskPreimageError::StaleApproval);
+    }
+    if !same_source_bytes(&original, snapshot_root_layer) {
+        let Some(expected_opened) = expected_opened_root_digest else {
+            return Err(ScopedDiskPreimageError::ConcurrentChange);
+        };
+        if *actual_hash.as_bytes() != expected_opened {
+            return Err(ScopedDiskPreimageError::ConcurrentChange);
         }
     }
-    Ok(())
+    Ok(*actual_hash.as_bytes())
 }
 
 fn read_scene(root: &Path, path: &Path) -> Result<Vec<u8>, ProjectWriteError> {

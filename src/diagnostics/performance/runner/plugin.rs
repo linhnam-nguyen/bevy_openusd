@@ -12,9 +12,7 @@ impl Plugin for BenchmarkRunnerPlugin {
         app.insert_resource(self.config.clone())
             .init_resource::<crate::viewport::rendering::governor::ViewQualityGovernor>();
         super::gpu_timestamps::install(app);
-        if self.config.mesh_profile {
-            super::render_profile::install(app);
-        }
+        super::counters::install_render_telemetry(app);
         if self.config.renderer_matrix {
             app.insert_resource(super::matrix::RendererMatrixRun::new())
                 .add_systems(Last, super::matrix::renderer_matrix_stepper_system);

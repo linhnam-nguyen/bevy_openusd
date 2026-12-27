@@ -21,7 +21,7 @@ use super::staging::{
     StagingRequest, auto_save_live_scene_with_timelines, stage_approved_paths,
     validate_staged_candidate,
 };
-use super::worktree::verify_scoped_scene_disk_preimage;
+use super::worktree::{ScopedDiskPreimageError, verify_scoped_scene_disk_preimage};
 use crate::cache::ProjectCacheTarget;
 use crate::project::catalog::manifest_store::ManifestStore;
 use crate::project::service::{
@@ -245,24 +245,50 @@ pub(crate) fn commit_scoped(
             })
             .and_then(|rel| resolved.preview.approval_binding.file_hashes.get(&rel))
             .map(String::as_str);
-        if verify_scoped_scene_disk_preimage(
+        let expected_preimage_digest = match verify_scoped_scene_disk_preimage(
             &project_root,
             &manifest,
             snapshot.scene_id,
             expected_disk_hash,
-        )
-        .is_err()
-        {
-            return Ok(blocked(
-                ProjectWriteErrorCode::StaleApproval,
-                "Scene file on disk changed concurrently after preview; refresh preview before committing.",
-                auto_saved_paths,
-            ));
-        }
+            snapshot.opened_root_digest,
+            &snapshot.root_layer,
+        ) {
+            Ok(digest) => digest,
+            Err(ScopedDiskPreimageError::StaleApproval) => {
+                return Ok(blocked(
+                    ProjectWriteErrorCode::StaleApproval,
+                    "Scene file on disk changed concurrently after preview; refresh preview before committing.",
+                    auto_saved_paths,
+                ));
+            }
+            Err(ScopedDiskPreimageError::ConcurrentChange) => {
+                return Ok(blocked(
+                    ProjectWriteErrorCode::ConcurrentChange,
+                    "Scene file on disk was modified externally since the live session opened or last saved; reload the latest file before committing.",
+                    auto_saved_paths,
+                ));
+            }
+        };
 
-        match auto_save_live_scene_with_timelines(&project_root, &manifest, snapshot) {
+        match auto_save_live_scene_with_timelines(
+            &project_root,
+            &manifest,
+            snapshot,
+            expected_preimage_digest,
+        ) {
             Ok(saved) => {
                 auto_saved_paths = saved;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<crate::project::scene::timeline::CanonicalPreimageConflict>()
+                    .is_some() =>
+            {
+                return Ok(blocked(
+                    ProjectWriteErrorCode::ConcurrentChange,
+                    format!("Auto-save rejected due to concurrent canonical layer change: {error}"),
+                    auto_saved_paths,
+                ));
             }
             Err(error) => {
                 return Ok(blocked(

@@ -20,8 +20,7 @@ use super::{
     WarmLayerObserver,
 };
 use crate::cache::blobs::{
-    BlobDigestMismatch, BlobSizeLimitExceeded, BlobStore, BoundedBlobVerifyOutcome,
-    FilesystemBlobStore,
+    BlobFileEvidence, BoundedBlobReadOutcome, FilesystemBlobStore, StagedBlobObject,
 };
 use crate::cache::read_bounded_file;
 use crate::cache::retention::CachePinGuard;
@@ -84,6 +83,7 @@ enum ObservedMappingState {
     },
     MissingOrCorruptPayload {
         raw_digest: [u8; 32],
+        blob_evidence: Option<BlobFileEvidence>,
     },
     DigestVerifiedInvalidPayload {
         raw_digest: [u8; 32],
@@ -94,7 +94,7 @@ enum ObservedMappingState {
 
 enum MirrorPayloadVerifyOutcome {
     Equivalent,
-    MissingOrCorruptBlob,
+    MissingOrCorruptBlob { evidence: Option<BlobFileEvidence> },
     SizeLimitOrOperational,
     DigestVerifiedInvalid { blob_id: BlobId, byte_size: u64 },
 }
@@ -136,11 +136,10 @@ enum StepAResult {
 enum PublishAttempt {
     Generated {
         record: LayerMirrorRecord,
-        pin: CachePinGuard,
     },
     VerifyWinner {
         record: LayerMirrorRecord,
-        pin: CachePinGuard,
+        pin: Option<CachePinGuard>,
         raw_digest: [u8; 32],
     },
     Retry(ObservedMappingState),
@@ -279,11 +278,14 @@ impl LayerMirrorStore {
                         stats.skipped_layers += 1;
                         continue;
                     }
-                    MirrorPayloadVerifyOutcome::MissingOrCorruptBlob => {
+                    MirrorPayloadVerifyOutcome::MissingOrCorruptBlob { evidence } => {
                         // Release the lease on a missing or corrupt blob and
                         // fall through to restore or re-encode from canonical source.
                         drop(pin);
-                        ObservedMappingState::MissingOrCorruptPayload { raw_digest }
+                        ObservedMappingState::MissingOrCorruptPayload {
+                            raw_digest,
+                            blob_evidence: evidence,
+                        }
                     }
                     MirrorPayloadVerifyOutcome::DigestVerifiedInvalid { blob_id, byte_size } => {
                         // Release the lease on a digest-verified non-equivalent
@@ -301,7 +303,10 @@ impl LayerMirrorStore {
                     ObservedMappingState::InvalidMetadata { raw_digest }
                 }
                 StepAResult::ValidMetadataMissingBlob { raw_digest } => {
-                    ObservedMappingState::MissingOrCorruptPayload { raw_digest }
+                    ObservedMappingState::MissingOrCorruptPayload {
+                        raw_digest,
+                        blob_evidence: None,
+                    }
                 }
                 StepAResult::OverBudget | StepAResult::OperationalSkip => {
                     stats.skipped_layers += 1;
@@ -401,11 +406,38 @@ impl LayerMirrorStore {
             verify_cap_bytes: warm_verify_cap,
         };
 
+        // Hold a pin lease before staging the candidate temp blob outside
+        // `project.lock` so concurrent GC does not sweep the in-flight temp
+        // file or the newly published CAS object.
+        let mut staging_pin = match CachePinGuard::acquire(
+            self.layout().root(),
+            Vec::new(),
+            vec![BlobId(artifact_hex.clone())],
+        ) {
+            Ok(pin) => Some(pin),
+            Err(error) => {
+                log::warn!(
+                    "skipping binary mirror reservation for {}: {error:#}",
+                    candidate.layer_path.display()
+                );
+                drop(backing);
+                return Ok(PublishOutcome::Skipped);
+            }
+        };
+        let mut staged_blob: Option<StagedBlobObject> = None;
+
         let mut outcome = PublishOutcome::Skipped;
         for _attempt in 0..MAX_MIRROR_PUBLISH_RETRIES {
+            if staged_blob.is_none() {
+                staged_blob = Some(
+                    shared_store
+                        .stage_temp_object(candidate.usdc_bytes, candidate.verify_cap_bytes)?,
+                );
+            }
             let attempt_result = with_cache_lock(self.layout().root(), "layer-mirror", || {
                 self.compare_and_publish_attempt_locked(
                     &candidate,
+                    &mut staged_blob,
                     &observed,
                     current_total_bytes,
                     budget,
@@ -413,13 +445,16 @@ impl LayerMirrorStore {
             })?;
 
             match attempt_result {
-                PublishAttempt::Generated { record, pin } => {
+                PublishAttempt::Generated { record } => {
+                    let pin = staging_pin
+                        .take()
+                        .context("missing staging pin for generated mirror")?;
                     outcome = PublishOutcome::Generated { record, pin };
                     break;
                 }
                 PublishAttempt::VerifyWinner {
                     record,
-                    pin,
+                    pin: winner_pin,
                     raw_digest,
                 } => match verify_reserved_mirror(
                     shared_store,
@@ -429,20 +464,29 @@ impl LayerMirrorStore {
                     warm_verify_cap,
                 ) {
                     MirrorPayloadVerifyOutcome::Equivalent => {
+                        let pin = match winner_pin {
+                            Some(pin) => pin,
+                            None => staging_pin
+                                .take()
+                                .context("missing staging pin for restored mirror")?,
+                        };
                         outcome = PublishOutcome::Reused { record, pin };
                         break;
                     }
                     MirrorPayloadVerifyOutcome::SizeLimitOrOperational => {
-                        drop(pin);
+                        drop(winner_pin);
                         outcome = PublishOutcome::Skipped;
                         break;
                     }
-                    MirrorPayloadVerifyOutcome::MissingOrCorruptBlob => {
-                        drop(pin);
-                        observed = ObservedMappingState::MissingOrCorruptPayload { raw_digest };
+                    MirrorPayloadVerifyOutcome::MissingOrCorruptBlob { evidence } => {
+                        drop(winner_pin);
+                        observed = ObservedMappingState::MissingOrCorruptPayload {
+                            raw_digest,
+                            blob_evidence: evidence,
+                        };
                     }
                     MirrorPayloadVerifyOutcome::DigestVerifiedInvalid { blob_id, byte_size } => {
-                        drop(pin);
+                        drop(winner_pin);
                         observed = ObservedMappingState::DigestVerifiedInvalidPayload {
                             raw_digest,
                             blob_id,
@@ -459,7 +503,10 @@ impl LayerMirrorStore {
                 }
             }
         }
-        // Release the encoded buffer before returning to the caller loop.
+        // Clean up any unpublished temp blob while `staging_pin` is still active,
+        // then release the staging pin and encoded buffer.
+        drop(staged_blob);
+        drop(staging_pin);
         drop(backing);
         Ok(outcome)
     }
@@ -467,6 +514,7 @@ impl LayerMirrorStore {
     fn compare_and_publish_attempt_locked(
         &self,
         candidate: &EncodedMirrorCandidate<'_>,
+        staged_blob: &mut Option<StagedBlobObject>,
         observed: &ObservedMappingState,
         current_total_bytes: u64,
         budget: LayerMirrorBudget,
@@ -480,7 +528,7 @@ impl LayerMirrorStore {
         match current {
             InspectedMapping::Absent => {
                 if matches!(observed, ObservedMappingState::Absent) {
-                    self.publish_new_mirror_locked(candidate)
+                    self.publish_new_mirror_locked(candidate, staged_blob)
                 } else {
                     Ok(PublishAttempt::Retry(ObservedMappingState::Absent))
                 }
@@ -491,7 +539,7 @@ impl LayerMirrorStore {
                     ObservedMappingState::InvalidMetadata { raw_digest: expected }
                         if *expected == raw_digest
                 ) {
-                    self.publish_new_mirror_locked(candidate)
+                    self.publish_new_mirror_locked(candidate, staged_blob)
                 } else {
                     Ok(PublishAttempt::Retry(
                         ObservedMappingState::InvalidMetadata { raw_digest },
@@ -502,17 +550,21 @@ impl LayerMirrorStore {
                 if record.blob_id.0 == candidate.artifact_hex
                     && record.byte_size == candidate.artifact_size
                 {
-                    self.restore_blob_and_verify_locked(record, raw_digest, candidate)
+                    self.restore_blob_and_verify_locked(record, raw_digest, candidate, staged_blob)
                 } else if matches!(
                     observed,
                     ObservedMappingState::MissingOrCorruptPayload {
                         raw_digest: expected,
+                        ..
                     } if *expected == raw_digest
                 ) {
-                    self.publish_new_mirror_locked(candidate)
+                    self.publish_new_mirror_locked(candidate, staged_blob)
                 } else {
                     Ok(PublishAttempt::Retry(
-                        ObservedMappingState::MissingOrCorruptPayload { raw_digest },
+                        ObservedMappingState::MissingOrCorruptPayload {
+                            raw_digest,
+                            blob_evidence: None,
+                        },
                     ))
                 }
             }
@@ -524,6 +576,7 @@ impl LayerMirrorStore {
                     }
                     | ObservedMappingState::MissingOrCorruptPayload {
                         raw_digest: expected,
+                        ..
                     }
                     | ObservedMappingState::DigestVerifiedInvalidPayload {
                         raw_digest: expected,
@@ -531,11 +584,7 @@ impl LayerMirrorStore {
                     } => *expected == raw_digest,
                 };
                 if !same_raw_digest {
-                    let pin = CachePinGuard::acquire(
-                        self.layout().root(),
-                        Vec::new(),
-                        vec![record.blob_id.clone()],
-                    )?;
+                    let pin = self.acquire_winner_pin_if_distinct(candidate, &record.blob_id)?;
                     return Ok(PublishAttempt::VerifyWinner {
                         record,
                         pin,
@@ -544,56 +593,61 @@ impl LayerMirrorStore {
                 }
 
                 let locked_shared_store = self.shared_object_store()?;
-                match locked_shared_store
-                    .verify_bounded(&record.blob_id, candidate.verify_cap_bytes)?
+                let current_evidence = locked_shared_store.stat_object(&record.blob_id)?;
+                if current_evidence
+                    .is_some_and(|evidence| evidence.len() > candidate.verify_cap_bytes as u64)
                 {
-                    BoundedBlobVerifyOutcome::Valid => {
-                        if matches!(
-                            observed,
-                            ObservedMappingState::DigestVerifiedInvalidPayload {
-                                raw_digest: expected,
-                                blob_id,
-                                byte_size,
-                            } if *expected == raw_digest
-                                && *blob_id == record.blob_id
-                                && *byte_size == record.byte_size
-                        ) {
-                            self.publish_new_mirror_locked(candidate)
-                        } else {
-                            // The CAS payload was restored concurrently under the
-                            // unchanged valid record; verify and reuse verbatim.
-                            let pin = CachePinGuard::acquire(
-                                self.layout().root(),
-                                Vec::new(),
-                                vec![record.blob_id.clone()],
-                            )?;
+                    return Ok(PublishAttempt::Skip);
+                }
+
+                match observed {
+                    ObservedMappingState::DigestVerifiedInvalidPayload {
+                        raw_digest: expected,
+                        blob_id,
+                        byte_size,
+                    } if *expected == raw_digest
+                        && *blob_id == record.blob_id
+                        && *byte_size == record.byte_size =>
+                    {
+                        self.publish_new_mirror_locked(candidate, staged_blob)
+                    }
+                    ObservedMappingState::MissingOrCorruptPayload {
+                        raw_digest: expected,
+                        blob_evidence,
+                    } if *expected == raw_digest => {
+                        if current_evidence.is_some() && current_evidence != *blob_evidence {
+                            // The CAS payload changed concurrently under the
+                            // unchanged valid record; verify and reuse verbatim
+                            // outside `project.lock`.
+                            let pin =
+                                self.acquire_winner_pin_if_distinct(candidate, &record.blob_id)?;
                             Ok(PublishAttempt::VerifyWinner {
                                 record,
                                 pin,
                                 raw_digest,
                             })
-                        }
-                    }
-                    BoundedBlobVerifyOutcome::Missing
-                    | BoundedBlobVerifyOutcome::DigestMismatch => {
-                        if record.blob_id.0 == candidate.artifact_hex
+                        } else if record.blob_id.0 == candidate.artifact_hex
                             && record.byte_size == candidate.artifact_size
                         {
-                            self.restore_blob_and_verify_locked(record, raw_digest, candidate)
-                        } else if matches!(
-                            observed,
-                            ObservedMappingState::MissingOrCorruptPayload {
-                                raw_digest: expected,
-                            } if *expected == raw_digest
-                        ) {
-                            self.publish_new_mirror_locked(candidate)
+                            self.restore_blob_and_verify_locked(
+                                record,
+                                raw_digest,
+                                candidate,
+                                staged_blob,
+                            )
                         } else {
-                            Ok(PublishAttempt::Retry(
-                                ObservedMappingState::MissingOrCorruptPayload { raw_digest },
-                            ))
+                            self.publish_new_mirror_locked(candidate, staged_blob)
                         }
                     }
-                    BoundedBlobVerifyOutcome::SizeLimitExceeded { .. } => Ok(PublishAttempt::Skip),
+                    _ => {
+                        let pin =
+                            self.acquire_winner_pin_if_distinct(candidate, &record.blob_id)?;
+                        Ok(PublishAttempt::VerifyWinner {
+                            record,
+                            pin,
+                            raw_digest,
+                        })
+                    }
                 }
             }
             InspectedMapping::OverBudget | InspectedMapping::OperationalSkip => {
@@ -602,16 +656,36 @@ impl LayerMirrorStore {
         }
     }
 
+    fn acquire_winner_pin_if_distinct(
+        &self,
+        candidate: &EncodedMirrorCandidate<'_>,
+        winner_blob_id: &BlobId,
+    ) -> Result<Option<CachePinGuard>> {
+        if winner_blob_id.0 == candidate.artifact_hex {
+            return Ok(None);
+        }
+        Ok(Some(CachePinGuard::acquire(
+            self.layout().root(),
+            Vec::new(),
+            vec![winner_blob_id.clone()],
+        )?))
+    }
+
     fn put_candidate_blob_locked(
         &self,
         candidate: &EncodedMirrorCandidate<'_>,
+        staged_blob: &mut Option<StagedBlobObject>,
     ) -> Result<Option<BlobId>> {
         let locked_shared_store = self.shared_object_store()?;
+        let staged = staged_blob
+            .as_mut()
+            .context("candidate mirror blob must be staged before locked publish")?;
         let Some(blob_id) =
-            locked_shared_store.put_bounded(candidate.usdc_bytes, candidate.verify_cap_bytes)?
+            locked_shared_store.publish_staged_object_locked(staged, candidate.verify_cap_bytes)?
         else {
             return Ok(None);
         };
+        let _ = staged_blob.take();
         ensure!(
             blob_id.0 == candidate.artifact_hex,
             "layer mirror shared blob digest mismatch: expected {}, got {}",
@@ -624,8 +698,9 @@ impl LayerMirrorStore {
     fn publish_new_mirror_locked(
         &self,
         candidate: &EncodedMirrorCandidate<'_>,
+        staged_blob: &mut Option<StagedBlobObject>,
     ) -> Result<PublishAttempt> {
-        let Some(blob_id) = self.put_candidate_blob_locked(candidate)? else {
+        let Some(blob_id) = self.put_candidate_blob_locked(candidate, staged_blob)? else {
             return Ok(PublishAttempt::Skip);
         };
         let mut record = LayerMirrorRecord {
@@ -650,20 +725,7 @@ impl LayerMirrorStore {
             serde_json::to_vec_pretty(&record).context("serialize layer mirror record")?;
         write_bytes_atomic_durable(&temp_path, &final_path, &record_bytes)?;
 
-        match CachePinGuard::acquire(
-            self.layout().root(),
-            Vec::new(),
-            vec![record.blob_id.clone()],
-        ) {
-            Ok(pin) => Ok(PublishAttempt::Generated { record, pin }),
-            Err(error) => {
-                log::warn!(
-                    "skipping binary mirror reservation for {}: {error:#}",
-                    candidate.layer_path.display()
-                );
-                Ok(PublishAttempt::Skip)
-            }
-        }
+        Ok(PublishAttempt::Generated { record })
     }
 
     fn restore_blob_and_verify_locked(
@@ -671,28 +733,19 @@ impl LayerMirrorStore {
         record: LayerMirrorRecord,
         raw_digest: [u8; 32],
         candidate: &EncodedMirrorCandidate<'_>,
+        staged_blob: &mut Option<StagedBlobObject>,
     ) -> Result<PublishAttempt> {
-        if self.put_candidate_blob_locked(candidate)?.is_none() {
+        if self
+            .put_candidate_blob_locked(candidate, staged_blob)?
+            .is_none()
+        {
             return Ok(PublishAttempt::Skip);
         }
-        match CachePinGuard::acquire(
-            self.layout().root(),
-            Vec::new(),
-            vec![record.blob_id.clone()],
-        ) {
-            Ok(pin) => Ok(PublishAttempt::VerifyWinner {
-                record,
-                pin,
-                raw_digest,
-            }),
-            Err(error) => {
-                log::warn!(
-                    "skipping binary mirror reservation for {}: {error:#}",
-                    candidate.layer_path.display()
-                );
-                Ok(PublishAttempt::Skip)
-            }
-        }
+        Ok(PublishAttempt::VerifyWinner {
+            record,
+            pin: None,
+            raw_digest,
+        })
     }
 
     fn inspect_existing_mirror_locked(
@@ -785,23 +838,26 @@ fn verify_reserved_mirror(
     record: &LayerMirrorRecord,
     verify_cap_bytes: usize,
 ) -> MirrorPayloadVerifyOutcome {
-    let blob_bytes = match shared_store.get_bounded(&record.blob_id, verify_cap_bytes) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return MirrorPayloadVerifyOutcome::MissingOrCorruptBlob,
-        Err(error) if error.downcast_ref::<BlobDigestMismatch>().is_some() => {
-            return MirrorPayloadVerifyOutcome::MissingOrCorruptBlob;
-        }
-        Err(error) if error.downcast_ref::<BlobSizeLimitExceeded>().is_some() => {
-            return MirrorPayloadVerifyOutcome::SizeLimitOrOperational;
-        }
-        Err(error) => {
-            log::debug!(
-                "skipping binary mirror verification for {}: {error:#}",
-                layer_path.display()
-            );
-            return MirrorPayloadVerifyOutcome::SizeLimitOrOperational;
-        }
-    };
+    let blob_bytes =
+        match shared_store.read_bounded_with_evidence(&record.blob_id, verify_cap_bytes) {
+            Ok(BoundedBlobReadOutcome::Valid { bytes }) => bytes,
+            Ok(BoundedBlobReadOutcome::Missing) => {
+                return MirrorPayloadVerifyOutcome::MissingOrCorruptBlob { evidence: None };
+            }
+            Ok(BoundedBlobReadOutcome::DigestMismatch { evidence }) => {
+                return MirrorPayloadVerifyOutcome::MissingOrCorruptBlob { evidence };
+            }
+            Ok(BoundedBlobReadOutcome::SizeLimitExceeded { .. }) => {
+                return MirrorPayloadVerifyOutcome::SizeLimitOrOperational;
+            }
+            Err(error) => {
+                log::debug!(
+                    "skipping binary mirror verification for {}: {error:#}",
+                    layer_path.display()
+                );
+                return MirrorPayloadVerifyOutcome::SizeLimitOrOperational;
+            }
+        };
     if blob_bytes.len() as u64 != record.byte_size || !blob_bytes.starts_with(openusd::usdc::MAGIC)
     {
         return MirrorPayloadVerifyOutcome::DigestVerifiedInvalid {

@@ -1,7 +1,7 @@
 //! Optional integrity-bound binary mirror root metadata attached additively to
 //! immutable retained Scene revisions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use usd_project::SceneId;
 use uuid::Uuid;
 
 use super::{ImmutableRevisionStore, RetainedRevisionRecord};
-use crate::cache::blobs::BoundedBlobVerifyOutcome;
+use crate::cache::blobs::{BlobFileEvidence, BoundedBlobVerifyOutcome, FilesystemBlobStore};
 use crate::cache::layer_mirror::MAX_LAYER_MIRROR_ARTIFACT_BYTES;
 use crate::cache::sync::{
     qualified_cache_root, qualify_cache_directory, qualify_cache_entry, qualify_cache_file,
@@ -95,16 +95,72 @@ pub(crate) enum OptionalMirrorRootAttachment {
     Unavailable(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PreverifiedMirrorBlob {
+    Valid { evidence: Option<BlobFileEvidence> },
+    Unavailable(String),
+}
+
+/// Candidate binary mirror blobs pre-verified outside `project.lock` using
+/// bounded streaming hashing while `CachePinGuard` leases remain held.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PreverifiedBinaryMirrorBlobs {
+    entries: BTreeMap<BlobId, PreverifiedMirrorBlob>,
+}
+
 impl ImmutableRevisionStore {
     fn revision_binary_mirrors_path(&self, revision_key: &str) -> PathBuf {
         self.revision_dir(revision_key)
             .join(REVISION_BINARY_MIRRORS_FILE)
     }
 
+    /// Pre-verify candidate binary mirror blobs outside `project.lock` using
+    /// bounded streaming BLAKE3 hashing and capture their filesystem evidence
+    /// for O(1) metadata revalidation during locked revision publication.
+    pub(crate) fn preverify_binary_mirror_blobs(
+        &self,
+        binary_mirror_blobs: &[BlobId],
+    ) -> Result<PreverifiedBinaryMirrorBlobs> {
+        if binary_mirror_blobs.is_empty() {
+            return Ok(PreverifiedBinaryMirrorBlobs::default());
+        }
+        let shared_store = self.shared_object_store()?;
+        let candidates: BTreeSet<BlobId> = binary_mirror_blobs.iter().cloned().collect();
+        let mut entries = BTreeMap::new();
+        for blob_id in candidates {
+            let status = match shared_store
+                .verify_bounded_with_evidence(&blob_id, MAX_LAYER_MIRROR_ARTIFACT_BYTES)
+            {
+                Ok((BoundedBlobVerifyOutcome::Valid, evidence)) => {
+                    PreverifiedMirrorBlob::Valid { evidence }
+                }
+                Ok((BoundedBlobVerifyOutcome::Missing, _)) => PreverifiedMirrorBlob::Unavailable(
+                    format!("optional binary mirror blob {} is missing", blob_id.0),
+                ),
+                Ok((BoundedBlobVerifyOutcome::DigestMismatch, _)) => {
+                    PreverifiedMirrorBlob::Unavailable(format!(
+                        "optional binary mirror blob {} digest mismatch",
+                        blob_id.0
+                    ))
+                }
+                Ok((BoundedBlobVerifyOutcome::SizeLimitExceeded { observed_bytes }, _)) => {
+                    PreverifiedMirrorBlob::Unavailable(format!(
+                        "optional binary mirror blob {} exceeds max artifact size ({observed_bytes} bytes)",
+                        blob_id.0
+                    ))
+                }
+                Err(error) => PreverifiedMirrorBlob::Unavailable(format!("{error:#}")),
+            };
+            entries.insert(blob_id, status);
+        }
+        Ok(PreverifiedBinaryMirrorBlobs { entries })
+    }
+
     pub(super) fn attach_optional_binary_mirror_roots_locked(
         &self,
         base_record: &RetainedRevisionRecord,
         binary_mirror_blobs: &[BlobId],
+        preverified: Option<&PreverifiedBinaryMirrorBlobs>,
     ) -> Result<OptionalMirrorRootAttachment> {
         if binary_mirror_blobs.is_empty() {
             return Ok(OptionalMirrorRootAttachment::NotRequested);
@@ -132,37 +188,13 @@ impl ImmutableRevisionStore {
 
             let shared_store = self.shared_object_store()?;
             for blob_id in &delta_roots {
-                match shared_store.verify_bounded(blob_id, MAX_LAYER_MIRROR_ARTIFACT_BYTES)? {
-                    BoundedBlobVerifyOutcome::Valid => {}
-                    BoundedBlobVerifyOutcome::Missing => {
-                        let reason =
-                            format!("optional binary mirror blob {} is missing", blob_id.0);
-                        log::warn!(
-                            "skipping optional revision binary mirror metadata for {}: {reason}",
-                            base_record.revision_key
-                        );
-                        return Ok(OptionalMirrorRootAttachment::Unavailable(reason));
-                    }
-                    BoundedBlobVerifyOutcome::DigestMismatch => {
-                        let reason =
-                            format!("optional binary mirror blob {} digest mismatch", blob_id.0);
-                        log::warn!(
-                            "skipping optional revision binary mirror metadata for {}: {reason}",
-                            base_record.revision_key
-                        );
-                        return Ok(OptionalMirrorRootAttachment::Unavailable(reason));
-                    }
-                    BoundedBlobVerifyOutcome::SizeLimitExceeded { observed_bytes } => {
-                        let reason = format!(
-                            "optional binary mirror blob {} exceeds max artifact size ({observed_bytes} bytes)",
-                            blob_id.0
-                        );
-                        log::warn!(
-                            "skipping optional revision binary mirror metadata for {}: {reason}",
-                            base_record.revision_key
-                        );
-                        return Ok(OptionalMirrorRootAttachment::Unavailable(reason));
-                    }
+                if let Some(unavailable) = verify_delta_mirror_blob_locked(
+                    &shared_store,
+                    &base_record.revision_key,
+                    blob_id,
+                    preverified.and_then(|map| map.entries.get(blob_id)),
+                )? {
+                    return Ok(unavailable);
                 }
             }
 
@@ -370,6 +402,62 @@ impl ImmutableRevisionStore {
             );
         }
         Ok((roots.into_iter().collect(), supplement_count))
+    }
+}
+
+fn verify_delta_mirror_blob_locked(
+    shared_store: &FilesystemBlobStore,
+    revision_key: &str,
+    blob_id: &BlobId,
+    preverified: Option<&PreverifiedMirrorBlob>,
+) -> Result<Option<OptionalMirrorRootAttachment>> {
+    match preverified {
+        Some(PreverifiedMirrorBlob::Valid {
+            evidence: Some(expected_evidence),
+        }) => {
+            if shared_store.stat_object(blob_id)? == Some(*expected_evidence) {
+                return Ok(None);
+            }
+            // Metadata drifted or object vanished between pre-verification and
+            // lock acquisition; fall back to bounded streaming verification.
+        }
+        Some(PreverifiedMirrorBlob::Unavailable(reason)) => {
+            log::warn!(
+                "skipping optional revision binary mirror metadata for {revision_key}: {reason}"
+            );
+            return Ok(Some(OptionalMirrorRootAttachment::Unavailable(
+                reason.clone(),
+            )));
+        }
+        Some(PreverifiedMirrorBlob::Valid { evidence: None }) | None => {}
+    }
+
+    match shared_store.verify_bounded(blob_id, MAX_LAYER_MIRROR_ARTIFACT_BYTES)? {
+        BoundedBlobVerifyOutcome::Valid => Ok(None),
+        BoundedBlobVerifyOutcome::Missing => {
+            let reason = format!("optional binary mirror blob {} is missing", blob_id.0);
+            log::warn!(
+                "skipping optional revision binary mirror metadata for {revision_key}: {reason}"
+            );
+            Ok(Some(OptionalMirrorRootAttachment::Unavailable(reason)))
+        }
+        BoundedBlobVerifyOutcome::DigestMismatch => {
+            let reason = format!("optional binary mirror blob {} digest mismatch", blob_id.0);
+            log::warn!(
+                "skipping optional revision binary mirror metadata for {revision_key}: {reason}"
+            );
+            Ok(Some(OptionalMirrorRootAttachment::Unavailable(reason)))
+        }
+        BoundedBlobVerifyOutcome::SizeLimitExceeded { observed_bytes } => {
+            let reason = format!(
+                "optional binary mirror blob {} exceeds max artifact size ({observed_bytes} bytes)",
+                blob_id.0
+            );
+            log::warn!(
+                "skipping optional revision binary mirror metadata for {revision_key}: {reason}"
+            );
+            Ok(Some(OptionalMirrorRootAttachment::Unavailable(reason)))
+        }
     }
 }
 

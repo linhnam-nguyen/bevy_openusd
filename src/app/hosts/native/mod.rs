@@ -58,6 +58,11 @@ pub type NativeRecoveryAttachment = viewport_protocol::native::NativeRecoveryAtt
 #[derive(Resource, Clone, Copy)]
 pub(crate) struct NativePresentation;
 
+/// Signals that opt-in native performance profiling or diagnostic mode is
+/// active so hardware GPU timestamp collection can engage on demand.
+#[derive(Resource, Debug, Clone, Copy)]
+pub(crate) struct NativeDiagnosticsProfiling;
+
 pub struct NativeHostOptions {
     pub registry_path: PathBuf,
     pub asset_root: PathBuf,
@@ -176,6 +181,9 @@ impl RendererState {
                 Update,
                 super::resize::apply_stream_configuration.before(ViewportBridgeSet::ApplyCommands),
             );
+        if profile.enabled() {
+            app.insert_resource(NativeDiagnosticsProfiling);
+        }
         let launch = LaunchOptions {
             headless: true,
             idle: true,
@@ -209,7 +217,6 @@ impl RendererState {
         // Keep the exact device/queue handles before that transfer. Never ask
         // the main app to retrieve RenderApp again after cleanup.
         let context = gpu::context(&mut app)?;
-        crate::diagnostics::performance::gpu_timestamps::install(&mut app);
         app.cleanup();
         // Fail closed on the actual product composition path, not only on
         // the isolated application-bus test fixture.

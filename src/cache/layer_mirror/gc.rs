@@ -14,7 +14,7 @@ use crate::cache::gc::safe_remove_cache_file;
 use crate::cache::sync::{
     is_path_alias, qualify_cache_directory, qualify_cache_entry, qualify_cache_file,
 };
-use crate::cache::{is_valid_lower_hex_64, read_bounded_file};
+use crate::cache::{BoundedFileRead, is_valid_lower_hex_64, read_bounded_file_checked};
 use crate::project::storage::ProjectStorageLayout;
 
 /// Total byte ceiling on unreferenced extra layer-mirror blobs retained across
@@ -28,10 +28,11 @@ pub(crate) const MAX_EXTRA_LAYER_MIRROR_BYTES: u64 = 256 * 1024 * 1024;
 /// (adding their blobs to `reachable_blobs`) and returns the paths of excess
 /// or corrupt `<64hex>.json` record files without deleting anything.
 ///
-/// Fails conservatively on symlinks/aliases. Non-record stray entries (such as
-/// OS metadata files or cloud-sync conflict copies) are skipped without
-/// aborting GC, while corrupt `<64hex>.json` mirror records are scheduled for
-/// removal.
+/// Fails conservatively on symlinks/aliases, vanished candidate records, or
+/// operational filesystem read errors so GC aborts without deleting records or
+/// blobs. Non-record stray entries (such as OS metadata files or cloud-sync
+/// conflict copies) are skipped without aborting GC, while proven corrupt or
+/// oversized `<64hex>.json` mirror records are scheduled for removal.
 pub(crate) fn collect_layer_mirror_gc_plan(
     layout: &ProjectStorageLayout,
     reachable_blobs: &mut BTreeSet<BlobId>,
@@ -76,21 +77,37 @@ pub(crate) fn collect_layer_mirror_gc_plan(
         if !is_valid_lower_hex_64(stem) {
             continue;
         }
-        if !qualify_cache_file(&path, false)? {
-            continue;
-        }
-        let parsed = read_bounded_file(&path, MAX_LAYER_MIRROR_RECORD_BYTES)
-            .with_context(|| format!("read layer mirror record {}", path.display()))
-            .and_then(|raw| {
-                let record: LayerMirrorRecord = serde_json::from_slice(&raw)
-                    .with_context(|| format!("decode layer mirror record {}", path.display()))?;
-                record.validate()?;
-                ensure!(
-                    record.mirror_key.to_hex() == stem,
-                    "layer mirror record key does not match filename: {name}"
+        ensure!(
+            qualify_cache_file(&path, false)?,
+            "layer mirror record disappeared during GC planning: {}",
+            path.display()
+        );
+        let raw = match read_bounded_file_checked(&path, MAX_LAYER_MIRROR_RECORD_BYTES)
+            .with_context(|| format!("read layer mirror record {}", path.display()))?
+        {
+            BoundedFileRead::Bytes(bytes) => bytes,
+            BoundedFileRead::ExceedsLimit {
+                observed_bytes,
+                max_bytes,
+            } => {
+                log::debug!(
+                    "[project-cache] scheduling oversized layer mirror record for removal {} ({observed_bytes} > {max_bytes})",
+                    path.display()
                 );
-                Ok(record)
-            });
+                corrupt_removable.push(path);
+                continue;
+            }
+        };
+        let parsed = (|| -> Result<LayerMirrorRecord> {
+            let record: LayerMirrorRecord = serde_json::from_slice(&raw)
+                .with_context(|| format!("decode layer mirror record {}", path.display()))?;
+            record.validate()?;
+            ensure!(
+                record.mirror_key.to_hex() == stem,
+                "layer mirror record key does not match filename: {name}"
+            );
+            Ok(record)
+        })();
         let record = match parsed {
             Ok(record) => record,
             Err(error) => {

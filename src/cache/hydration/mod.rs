@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use bevy::asset::AssetId;
 use bevy::image::Image;
 use bevy::math::{Affine2, Mat2, Vec2};
 use bevy::mesh::Mesh;
@@ -23,8 +24,8 @@ use super::blobs::{
     read_mesh_payload,
 };
 use super::render_derivative::{
-    MAX_IN_MEMORY_DERIVATIVE_BYTES, OverdrawMode, RenderDerivativePolicy,
-    apply_render_derivative_policy,
+    AppliedRenderDerivative, MAX_IN_MEMORY_DERIVATIVE_BYTES, RenderDerivativeIndex,
+    RenderDerivativePolicy, SurfaceTriangleOrderEligibility, apply_render_derivative_policy,
 };
 use super::{ProjectCacheIdentity, ProjectCacheState, ProjectCacheStore};
 use crate::document::runtime::delivery::{RUNTIME_HIERARCHY_VERSION, RuntimeHierarchyBlob};
@@ -42,6 +43,14 @@ pub(crate) use context::{ActiveProjectCacheContext, default_project_cache_config
 pub(crate) fn hydrate_project_cache(
     world: &mut World,
     context: &ActiveProjectCacheContext,
+) -> Result<bool> {
+    hydrate_project_cache_with_policy(world, context, RenderDerivativePolicy::from_env())
+}
+
+fn hydrate_project_cache_with_policy(
+    world: &mut World,
+    context: &ActiveProjectCacheContext,
+    derivative_policy: RenderDerivativePolicy,
 ) -> Result<bool> {
     let store = FilesystemBlobStore::new(context.project_root.join(OBJECTS_DIRECTORY))?;
     let descriptor_store = ProjectCacheStore::new(&context.project_root);
@@ -172,6 +181,9 @@ pub(crate) fn hydrate_project_cache(
     let Some(_) = world.get_resource::<Assets<StandardMaterial>>() else {
         bail!("render material assets are unavailable for Project cache hydration");
     };
+    let Some(_) = world.get_resource::<ProjectionSeed>() else {
+        bail!("renderer projection seed resource is unavailable");
+    };
 
     let texture_handles = {
         let mut assets = world.resource_mut::<Assets<bevy::image::Image>>();
@@ -190,35 +202,36 @@ pub(crate) fn hydrate_project_cache(
             cache.remember_authored_black_border(handle, texture_black_axes[id]);
         }
     });
-    let derivative_policy = RenderDerivativePolicy::from_env();
-    let opaque_meshes: HashSet<&str> = if matches!(
-        derivative_policy,
-        RenderDerivativePolicy::Enabled {
-            overdraw: OverdrawMode::OpaqueQualified
-        }
-    ) {
-        let mut eligible = HashSet::new();
-        let mut disqualified = HashSet::new();
-        for entity in &hierarchy.entities {
-            let Some(geometry) = &entity.geometry else {
-                continue;
-            };
-            let is_opaque = entity
-                .material_blob_id
-                .as_ref()
-                .and_then(|mat_id| material_payloads.get(mat_id))
-                .is_some_and(|material| matches!(material.alpha_mode, RuntimeAlphaMode::Opaque));
-            if is_opaque {
-                eligible.insert(geometry.blob_id.as_str());
-            } else {
-                disqualified.insert(geometry.blob_id.as_str());
+    // Qualify a shared mesh for opaque triangle reordering only when every
+    // hierarchy occurrence referencing that blob resolves to a strictly opaque
+    // material (`RuntimeAlphaMode::Opaque` with `base_color[3] >= 1.0`).
+    let opaque_meshes: HashSet<&str> =
+        if matches!(derivative_policy, RenderDerivativePolicy::Enabled { .. }) {
+            let mut eligible = HashSet::new();
+            let mut disqualified = HashSet::new();
+            for entity in &hierarchy.entities {
+                let Some(geometry) = &entity.geometry else {
+                    continue;
+                };
+                let is_opaque = entity
+                    .material_blob_id
+                    .as_ref()
+                    .and_then(|mat_id| material_payloads.get(mat_id))
+                    .is_some_and(|material| {
+                        matches!(material.alpha_mode, RuntimeAlphaMode::Opaque)
+                            && material.base_color[3] >= 1.0
+                    });
+                if is_opaque {
+                    eligible.insert(geometry.blob_id.as_str());
+                } else {
+                    disqualified.insert(geometry.blob_id.as_str());
+                }
             }
-        }
-        eligible.retain(|id| !disqualified.contains(id));
-        eligible
-    } else {
-        HashSet::new()
-    };
+            eligible.retain(|id| !disqualified.contains(id));
+            eligible
+        } else {
+            HashSet::new()
+        };
     let material_handles = {
         let mut assets = world.resource_mut::<Assets<StandardMaterial>>();
         material_payloads
@@ -231,25 +244,39 @@ pub(crate) fn hydrate_project_cache(
     };
 
     let mut derivative_budget_remaining = MAX_IN_MEMORY_DERIVATIVE_BYTES;
+    let mut pending_derivatives: Vec<(AssetId<Mesh>, BlobId, Box<[u32]>)> = Vec::new();
     let mesh_handles = {
         let mut assets = world.resource_mut::<Assets<Mesh>>();
         meshes
             .into_iter()
             .map(|(id, mesh, byte_size)| {
-                let surface_overdraw = if opaque_meshes.contains(id.as_str()) {
-                    OverdrawMode::OpaqueQualified
+                let surface_eligibility = if opaque_meshes.contains(id.as_str()) {
+                    SurfaceTriangleOrderEligibility::OpaqueReorderQualified
                 } else {
-                    OverdrawMode::Disabled
+                    SurfaceTriangleOrderEligibility::PreserveOrder
                 };
-                let render_mesh = apply_render_derivative_policy(
+                let handle = match apply_render_derivative_policy(
                     mesh,
                     &id,
                     byte_size,
                     derivative_policy,
-                    surface_overdraw,
+                    surface_eligibility,
                     &mut derivative_budget_remaining,
-                );
-                let handle = assets.add(render_mesh);
+                ) {
+                    AppliedRenderDerivative::Preserved(render_mesh) => assets.add(render_mesh),
+                    AppliedRenderDerivative::Reordered {
+                        mesh: render_mesh,
+                        source_triangles,
+                    } => {
+                        let handle = assets.add(render_mesh);
+                        pending_derivatives.push((
+                            handle.id(),
+                            BlobId(id.clone()),
+                            source_triangles,
+                        ));
+                        handle
+                    }
+                };
                 (id, handle)
             })
             .collect::<HashMap<_, _>>()
@@ -279,6 +306,15 @@ pub(crate) fn hydrate_project_cache(
             seed.insert_authoritative_material(entity.prim_path.clone(), handle.clone());
         }
     }
+    drop(seed);
+
+    world.init_resource::<RenderDerivativeIndex>();
+    world.resource_scope(
+        |world, mut index: bevy::prelude::Mut<RenderDerivativeIndex>| {
+            index.prune_missing(world.resource::<Assets<Mesh>>());
+            index.replace_pending_stage_entries(pending_derivatives);
+        },
+    );
     Ok(true)
 }
 

@@ -20,11 +20,10 @@ use super::{
     capture_profile_migration_context, map_enrichment_error_code, match_owned_layers_profile,
     model_source_scope, parse_prior_profile_hash, validate_protocol_version,
 };
-use crate::project::catalog::manifest_store::ManifestStore;
 use crate::project::models::closure_staging::{
-    copy_dir_recursive, enqueue_model_cache_invalidation, mirror_owned_layer_paths,
-    publish_closure_and_manifest_atomic, purge_stale_profile_cache, transaction_dir,
-    validate_staged_model_wrapper,
+    ClosurePublishError, copy_dir_recursive, enqueue_model_cache_invalidation,
+    mirror_owned_layer_paths, publish_closure_and_manifest_atomic, publish_manifest_checked_atomic,
+    purge_stale_profile_cache, transaction_dir, validate_staged_model_wrapper,
 };
 use crate::project::models::wrapper::closure_directory_fingerprint;
 use crate::project::service::{ProjectApplicationService, inspection};
@@ -294,35 +293,60 @@ pub(crate) fn apply_profile_migration(
             });
         }
 
-        publish_closure_and_manifest_atomic(
+        if let Err(error) = publish_closure_and_manifest_atomic(
             &context.project_root,
             &context.ours_dir,
             &staged_dir,
             &tx_dir,
             &manifest_candidate,
             manifest_changed,
+            &context.ours_fingerprint,
+            &context.manifest_fingerprint,
             "Profile migration",
-        )
-        .map_err(|error| {
-            log::warn!("Profile migration atomic publication failed: {error:#}");
-            ProjectWriteError::Failed {
-                code: ProjectWriteErrorCode::FilesystemFailure,
+        ) {
+            match error {
+                ClosurePublishError::PreimageConflict(reason) => {
+                    return Ok(ProfileMigrationApplyOutcome::StalePreview {
+                        code: ProjectWriteErrorCode::StaleApproval,
+                        reason,
+                    });
+                }
+                ClosurePublishError::Filesystem(error) => {
+                    log::warn!("Profile migration atomic publication failed: {error:#}");
+                    return Err(ProjectWriteError::Failed {
+                        code: ProjectWriteErrorCode::FilesystemFailure,
+                    });
+                }
             }
-        })?;
+        }
 
         for rel in apply_report.modified_layers {
             changed_paths.push(format!("imports/models/{}/{rel}", request.model_id));
         }
         apply_report.summary
     } else {
-        if manifest_changed {
-            ManifestStore::write_manifest_atomic(&context.project_root, &manifest_candidate)
-                .map_err(|error| {
+        if manifest_changed
+            && let Err(error) = publish_manifest_checked_atomic(
+                &context.project_root,
+                &manifest_candidate,
+                &context.manifest_fingerprint,
+                "Profile migration",
+            )
+        {
+            match error {
+                ClosurePublishError::PreimageConflict(reason) => {
+                    return Ok(ProfileMigrationApplyOutcome::StalePreview {
+                        code: ProjectWriteErrorCode::StaleApproval,
+                        reason,
+                    });
+                }
+                ClosurePublishError::Filesystem(error) => {
                     log::warn!("Profile migration manifest publication failed: {error:#}");
-                    ProjectWriteError::Failed {
+                    return Err(ProjectWriteError::Failed {
                         code: ProjectWriteErrorCode::FilesystemFailure,
-                    }
-                })?;
+                    });
+                }
+            }
         }
         plan.summary
     };

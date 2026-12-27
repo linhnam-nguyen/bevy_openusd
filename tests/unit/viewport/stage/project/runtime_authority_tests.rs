@@ -319,12 +319,16 @@ fn finish_commit_clears_editor_history_dirty_state_for_subsequent_inspect() {
             .world()
             .get_non_send::<usd_bevy::LiveStage>()
             .expect("live stage");
+        let expected_preimage =
+            crate::project::scene::timeline::capture_canonical_file_digest(&scene_path)
+                .expect("scene preimage digest");
         crate::project::scene::timeline::save_scene_with_timelines_atomic(
             &live.stage,
             &project_root,
             manifest.raw(),
             scene.id,
             &scene_path,
+            expected_preimage,
         )
         .expect("canonical auto-save succeeds");
         assert!(live.try_freeze_authoring());
@@ -356,6 +360,18 @@ fn finish_commit_clears_editor_history_dirty_state_for_subsequent_inspect() {
     assert!(
         !crate::api::owner_document_is_dirty(app.world()),
         "runtime_finish_response must clear EditorHistories.is_dirty"
+    );
+    let expected_post_commit_digest =
+        crate::project::scene::timeline::capture_canonical_file_digest(&scene_path)
+            .expect("post-commit canonical digest");
+    let expected_canonical_path = std::fs::canonicalize(&scene_path).expect("canonical scene path");
+    assert_eq!(
+        app.world()
+            .get_non_send::<usd_bevy::LiveStage>()
+            .expect("live stage")
+            .canonical_root_baseline(),
+        Some((expected_canonical_path, expected_post_commit_digest)),
+        "runtime_finish_response must refresh canonical_root_baseline after commit auto-save"
     );
 
     let inspect = inspect_live_state_response(

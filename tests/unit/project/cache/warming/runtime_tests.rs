@@ -895,6 +895,7 @@ fn store_base_only_revision(
         &scene_objects,
         &[],
         &[],
+        None,
     )?;
     assert_eq!(attachment, OptionalMirrorRootAttachment::NotRequested);
     let record = revision_store
@@ -1035,6 +1036,7 @@ fn partial_retained_mirror_roots_expand_additively_without_rewriting_primary_or_
         &scene_objects,
         &[],
         std::slice::from_ref(&blob_1),
+        None,
     )?;
     assert_eq!(initial, OptionalMirrorRootAttachment::Attached);
     let base_digests_before = snapshot_base_revision_digests(&rev1_dir)?;
@@ -1048,6 +1050,7 @@ fn partial_retained_mirror_roots_expand_additively_without_rewriting_primary_or_
         &scene_objects,
         &[],
         &[blob_1.clone(), blob_2.clone(), blob_3.clone()],
+        None,
     )?;
     assert_eq!(expanded, OptionalMirrorRootAttachment::Attached);
     assert_eq!(
@@ -1092,6 +1095,7 @@ fn partial_retained_mirror_roots_expand_additively_without_rewriting_primary_or_
         &scene_objects,
         &[],
         &[blob_1, blob_2, blob_3],
+        None,
     )?;
     assert_eq!(repeated, OptionalMirrorRootAttachment::AlreadyRooted);
     let mut supplements_after: Vec<String> = Vec::new();
@@ -1186,5 +1190,147 @@ fn optional_mirror_root_attachment_failure_still_publishes_valid_base_and_recove
         .into_iter()
         .collect();
     assert_eq!(attached_blobs, expected_blobs);
+    Ok(())
+}
+
+#[test]
+fn tamper_between_preverify_and_publish_is_detected_and_rejected() -> Result<()> {
+    let fixture =
+        ThreeLayerSceneFixture::create("Tamper Between Preverify And Publish", 0.0, "rev1")?;
+    let (base_record, descriptor, index, spatial) = store_base_only_revision(&fixture)?;
+    let revision_store = ImmutableRevisionStore::new(&fixture.root);
+    let scene_objects = fixture.cache_store().object_store(fixture.scene_id)?;
+    let shared_store = FilesystemBlobStore::new(fixture.layout().shared_cache_objects_dir())?;
+    let primary_mirrors_path =
+        revision_binary_mirrors_path(&revision_store, &base_record.revision_key);
+
+    // Case 1: Length-changing tamper after pre-verification triggers metadata drift
+    // and streaming verification fallback, rejecting mirror attachment.
+    let payload_len_tamper = b"binary-mirror-payload-before-length-tamper";
+    let blob_len_tamper = shared_store.put(payload_len_tamper)?;
+    let preverified_len =
+        revision_store.preverify_binary_mirror_blobs(std::slice::from_ref(&blob_len_tamper))?;
+    let blob_len_path = fixture
+        .layout()
+        .shared_cache_objects_dir()
+        .join(&blob_len_tamper.0[..2])
+        .join(format!("{}.blob", blob_len_tamper.0));
+    fs::write(&blob_len_path, b"short-tamper")?;
+
+    let outcome_len = revision_store.store_verified_revision_for_build_with_mirrors(
+        &base_record.identity,
+        &descriptor,
+        &index,
+        &spatial,
+        &scene_objects,
+        &[],
+        std::slice::from_ref(&blob_len_tamper),
+        Some(&preverified_len),
+    )?;
+    assert!(
+        matches!(outcome_len, OptionalMirrorRootAttachment::Unavailable(ref reason) if reason.contains("digest mismatch")),
+        "length-tampered blob must fail locked revalidation: {outcome_len:?}"
+    );
+    assert!(!primary_mirrors_path.exists());
+
+    // Case 2: Same-length flipped-byte tamper with bumped mtime triggers metadata
+    // drift and streaming digest check.
+    let payload_flip = b"binary-mirror-payload-before-byte-flip-test";
+    let blob_flip = shared_store.put(payload_flip)?;
+    let preverified_flip =
+        revision_store.preverify_binary_mirror_blobs(std::slice::from_ref(&blob_flip))?;
+    let blob_flip_path = fixture
+        .layout()
+        .shared_cache_objects_dir()
+        .join(&blob_flip.0[..2])
+        .join(format!("{}.blob", blob_flip.0));
+    let mut flipped = payload_flip.to_vec();
+    flipped[0] ^= 0xFF;
+    fs::write(&blob_flip_path, &flipped)?;
+    let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&blob_flip_path)?
+        .set_modified(bumped)?;
+
+    let outcome_flip = revision_store.store_verified_revision_for_build_with_mirrors(
+        &base_record.identity,
+        &descriptor,
+        &index,
+        &spatial,
+        &scene_objects,
+        &[],
+        std::slice::from_ref(&blob_flip),
+        Some(&preverified_flip),
+    )?;
+    assert!(
+        matches!(outcome_flip, OptionalMirrorRootAttachment::Unavailable(ref reason) if reason.contains("digest mismatch")),
+        "byte-flipped blob must fail locked revalidation: {outcome_flip:?}"
+    );
+    assert!(!primary_mirrors_path.exists());
+
+    // Case 3: Deleting blob between outside-lock pre-verify and `before_publish`
+    // in the full build pipeline rejects mirror roots while keeping base Ready.
+    struct TamperMirrorBlobsBeforePublish;
+    impl super::GenerationPublishObserver for TamperMirrorBlobsBeforePublish {
+        fn before_publish(&self, project_root: &Path) {
+            let layout = ProjectStorageLayout::new(project_root);
+            let shared_dir = layout.shared_cache_objects_dir();
+            if let Ok(shards) = fs::read_dir(&shared_dir) {
+                for shard in shards.flatten() {
+                    if shard.path().is_dir()
+                        && let Ok(files) = fs::read_dir(shard.path())
+                    {
+                        for file in files.flatten() {
+                            if file.path().extension().is_some_and(|ext| ext == "blob") {
+                                let _ =
+                                    fs::write(file.path(), b"tampered-between-preverify-and-lock");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let fixture_pipeline = ThreeLayerSceneFixture::create("Pipeline Tamper", 0.0, "rev1")?;
+    let config_hash = default_project_cache_config_hash();
+    let store = fixture_pipeline.cache_store();
+    let _gen = store.advance_generation(fixture_pipeline.scene_id, config_hash)?;
+    let mut pending = store
+        .load_descriptor(fixture_pipeline.scene_id)?
+        .context("missing pending descriptor")?;
+    pending.state = SceneCacheState::Ready;
+
+    let built = super::build_and_publish_scene_cache_generation_inner(
+        &fixture_pipeline.root,
+        &pending,
+        true,
+        None,
+        &eligible_all_layers_qualification(),
+        &TamperMirrorBlobsBeforePublish,
+    )?;
+    assert!(
+        built.is_some(),
+        "base scene cache must still publish Ready when optional mirrors are tampered before lock"
+    );
+    let published = store
+        .load_descriptor(fixture_pipeline.scene_id)?
+        .context("missing published descriptor")?;
+    assert_eq!(published.state, SceneCacheState::Ready);
+    let rev_key = published
+        .revision_identity
+        .context("missing revision identity")?
+        .to_hex();
+    let pipeline_rev_store = ImmutableRevisionStore::new(&fixture_pipeline.root);
+    let verified = pipeline_rev_store
+        .load_verified_revision_by_key(&rev_key, None)?
+        .context("verified base revision must remain readable")?;
+    assert!(
+        pipeline_rev_store
+            .load_revision_binary_mirror_roots(&verified.record)?
+            .is_empty(),
+        "tampered binary mirror blobs must not be rooted on the retained revision"
+    );
     Ok(())
 }

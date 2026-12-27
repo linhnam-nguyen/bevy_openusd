@@ -367,6 +367,21 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             mirrors.stats.total_artifact_bytes,
         );
     }
+    // Pre-verify warmed binary mirror blobs outside `project.lock` using
+    // bounded streaming hashing while `prepared_mirrors` pin leases are held.
+    let preverified_mirrors = prepared_mirrors
+        .as_ref()
+        .filter(|mirrors| !mirrors.blob_ids.is_empty())
+        .and_then(|mirrors| {
+            revision_store
+                .preverify_binary_mirror_blobs(&mirrors.blob_ids)
+                .map_err(|error| {
+                    log::warn!(
+                        "[project-cache] optional binary mirror pre-verification unavailable: {error:#}"
+                    )
+                })
+                .ok()
+        });
     // The test/production observer runs outside every cache transaction.
     observer.before_publish(project_root);
     let committed = super::super::sync::with_cache_lock(project_root, "publish", || {
@@ -416,6 +431,7 @@ fn build_and_publish_scene_cache_generation_inner<O: GenerationPublishObserver>(
             &scene_objects,
             &own_pins,
             mirror_blobs,
+            preverified_mirrors.as_ref(),
         )?;
         let published = if let Some(expected) = expected_descriptor.as_ref() {
             let Some(published) =

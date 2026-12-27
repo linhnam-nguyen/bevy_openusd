@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use bevy::camera::{CameraProjection, Projection};
+use bevy::camera::Projection;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::LiveStage;
@@ -10,9 +10,8 @@ use usd_project::SceneId;
 use crate::cache::SceneCacheStore;
 use crate::cache::blobs::{BlobStore, decode_mesh_payload};
 use crate::cache::contract::SceneCacheOccurrence;
-use crate::cache::derived_lod::{
-    self, DerivedLodManifest, MAX_CANDIDATE_BYTES, read_scene_lods,
-};
+use crate::cache::derived_lod::{self, DerivedLodManifest, MAX_CANDIDATE_BYTES, read_scene_lods};
+use crate::viewport::rendering::governor::ViewQualityGovernor;
 use crate::viewport::rendering::scene::{SceneAnchorIndex, SectionBoxState, SelectedTargets};
 use crate::viewport::stage::{
     SceneCacheOwnershipContext, SceneCachePresentation, VerifiedSceneVisualInputs,
@@ -142,6 +141,15 @@ pub(super) fn synchronize_generated_lod(world: &mut World) {
     world.resource_mut::<ResidencyAuthority>().generated_lods = state;
 }
 
+fn scaled_generated_lod_bounds(scale: f32) -> (f64, f64) {
+    let factor = if scale.is_finite() && scale >= 1.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    (ENTER_PIXELS * factor, EXIT_PIXELS * factor)
+}
+
 fn update_candidates(
     world: &mut World,
     state: &mut GeneratedLodState,
@@ -168,6 +176,10 @@ fn update_candidates(
     let clipped = world
         .get_resource::<SectionBoxState>()
         .is_some_and(|section| section.enabled);
+    let lod_threshold_scale = world
+        .get_resource::<ViewQualityGovernor>()
+        .map_or(1.0, |governor| governor.directives().lod_threshold_scale);
+    let (enter_pixels, exit_pixels) = scaled_generated_lod_bounds(lod_threshold_scale);
     let mut first = None;
     let mut next = None;
     for (path, (bounds, manifest)) in &state.candidates {
@@ -197,9 +209,9 @@ fn update_candidates(
                 delta.dot((orientation * forward).as_dvec3()) >= -radius
                     && diameter
                         <= if active.is_some() {
-                            EXIT_PIXELS
+                            exit_pixels
                         } else {
-                            ENTER_PIXELS
+                            enter_pixels
                         }
             });
         if let Some(active) = active {
@@ -249,8 +261,17 @@ fn activate(
     let entity = *entity;
     let full = world.get::<Mesh3d>(entity)?.0.clone();
     let authoritative = world.resource::<Assets<Mesh>>().get(&full)?;
-    let encoded = crate::cache::blobs::prepare_mesh_payload(authoritative).ok()?;
-    if encoded.blob_id != manifest.source_blob {
+    let matches_source_blob = world
+        .get_resource::<crate::cache::render_derivative::RenderDerivativeIndex>()
+        .and_then(|derivatives| derivatives.canonical_blob_id(full.id()))
+        .map_or_else(
+            || {
+                crate::cache::blobs::prepare_mesh_payload(authoritative)
+                    .is_ok_and(|encoded| encoded.blob_id == manifest.source_blob)
+            },
+            |canonical_blob| *canonical_blob == manifest.source_blob,
+        );
+    if !matches_source_blob {
         return None;
     }
     let bytes = ResidencyAuthority::conservative_resident_footprint(manifest.derived_bytes as u64);
@@ -286,3 +307,7 @@ fn activate(
         bytes,
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/viewport/residency/generated_lod_tests.rs"]
+mod tests;

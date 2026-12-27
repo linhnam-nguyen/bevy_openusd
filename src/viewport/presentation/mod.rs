@@ -5,7 +5,7 @@
 //! size gate and can be tested without a monolithic overlay implementation.
 
 use bevy::prelude::*;
-use viewport_protocol::{GizmoSizePreset, GroundGridOrigin, RendererConfiguration};
+use viewport_protocol::{GizmoSizePreset, GroundGridOrigin, QualityPolicy, RendererConfiguration};
 
 use crate::viewport::ViewportFrameSet;
 use crate::viewport::navigation::camera::ArcballCamera;
@@ -22,6 +22,7 @@ use crate::viewport::navigation::selection::{
     sync_selected_renderable_projection, sync_selection_boundary_fallback,
     sync_selection_color_overrides, sync_skin_selection_color_overrides, update_hover_target,
 };
+use crate::viewport::rendering::governor::{AdaptiveQualityDirectives, ViewQualityGovernor};
 use crate::viewport::rendering::scene::SelectionPresentationPolicy;
 
 mod edge;
@@ -43,7 +44,10 @@ pub(super) use environment::{
 };
 pub(crate) use render_mode::{OriginalRenderMaterial, UNIFORM_COLOR, UniformRenderMaterial};
 use render_mode::{apply_render_mode, apply_wireframe_toggle, init_uniform_render_material};
-use shadows::{ShadowProjectionState, apply_shadow_toggle, capture_original_shadow_settings};
+use shadows::{
+    BaselineShadowCascades, ShadowProjectionState, apply_shadow_toggle,
+    capture_original_shadow_settings, sync_adaptive_shadow_map_size,
+};
 
 pub(crate) use edge::{EdgeOverlay, EdgeOverlayStats};
 
@@ -214,6 +218,7 @@ impl Plugin for OverlaysPlugin {
             .add_systems(
                 PostUpdate,
                 sync_section_box_clipping
+                    .after(bevy::asset::AssetEventSystems)
                     .after(bevy::transform::TransformSystems::Propagate)
                     .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
                     .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
@@ -416,30 +421,85 @@ impl Default for DisplayToggles {
 pub use crate::viewport::rendering::scene::extent::SceneExtent;
 use crate::viewport::rendering::scene::extent::compute_extent;
 
+#[allow(clippy::too_many_arguments)]
 fn sync_shadow_cascade_distance(
-    extent: Res<SceneExtent>,
+    extent: Option<Res<SceneExtent>>,
+    toggles: Option<Res<DisplayToggles>>,
+    governor: Option<Res<ViewQualityGovernor>>,
     cameras: Query<&ArcballCamera>,
-    mut lights: Query<&mut bevy::light::CascadeShadowConfig, With<DirectionalLight>>,
+    mut shadow_projection: Option<ResMut<ShadowProjectionState>>,
+    mut fallback_projection: Local<ShadowProjectionState>,
+    mut shadow_map: Option<ResMut<bevy::light::DirectionalLightShadowMap>>,
+    mut spot_lights: Query<&mut SpotLight>,
+    mut lights: Query<
+        (
+            Entity,
+            &mut bevy::light::CascadeShadowConfig,
+            Option<&BaselineShadowCascades>,
+        ),
+        With<DirectionalLight>,
+    >,
+    mut commands: Commands,
 ) {
-    let Ok(camera) = cameras.single() else {
-        return;
-    };
-    let (min, max) = if extent.geometry_count > 0 {
-        (extent.geometry_min, extent.geometry_max)
-    } else if extent.count > 0 {
-        (extent.min, extent.max)
+    let shadows_enabled = toggles
+        .as_deref()
+        .is_none_or(|toggles| toggles.renderer.shadows);
+    let adaptive_policy = toggles
+        .as_deref()
+        .is_some_and(|toggles| toggles.renderer.quality_policy == QualityPolicy::Adaptive);
+    let directives = if shadows_enabled && adaptive_policy {
+        governor.as_deref().map_or_else(
+            AdaptiveQualityDirectives::baseline,
+            ViewQualityGovernor::directives,
+        )
     } else {
-        return;
+        AdaptiveQualityDirectives::baseline()
     };
-    let focus_to_center = (min * 0.5 + max * 0.5).distance(camera.focus);
-    let radius = (max - min).length() * 0.5;
-    let far = (camera.distance + focus_to_center + radius) * 1.1;
-    if !far.is_finite() || min.cmpgt(max).any() {
-        return;
+
+    let projection = shadow_projection
+        .as_deref_mut()
+        .unwrap_or(&mut fallback_projection);
+    if let Some(shadow_map) = shadow_map.as_deref_mut() {
+        sync_adaptive_shadow_map_size(
+            projection,
+            shadow_map,
+            &mut spot_lights,
+            directives.shadow_map_size_scale,
+        );
     }
-    let desired = far.clamp(150.0, 10_000.0);
-    for mut config in &mut lights {
-        let Some(current) = config
+
+    let distance_scale_changed =
+        (projection.applied_distance_scale - directives.shadow_distance_scale).abs() > f32::EPSILON;
+    projection.applied_distance_scale = directives.shadow_distance_scale;
+
+    let scene_far = cameras.single().ok().and_then(|camera| {
+        let extent = extent.as_deref()?;
+        let (min, max) = if extent.geometry_count > 0 {
+            (extent.geometry_min, extent.geometry_max)
+        } else if extent.count > 0 {
+            (extent.min, extent.max)
+        } else {
+            return None;
+        };
+        if min.cmpgt(max).any() {
+            return None;
+        }
+        let focus_to_center = (min * 0.5 + max * 0.5).distance(camera.focus);
+        let radius = (max - min).length() * 0.5;
+        let far = (camera.distance + focus_to_center + radius) * 1.1;
+        far.is_finite().then(|| far.clamp(150.0, 10_000.0))
+    });
+
+    for (entity, mut config, baseline) in &mut lights {
+        let baseline = if let Some(baseline) = baseline.copied() {
+            baseline
+        } else {
+            let captured = BaselineShadowCascades::from_config(&config);
+            commands.entity(entity).insert(captured);
+            captured
+        };
+
+        let Some(current_max) = config
             .bounds
             .last()
             .copied()
@@ -447,20 +507,38 @@ fn sync_shadow_cascade_distance(
         else {
             continue;
         };
-        let first = config.bounds.first().copied().unwrap_or(current);
-        let cascade_count = config.bounds.len();
-        if (current - desired).abs() > current.max(1.0) * 0.05
-            && config.minimum_distance >= 0.0
-            && config.minimum_distance < desired
-            && (0.0..1.0).contains(&config.overlap_proportion)
-            && (cascade_count == 1 || (config.minimum_distance < first && first < desired))
+        let base_distance = scene_far.unwrap_or(baseline.maximum_distance);
+        let target_cascades = baseline
+            .num_cascades
+            .min(directives.shadow_cascade_cap.max(1))
+            .max(1);
+        let target_max =
+            (base_distance * directives.shadow_distance_scale).max(baseline.minimum_distance + 1.0);
+        let target_first = if target_cascades == 1 {
+            target_max
+        } else {
+            let upper = (target_max - 0.5).max(baseline.minimum_distance + 0.5);
+            baseline
+                .first_cascade_far_bound
+                .min(upper)
+                .max(baseline.minimum_distance + 0.5)
+        };
+
+        let cascades_changed = config.bounds.len() != target_cascades;
+        let distance_exceeded = (current_max - target_max).abs() > current_max.max(1.0) * 0.05;
+        if (cascades_changed || distance_scale_changed || distance_exceeded)
+            && baseline.minimum_distance >= 0.0
+            && baseline.minimum_distance < target_max
+            && (0.0..1.0).contains(&baseline.overlap_proportion)
+            && (target_cascades == 1
+                || (baseline.minimum_distance < target_first && target_first < target_max))
         {
             *config = bevy::light::CascadeShadowConfigBuilder {
-                num_cascades: cascade_count,
-                first_cascade_far_bound: first,
-                minimum_distance: config.minimum_distance,
-                overlap_proportion: config.overlap_proportion,
-                maximum_distance: desired,
+                num_cascades: target_cascades,
+                first_cascade_far_bound: target_first,
+                minimum_distance: baseline.minimum_distance,
+                overlap_proportion: baseline.overlap_proportion,
+                maximum_distance: target_max,
             }
             .into();
         }

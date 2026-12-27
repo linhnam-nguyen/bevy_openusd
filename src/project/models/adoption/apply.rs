@@ -22,8 +22,9 @@ use super::{
     permission_denied_conflict, unsaved_live_edits_conflict, validate_protocol_version,
 };
 use crate::project::models::closure_staging::{
-    copy_dir_recursive, enqueue_model_cache_invalidation, mirror_owned_layer_paths,
-    swap_closure_directory_atomic, transaction_dir, validate_staged_model_wrapper,
+    ClosurePublishError, copy_dir_recursive, enqueue_model_cache_invalidation,
+    mirror_owned_layer_paths, swap_closure_directory_atomic, transaction_dir,
+    validate_staged_model_wrapper, verify_manifest_preimage,
 };
 use crate::project::models::wrapper::closure_directory_fingerprint;
 use crate::project::service::{ProjectApplicationService, inspection};
@@ -231,14 +232,33 @@ pub(crate) fn apply_generic_adoption(
         });
     }
 
-    swap_closure_directory_atomic(&context.ours_dir, &staged_dir, &transaction_dir).map_err(
-        |error| {
-            log::warn!("Generic selective adoption atomic swap failed: {error:#}");
-            ProjectWriteError::Failed {
-                code: ProjectWriteErrorCode::FilesystemFailure,
+    if let Err(error) = verify_manifest_preimage(
+        &context.project_root,
+        &context.source_generation.manifest_fingerprint,
+    )
+    .and_then(|()| {
+        swap_closure_directory_atomic(
+            &context.ours_dir,
+            &staged_dir,
+            &transaction_dir,
+            &context.source_generation.closure_fingerprint,
+        )
+    }) {
+        match error {
+            ClosurePublishError::PreimageConflict(reason) => {
+                return Ok(GenericAdoptionApplyOutcome::StalePreview {
+                    code: ProjectWriteErrorCode::StaleApproval,
+                    reason,
+                });
             }
-        },
-    )?;
+            ClosurePublishError::Filesystem(error) => {
+                log::warn!("Generic selective adoption atomic swap failed: {error:#}");
+                return Err(ProjectWriteError::Failed {
+                    code: ProjectWriteErrorCode::FilesystemFailure,
+                });
+            }
+        }
+    }
 
     enqueue_model_cache_invalidation(
         service,

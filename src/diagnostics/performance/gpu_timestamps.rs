@@ -2,18 +2,21 @@
 //!
 //! Hardware GPU timing availability is probed explicitly from
 //! [`WgpuFeatures::TIMESTAMP_QUERY`] and [`RenderQueue::get_timestamp_period`].
-//! When [`RenderApp`] and hardware timestamp queries are available, a bounded
-//! `N = 4` non-blocking [`wgpu::QuerySet`] + async `MAP_READ` ring brackets the
-//! main `RenderGraphSystems::Render` phase and publishes real GPU frame
-//! durations into [`GpuTimestampCollector`]. When unavailable, this module
-//! truthfully reports [`GpuTimingAvailability::Unavailable`] and `None`
-//! durations rather than fabricating zero or CPU-estimated GPU times.
+//! Collection stays disabled by default with zero GPU allocations, zero
+//! command encoders, and zero device polls until an active runtime consumer
+//! (benchmark run, adaptive quality governor, or opt-in native profiling)
+//! demands hardware GPU timestamps. When active, a bounded `N = 4`
+//! non-blocking [`wgpu::QuerySet`] + async `MAP_READ` ring brackets the main
+//! `RenderGraphSystems::Render` phase and publishes real GPU frame durations
+//! into [`GpuTimestampCollector`]. When disabled or unavailable, this module
+//! reports its state truthfully rather than fabricating zero or CPU-estimated
+//! GPU times.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bevy::prelude::{App, IntoScheduleConfigs, Res, ResMut, Resource, Update};
+use bevy::prelude::{App, IntoScheduleConfigs, Plugin, Res, ResMut, Resource, Update};
 use bevy::render::render_resource::{
     Buffer, BufferDescriptor, BufferUsages, MapMode, PollType, WgpuFeatures,
 };
@@ -22,8 +25,12 @@ use bevy::render::renderer::{
 };
 use bevy::render::{Render, RenderApp, RenderSystems};
 use serde::{Deserialize, Serialize};
+use viewport_protocol::QualityPolicy;
 
 use super::aggregate::calculate_percentile;
+use super::runner::BenchmarkLaunchConfig;
+use crate::app::hosts::native::NativeDiagnosticsProfiling;
+use crate::viewport::presentation::DisplayToggles;
 use crate::viewport::stage::StageInfo;
 
 /// Default bounded sample ring capacity in the main world.
@@ -45,7 +52,7 @@ pub(crate) enum GpuTimingUnavailableReason {
     InvalidTimestampPeriod,
 }
 
-/// Explicit GPU timing capability state.
+/// Explicit GPU timing hardware capability state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GpuTimingAvailability {
@@ -61,8 +68,22 @@ impl Default for GpuTimingAvailability {
     }
 }
 
-/// Correlation epoch pairing scene activation and GPU device lifetime so stale
-/// out-of-order completions are retired instead of attributed to a new epoch.
+/// Runtime collection lifecycle state for hardware GPU timestamp telemetry.
+///
+/// Explicitly separates consumer-gated disabled collection (zero GPU query
+/// work) and post-disable draining from hardware capability unavailability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuTimingCollectionState {
+    #[default]
+    Disabled,
+    Draining,
+    Active,
+}
+
+/// Correlation epoch pairing scene activation and GPU device/collection
+/// lifetime so stale out-of-order completions are retired instead of
+/// attributed to a new epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub(crate) struct RenderTimingEpoch {
     pub(crate) scene_epoch: u64,
@@ -82,6 +103,7 @@ enum TimestampRecordOutcome {
     Recorded,
     RetiredStaleEpoch,
     RejectedUnavailable,
+    RejectedDisabled,
     RejectedInvalid,
 }
 
@@ -89,6 +111,8 @@ enum TimestampRecordOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuTimingSnapshot {
     pub(crate) availability: GpuTimingAvailability,
+    #[serde(default)]
+    pub collection_state: GpuTimingCollectionState,
     pub(crate) epoch: RenderTimingEpoch,
     pub sample_count: usize,
     pub dropped_samples: u64,
@@ -98,6 +122,8 @@ pub struct GpuTimingSnapshot {
     pub latest_gpu_duration_ms: Option<f64>,
     pub median_gpu_ms: Option<f64>,
     pub p95_gpu_ms: Option<f64>,
+    #[serde(default)]
+    pub p99_gpu_ms: Option<f64>,
 }
 
 /// Non-blocking bounded ring collector for hardware GPU timing samples.
@@ -105,6 +131,7 @@ pub struct GpuTimingSnapshot {
 pub(crate) struct GpuTimestampCollector {
     capacity: usize,
     availability: GpuTimingAvailability,
+    collection_state: GpuTimingCollectionState,
     current_epoch: RenderTimingEpoch,
     samples: VecDeque<GpuTimestampSample>,
     dropped_samples: u64,
@@ -122,14 +149,15 @@ impl Default for GpuTimestampCollector {
 }
 
 impl GpuTimestampCollector {
-    /// Creates a bounded collector with explicit availability. Capacity is
-    /// clamped to at least 1 so the ring invariant always holds.
+    /// Creates a bounded collector with explicit hardware availability and
+    /// collection initially disabled until an active consumer requests timing.
     #[must_use]
     fn new(capacity: usize, availability: GpuTimingAvailability) -> Self {
         let capacity = capacity.max(1);
         Self {
             capacity,
             availability,
+            collection_state: GpuTimingCollectionState::Disabled,
             current_epoch: RenderTimingEpoch::default(),
             samples: VecDeque::with_capacity(capacity),
             dropped_samples: 0,
@@ -152,15 +180,26 @@ impl GpuTimestampCollector {
     }
 
     #[must_use]
+    pub(crate) fn collection_state(&self) -> GpuTimingCollectionState {
+        self.collection_state
+    }
+
+    #[must_use]
+    pub(crate) fn is_actively_collecting(&self) -> bool {
+        self.availability == GpuTimingAvailability::Available
+            && self.collection_state == GpuTimingCollectionState::Active
+    }
+
+    #[must_use]
     pub(crate) fn current_epoch(&self) -> RenderTimingEpoch {
         self.current_epoch
     }
 
     /// Returns the latest validated hardware GPU `(submission_id, duration_ms)`
-    /// pair when hardware timestamps are available.
+    /// pair when hardware timestamps are both available and actively collected.
     #[must_use]
     pub(crate) fn latest_gpu_sample(&self) -> Option<(u64, f64)> {
-        if self.availability != GpuTimingAvailability::Available {
+        if !self.is_actively_collecting() {
             return None;
         }
         self.samples
@@ -173,6 +212,32 @@ impl GpuTimestampCollector {
         self.latest_gpu_sample().map(|(_, duration_ms)| duration_ms)
     }
 
+    /// Updates runtime collection state from consumer demand and pending
+    /// render-world drain status. Returns `true` when transitioning into
+    /// [`GpuTimingCollectionState::Active`] advances the epoch so stale
+    /// pre-disable samples are discarded.
+    fn sync_collection_demand(&mut self, demand_enabled: bool, has_in_flight_slots: bool) -> bool {
+        if demand_enabled {
+            if self.collection_state != GpuTimingCollectionState::Active {
+                self.current_epoch.device_epoch = self.current_epoch.device_epoch.saturating_add(1);
+                self.samples.clear();
+                self.collection_state = GpuTimingCollectionState::Active;
+                return true;
+            }
+            return false;
+        }
+
+        if self.collection_state == GpuTimingCollectionState::Active {
+            self.samples.clear();
+        }
+        self.collection_state = if has_in_flight_slots {
+            GpuTimingCollectionState::Draining
+        } else {
+            GpuTimingCollectionState::Disabled
+        };
+        false
+    }
+
     /// Retires samples from a previous scene epoch without reusing them for the
     /// newly active scene.
     fn sync_scene_epoch(&mut self, scene_epoch: u64) {
@@ -181,6 +246,13 @@ impl GpuTimestampCollector {
         }
         self.current_epoch.scene_epoch = scene_epoch;
         self.samples.clear();
+    }
+
+    fn apply_initial_device_availability(&mut self, availability: GpuTimingAvailability) {
+        self.availability = availability;
+        if availability != GpuTimingAvailability::Available {
+            self.samples.clear();
+        }
     }
 
     fn apply_device_availability(&mut self, availability: GpuTimingAvailability) {
@@ -202,7 +274,8 @@ impl GpuTimestampCollector {
 
     /// Records a completed hardware GPU timestamp duration in a non-blocking
     /// bounded ring buffer. Never accepts synthetic timings when unavailable
-    /// and retires out-of-order completions from superseded epochs.
+    /// or disabled, and retires out-of-order completions from superseded
+    /// epochs.
     fn record_completion(
         &mut self,
         submission_id: u64,
@@ -211,6 +284,9 @@ impl GpuTimestampCollector {
     ) -> TimestampRecordOutcome {
         if self.availability != GpuTimingAvailability::Available {
             return TimestampRecordOutcome::RejectedUnavailable;
+        }
+        if self.collection_state != GpuTimingCollectionState::Active {
+            return TimestampRecordOutcome::RejectedDisabled;
         }
         if epoch != self.current_epoch {
             self.retired_stale_samples = self.retired_stale_samples.saturating_add(1);
@@ -236,9 +312,10 @@ impl GpuTimestampCollector {
 
     #[must_use]
     pub(crate) fn snapshot(&self) -> GpuTimingSnapshot {
-        if self.availability != GpuTimingAvailability::Available || self.samples.is_empty() {
+        if !self.is_actively_collecting() || self.samples.is_empty() {
             return GpuTimingSnapshot {
                 availability: self.availability,
+                collection_state: self.collection_state,
                 epoch: self.current_epoch,
                 sample_count: 0,
                 dropped_samples: self.dropped_samples,
@@ -248,6 +325,7 @@ impl GpuTimestampCollector {
                 latest_gpu_duration_ms: None,
                 median_gpu_ms: None,
                 p95_gpu_ms: None,
+                p99_gpu_ms: None,
             };
         }
 
@@ -260,6 +338,7 @@ impl GpuTimestampCollector {
 
         GpuTimingSnapshot {
             availability: self.availability,
+            collection_state: self.collection_state,
             epoch: self.current_epoch,
             sample_count: durations.len(),
             dropped_samples: self.dropped_samples,
@@ -269,6 +348,7 @@ impl GpuTimestampCollector {
             latest_gpu_duration_ms: self.latest_gpu_duration_ms(),
             median_gpu_ms: Some(calculate_percentile(&durations, 0.50)),
             p95_gpu_ms: Some(calculate_percentile(&durations, 0.95)),
+            p99_gpu_ms: Some(calculate_percentile(&durations, 0.99)),
         }
     }
 }
@@ -313,17 +393,24 @@ fn decode_frame_duration_ms(bytes: &[u8; 16], period_ns: f32) -> Option<f64> {
 }
 
 struct SharedGpuTimestampChannel {
+    collection_enabled: AtomicBool,
+    in_flight_slots: AtomicUsize,
+    pending_completion_count: AtomicUsize,
     pending_completions: Mutex<VecDeque<(u64, RenderTimingEpoch, f64)>>,
     render_dropped: AtomicU64,
     render_invalid: AtomicU64,
     scene_epoch: AtomicU64,
     device_epoch: AtomicU64,
+    availability_dirty: AtomicBool,
     render_availability: Mutex<GpuTimingAvailability>,
 }
 
 impl SharedGpuTimestampChannel {
     fn new(initial_availability: GpuTimingAvailability) -> Self {
         Self {
+            collection_enabled: AtomicBool::new(false),
+            in_flight_slots: AtomicUsize::new(0),
+            pending_completion_count: AtomicUsize::new(0),
             pending_completions: Mutex::new(VecDeque::with_capacity(
                 DEFAULT_GPU_TIMESTAMP_CAPACITY,
             )),
@@ -331,8 +418,25 @@ impl SharedGpuTimestampChannel {
             render_invalid: AtomicU64::new(0),
             scene_epoch: AtomicU64::new(0),
             device_epoch: AtomicU64::new(0),
+            availability_dirty: AtomicBool::new(false),
             render_availability: Mutex::new(initial_availability),
         }
+    }
+
+    fn is_collection_enabled(&self) -> bool {
+        self.collection_enabled.load(Ordering::Acquire)
+    }
+
+    fn set_collection_enabled(&self, enabled: bool) {
+        self.collection_enabled.store(enabled, Ordering::Release);
+    }
+
+    fn in_flight_slot_count(&self) -> usize {
+        self.in_flight_slots.load(Ordering::Acquire)
+    }
+
+    fn set_in_flight_slot_count(&self, count: usize) {
+        self.in_flight_slots.store(count, Ordering::Release);
     }
 
     fn current_epoch(&self) -> RenderTimingEpoch {
@@ -343,6 +447,15 @@ impl SharedGpuTimestampChannel {
     }
 
     fn publish_availability(&self, availability: GpuTimingAvailability) {
+        if let Ok(mut guard) = self.render_availability.lock()
+            && *guard != availability
+        {
+            *guard = availability;
+            self.availability_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn set_initial_availability(&self, availability: GpuTimingAvailability) {
         if let Ok(mut guard) = self.render_availability.lock() {
             *guard = availability;
         }
@@ -355,12 +468,40 @@ impl SharedGpuTimestampChannel {
                 self.render_dropped.fetch_add(1, Ordering::Relaxed);
             }
             queue.push_back((submission_id, epoch, duration_ms));
+            self.pending_completion_count
+                .store(queue.len(), Ordering::Release);
+        }
+    }
+
+    fn discard_pending_completions(&self) {
+        if self.pending_completion_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Ok(mut queue) = self.pending_completions.lock() {
+            queue.clear();
+            self.pending_completion_count.store(0, Ordering::Release);
         }
     }
 }
 
+/// Shared main-world / `RenderApp` telemetry bridge carrying the runtime
+/// consumer demand gate and correlation epoch.
 #[derive(Resource, Clone)]
-struct GpuTimestampBridge(Arc<SharedGpuTimestampChannel>);
+pub(crate) struct GpuTimestampBridge(Arc<SharedGpuTimestampChannel>);
+
+impl GpuTimestampBridge {
+    /// Returns `true` when an active consumer demands render-world profiling
+    /// telemetry (GPU timestamps, phase draw counters, and upload timing).
+    #[must_use]
+    pub(crate) fn is_collection_enabled(&self) -> bool {
+        self.0.is_collection_enabled()
+    }
+
+    #[must_use]
+    pub(crate) fn current_epoch(&self) -> RenderTimingEpoch {
+        self.0.current_epoch()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotHarvestAction {
@@ -421,6 +562,7 @@ struct RenderGpuTimestampRing {
     initialized: bool,
     supports_encoder_writes: bool,
     availability: GpuTimingAvailability,
+    published_availability: Option<GpuTimingAvailability>,
     next_submission_id: u64,
     active_slot: Option<(usize, u64, RenderTimingEpoch)>,
     slots: Vec<TimestampSlot>,
@@ -480,13 +622,59 @@ impl RenderGpuTimestampRing {
             .iter()
             .position(|slot| matches!(slot.state, TimestampSlotState::Free))
     }
+
+    fn has_in_flight_slots(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot.state, TimestampSlotState::InFlight { .. }))
+    }
+
+    fn in_flight_slot_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot.state, TimestampSlotState::InFlight { .. }))
+            .count()
+    }
+}
+
+struct GpuTimestampPlugin;
+
+impl Plugin for GpuTimestampPlugin {
+    fn build(&self, _app: &mut App) {}
+
+    fn finish(&self, app: &mut App) {
+        let probed = app
+            .get_sub_app(RenderApp)
+            .map(|sub| sub.world())
+            .and_then(|world| {
+                let device = world.get_resource::<RenderDevice>()?;
+                let period_ns = world
+                    .get_resource::<RenderQueue>()
+                    .map(|queue| queue.get_timestamp_period());
+                Some(availability_from_device_and_period(
+                    device.features(),
+                    period_ns,
+                ))
+            });
+        let Some(availability) = probed else {
+            return;
+        };
+        if let Some(mut collector) = app.world_mut().get_resource_mut::<GpuTimestampCollector>() {
+            collector.apply_initial_device_availability(availability);
+        }
+        if let Some(bridge) = app.world().get_resource::<GpuTimestampBridge>() {
+            bridge.0.set_initial_availability(availability);
+        }
+    }
 }
 
 /// Installs the main-world [`GpuTimestampCollector`] and, when [`RenderApp`] is
 /// present, wires the non-blocking `RenderApp` `wgpu::QuerySet` timestamp ring.
 ///
-/// When [`RenderApp`] is absent (e.g. headless unit-test worlds without a GPU
-/// renderer), availability is truthfully reported as
+/// Collection starts disabled and allocates zero GPU query resources until an
+/// active runtime consumer requires hardware timestamps. When [`RenderApp`] is
+/// absent (e.g. headless unit-test worlds without a GPU renderer), availability
+/// is truthfully reported as
 /// [`GpuTimingUnavailableReason::RenderDeviceUnavailable`].
 pub(crate) fn install(app: &mut App) {
     if app.world().contains_resource::<GpuTimestampCollector>() {
@@ -538,6 +726,9 @@ pub(crate) fn install(app: &mut App) {
     app.insert_resource(collector)
         .insert_resource(bridge.clone())
         .add_systems(Update, sync_gpu_timestamp_epoch_system);
+    if !app.is_plugin_added::<GpuTimestampPlugin>() {
+        app.add_plugins(GpuTimestampPlugin);
+    }
 
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
@@ -569,8 +760,16 @@ fn begin_gpu_frame_timestamp_system(
     mut ring: ResMut<RenderGpuTimestampRing>,
     mut pending_buffers: ResMut<PendingCommandBuffers>,
 ) {
+    if !bridge.0.is_collection_enabled() {
+        ring.active_slot = None;
+        return;
+    }
+
     ring.ensure_initialized(&render_device, &render_queue);
-    bridge.0.publish_availability(ring.availability);
+    if ring.published_availability != Some(ring.availability) {
+        ring.published_availability = Some(ring.availability);
+        bridge.0.publish_availability(ring.availability);
+    }
     if ring.availability != GpuTimingAvailability::Available {
         return;
     }
@@ -607,12 +806,16 @@ fn begin_gpu_frame_timestamp_system(
 
 fn end_gpu_frame_timestamp_system(
     render_device: Res<RenderDevice>,
+    bridge: Res<GpuTimestampBridge>,
     mut ring: ResMut<RenderGpuTimestampRing>,
     mut pending_buffers: ResMut<PendingCommandBuffers>,
 ) {
     let Some((slot_index, submission_id, epoch)) = ring.active_slot.take() else {
         return;
     };
+    if !bridge.0.is_collection_enabled() {
+        return;
+    }
 
     let supports_encoder_writes = ring.supports_encoder_writes;
     let slot = &mut ring.slots[slot_index];
@@ -658,6 +861,9 @@ fn end_gpu_frame_timestamp_system(
         epoch,
         status,
     };
+    bridge
+        .0
+        .set_in_flight_slot_count(ring.in_flight_slot_count());
 }
 
 fn harvest_gpu_timestamps_system(
@@ -666,19 +872,27 @@ fn harvest_gpu_timestamps_system(
     bridge: Res<GpuTimestampBridge>,
     mut ring: ResMut<RenderGpuTimestampRing>,
 ) {
-    if ring.availability != GpuTimingAvailability::Available || ring.slots.is_empty() {
-        return;
-    }
-    let period_ns = render_queue.get_timestamp_period();
-    if !period_ns.is_finite() || period_ns <= 0.0 {
-        ring.availability = GpuTimingAvailability::Unavailable {
-            reason: GpuTimingUnavailableReason::InvalidTimestampPeriod,
-        };
-        bridge.0.publish_availability(ring.availability);
+    if !ring.has_in_flight_slots() {
         return;
     }
 
     let _ = render_device.poll(PollType::Poll);
+    let collection_enabled = bridge.0.is_collection_enabled();
+    let valid_period_ns = if collection_enabled {
+        let period_ns = render_queue.get_timestamp_period();
+        if period_ns.is_finite() && period_ns > 0.0 {
+            Some(period_ns)
+        } else {
+            ring.availability = GpuTimingAvailability::Unavailable {
+                reason: GpuTimingUnavailableReason::InvalidTimestampPeriod,
+            };
+            ring.published_availability = Some(ring.availability);
+            bridge.0.publish_availability(ring.availability);
+            None
+        }
+    } else {
+        None
+    };
 
     for slot in &mut ring.slots {
         match slot.state.poll_harvest() {
@@ -687,49 +901,81 @@ fn harvest_gpu_timestamps_system(
                 submission_id,
                 epoch,
             } => {
-                let decoded = slot
-                    .readback_buf
-                    .slice(..)
-                    .get_mapped_range()
-                    .ok()
-                    .and_then(|mapped| {
-                        let bytes: &[u8; 16] = mapped
-                            .get(..TIMESTAMP_BUFFER_BYTES as usize)?
-                            .try_into()
-                            .ok()?;
-                        decode_frame_duration_ms(bytes, period_ns)
-                    });
+                let decoded = valid_period_ns.and_then(|period_ns| {
+                    slot.readback_buf
+                        .slice(..)
+                        .get_mapped_range()
+                        .ok()
+                        .and_then(|mapped| {
+                            let bytes: &[u8; 16] = mapped
+                                .get(..TIMESTAMP_BUFFER_BYTES as usize)?
+                                .try_into()
+                                .ok()?;
+                            decode_frame_duration_ms(bytes, period_ns)
+                        })
+                });
                 slot.readback_buf.unmap();
-                match decoded {
-                    Some(duration_ms) => {
-                        bridge.0.push_completion(submission_id, epoch, duration_ms);
-                    }
-                    None => {
-                        bridge.0.render_invalid.fetch_add(1, Ordering::Relaxed);
+                if collection_enabled {
+                    match decoded {
+                        Some(duration_ms) => {
+                            bridge.0.push_completion(submission_id, epoch, duration_ms);
+                        }
+                        None => {
+                            bridge.0.render_invalid.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
             SlotHarvestAction::FailedRelease => {
-                bridge.0.render_dropped.fetch_add(1, Ordering::Relaxed);
+                if collection_enabled {
+                    bridge.0.render_dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
+
+    bridge
+        .0
+        .set_in_flight_slot_count(ring.in_flight_slot_count());
+}
+
+fn consumer_demands_gpu_timestamps(
+    benchmark: Option<&BenchmarkLaunchConfig>,
+    toggles: Option<&DisplayToggles>,
+    native_profiling: Option<&NativeDiagnosticsProfiling>,
+) -> bool {
+    benchmark.is_some()
+        || toggles.is_some_and(|toggles| toggles.renderer.quality_policy == QualityPolicy::Adaptive)
+        || native_profiling.is_some()
 }
 
 fn sync_gpu_timestamp_epoch_system(
     stage_info: Option<Res<StageInfo>>,
+    benchmark: Option<Res<BenchmarkLaunchConfig>>,
+    toggles: Option<Res<DisplayToggles>>,
+    native_profiling: Option<Res<NativeDiagnosticsProfiling>>,
     bridge: Option<Res<GpuTimestampBridge>>,
     mut collector: ResMut<GpuTimestampCollector>,
 ) {
     if let Some(stage_info) = stage_info {
         collector.sync_scene_epoch(stage_info.activation_generation);
     }
+
+    let demand_enabled = consumer_demands_gpu_timestamps(
+        benchmark.as_deref(),
+        toggles.as_deref(),
+        native_profiling.as_deref(),
+    );
+
     let Some(bridge) = bridge else {
+        let _ = collector.sync_collection_demand(demand_enabled, false);
         return;
     };
 
-    if let Ok(availability) = bridge.0.render_availability.lock() {
-        collector.apply_device_availability(*availability);
+    let has_in_flight = bridge.0.in_flight_slot_count() > 0;
+    let reactivated = collector.sync_collection_demand(demand_enabled, has_in_flight);
+    if reactivated {
+        bridge.0.discard_pending_completions();
     }
 
     let epoch = collector.current_epoch();
@@ -741,14 +987,39 @@ fn sync_gpu_timestamp_epoch_system(
         .0
         .device_epoch
         .store(epoch.device_epoch, Ordering::Release);
+    bridge.0.set_collection_enabled(demand_enabled);
 
-    let render_drops = bridge.0.render_dropped.swap(0, Ordering::AcqRel);
-    if render_drops > 0 {
-        collector.record_render_drops(render_drops);
+    if bridge.0.availability_dirty.swap(false, Ordering::AcqRel)
+        && let Ok(availability) = bridge.0.render_availability.lock()
+    {
+        collector.apply_device_availability(*availability);
+        let updated_epoch = collector.current_epoch();
+        bridge
+            .0
+            .device_epoch
+            .store(updated_epoch.device_epoch, Ordering::Release);
     }
-    let render_invalid = bridge.0.render_invalid.swap(0, Ordering::AcqRel);
-    if render_invalid > 0 {
-        collector.record_render_invalid(render_invalid);
+
+    if bridge.0.render_dropped.load(Ordering::Relaxed) != 0 {
+        let render_drops = bridge.0.render_dropped.swap(0, Ordering::AcqRel);
+        if render_drops > 0 {
+            collector.record_render_drops(render_drops);
+        }
+    }
+    if bridge.0.render_invalid.load(Ordering::Relaxed) != 0 {
+        let render_invalid = bridge.0.render_invalid.swap(0, Ordering::AcqRel);
+        if render_invalid > 0 {
+            collector.record_render_invalid(render_invalid);
+        }
+    }
+
+    if !demand_enabled {
+        bridge.0.discard_pending_completions();
+        return;
+    }
+
+    if bridge.0.pending_completion_count.load(Ordering::Acquire) == 0 {
+        return;
     }
 
     if let Ok(mut queue) = bridge.0.pending_completions.lock() {
@@ -761,14 +1032,20 @@ fn sync_gpu_timestamp_epoch_system(
                     );
                 }
                 TimestampRecordOutcome::RejectedUnavailable
+                | TimestampRecordOutcome::RejectedDisabled
                 | TimestampRecordOutcome::RejectedInvalid => {
                     bevy::log::debug!(
-                        "rejected GPU timestamp submission {submission_id} (availability={:?})",
-                        collector.availability()
+                        "rejected GPU timestamp submission {submission_id} (availability={:?}, state={:?})",
+                        collector.availability(),
+                        collector.collection_state()
                     );
                 }
             }
         }
+        bridge
+            .0
+            .pending_completion_count
+            .store(0, Ordering::Release);
     }
 }
 

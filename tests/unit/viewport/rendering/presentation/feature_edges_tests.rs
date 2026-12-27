@@ -163,81 +163,252 @@ fn rejects_non_triangle_topology_and_non_finite_positions() {
 }
 
 #[test]
-fn segment_budget_pins_selected_outlines_fades_and_uses_hysteretic_fallback() {
+fn segment_budget_admits_ordinary_progressively_and_uses_hysteresis_only_for_pinned_overflow() {
     let mut budget = EdgeSegmentBudget::new(100, 0.75, 0.10);
 
     let low = [
         EdgeOverlayCandidate {
             stable_order: 10,
-            pinned: false,
+            pin_tier: EdgePinTier::Ordinary,
             priority_rank: 0,
+            distance_rank: 0,
             segment_count: 30,
         },
         EdgeOverlayCandidate {
             stable_order: 20,
-            pinned: true,
+            pin_tier: EdgePinTier::Selected,
             priority_rank: 1,
+            distance_rank: 0,
             segment_count: 20,
         },
     ];
-    let alloc_low = budget.allocate(&low, 1.0);
+    let alloc_low = budget.allocate(&low, 1.0, 1);
     assert_eq!(alloc_low.admitted_indices, vec![1, 0]);
     assert_eq!(alloc_low.fade_alpha, 1.0);
     assert!(!alloc_low.grouped_outline_fallback);
 
-    let over = [
+    // Total demand exceeds cap (120 > 100), but pinned demand (40) fits:
+    // progressive admission must NOT cliff-drop ordinary edges or trigger grouped fallback.
+    let ordinary_over = [
         EdgeOverlayCandidate {
             stable_order: 1,
-            pinned: false,
-            priority_rank: 0,
-            segment_count: 80,
-        },
-        EdgeOverlayCandidate {
-            stable_order: 2,
-            pinned: true,
-            priority_rank: 5,
-            segment_count: 40,
-        },
-    ];
-    let alloc_over = budget.allocate(&over, 1.0);
-    assert!(alloc_over.grouped_outline_fallback);
-    assert_eq!(alloc_over.admitted_indices, vec![1]);
-    assert_eq!(alloc_over.fade_alpha, MIN_FADE_ALPHA);
-
-    let band = [
-        EdgeOverlayCandidate {
-            stable_order: 1,
-            pinned: false,
-            priority_rank: 0,
-            segment_count: 55,
-        },
-        EdgeOverlayCandidate {
-            stable_order: 2,
-            pinned: true,
+            pin_tier: EdgePinTier::Ordinary,
             priority_rank: 1,
+            distance_rank: 0,
+            segment_count: 50,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 2,
+            pin_tier: EdgePinTier::Ordinary,
+            priority_rank: 2,
+            distance_rank: 0,
+            segment_count: 30,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 3,
+            pin_tier: EdgePinTier::Selected,
+            priority_rank: 5,
+            distance_rank: 0,
             segment_count: 40,
         },
     ];
-    let alloc_band = budget.allocate(&band, 1.0);
-    assert!(alloc_band.grouped_outline_fallback);
+    let alloc_ordinary_over = budget.allocate(&ordinary_over, 1.0, 1);
+    assert!(!alloc_ordinary_over.grouped_outline_fallback);
+    assert_eq!(alloc_ordinary_over.admitted_indices, vec![2, 0]);
+    assert_eq!(alloc_ordinary_over.allocated_segments, 90);
+    assert_eq!(alloc_ordinary_over.fade_alpha, MIN_FADE_ALPHA);
 
-    let recover = [
+    // Pinned demand overflows cap (120 > 100): enters hysteretic grouped-outline fallback.
+    let pinned_over = [
         EdgeOverlayCandidate {
             stable_order: 1,
-            pinned: false,
+            pin_tier: EdgePinTier::Ordinary,
             priority_rank: 0,
+            distance_rank: 0,
+            segment_count: 10,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 2,
+            pin_tier: EdgePinTier::Hovered,
+            priority_rank: 5,
+            distance_rank: 0,
+            segment_count: 30,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 3,
+            pin_tier: EdgePinTier::Selected,
+            priority_rank: 1,
+            distance_rank: 0,
             segment_count: 45,
         },
         EdgeOverlayCandidate {
-            stable_order: 2,
-            pinned: true,
-            priority_rank: 1,
-            segment_count: 40,
+            stable_order: 4,
+            pin_tier: EdgePinTier::Selected,
+            priority_rank: 2,
+            distance_rank: 0,
+            segment_count: 45,
         },
     ];
-    let alloc_recover = budget.allocate(&recover, 1.0);
+    let alloc_pinned_over = budget.allocate(&pinned_over, 1.0, 2);
+    assert!(alloc_pinned_over.grouped_outline_fallback);
+    assert_eq!(alloc_pinned_over.reserved_outline_segments, 24);
+    assert!(!alloc_pinned_over.collapse_grouped_outline_to_aggregate);
+    // Hovered (30) + top Selected (45) fit in remaining 76; second Selected overflows; Ordinary skipped.
+    assert_eq!(alloc_pinned_over.admitted_indices, vec![1, 2]);
+    assert_eq!(alloc_pinned_over.overflow_pinned_indices, vec![3]);
+    assert_eq!(alloc_pinned_over.allocated_segments, 75);
+
+    // Inside hysteresis band (exit_threshold = 90; pinned = 95 <= 100 but > 90): stays in fallback.
+    let pinned_band = [
+        EdgeOverlayCandidate {
+            stable_order: 2,
+            pin_tier: EdgePinTier::Hovered,
+            priority_rank: 1,
+            distance_rank: 0,
+            segment_count: 50,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 3,
+            pin_tier: EdgePinTier::Selected,
+            priority_rank: 2,
+            distance_rank: 0,
+            segment_count: 45,
+        },
+    ];
+    let alloc_band = budget.allocate(&pinned_band, 1.0, 1);
+    assert!(alloc_band.grouped_outline_fallback);
+    assert_eq!(alloc_band.overflow_pinned_indices, vec![1]);
+
+    // Drops below exit_threshold (pinned = 85 <= 90): exits fallback cleanly.
+    let pinned_recover = [
+        EdgeOverlayCandidate {
+            stable_order: 1,
+            pin_tier: EdgePinTier::Ordinary,
+            priority_rank: 1,
+            distance_rank: 0,
+            segment_count: 10,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 2,
+            pin_tier: EdgePinTier::Selected,
+            priority_rank: 1,
+            distance_rank: 0,
+            segment_count: 85,
+        },
+    ];
+    let alloc_recover = budget.allocate(&pinned_recover, 1.0, 1);
     assert!(!alloc_recover.grouped_outline_fallback);
+    assert_eq!(alloc_recover.admitted_indices, vec![1, 0]);
     assert!(alloc_recover.fade_alpha < 1.0 && alloc_recover.fade_alpha > MIN_FADE_ALPHA);
+}
+
+#[test]
+fn progressive_ordinary_admission_skips_oversized_candidates_and_admits_smaller_ranked_ones() {
+    let mut budget = EdgeSegmentBudget::new(100, 0.75, 0.05);
+    let candidates = [
+        EdgeOverlayCandidate {
+            stable_order: 1,
+            pin_tier: EdgePinTier::Ordinary,
+            priority_rank: 10,
+            distance_rank: 1,
+            segment_count: 70,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 2,
+            pin_tier: EdgePinTier::Ordinary,
+            priority_rank: 20,
+            distance_rank: 2,
+            segment_count: 50,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 3,
+            pin_tier: EdgePinTier::Ordinary,
+            priority_rank: 30,
+            distance_rank: 3,
+            segment_count: 25,
+        },
+    ];
+
+    let alloc = budget.allocate(&candidates, 1.0, 0);
+    assert!(!alloc.grouped_outline_fallback);
+    assert_eq!(alloc.admitted_indices, vec![0, 2]);
+    assert_eq!(alloc.allocated_segments, 95);
+    assert!(alloc.overflow_pinned_indices.is_empty());
+}
+
+#[test]
+fn priority_ordering_ranks_hovered_before_selected_before_ordinary_then_size_and_distance() {
+    let mut budget = EdgeSegmentBudget::new(60, 0.75, 0.05);
+    let candidates = [
+        EdgeOverlayCandidate {
+            stable_order: 1,
+            pin_tier: EdgePinTier::Ordinary,
+            priority_rank: 10,
+            distance_rank: 50,
+            segment_count: 20,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 2,
+            pin_tier: EdgePinTier::Ordinary,
+            priority_rank: 10,
+            distance_rank: 10,
+            segment_count: 20,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 3,
+            pin_tier: EdgePinTier::Selected,
+            priority_rank: 100,
+            distance_rank: 100,
+            segment_count: 20,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 4,
+            pin_tier: EdgePinTier::Hovered,
+            priority_rank: 200,
+            distance_rank: 200,
+            segment_count: 20,
+        },
+    ];
+
+    let alloc = budget.allocate(&candidates, 1.0, 2);
+    // Budget 60 fits 3 of 4: Hovered (3), Selected (2), and the nearer Ordinary (1).
+    assert_eq!(alloc.admitted_indices, vec![3, 2, 1]);
+}
+
+#[test]
+fn pinned_overflow_collapses_grouped_outline_to_single_aggregate_box_when_groups_exceed_cap() {
+    let mut budget = EdgeSegmentBudget::new(36, 0.75, 0.05);
+    let candidates = [
+        EdgeOverlayCandidate {
+            stable_order: 1,
+            pin_tier: EdgePinTier::Hovered,
+            priority_rank: 1,
+            distance_rank: 1,
+            segment_count: 20,
+        },
+        EdgeOverlayCandidate {
+            stable_order: 2,
+            pin_tier: EdgePinTier::Selected,
+            priority_rank: 2,
+            distance_rank: 2,
+            segment_count: 30,
+        },
+    ];
+
+    // 5 groups * 12 = 60 > cap 36 -> collapse to 1 aggregate AABB (12 segments reserved).
+    let alloc = budget.allocate(&candidates, 1.0, 5);
+    assert!(alloc.grouped_outline_fallback);
+    assert!(alloc.collapse_grouped_outline_to_aggregate);
+    assert_eq!(
+        alloc.reserved_outline_segments,
+        GROUPED_OUTLINE_BOX_SEGMENTS
+    );
+    assert_eq!(alloc.admitted_indices, vec![0]);
+    assert_eq!(alloc.overflow_pinned_indices, vec![1]);
+    assert_eq!(
+        alloc.allocated_segments + alloc.reserved_outline_segments,
+        32
+    );
 }
 
 #[test]

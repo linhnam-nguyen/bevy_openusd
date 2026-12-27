@@ -504,6 +504,10 @@ fn save_scene_edit_and_affected_targets(
     let layout = crate::project::storage::ProjectStorageLayout::new(project_root);
     let scene_path = layout.readable_scene_path(manifest.raw(), scene_entry);
     let live = usd_bevy::LiveStage::open_project_document(&scene_path, project_root).unwrap();
+    let expected_preimage = live
+        .canonical_root_baseline()
+        .expect("opened project document must record canonical baseline")
+        .1;
     usd_bevy::authoring::define_prim(&live.stage, &format!("/SceneRoot/{prim_name}"), "Xform")
         .unwrap();
     let updated = crate::project::scene::timeline::save_scene_with_timelines_atomic(
@@ -512,6 +516,7 @@ fn save_scene_edit_and_affected_targets(
         manifest.raw(),
         scene_id,
         &scene_path,
+        expected_preimage,
     )
     .unwrap();
     let mut initial_targets: Vec<crate::cache::ProjectCacheTarget> = updated

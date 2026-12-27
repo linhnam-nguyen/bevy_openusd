@@ -1,12 +1,13 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use openusd::{vt, vt::Value, usd::Stage};
+use openusd::{usd::Stage, vt::Value};
 use usd_project::{SceneId, SceneMemberId};
 use uuid::Uuid;
 
-use super::super::authoring::{
-    read_scene_members, scene_member_path_for_stage, sync_parent_best_effort,
+use super::super::authoring::{read_scene_members, scene_member_path_for_stage};
+use crate::project::scene::timeline::{
+    capture_canonical_file_digest, publish_staged_file_atomic_checked,
 };
 
 /// Update descriptive metadata without changing a managed prim's stable path.
@@ -15,6 +16,7 @@ pub(crate) fn update_display_name_atomic(
     prim_path: &str,
     display_name: &str,
 ) -> Result<()> {
+    let expected_preimage_digest = capture_canonical_file_digest(path)?;
     let path_string = path.to_string_lossy().into_owned();
     let stage = Stage::open(&path_string).context("open managed layer for display-name update")?;
     stage
@@ -33,9 +35,8 @@ pub(crate) fn update_display_name_atomic(
             .root_layer()
             .export(&temporary_string)
             .context("export managed layer after display-name update")?;
-        fs::rename(&temporary_path, path)
+        publish_staged_file_atomic_checked(&temporary_path, path, expected_preimage_digest)
             .context("publish managed layer after display-name update")?;
-        sync_parent_best_effort(path.parent());
         Ok(())
     })();
     if result.is_err() {
@@ -53,6 +54,7 @@ pub(crate) fn update_member_display_name_atomic(
     member_id: SceneMemberId,
     display_name: &str,
 ) -> Result<()> {
+    let expected_preimage_digest = capture_canonical_file_digest(path)?;
     let members = read_scene_members(path, expected_scene_id)?;
     ensure!(
         members.iter().any(|member| member.id == member_id),
@@ -76,9 +78,8 @@ pub(crate) fn update_member_display_name_atomic(
             .root_layer()
             .export(&temporary_string)
             .context("export parent Scene after display-name update")?;
-        fs::rename(&temporary_path, path)
+        publish_staged_file_atomic_checked(&temporary_path, path, expected_preimage_digest)
             .context("publish parent Scene after display-name update")?;
-        sync_parent_best_effort(path.parent());
         Ok(())
     })();
     if result.is_err() {

@@ -5,7 +5,7 @@ use usd_bevy::route::material::{UsdMaterialCache, UsdTextureCache};
 use usd_bevy::{AnimatedPrims, PrimEntities, ProjectionStats};
 
 use super::aggregate::{CacheSnapshot, PhaseMetrics};
-use super::counters::RendererCounters;
+use super::counters::{CounterMeasurementStatus, RendererCounters};
 use super::gpu_timestamps::{GpuTimestampCollector, GpuTimingSnapshot};
 use crate::app::hosts::native::delivery_metrics::NativeDeliveryMetrics;
 use crate::viewport::presentation::EdgeOverlayStats;
@@ -108,6 +108,23 @@ pub fn collect_cache_snapshot_from_world(world: &World) -> CacheSnapshot {
         draw_calls: counters.map_or(0, |c| c.draw_calls),
         rendered_entities: counters.map_or(0, |c| c.rendered_entities),
         rendered_triangles: counters.map_or(0, |c| c.rendered_triangles),
+        submitted_draw_batches: counters.and_then(|c| c.submitted_draw_batches),
+        main_pass_draw_batches: counters.and_then(|c| c.main_pass_draw_batches),
+        shadow_draw_batches: counters.and_then(|c| c.shadow_draw_batches),
+        indirect_draw_batches: counters.and_then(|c| c.indirect_draw_batches),
+        submitted_render_entities: counters.and_then(|c| c.submitted_render_entities),
+        submitted_triangles: counters.and_then(|c| c.submitted_triangles),
+        includes_gpu_indirect_culling: counters.is_some_and(|c| c.includes_gpu_indirect_culling),
+        draw_counter_status: counters.map_or(CounterMeasurementStatus::Unavailable, |c| {
+            c.draw_counter_status
+        }),
+        estimated_visible_mesh_entities: counters.map_or(0, |c| c.estimated_visible_mesh_entities),
+        estimated_visible_triangles: counters.map_or(0, |c| c.estimated_visible_triangles),
+        entity_scan_capped: counters.is_some_and(|c| c.entity_scan_capped),
+        entity_scan_frame_age: counters.map_or(0, |c| c.entity_scan_frame_age),
+        entity_scan_status: counters.map_or(CounterMeasurementStatus::Unavailable, |c| {
+            c.entity_scan_status
+        }),
         edge_segments,
         feature_edge_boundary_segments: edge_stats.map_or(0, |stats| stats.boundary_segments),
         feature_edge_non_manifold_segments: edge_stats

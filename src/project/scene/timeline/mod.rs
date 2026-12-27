@@ -30,10 +30,11 @@ pub(crate) use propagation::{
     retime_scene_member_atomic, save_scene_with_timelines_atomic,
 };
 pub(crate) use publication::{
-    capture_ancestor_preimages, restore_ancestor_preimages, restore_timeline_preimage,
-    sync_file_durable,
+    CanonicalPreimageConflict, capture_ancestor_preimages, capture_canonical_file_digest,
+    publish_staged_file_atomic_checked, restore_ancestor_preimages, restore_timeline_preimage,
+    sync_file_durable, verify_canonical_file_preimage,
 };
-pub(super) use publication::publish_staged_layers_atomic;
+pub(super) use publication::{StagedLayerWrite, publish_staged_layers_atomic};
 pub(crate) use repair::{inspect_project_timeline_repairs, repair_project_timelines_atomic};
 
 pub(super) const TIMELINE_RANGE_MODE_METADATA: &str = "usdhub:timelineRangeMode";

@@ -6,7 +6,10 @@ use usd_project::{SceneId, SceneMember};
 
 use super::super::authoring::{
     author_scene_member_at_path, prepare_scene_for_direct_members, read_scene_members,
-    scene_member_path, sync_parent_best_effort, validate_scene_file,
+    scene_member_path, validate_scene_file,
+};
+use crate::project::scene::timeline::{
+    capture_canonical_file_digest, publish_staged_file_atomic_checked,
 };
 
 /// Replace all authored placements in one Scene with the supplied set.
@@ -16,14 +19,23 @@ pub(crate) fn replace_scene_members_atomic(
     expected_scene_id: SceneId,
     members: &[SceneMember],
 ) -> Result<()> {
+    let expected_preimage_digest = capture_canonical_file_digest(path)?;
     let temporary_path = path.with_file_name(format!(
-        ".{}.replace-{}.tmp.usda", expected_scene_id, uuid::Uuid::new_v4(),
+        ".{}.replace-{}.tmp.usda",
+        expected_scene_id,
+        uuid::Uuid::new_v4(),
     ));
     let result = (|| {
-        prepare_scene_members_replacement(path, &temporary_path, project_root, expected_scene_id,
-            members, &crate::project::scene::timeline::TimelineStageOverrides::default())?;
-        fs::rename(&temporary_path, path).context("publish Scene after placement replacement")?;
-        sync_parent_best_effort(path.parent());
+        prepare_scene_members_replacement(
+            path,
+            &temporary_path,
+            project_root,
+            expected_scene_id,
+            members,
+            &crate::project::scene::timeline::TimelineStageOverrides::default(),
+        )?;
+        publish_staged_file_atomic_checked(&temporary_path, path, expected_preimage_digest)
+            .context("publish Scene after placement replacement")?;
         Ok(())
     })();
     if result.is_err() {
@@ -47,7 +59,8 @@ pub(crate) fn prepare_scene_members_replacement(
     prepare_scene_for_direct_members(&stage)?;
     let mut preserved_offsets = std::collections::HashMap::new();
     for member in &existing {
-        let offset = crate::project::scene::timeline::read_member_reference_offset(&stage, member.id)?;
+        let offset =
+            crate::project::scene::timeline::read_member_reference_offset(&stage, member.id)?;
         if !offset.is_identity() {
             preserved_offsets.insert(member.id, offset);
         }
@@ -99,7 +112,9 @@ pub(crate) fn prepare_scene_members_replacement(
         members,
         overrides,
     )?;
-    stage.root_layer().export(temporary_path.to_string_lossy().as_ref())
+    stage
+        .root_layer()
+        .export(temporary_path.to_string_lossy().as_ref())
         .context("export Scene after placement replacement")?;
     validate_scene_file(temporary_path, expected_scene_id, members)?;
     Ok(())

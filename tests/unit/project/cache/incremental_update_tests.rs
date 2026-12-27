@@ -39,7 +39,9 @@ fn vec3d(x: f64, y: f64, z: f64) -> openusd::gf::Vec3d {
     openusd::gf::Vec3d { x, y, z }
 }
 
-fn init_managed_scene_project(usda: &str) -> Result<(tempfile::TempDir, SceneId, std::path::PathBuf)> {
+fn init_managed_scene_project(
+    usda: &str,
+) -> Result<(tempfile::TempDir, SceneId, std::path::PathBuf)> {
     let dir = tempdir()?;
     usd_git::Repository::init(dir.path())?;
     let scene_id = SceneId::new_v4();
@@ -74,7 +76,11 @@ fn build_and_publish(
     project_root: &Path,
     scene_id: SceneId,
     delta_hint: Option<&SceneDeltaHint>,
-) -> Result<(SceneCacheDescriptorV3, SceneCacheIndex, IncrementalBuildStats)> {
+) -> Result<(
+    SceneCacheDescriptorV3,
+    SceneCacheIndex,
+    IncrementalBuildStats,
+)> {
     let config = default_config_hash();
     let store = SceneCacheStore::new(project_root);
     let generation = store.advance_generation(scene_id, config)?;
@@ -95,8 +101,12 @@ fn build_and_publish(
 
 fn revision_digest(project_root: &Path, scene_id: SceneId) -> Result<HashDigest> {
     Ok(compute_scene_revision_identity(
-        project_root, scene_id, RuntimeProfile::NativeMedium, default_config_hash(),
-    )?.digest())
+        project_root,
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+    )?
+    .digest())
 }
 
 fn save_with_qualified_delta(
@@ -107,7 +117,12 @@ fn save_with_qualified_delta(
 ) -> Result<Option<SceneDeltaHint>> {
     let base = capture_scene_delta_base(project_root, scene_id, live);
     usd_bevy::authoring::save_stage_as(&live.stage, path.to_str().expect("utf8 path"))?;
-    Ok(complete_scene_delta_save(project_root, scene_id, live, base))
+    Ok(complete_scene_delta_save(
+        project_root,
+        scene_id,
+        live,
+        base,
+    ))
 }
 
 fn assert_equivalent_to_full_build(
@@ -281,16 +296,31 @@ fn bim_metadata_edit_updates_semantic_fields_without_rebuilding_geometry() -> Re
     )?;
     let _ = live.drain_change_batch();
     let snapshot = live.snapshot_persisted_changes();
-    assert!(!snapshot.is_empty(), "persisted changes must survive frame drains");
+    assert!(
+        !snapshot.is_empty(),
+        "persisted changes must survive frame drains"
+    );
     let hint = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?
         .expect("BIM metadata interval must qualify");
     let (next_desc, next_index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
 
-    assert!(stats.used_incremental, "BIM metadata edit must use incremental path");
+    assert!(
+        stats.used_incremental,
+        "BIM metadata edit must use incremental path"
+    );
     assert_eq!(stats.metadata_prims_updated, 1);
-    assert_eq!(stats.geometry_prims_rebuilt, 0, "BIM edit must never rebuild geometry");
-    assert_eq!(stats.material_prims_rebuilt, 0, "BIM edit must never rebuild materials");
-    assert_eq!(stats.animation_prims_rebuilt, 0, "BIM edit must never rebuild animations");
+    assert_eq!(
+        stats.geometry_prims_rebuilt, 0,
+        "BIM edit must never rebuild geometry"
+    );
+    assert_eq!(
+        stats.material_prims_rebuilt, 0,
+        "BIM edit must never rebuild materials"
+    );
+    assert_eq!(
+        stats.animation_prims_rebuilt, 0,
+        "BIM edit must never rebuild animations"
+    );
     assert_eq!(stats.geometry_blobs_reused, 2);
     assert_eq!(
         owned_entry(&next_index, "/SceneRoot/GroupA/BoxA").geometry,
@@ -321,9 +351,15 @@ fn transform_only_edit_updates_occurrence_transform_and_reuses_geometry() -> Res
         .expect("ordinary persisted change must qualify");
     let (next_desc, next_index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
 
-    assert!(stats.used_incremental, "transform-only edit must use incremental path");
+    assert!(
+        stats.used_incremental,
+        "transform-only edit must use incremental path"
+    );
     assert_eq!(stats.transform_prims_updated, 1);
-    assert_eq!(stats.geometry_prims_rebuilt, 0, "transform edit must never rebuild geometry");
+    assert_eq!(
+        stats.geometry_prims_rebuilt, 0,
+        "transform edit must never rebuild geometry"
+    );
     assert_eq!(stats.geometry_blobs_reused, 2);
     assert_ne!(
         owned_entry(&next_index, "/SceneRoot/GroupA/BoxA").transform,
@@ -360,9 +396,18 @@ fn localized_geometry_edit_rebuilds_only_affected_mesh_and_reuses_unchanged_blob
         .expect("ordinary persisted change must qualify");
     let (next_desc, next_index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
 
-    assert!(stats.used_incremental, "single-prim geometry edit must use incremental path");
-    assert_eq!(stats.geometry_prims_rebuilt, 1, "only edited mesh must be re-extracted");
-    assert_eq!(stats.geometry_blobs_reused, 1, "unchanged mesh blob must be reused");
+    assert!(
+        stats.used_incremental,
+        "single-prim geometry edit must use incremental path"
+    );
+    assert_eq!(
+        stats.geometry_prims_rebuilt, 1,
+        "only edited mesh must be re-extracted"
+    );
+    assert_eq!(
+        stats.geometry_blobs_reused, 1,
+        "unchanged mesh blob must be reused"
+    );
     assert_ne!(
         owned_entry(&next_index, "/SceneRoot/GroupA/BoxA").geometry,
         owned_entry(&base_index, "/SceneRoot/GroupA/BoxA").geometry
@@ -392,8 +437,14 @@ fn material_shader_edit_rebuilds_material_without_reextracting_geometry() -> Res
         .expect("ordinary persisted change must qualify");
     let (next_desc, next_index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
 
-    assert!(stats.used_incremental, "material shader edit must use incremental path");
-    assert_eq!(stats.geometry_prims_rebuilt, 0, "material edit must never rebuild geometry");
+    assert!(
+        stats.used_incremental,
+        "material shader edit must use incremental path"
+    );
+    assert_eq!(
+        stats.geometry_prims_rebuilt, 0,
+        "material edit must never rebuild geometry"
+    );
     assert_eq!(stats.geometry_blobs_reused, 2);
     assert!(stats.material_prims_rebuilt >= 1);
     assert_ne!(
@@ -423,12 +474,18 @@ fn animation_only_edit_rebuilds_animation_blob_and_reuses_static_geometry() -> R
     let attr = live
         .stage
         .attribute(sdf::path("/SceneRoot/ArmRoot/Anim.translations")?)?;
-    attr.set_at(Value::Vec3fVec(vec![vec3f(0.0, 7.5, 0.0)]), TimeCode::new(10.0))?;
+    attr.set_at(
+        Value::Vec3fVec(vec![vec3f(0.0, 7.5, 0.0)]),
+        TimeCode::new(10.0),
+    )?;
     let hint = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?
         .expect("ordinary persisted change must qualify");
     let (next_desc, next_index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
 
-    assert!(stats.used_incremental, "animation-only edit must use incremental path");
+    assert!(
+        stats.used_incremental,
+        "animation-only edit must use incremental path"
+    );
     assert_eq!(
         stats.geometry_prims_rebuilt, 0,
         "animation edit must never re-extract static geometry"
@@ -484,16 +541,27 @@ fn structural_add_uses_conservative_full_build_with_identical_output() -> Result
         base_revision_identity: base_desc.revision_identity,
         result_revision_identity: Some(revision_digest(dir.path(), scene_id)?),
         changes: vec![usd_bevy::StageChange {
-            resynced: vec!["/SceneRoot/GroupA/BoxC".to_owned()], changed_info: vec![],
+            resynced: vec!["/SceneRoot/GroupA/BoxC".to_owned()],
+            changed_info: vec![],
         }],
         truncated: false,
     };
     let hint = hint.unwrap_or(structural);
     let (next_desc, next_index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
 
-    assert!(!stats.used_incremental, "unqualified structural edit requires full rebuild");
-    assert_eq!(stats.fallback_reason, Some(FullRebuildReason::StructuralResync));
-    assert!(owned_entry(&next_index, "/SceneRoot/GroupA/BoxC").geometry.is_some());
+    assert!(
+        !stats.used_incremental,
+        "unqualified structural edit requires full rebuild"
+    );
+    assert_eq!(
+        stats.fallback_reason,
+        Some(FullRebuildReason::StructuralResync)
+    );
+    assert!(
+        owned_entry(&next_index, "/SceneRoot/GroupA/BoxC")
+            .geometry
+            .is_some()
+    );
     assert_eq!(
         owned_entry(&next_index, "/SceneRoot/GroupB/BoxB").geometry,
         owned_entry(&base_index, "/SceneRoot/GroupB/BoxB").geometry
@@ -559,7 +627,10 @@ fn unknown_property_and_root_resync_fall_back_conservatively_to_full_build() -> 
     let (third_desc, third_index, third_stats) =
         build_and_publish(dir.path(), scene_id, Some(&root_hint))?;
     assert!(!third_stats.used_incremental);
-    assert_eq!(third_stats.fallback_reason, Some(FullRebuildReason::RootResync));
+    assert_eq!(
+        third_stats.fallback_reason,
+        Some(FullRebuildReason::RootResync)
+    );
     assert_equivalent_to_full_build(dir.path(), scene_id, third_desc.generation, &third_index)?;
     Ok(())
 }
@@ -617,7 +688,10 @@ fn missing_or_corrupt_base_revision_falls_back_to_full_build_cleanly() -> Result
         .expect("ordinary persisted change must qualify");
     let (next_desc, next_index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
 
-    assert!(!stats.used_incremental, "corrupt base revision must fall back to full build");
+    assert!(
+        !stats.used_incremental,
+        "corrupt base revision must fall back to full build"
+    );
     assert_eq!(
         stats.fallback_reason,
         Some(FullRebuildReason::MissingBaseRevision)
@@ -716,7 +790,12 @@ fn parent_scene_dependency_propagation_does_not_copy_child_geometry() -> Result<
         owned_entry(&next_child_index, "/SceneRoot/GroupA/BoxA").geometry,
         owned_entry(&base_child_index, "/SceneRoot/GroupA/BoxA").geometry
     );
-    assert_equivalent_to_full_build(dir.path(), child_id, next_child_desc.generation, &next_child_index)?;
+    assert_equivalent_to_full_build(
+        dir.path(),
+        child_id,
+        next_child_desc.generation,
+        &next_child_index,
+    )?;
 
     let parent_identity = compute_scene_revision_identity(
         dir.path(),
@@ -725,7 +804,10 @@ fn parent_scene_dependency_propagation_does_not_copy_child_geometry() -> Result<
         default_config_hash(),
     )?;
     let (next_parent_desc, next_parent_index, _) = build_and_publish(dir.path(), parent_id, None)?;
-    assert_eq!(next_parent_desc.revision_identity, Some(parent_identity.digest()));
+    assert_eq!(
+        next_parent_desc.revision_identity,
+        Some(parent_identity.digest())
+    );
     assert!(
         next_parent_index
             .entries
@@ -741,22 +823,38 @@ fn external_change_before_open_uses_actual_base_not_retained_pointer() -> Result
     let (dir, scene_id, path) = init_managed_scene_project(TWO_BOX_SCENE_USDA)?;
     let (a, a_index, _) = build_and_publish(dir.path(), scene_id, None)?;
     let external = usd_bevy::LiveStage::open_document(&path)?;
-    usd_bevy::authoring::set_attribute(&external.stage, "/SceneRoot/GroupB/BoxB", "points",
-        "point3f[]", Value::Vec3fVec(vec![vec3f(2.0, -2.0, 0.0), vec3f(6.0, -2.0, 0.0),
-            vec3f(6.0, 2.0, 0.0), vec3f(2.0, 2.0, 0.0)]))?;
+    usd_bevy::authoring::set_attribute(
+        &external.stage,
+        "/SceneRoot/GroupB/BoxB",
+        "points",
+        "point3f[]",
+        Value::Vec3fVec(vec![
+            vec3f(2.0, -2.0, 0.0),
+            vec3f(6.0, -2.0, 0.0),
+            vec3f(6.0, 2.0, 0.0),
+            vec3f(2.0, 2.0, 0.0),
+        ]),
+    )?;
     usd_bevy::authoring::save_stage_as(&external.stage, path.to_str().expect("utf8 path"))?;
     let b = revision_digest(dir.path(), scene_id)?;
     assert_ne!(a.revision_identity, Some(b));
     let live = usd_bevy::LiveStage::open_document(&path)?;
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupA/BoxA", "bim:fireRating",
-        "string", Value::String("120min".to_owned()))?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupA/BoxA",
+        "bim:fireRating",
+        "string",
+        Value::String("120min".to_owned()),
+    )?;
     let hint = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?
         .expect("B is the actual persisted notice base");
     assert_eq!(hint.base_revision_identity, Some(b));
     let (c, index, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
     assert!(!stats.used_incremental, "no retained B artifact exists");
-    assert_ne!(owned_entry(&index, "/SceneRoot/GroupB/BoxB").geometry,
-        owned_entry(&a_index, "/SceneRoot/GroupB/BoxB").geometry);
+    assert_ne!(
+        owned_entry(&index, "/SceneRoot/GroupB/BoxB").geometry,
+        owned_entry(&a_index, "/SceneRoot/GroupB/BoxB").geometry
+    );
     assert_equivalent_to_full_build(dir.path(), scene_id, c.generation, &index)
 }
 
@@ -765,13 +863,27 @@ fn consecutive_saves_merge_exact_intervals_and_reject_wrong_result() -> Result<(
     let (dir, scene_id, path) = init_managed_scene_project(TWO_BOX_SCENE_USDA)?;
     let (a, a_index, _) = build_and_publish(dir.path(), scene_id, None)?;
     let live = usd_bevy::LiveStage::open_document(&path)?;
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupA/BoxA", "points",
-        "point3f[]", Value::Vec3fVec(vec![vec3f(-2.0, -2.0, 0.0), vec3f(2.0, -2.0, 0.0),
-            vec3f(2.0, 2.0, 0.0), vec3f(-2.0, 2.0, 0.0)]))?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupA/BoxA",
+        "points",
+        "point3f[]",
+        Value::Vec3fVec(vec![
+            vec3f(-2.0, -2.0, 0.0),
+            vec3f(2.0, -2.0, 0.0),
+            vec3f(2.0, 2.0, 0.0),
+            vec3f(-2.0, 2.0, 0.0),
+        ]),
+    )?;
     let ab = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?
         .expect("first persisted interval");
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupB/BoxB", "xformOp:translate",
-        "double3", Value::Vec3d(vec3d(20.0, 0.0, 0.0)))?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupB/BoxB",
+        "xformOp:translate",
+        "double3",
+        Value::Vec3d(vec3d(20.0, 0.0, 0.0)),
+    )?;
     let bc = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?
         .expect("second persisted interval on the same live stage");
     assert_eq!(ab.base_revision_identity, a.revision_identity);
@@ -787,11 +899,18 @@ fn consecutive_saves_merge_exact_intervals_and_reject_wrong_result() -> Result<(
     // first so exact C reuse cannot mask the mismatch test.
     let (c, index, stats) = build_and_publish(dir.path(), scene_id, Some(&ab))?;
     assert!(!stats.used_incremental);
-    assert_eq!(stats.fallback_reason, Some(FullRebuildReason::UnqualifiedChangeChain));
-    assert_ne!(owned_entry(&index, "/SceneRoot/GroupA/BoxA").geometry,
-        owned_entry(&a_index, "/SceneRoot/GroupA/BoxA").geometry);
-    assert_ne!(owned_entry(&index, "/SceneRoot/GroupB/BoxB").transform,
-        owned_entry(&a_index, "/SceneRoot/GroupB/BoxB").transform);
+    assert_eq!(
+        stats.fallback_reason,
+        Some(FullRebuildReason::UnqualifiedChangeChain)
+    );
+    assert_ne!(
+        owned_entry(&index, "/SceneRoot/GroupA/BoxA").geometry,
+        owned_entry(&a_index, "/SceneRoot/GroupA/BoxA").geometry
+    );
+    assert_ne!(
+        owned_entry(&index, "/SceneRoot/GroupB/BoxB").transform,
+        owned_entry(&a_index, "/SceneRoot/GroupB/BoxB").transform
+    );
     assert_equivalent_to_full_build(dir.path(), scene_id, c.generation, &index)?;
     Ok(())
 }
@@ -801,20 +920,36 @@ fn consecutive_save_chain_reuses_original_base_without_intermediate_build() -> R
     let (dir, scene_id, path) = init_managed_scene_project(TWO_BOX_SCENE_USDA)?;
     let (_, a, _) = build_and_publish(dir.path(), scene_id, None)?;
     let live = usd_bevy::LiveStage::open_document(&path)?;
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupA/BoxA", "points",
-        "point3f[]", Value::Vec3fVec(vec![vec3f(-2.0, -2.0, 0.0), vec3f(2.0, -2.0, 0.0),
-            vec3f(2.0, 2.0, 0.0), vec3f(-2.0, 2.0, 0.0)]))?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupA/BoxA",
+        "points",
+        "point3f[]",
+        Value::Vec3fVec(vec![
+            vec3f(-2.0, -2.0, 0.0),
+            vec3f(2.0, -2.0, 0.0),
+            vec3f(2.0, 2.0, 0.0),
+            vec3f(-2.0, 2.0, 0.0),
+        ]),
+    )?;
     let ab = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?;
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupB/BoxB", "xformOp:translate",
-        "double3", Value::Vec3d(vec3d(25.0, 0.0, 0.0)))?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupB/BoxB",
+        "xformOp:translate",
+        "double3",
+        Value::Vec3d(vec3d(25.0, 0.0, 0.0)),
+    )?;
     let bc = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?;
     let ac = SceneDeltaHint::coalesce(ab, bc).expect("adjacent intervals");
     let (c, index, stats) = build_and_publish(dir.path(), scene_id, Some(&ac))?;
     assert!(stats.used_incremental);
     assert_eq!(stats.geometry_prims_rebuilt, 1);
     assert_eq!(stats.geometry_blobs_reused, 1);
-    assert_eq!(owned_entry(&index, "/SceneRoot/GroupB/BoxB").geometry,
-        owned_entry(&a, "/SceneRoot/GroupB/BoxB").geometry);
+    assert_eq!(
+        owned_entry(&index, "/SceneRoot/GroupB/BoxB").geometry,
+        owned_entry(&a, "/SceneRoot/GroupB/BoxB").geometry
+    );
     assert_equivalent_to_full_build(dir.path(), scene_id, c.generation, &index)
 }
 
@@ -824,15 +959,62 @@ fn external_change_after_open_invalidates_persisted_notice_baseline() -> Result<
     let (_, _, _) = build_and_publish(dir.path(), scene_id, None)?;
     let live = usd_bevy::LiveStage::open_document(&path)?;
     let external = usd_bevy::LiveStage::open_document(&path)?;
-    usd_bevy::authoring::set_attribute(&external.stage, "/SceneRoot/GroupB/BoxB", "xformOp:translate",
-        "double3", Value::Vec3d(vec3d(42.0, 0.0, 0.0)))?;
+    usd_bevy::authoring::set_attribute(
+        &external.stage,
+        "/SceneRoot/GroupB/BoxB",
+        "xformOp:translate",
+        "double3",
+        Value::Vec3d(vec3d(42.0, 0.0, 0.0)),
+    )?;
     usd_bevy::authoring::save_stage_as(&external.stage, path.to_str().expect("utf8 path"))?;
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupA/BoxA", "bim:fireRating",
-        "string", Value::String("180min".to_owned()))?;
+    let external_bytes = fs::read(&path)?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupA/BoxA",
+        "bim:fireRating",
+        "string",
+        Value::String("180min".to_owned()),
+    )?;
     assert!(capture_scene_delta_base(dir.path(), scene_id, &live).is_none());
-    // This test checks cache admission, not policy for resolving canonical
-    // editor write conflicts. Preserve the existing save behavior.
-    Ok(())
+
+    // Canonical save rejects the stale baseline rather than clobbering external
+    // bytes on disk, while reopening re-establishes a valid baseline for both
+    // canonical persistence and incremental cache-delta qualification.
+    let manifest = ManifestStore::read_validated(dir.path())?;
+    let stale_baseline = live
+        .canonical_root_baseline()
+        .expect("opened stage has canonical baseline")
+        .1;
+    let conflict = crate::project::scene::timeline::save_scene_with_timelines_atomic(
+        &live.stage,
+        dir.path(),
+        manifest.raw(),
+        scene_id,
+        &path,
+        stale_baseline,
+    )
+    .expect_err("externally modified canonical scene must reject stale save");
+    assert!(
+        conflict
+            .downcast_ref::<crate::project::scene::timeline::CanonicalPreimageConflict>()
+            .is_some()
+    );
+    assert_eq!(fs::read(&path)?, external_bytes);
+
+    let (_, _, _) = build_and_publish(dir.path(), scene_id, None)?;
+    let reloaded = usd_bevy::LiveStage::open_document(&path)?;
+    usd_bevy::authoring::set_attribute(
+        &reloaded.stage,
+        "/SceneRoot/GroupA/BoxA",
+        "bim:fireRating",
+        "string",
+        Value::String("180min".to_owned()),
+    )?;
+    let hint = save_with_qualified_delta(dir.path(), scene_id, &path, &reloaded)?
+        .expect("reloaded stage save must qualify cache delta");
+    let (gen_after, index_after, stats) = build_and_publish(dir.path(), scene_id, Some(&hint))?;
+    assert!(stats.used_incremental);
+    assert_equivalent_to_full_build(dir.path(), scene_id, gen_after.generation, &index_after)
 }
 
 #[test]
@@ -850,35 +1032,60 @@ fn removed_shared_material_subtree_cannot_reuse_old_consumer_payload() -> Result
         base_revision_identity: a.revision_identity,
         result_revision_identity: Some(revision_digest(dir.path(), scene_id)?),
         changes: vec![usd_bevy::StageChange {
-            resynced: vec!["/SceneRoot/Looks/MatA".to_owned()], changed_info: vec![],
+            resynced: vec!["/SceneRoot/Looks/MatA".to_owned()],
+            changed_info: vec![],
         }],
         truncated: false,
     };
     let (b, index_b, stats) = build_and_publish(dir.path(), scene_id, Some(&structural))?;
     assert!(!stats.used_incremental);
-    assert!(owned_entry(&index_a, "/SceneRoot/GroupA/BoxA").material.is_some());
+    assert!(
+        owned_entry(&index_a, "/SceneRoot/GroupA/BoxA")
+            .material
+            .is_some()
+    );
     assert_equivalent_to_full_build(dir.path(), scene_id, b.generation, &index_b)
 }
 
 #[test]
 fn managed_timeline_save_qualifies_persisted_metadata_interval() -> Result<()> {
     // Explicit user range is preserved by the real canonical Scene save owner.
-    let source = TWO_BOX_SCENE_USDA.replace("    upAxis = \"Y\"", "    upAxis = \"Y\"\n    startTimeCode = 0\n    endTimeCode = 10");
+    let source = TWO_BOX_SCENE_USDA.replace(
+        "    upAxis = \"Y\"",
+        "    upAxis = \"Y\"\n    startTimeCode = 0\n    endTimeCode = 10",
+    );
     let (dir, scene_id, path) = init_managed_scene_project(&source)?;
     let (a, _, _) = build_and_publish(dir.path(), scene_id, None)?;
     let live = usd_bevy::LiveStage::open_document(&path)?;
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupA/BoxA", "bim:fireRating",
-        "string", Value::String("120min".to_owned()))?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupA/BoxA",
+        "bim:fireRating",
+        "string",
+        Value::String("120min".to_owned()),
+    )?;
     assert!(live.try_freeze_authoring());
     let base = capture_scene_delta_base(dir.path(), scene_id, &live);
     let manifest = ManifestStore::read_validated(dir.path())?;
+    let expected_preimage = live
+        .canonical_root_baseline()
+        .expect("opened stage has canonical baseline")
+        .1;
     let result = crate::project::scene::timeline::save_scene_with_timelines_atomic(
-        &live.stage, dir.path(), manifest.raw(), scene_id, &path,
+        &live.stage,
+        dir.path(),
+        manifest.raw(),
+        scene_id,
+        &path,
+        expected_preimage,
     );
     // The production helper is deliberately called only after canonical success.
     let hint = match result {
         Ok(_) => complete_scene_delta_save(dir.path(), scene_id, &live, base),
-        Err(error) => { live.unfreeze_authoring(); return Err(error); }
+        Err(error) => {
+            live.unfreeze_authoring();
+            return Err(error);
+        }
     };
     live.unfreeze_authoring();
     let hint = hint.expect("metadata save with preserved source interval must qualify");
@@ -894,12 +1101,21 @@ fn incompatible_or_missing_interval_is_never_used_for_sparse_build() -> Result<(
     let (dir, scene_id, path) = init_managed_scene_project(TWO_BOX_SCENE_USDA)?;
     let (a, _, _) = build_and_publish(dir.path(), scene_id, None)?;
     let live = usd_bevy::LiveStage::open_document(&path)?;
-    usd_bevy::authoring::set_attribute(&live.stage, "/SceneRoot/GroupA/BoxA", "bim:fireRating",
-        "string", Value::String("120min".to_owned()))?;
+    usd_bevy::authoring::set_attribute(
+        &live.stage,
+        "/SceneRoot/GroupA/BoxA",
+        "bim:fireRating",
+        "string",
+        Value::String("120min".to_owned()),
+    )?;
     let hint = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?
         .expect("ordinary persisted interval");
-    let target = compute_scene_revision_identity(dir.path(), scene_id,
-        RuntimeProfile::NativeMedium, default_config_hash())?;
+    let target = compute_scene_revision_identity(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+    )?;
     let base = ImmutableRevisionStore::new(dir.path())
         .load_verified_revision_by_key(&a.revision_identity.expect("base digest").to_hex(), None)?
         .expect("verified retained base");
@@ -913,6 +1129,9 @@ fn incompatible_or_missing_interval_is_never_used_for_sparse_build() -> Result<(
     unknown.result_revision_identity = None;
     let (b, index, stats) = build_and_publish(dir.path(), scene_id, Some(&unknown))?;
     assert!(!stats.used_incremental);
-    assert_eq!(stats.fallback_reason, Some(FullRebuildReason::UnqualifiedChangeChain));
+    assert_eq!(
+        stats.fallback_reason,
+        Some(FullRebuildReason::UnqualifiedChangeChain)
+    );
     assert_equivalent_to_full_build(dir.path(), scene_id, b.generation, &index)
 }

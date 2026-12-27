@@ -2080,6 +2080,36 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/app/native_delivery_metrics_tests.rs"
+    },
+    {
+      "owner_file": "src/project/models/closure_staging.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/project/models/closure_staging_tests.rs"
+    },
+    {
+      "owner_file": "crates/usd_bevy/src/route/gpu_instancing/spatial_chunks.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "crates/usd_bevy/tests/unit/route/spatial_chunks_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/rendering/residency/visual_composition.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/residency/visual_composition_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/rendering/residency/visual_lod.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/residency/visual_lod_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/rendering/residency/generated_lod.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/residency/generated_lod_tests.rs"
     }
   ],
   "generated_sources": [

@@ -17,6 +17,11 @@ const DEFAULT_HYSTERESIS_MARGIN_RATIO: f32 = 0.05;
 const MIN_FADE_ALPHA: f32 = 0.35;
 const COPLANAR_DOT_EPSILON: f32 = 1.0e-5;
 const MIN_TRIANGLE_CROSS_LEN_SQ: f32 = 1.0e-24;
+/// Number of line segments in a single world-space AABB wireframe outline.
+pub(super) const GROUPED_OUTLINE_BOX_SEGMENTS: usize = 12;
+/// Hard upper bound on individual per-group AABB outlines before collapsing
+/// into a single aggregate world-space outline box.
+pub(super) const MAX_GROUPED_OUTLINE_GROUPS: usize = 64;
 
 /// Geometric classification of an extracted engineering feature edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -273,15 +278,32 @@ fn build_line_list_mesh(positions: &[[f32; 3]], segments: &[FeatureEdgeSegment])
     edge_mesh
 }
 
+/// Structured visual priority tier for edge overlay budget admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum EdgePinTier {
+    Hovered = 0,
+    Selected = 1,
+    Ordinary = 2,
+}
+
+impl EdgePinTier {
+    #[must_use]
+    pub(super) const fn is_pinned(self) -> bool {
+        matches!(self, Self::Hovered | Self::Selected)
+    }
+}
+
 /// One candidate mesh overlay competing for the per-view edge segment budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EdgeOverlayCandidate {
-    /// Stable deterministic tie-breaking key (e.g. entity index order).
+    /// Stable deterministic tie-breaking key (e.g. `entity.to_bits()`).
     pub(super) stable_order: u64,
-    /// Selected or hovered outlines are pinned ahead of background meshes.
-    pub(super) pinned: bool,
-    /// Smaller rank indicates higher visual priority.
+    /// Structured visual priority tier (`Hovered` > `Selected` > `Ordinary`).
+    pub(super) pin_tier: EdgePinTier,
+    /// Smaller rank indicates larger camera-projected screen-space diameter.
     pub(super) priority_rank: u32,
+    /// Smaller rank indicates nearer distance to the active camera.
+    pub(super) distance_rank: u32,
     pub(super) segment_count: usize,
 }
 
@@ -289,20 +311,24 @@ pub(super) struct EdgeOverlayCandidate {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct EdgeBudgetAllocation {
     pub(super) admitted_indices: Vec<usize>,
+    pub(super) overflow_pinned_indices: Vec<usize>,
     pub(super) allocated_segments: usize,
     pub(super) total_requested_segments: usize,
+    pub(super) pinned_requested_segments: usize,
+    pub(super) reserved_outline_segments: usize,
+    pub(super) collapse_grouped_outline_to_aggregate: bool,
     pub(super) fade_alpha: f32,
     pub(super) grouped_outline_fallback: bool,
 }
 
-/// Bounded per-view segment budget with pinned-target priority, deterministic
-/// tie-breaking, smooth fade, and hysteretic grouped-outline fallback.
+/// Bounded per-view segment budget with tiered priority, progressive ordinary
+/// admission, smooth fade, and hysteretic pinned grouped-outline fallback.
 #[derive(Debug, Clone)]
-pub(in crate::viewport::presentation) struct EdgeSegmentBudget {
+pub(super) struct EdgeSegmentBudget {
     max_segments: usize,
     fade_start_ratio: f32,
     hysteresis_margin_ratio: f32,
-    in_fallback: bool,
+    in_pinned_fallback: bool,
 }
 
 impl Default for EdgeSegmentBudget {
@@ -317,7 +343,7 @@ impl Default for EdgeSegmentBudget {
 
 impl EdgeSegmentBudget {
     #[must_use]
-    pub(in crate::viewport::presentation) fn new(
+    pub(super) fn new(
         max_segments: usize,
         fade_start_ratio: f32,
         hysteresis_margin_ratio: f32,
@@ -326,7 +352,7 @@ impl EdgeSegmentBudget {
             max_segments: max_segments.max(1),
             fade_start_ratio: fade_start_ratio.clamp(0.1, 0.99),
             hysteresis_margin_ratio: hysteresis_margin_ratio.clamp(0.01, 0.25),
-            in_fallback: false,
+            in_pinned_fallback: false,
         }
     }
 
@@ -341,8 +367,8 @@ impl EdgeSegmentBudget {
     }
 
     #[must_use]
-    pub(super) fn is_in_fallback(&self) -> bool {
-        self.in_fallback
+    pub(super) fn is_in_pinned_fallback(&self) -> bool {
+        self.in_pinned_fallback
     }
 
     #[must_use]
@@ -364,63 +390,108 @@ impl EdgeSegmentBudget {
     }
 
     /// Allocates edge overlay slots under `effective_cap = max_segments * scale`.
+    ///
+    /// Pinned targets (`Hovered`, then `Selected`) are admitted first. When
+    /// total demand exceeds `effective_cap` without pinned overflow, ordinary
+    /// candidates are admitted progressively in ranked order rather than
+    /// cliff-dropping all ordinary edges. Grouped-outline fallback activates
+    /// with hysteresis only when pinned demand itself overflows capacity.
     pub(super) fn allocate(
         &mut self,
         candidates: &[EdgeOverlayCandidate],
         budget_scale: f32,
+        pinned_group_count: usize,
     ) -> EdgeBudgetAllocation {
         let effective_cap = self.effective_cap(budget_scale);
         let total_requested_segments: usize = candidates
             .iter()
             .map(|candidate| candidate.segment_count)
             .sum();
+        let pinned_requested_segments: usize = candidates
+            .iter()
+            .filter(|candidate| candidate.pin_tier.is_pinned())
+            .map(|candidate| candidate.segment_count)
+            .sum();
 
         let exit_threshold =
             ((effective_cap as f32) * (1.0 - self.hysteresis_margin_ratio)).floor() as usize;
-        if total_requested_segments > effective_cap {
-            self.in_fallback = true;
-        } else if total_requested_segments <= exit_threshold {
-            self.in_fallback = false;
+        if pinned_requested_segments > effective_cap {
+            self.in_pinned_fallback = true;
+        } else if pinned_requested_segments <= exit_threshold {
+            self.in_pinned_fallback = false;
         }
 
         let mut order: Vec<usize> = (0..candidates.len()).collect();
         order.sort_by(|&left_idx, &right_idx| {
             let left = &candidates[left_idx];
             let right = &candidates[right_idx];
-            right
-                .pinned
-                .cmp(&left.pinned)
+            left.pin_tier
+                .cmp(&right.pin_tier)
                 .then_with(|| left.priority_rank.cmp(&right.priority_rank))
+                .then_with(|| left.distance_rank.cmp(&right.distance_rank))
                 .then_with(|| left.stable_order.cmp(&right.stable_order))
         });
 
+        let (reserved_outline_segments, collapse_grouped_outline_to_aggregate) = if self
+            .in_pinned_fallback
+        {
+            let bounded_groups = pinned_group_count.clamp(1, MAX_GROUPED_OUTLINE_GROUPS);
+            let per_group_segments = bounded_groups.saturating_mul(GROUPED_OUTLINE_BOX_SEGMENTS);
+            if per_group_segments <= effective_cap {
+                (per_group_segments, false)
+            } else if GROUPED_OUTLINE_BOX_SEGMENTS <= effective_cap {
+                (GROUPED_OUTLINE_BOX_SEGMENTS, true)
+            } else {
+                (0, true)
+            }
+        } else {
+            (0, false)
+        };
+
+        let detail_cap = if !self.in_pinned_fallback {
+            effective_cap
+        } else if pinned_requested_segments > effective_cap {
+            effective_cap.saturating_sub(reserved_outline_segments)
+        } else {
+            // Inside the hysteresis exit band, bound individual pinned detail
+            // so overflowing targets remain represented by grouped outlines
+            // until demand drops below `exit_threshold`.
+            exit_threshold.min(effective_cap.saturating_sub(reserved_outline_segments))
+        };
+
+        let mut remaining = detail_cap;
         let mut admitted_indices = Vec::new();
+        let mut overflow_pinned_indices = Vec::new();
         let mut allocated_segments = 0usize;
 
         for idx in order {
             let candidate = &candidates[idx];
-            if self.in_fallback && !candidate.pinned {
+            if self.in_pinned_fallback && !candidate.pin_tier.is_pinned() {
                 continue;
             }
-            if allocated_segments.saturating_add(candidate.segment_count) <= effective_cap {
+            if candidate.segment_count <= remaining {
+                remaining = remaining.saturating_sub(candidate.segment_count);
                 allocated_segments = allocated_segments.saturating_add(candidate.segment_count);
                 admitted_indices.push(idx);
-            } else if candidate.pinned && admitted_indices.is_empty() {
-                // Always retain at least the highest-priority pinned outline
-                // even if a single selected mesh exceeds the soft cap.
-                allocated_segments = allocated_segments.saturating_add(candidate.segment_count);
-                admitted_indices.push(idx);
+            } else if candidate.pin_tier.is_pinned() {
+                overflow_pinned_indices.push(idx);
             }
         }
 
         let fade_alpha = self.fade_alpha_for_total(total_requested_segments, budget_scale);
+        let grouped_outline_fallback =
+            self.in_pinned_fallback && !overflow_pinned_indices.is_empty();
 
         EdgeBudgetAllocation {
             admitted_indices,
+            overflow_pinned_indices,
             allocated_segments,
             total_requested_segments,
+            pinned_requested_segments,
+            reserved_outline_segments,
+            collapse_grouped_outline_to_aggregate,
             fade_alpha,
-            grouped_outline_fallback: self.in_fallback,
+            grouped_outline_fallback,
         }
     }
 }

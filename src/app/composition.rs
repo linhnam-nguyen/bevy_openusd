@@ -448,6 +448,7 @@ pub(crate) fn configure_product_services(
             crate::diagnostics::performance::collect_renderer_counters_system,
         );
     crate::diagnostics::performance::gpu_timestamps::install(app);
+    crate::diagnostics::performance::counters::install_render_telemetry(app);
 
     let benchmark_scenario = launch_options
         .benchmark_scenario

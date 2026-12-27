@@ -3,8 +3,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use bevy::asset::AssetEvent;
+use bevy::asset::{AssetEvent, AssetId};
 use bevy::ecs::system::SystemState;
+use bevy::mesh::{Mesh, Mesh3d};
 use bevy::prelude::{Assets, Entity, Mat4, Mut, Res, Vec3, World};
 use viewport_protocol::RenderMode;
 
@@ -19,7 +20,12 @@ use super::{
     SectionClipDiagnostics, SectionClipMaterial, SectionClipPresentationKey,
     SectionClipProjectionState, SectionClipSystemParam, SectionClipUniform, SurfaceVariantKey,
 };
+use crate::cache::render_derivative::RenderDerivativeIndex;
 use crate::viewport::presentation::ViewerSettingsState;
+use crate::viewport::presentation::material::{
+    MaterialTransparencyRestoreParams, requires_canonical_triangle_order,
+    restore_transparent_derivative_meshes,
+};
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
 
@@ -54,7 +60,9 @@ pub(crate) fn sync_section_box_clipping(
     world: &mut World,
     system: &mut SystemState<ClipSyncParams>,
     geometry_changes: &mut SystemState<super::geometry_commit::GeometryChanges<'static, 'static>>,
+    material_transparency: &mut SystemState<MaterialTransparencyRestoreParams<'static, 'static>>,
 ) {
+    restore_transparent_derivative_meshes(world, material_transparency);
     let source_stage = world
         .get_non_send::<usd_bevy::LiveStage>()
         .map(|stage| stage.stage_identity());
@@ -98,6 +106,7 @@ pub(crate) fn sync_section_box_clipping(
         (intent, active_work)
     };
     let mut transitions = Vec::new();
+    let mut translucent_candidates = Vec::new();
     let mut membership_changed = false;
     if let Some((geometry, audit_entities, candidates_changed)) = active_work {
         membership_changed = candidates_changed;
@@ -126,6 +135,7 @@ pub(crate) fn sync_section_box_clipping(
             work,
             &work_routes,
             &mut transitions,
+            &mut translucent_candidates,
         );
         params.diagnostics.work.reconciliation_time = reconcile_started.elapsed();
     }
@@ -207,6 +217,7 @@ pub(crate) fn sync_section_box_clipping(
             projection.record_geometric_change(geometry_changed || !same_stage, accepted_transform);
             writes
         });
+    restore_translucent_derivative_meshes(world, &translucent_candidates);
     fence.finish(world, geometry_changes, &frame);
     let mut projection = world.resource_mut::<SectionClipProjectionState>();
     projection.ordinary_variants.prune();
@@ -886,6 +897,7 @@ fn reconcile_surfaces(
     work: Vec<(Entity, bool)>,
     binding_routes: &HashMap<Entity, SurfaceBindingSnapshot>,
     transitions: &mut Vec<SurfaceBindingTransition>,
+    translucent_candidates: &mut Vec<Entity>,
 ) {
     let SectionClipSystemParam {
         selection_material,
@@ -1202,6 +1214,9 @@ fn reconcile_surfaces(
                     .unsupported_inspection_materials
                     .remove(&key.authored);
             }
+            if key.inspection || source.is_some_and(requires_canonical_triangle_order) {
+                translucent_candidates.push(entity);
+            }
             transitions.push(SurfaceBindingTransition::bind(
                 entity, before, plan, composed,
             ));
@@ -1233,4 +1248,43 @@ fn reconcile_surfaces(
         }
     }
     diagnostics.work.skipped += attempts - (transitions.len() - transition_start);
+}
+
+fn restore_translucent_derivative_meshes(world: &mut World, candidates: &[Entity]) {
+    if candidates.is_empty() || !world.contains_resource::<RenderDerivativeIndex>() {
+        return;
+    }
+    let mesh_ids: Vec<AssetId<Mesh>> = {
+        let projection = world.resource::<SectionClipProjectionState>();
+        let derivatives = world.resource::<RenderDerivativeIndex>();
+        let clip_materials = world.get_resource::<Assets<SectionClipMaterial>>();
+        candidates
+            .iter()
+            .copied()
+            .filter(|entity| {
+                projection.active_materials.get(entity).is_some_and(|key| {
+                    key.inspection
+                        || projection
+                            .material_cache
+                            .get(key)
+                            .and_then(|handle| clip_materials.and_then(|assets| assets.get(handle)))
+                            .is_some_and(|material| {
+                                requires_canonical_triangle_order(&material.base)
+                            })
+                })
+            })
+            .filter_map(|entity| world.get::<Mesh3d>(entity).map(|mesh| mesh.0.id()))
+            .filter(|mesh_id| derivatives.has_reordered_triangles(*mesh_id))
+            .collect()
+    };
+    if mesh_ids.is_empty() {
+        return;
+    }
+    world.resource_scope(|world, mut derivatives: Mut<RenderDerivativeIndex>| {
+        if let Some(mut meshes) = world.get_resource_mut::<Assets<Mesh>>() {
+            for mesh_id in mesh_ids {
+                derivatives.restore_canonical_triangle_order(mesh_id, &mut meshes);
+            }
+        }
+    });
 }

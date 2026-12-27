@@ -318,7 +318,13 @@ fn evaluate_stage_world_transforms_in_live_app(
     sample_seconds: f64,
 ) -> Result<(UsdStageTime, Vec<(String, Vec3)>)> {
     let (clock, poses) = evaluate_stage_world_poses_in_live_app(stage_path, sample_seconds)?;
-    Ok((clock, poses.into_iter().map(|(path, pose)| (path, pose.translation())).collect()))
+    Ok((
+        clock,
+        poses
+            .into_iter()
+            .map(|(path, pose)| (path, pose.translation()))
+            .collect(),
+    ))
 }
 
 fn evaluate_stage_world_poses_in_live_app(
@@ -518,8 +524,8 @@ fn acceptance_example_crane_turbine_bridge_aggregates_to_zero_to_forty_seconds()
     assert!((root_stage.start_time_code() - 0.0).abs() < 1e-6);
     assert!((root_stage.end_time_code() - 960.0).abs() < 1e-6);
     assert!((root_stage.time_codes_per_second() - 24.0).abs() < 1e-6);
-    let duration_seconds =
-        (root_stage.end_time_code() - root_stage.start_time_code()) / root_stage.time_codes_per_second();
+    let duration_seconds = (root_stage.end_time_code() - root_stage.start_time_code())
+        / root_stage.time_codes_per_second();
     assert!((duration_seconds - 40.0).abs() < 1e-6);
 
     // Verify actual OpenUSD composed sample times match (no double rate conversion!):
@@ -697,7 +703,9 @@ fn parent_authored_animation_is_unioned_and_user_authored_bounds_are_preserved()
     // Author parent-owned animation [0, 120] directly on Root's root layer (no explicit range yet).
     {
         let stage = Stage::open(root_path.to_string_lossy().as_ref())?;
-        let prim = stage.define_prim("/SceneRoot/ParentAnim")?.set_type_name("Xform")?;
+        let prim = stage
+            .define_prim("/SceneRoot/ParentAnim")?
+            .set_type_name("Xform")?;
         let attr = prim.create_attribute("xformOp:translate", sdf::ValueTypeName::DOUBLE3)?;
         attr.clone().set_at(
             Value::Vec3d(openusd::gf::Vec3d {
@@ -715,7 +723,9 @@ fn parent_authored_animation_is_unioned_and_user_authored_bounds_are_preserved()
             }),
             openusd::usd::TimeCode::new(120.0),
         )?;
-        stage.root_layer().export(root_path.to_string_lossy().as_ref())?;
+        stage
+            .root_layer()
+            .export(root_path.to_string_lossy().as_ref())?;
     }
 
     // Adopt a shorter child [24, 72] -> union must include parent-authored [0, 120]!
@@ -733,12 +743,17 @@ fn parent_authored_animation_is_unioned_and_user_authored_bounds_are_preserved()
         PlacementSpec::default(),
     )?;
     let stage = Stage::open(root_path.to_string_lossy().as_ref())?;
-    assert_eq!((stage.start_time_code(), stage.end_time_code()), (0.0, 120.0));
+    assert_eq!(
+        (stage.start_time_code(), stage.end_time_code()),
+        (0.0, 120.0)
+    );
 
     // Now simulate an intentional user edit setting a deliberate shorter range [10, 50].
     stage.set_start_time_code(10.0)?;
     stage.set_end_time_code(50.0)?;
-    stage.root_layer().export(root_path.to_string_lossy().as_ref())?;
+    stage
+        .root_layer()
+        .export(root_path.to_string_lossy().as_ref())?;
 
     // Adopting a much longer child [0, 500] MUST NOT overwrite the intentional [10, 50] range!
     let long_src = dir.path().join("long.usda");
@@ -755,7 +770,10 @@ fn parent_authored_animation_is_unioned_and_user_authored_bounds_are_preserved()
         PlacementSpec::default(),
     )?;
     let stage = Stage::open(root_path.to_string_lossy().as_ref())?;
-    assert_eq!((stage.start_time_code(), stage.end_time_code()), (10.0, 50.0));
+    assert_eq!(
+        (stage.start_time_code(), stage.end_time_code()),
+        (10.0, 50.0)
+    );
     Ok(())
 }
 
@@ -815,8 +833,12 @@ fn legacy_missing_metadata_repair_is_explicit_idempotent_and_preserves_git_histo
     let plan = service.inspect_timeline_repairs(project.id)?;
     assert_eq!(plan.entries.len(), 2);
     assert!(
-        !Stage::open(scene_path(&project_root, root_id).to_string_lossy().as_ref())?
-            .has_authored_time_code_range(),
+        !Stage::open(
+            scene_path(&project_root, root_id)
+                .to_string_lossy()
+                .as_ref()
+        )?
+        .has_authored_time_code_range(),
         "inspection must be read-only"
     );
 
@@ -842,7 +864,10 @@ fn legacy_missing_metadata_repair_is_explicit_idempotent_and_preserves_git_histo
             .as_ref(),
     )?;
     assert_eq!(
-        (repaired_root.start_time_code(), repaired_root.end_time_code()),
+        (
+            repaired_root.start_time_code(),
+            repaired_root.end_time_code()
+        ),
         (0.0, 96.0)
     );
 
@@ -1029,6 +1054,7 @@ fn adopted_scene_aggregates_source_members_and_local_motion() -> Result<()> {
         PlacementSpec::default(),
     )?;
     let path = scene_path(&project_root, adopted.scene_id);
+    let expected_preimage = crate::project::scene::timeline::capture_canonical_file_digest(&path)?;
     let edited = Stage::open(path.to_string_lossy().as_ref())?;
     author_scene_motion(&edited, 480.0)?;
     let manifest = ManifestStore::read_validated(&project_root)?;
@@ -1038,6 +1064,7 @@ fn adopted_scene_aggregates_source_members_and_local_motion() -> Result<()> {
         manifest.raw(),
         adopted.scene_id,
         &path,
+        expected_preimage,
     )?;
     assert_eq!(
         Stage::open(path.to_string_lossy().as_ref())?.end_time_code(),
@@ -1088,8 +1115,12 @@ fn adopted_scene_aggregates_source_members_and_local_motion() -> Result<()> {
 #[test]
 fn positive_time_mapping_must_not_collapse_at_parent_precision() -> Result<()> {
     let range = TimeCodeRange::new(0.0, 1.0)?;
-    assert!(map_child_domain_to_parent(range, 24.0, 24.0, sdf::LayerOffset::new(1.0e30, 1.0)).is_err());
-    assert!(map_child_domain_to_parent(range, 1.0e300, 1.0e-300, sdf::LayerOffset::IDENTITY).is_err());
+    assert!(
+        map_child_domain_to_parent(range, 24.0, 24.0, sdf::LayerOffset::new(1.0e30, 1.0)).is_err()
+    );
+    assert!(
+        map_child_domain_to_parent(range, 1.0e300, 1.0e-300, sdf::LayerOffset::IDENTITY).is_err()
+    );
     Ok(())
 }
 
@@ -1104,7 +1135,9 @@ fn standalone_and_wrapped_fractional_rate_and_inferred_range() -> Result<()> {
     let stage = Stage::open(source.to_string_lossy().as_ref())?;
     stage.clear_stage_metadata(sdf::FieldKey::StartTimeCode.as_str())?;
     stage.clear_stage_metadata(sdf::FieldKey::EndTimeCode.as_str())?;
-    stage.root_layer().export(source.to_string_lossy().as_ref())?;
+    stage
+        .root_layer()
+        .export(source.to_string_lossy().as_ref())?;
     let (clock, _, _, _) = evaluate_stage_in_live_app(&source, 5.0, false)?;
     assert!((clock.duration_seconds() - 10.0).abs() < 1e-9);
     let mut service = ProjectApplicationService::open(&dir.path().join("registry.json"))?;
@@ -1123,8 +1156,12 @@ fn standalone_and_wrapped_fractional_rate_and_inferred_range() -> Result<()> {
         PlacementSpec::default(),
     )?;
     for id in [adopted.scene_id, root] {
-        let (clock, _, _, _) = evaluate_stage_in_live_app(&scene_path(&project_root, id), 5.0, false)?;
-        assert!((clock.duration_seconds() - 10.0).abs() < 1e-9, "fractional duration through composition");
+        let (clock, _, _, _) =
+            evaluate_stage_in_live_app(&scene_path(&project_root, id), 5.0, false)?;
+        assert!(
+            (clock.duration_seconds() - 10.0).abs() < 1e-9,
+            "fractional duration through composition"
+        );
     }
     Ok(())
 }
@@ -1154,21 +1191,40 @@ fn legacy_wrapper_repair_preserves_explicit_shorter_bounds() -> Result<()> {
     wrapper.set_start_time_code(10.0)?;
     wrapper.set_end_time_code(50.0)?;
     wrapper.clear_stage_metadata(sdf::FieldKey::FramesPerSecond.as_str())?;
-    wrapper.root_layer().export(path.to_string_lossy().as_ref())?;
+    wrapper
+        .root_layer()
+        .export(path.to_string_lossy().as_ref())?;
     let before = fs::read(&path)?;
     let plan = service.inspect_timeline_repairs(project.id)?;
-    let entry = plan.entries.iter().find(|entry| entry.layer_path == path).expect("missing FPS repair");
-    assert!(!entry.repair_range && !entry.repair_time_codes_per_second && entry.repair_frames_per_second);
+    let entry = plan
+        .entries
+        .iter()
+        .find(|entry| entry.layer_path == path)
+        .expect("missing FPS repair");
+    assert!(
+        !entry.repair_range
+            && !entry.repair_time_codes_per_second
+            && entry.repair_frames_per_second
+    );
     assert_eq!(fs::read(&path)?, before, "inspection is read-only");
     service.repair_project_timelines(project.id)?;
     let repaired = Stage::open(path.to_string_lossy().as_ref())?;
-    assert_eq!((repaired.start_time_code(), repaired.end_time_code(), repaired.frames_per_second()), (10.0, 50.0, 30.0));
+    assert_eq!(
+        (
+            repaired.start_time_code(),
+            repaired.end_time_code(),
+            repaired.frames_per_second()
+        ),
+        (10.0, 50.0, 30.0)
+    );
     assert!(service.inspect_timeline_repairs(project.id)?.is_empty());
     Ok(())
 }
 
 fn author_scene_motion(stage: &Stage, end: f64) -> Result<()> {
-    let prim = stage.define_prim("/SceneRoot/OwnMotion")?.set_type_name("Xform")?;
+    let prim = stage
+        .define_prim("/SceneRoot/OwnMotion")?
+        .set_type_name("Xform")?;
     let attr = prim.create_attribute("xformOp:translate", sdf::ValueTypeName::DOUBLE3)?;
     attr.clone().set_at(
         Value::Vec3d(openusd::gf::Vec3d {
@@ -1203,15 +1259,29 @@ fn memberless_parent_motion_is_repaired_and_saved_seed_domain_recomputed() -> Re
     let stage = Stage::open(path.to_string_lossy().as_ref())?;
     author_scene_motion(&stage, 120.0)?;
     stage.root_layer().export(path.to_string_lossy().as_ref())?;
-    assert_eq!(service.inspect_timeline_repairs(project.id)?.entries.len(), 1);
+    assert_eq!(
+        service.inspect_timeline_repairs(project.id)?.entries.len(),
+        1
+    );
     service.repair_project_timelines(project.id)?;
+    let expected_preimage = crate::project::scene::timeline::capture_canonical_file_digest(&path)?;
     let edited = Stage::open(path.to_string_lossy().as_ref())?;
     assert_eq!(edited.end_time_code(), 120.0);
     author_scene_motion(&edited, 480.0)?;
     let manifest = ManifestStore::read_validated(&project_root)?;
-    let updated = save_scene_with_timelines_atomic(&edited, &project_root, manifest.raw(), root, &path)?;
+    let updated = save_scene_with_timelines_atomic(
+        &edited,
+        &project_root,
+        manifest.raw(),
+        root,
+        &path,
+        expected_preimage,
+    )?;
     assert_eq!(updated, vec![root]);
-    assert_eq!(Stage::open(path.to_string_lossy().as_ref())?.end_time_code(), 480.0);
+    assert_eq!(
+        Stage::open(path.to_string_lossy().as_ref())?.end_time_code(),
+        480.0
+    );
     assert_eq!(edited.end_time_code(), 480.0);
     Ok(())
 }
@@ -1240,10 +1310,18 @@ fn mismatched_managed_reference_is_rejected_before_aggregation() -> Result<()> {
     let before = fs::read(&path)?;
     let stage = Stage::open(path.to_string_lossy().as_ref())?;
     let members = crate::project::scene::authoring::read_scene_members(&path, root)?;
-    let member = members.iter().find(|m| m.target == usd_project::SceneMemberTarget::Scene(child.scene_id)).expect("member");
+    let member = members
+        .iter()
+        .find(|m| m.target == usd_project::SceneMemberTarget::Scene(child.scene_id))
+        .expect("member");
     let member_path = scene_member_path(member.id);
-    let spec = stage.root_layer().prim(sdf::path(&member_path)?)?.expect("member spec");
-    let Some(Value::ReferenceListOp(references)) = spec.field("references")? else { anyhow::bail!("member reference missing"); };
+    let spec = stage
+        .root_layer()
+        .prim(sdf::path(&member_path)?)?
+        .expect("member spec");
+    let Some(Value::ReferenceListOp(references)) = spec.field("references")? else {
+        anyhow::bail!("member reference missing");
+    };
     let mut wrong = references.iter().next().expect("reference").clone();
     wrong.prim_path = sdf::path("/WrongRoot")?;
     stage.prim(member_path.as_str())?.set_metadata(
@@ -1465,7 +1543,9 @@ fn git_branch_switch_restores_historical_unrepaired_timeline_metadata() -> Resul
         let stage = Stage::open(root_path.to_string_lossy().as_ref())?;
         let _ = stage.clear_stage_metadata(sdf::FieldKey::StartTimeCode.as_str());
         let _ = stage.clear_stage_metadata(sdf::FieldKey::EndTimeCode.as_str());
-        stage.root_layer().export(root_path.to_string_lossy().as_ref())?;
+        stage
+            .root_layer()
+            .export(root_path.to_string_lossy().as_ref())?;
     }
     service.commit(ProjectCommitRequest {
         project_id: project.id,
@@ -1994,7 +2074,9 @@ fn intentional_parent_bounds_still_qualify_required_members_and_wrapper_sources(
         let stage = Stage::open(root_path.to_string_lossy().as_ref())?;
         stage.set_start_time_code(10.0)?;
         stage.set_end_time_code(50.0)?;
-        stage.root_layer().export(root_path.to_string_lossy().as_ref())?;
+        stage
+            .root_layer()
+            .export(root_path.to_string_lossy().as_ref())?;
     }
     let root_bytes = fs::read(&root_path)?;
     let members = crate::project::scene::authoring::read_scene_members(&root_path, root)?;
@@ -2013,7 +2095,10 @@ fn intentional_parent_bounds_still_qualify_required_members_and_wrapper_sources(
             outcome,
             crate::project::scene::timeline::TimelineUpdateOutcome::PreservedUserRange
         );
-        assert_eq!((stage.start_time_code(), stage.end_time_code()), (10.0, 50.0));
+        assert_eq!(
+            (stage.start_time_code(), stage.end_time_code()),
+            (10.0, 50.0)
+        );
         assert!(service.inspect_timeline_repairs(project.id)?.is_empty());
     }
 
@@ -2026,7 +2111,10 @@ fn intentional_parent_bounds_still_qualify_required_members_and_wrapper_sources(
     let member_path = scene_member_path(member.id);
     {
         let stage = Stage::open(root_path.to_string_lossy().as_ref())?;
-        let spec = stage.root_layer().prim(sdf::path(&member_path)?)?.expect("member spec");
+        let spec = stage
+            .root_layer()
+            .prim(sdf::path(&member_path)?)?
+            .expect("member spec");
         let Some(Value::ReferenceListOp(refs)) = spec.field("references")? else {
             anyhow::bail!("missing member reference");
         };
@@ -2047,7 +2135,9 @@ fn intentional_parent_bounds_still_qualify_required_members_and_wrapper_sources(
             .is_err(),
             "recompute must reject mismatched reference even with intentional bounds"
         );
-        stage.root_layer().export(root_path.to_string_lossy().as_ref())?;
+        stage
+            .root_layer()
+            .export(root_path.to_string_lossy().as_ref())?;
         assert!(
             service.inspect_timeline_repairs(project.id).is_err(),
             "read-only repair inspection must reject mismatched reference even with intentional bounds"
@@ -2061,7 +2151,9 @@ fn intentional_parent_bounds_still_qualify_required_members_and_wrapper_sources(
     {
         let child_stage = Stage::open(child_path.to_string_lossy().as_ref())?;
         child_stage.clear_stage_metadata(sdf::FieldKey::EndTimeCode.as_str())?;
-        child_stage.root_layer().export(child_path.to_string_lossy().as_ref())?;
+        child_stage
+            .root_layer()
+            .export(child_path.to_string_lossy().as_ref())?;
         let parent_stage = Stage::open(root_path.to_string_lossy().as_ref())?;
         assert!(
             crate::project::scene::timeline::recompute_scene_stage_timeline(
@@ -2101,7 +2193,9 @@ fn intentional_parent_bounds_still_qualify_required_members_and_wrapper_sources(
         let adopted_stage = Stage::open(child_path.to_string_lossy().as_ref())?;
         adopted_stage.set_start_time_code(5.0)?;
         adopted_stage.set_end_time_code(25.0)?;
-        adopted_stage.root_layer().export(child_path.to_string_lossy().as_ref())?;
+        adopted_stage
+            .root_layer()
+            .export(child_path.to_string_lossy().as_ref())?;
         let source_spec = adopted_stage
             .root_layer()
             .prim(sdf::path("/SceneRoot/Source")?)?
@@ -2157,13 +2251,21 @@ fn linked_scene_refresh_rejects_single_timestamp_local_samples_and_allows_clean_
     service.sync_linked_scene(project.id, adopted.scene_id, "op-sync-clean".to_owned(), 2)?;
     let child_path = scene_path(&project_root, adopted.scene_id);
     let root_path = scene_path(&project_root, root);
-    assert_eq!(Stage::open(child_path.to_string_lossy().as_ref())?.end_time_code(), 360.0);
-    assert_eq!(Stage::open(root_path.to_string_lossy().as_ref())?.end_time_code(), 360.0);
+    assert_eq!(
+        Stage::open(child_path.to_string_lossy().as_ref())?.end_time_code(),
+        360.0
+    );
+    assert_eq!(
+        Stage::open(root_path.to_string_lossy().as_ref())?.end_time_code(),
+        360.0
+    );
 
     // 2. Author a SINGLE local keyframe at time 120 (zero positive span, non-empty samples).
     {
         let stage = Stage::open(child_path.to_string_lossy().as_ref())?;
-        let prim = stage.define_prim("/SceneRoot/LocalKey")?.set_type_name("Xform")?;
+        let prim = stage
+            .define_prim("/SceneRoot/LocalKey")?
+            .set_type_name("Xform")?;
         let attr = prim.create_attribute("xformOp:translate", sdf::ValueTypeName::DOUBLE3)?;
         attr.set_at(
             Value::Vec3d(openusd::gf::Vec3d {
@@ -2173,7 +2275,9 @@ fn linked_scene_refresh_rejects_single_timestamp_local_samples_and_allows_clean_
             }),
             openusd::usd::TimeCode::new(120.0),
         )?;
-        stage.root_layer().export(child_path.to_string_lossy().as_ref())?;
+        stage
+            .root_layer()
+            .export(child_path.to_string_lossy().as_ref())?;
     }
     let child_before = fs::read(&child_path)?;
     let root_before = fs::read(&root_path)?;

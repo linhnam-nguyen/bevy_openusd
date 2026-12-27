@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::read::geom::ReadPointInstancer;
 use crate::route::gpu_instancing::{
-    self, GpuInstance, MAX_TRIANGLE_WORK, PackedRow, PreparedGpuMesh,
+    self, GpuInstance, MAX_TRIANGLE_WORK, PackedRow, PreparedGpuMesh, PrototypeSpatialState,
+    SpatialOrderOutcome,
 };
 
 use super::prototype::Prototype;
@@ -20,6 +21,7 @@ struct DrawGroup {
 
 pub(super) struct DrawPlan {
     groups: Vec<(usize, DrawGroup)>,
+    spatial_state: PrototypeSpatialState,
     capacity: usize,
 }
 
@@ -83,14 +85,35 @@ impl DrawPlan {
             .collect();
         sorted.sort_unstable_by_key(|(index, _)| *index);
         let previous_orders = gpu_instancing::previous_prototype_orders(world, entity, capacity);
+        let previous_spatial = world.get::<PrototypeSpatialState>(entity);
+        let mut next_spatial = PrototypeSpatialState::default();
         for (prototype_index, group) in &mut sorted {
-            gpu_instancing::order_rows_for_prototype(
+            let sphere = gpu_instancing::prototype_sphere(world, &group.prototype);
+            let (outcome, state) = gpu_instancing::order_rows_for_prototype(
                 &mut group.rows,
                 previous_orders.get(prototype_index).map(Vec::as_slice),
+                capacity,
+                sphere,
+                previous_spatial.and_then(|s| s.prototype(*prototype_index)),
             );
+            if matches!(
+                outcome,
+                SpatialOrderOutcome::MigratedOutliers | SpatialOrderOutcome::Reclustered
+            ) {
+                bevy::log::debug!(
+                    target: "usd_bevy::route::gpu_instancing",
+                    prototype = *prototype_index,
+                    ?outcome,
+                    rows = group.rows.len(),
+                    capacity,
+                    "healed multi-chunk spatial ordering during draw plan prepare"
+                );
+            }
+            next_spatial.set_prototype(*prototype_index, state);
         }
         (!sorted.is_empty()).then_some(Self {
             groups: sorted,
+            spatial_state: next_spatial,
             capacity,
         })
     }
@@ -121,6 +144,7 @@ impl DrawPlan {
         for entity in previous.into_values() {
             world.despawn(entity);
         }
+        world.entity_mut(entity).insert(self.spatial_state);
         bevy::log::info!(
             target: "usd_bevy::route::gpu_instancing",
             rows, enabled_rows, chunks, draws,

@@ -8,6 +8,7 @@
 //! instances inside the view and larger than [`UsdGpuInstancing::min_pixels`]
 //! on screen, so tens of millions of instances cost only what is visible.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,7 +63,9 @@ mod spatial_chunks;
 pub(in crate::route) use picking::MAX_TRIANGLE_WORK;
 pub use picking::{GpuPointHit, GpuPointPickResult, GpuPointPicker};
 use shadows::{DrawShadowIndirect, ShadowBuffers, cull_shadow_instances, prepare_shadow_draws};
-pub(in crate::route) use spatial_chunks::order_rows_for_prototype;
+pub(in crate::route) use spatial_chunks::{
+    PrototypeSpatialState, SpatialOrderOutcome, order_rows_for_prototype,
+};
 
 /// Instances per chunk: one buffer, one culling dispatch, one bounding box.
 pub(crate) const CHUNK: usize = 1 << 20;
@@ -1343,6 +1346,11 @@ pub(crate) fn clear(world: &mut World, instancer: Entity) {
     for draw in draws {
         world.despawn(draw);
     }
+    if world.get::<PrototypeSpatialState>(instancer).is_some() {
+        world
+            .entity_mut(instancer)
+            .remove::<PrototypeSpatialState>();
+    }
 }
 
 pub(crate) fn has_draws(world: &World, instancer: Entity) -> bool {
@@ -1397,40 +1405,189 @@ pub(crate) fn patch_transforms(
     if changes.is_empty() {
         return;
     }
-    let mut updates = HashMap::<u64, Option<(Arc<InstanceChunk>, Aabb)>>::default();
-    for entity in existing_draws(world, instancer).into_values() {
-        let mut draw = world
-            .get::<UsdInstancedDraw>(entity)
-            .expect("tracked point draw")
-            .clone();
-        let updated = updates.entry(draw.chunk.id).or_insert_with(|| {
-            let old = &draw.chunk;
-            if !old.logical_ids.iter().any(|id| changes.contains_key(id)) {
-                return None;
-            }
-            let rows: Vec<_> = old
-                .logical_ids
-                .iter()
-                .zip(&old.instances)
-                .zip(&old.enabled)
-                .map(|((&logical_id, previous), &enabled)| PackedRow {
-                    logical_id,
-                    enabled,
-                    transform: changes.get(&logical_id).map_or(*previous, |transform| {
-                        GpuInstance::new(transform.translation, transform.rotation, transform.scale)
-                    }),
-                })
-                .collect();
-            Some(InstanceChunk::new(&rows, old.sphere, Some(old)))
-        });
-        if let Some((chunk, bounds)) = updated {
-            draw.chunk = chunk.clone();
-            world.entity_mut(entity).insert((draw, *bounds));
+
+    let mut by_prototype: BTreeMap<usize, BTreeMap<usize, Vec<(usize, Entity)>>> = BTreeMap::new();
+    for (key, entity) in existing_draws(world, instancer) {
+        by_prototype
+            .entry(key.prototype)
+            .or_default()
+            .entry(key.chunk)
+            .or_default()
+            .push((key.part, entity));
+    }
+    for chunks in by_prototype.values_mut() {
+        for parts in chunks.values_mut() {
+            parts.sort_unstable_by_key(|&(part, _)| part);
         }
+    }
+
+    let mut spatial_state = world
+        .get::<PrototypeSpatialState>(instancer)
+        .cloned()
+        .unwrap_or_default();
+    let mut spatial_state_updated = false;
+
+    for (prototype, chunks) in by_prototype {
+        let old_chunks: Vec<(usize, Arc<InstanceChunk>)> = chunks
+            .iter()
+            .filter_map(|(&chunk_index, parts)| {
+                let &(_, first_entity) = parts.first()?;
+                let draw = world.get::<UsdInstancedDraw>(first_entity)?;
+                Some((chunk_index, draw.chunk.clone()))
+            })
+            .collect();
+        if old_chunks.is_empty() {
+            continue;
+        }
+        let prototype_touched = old_chunks
+            .iter()
+            .any(|(_, chunk)| chunk.logical_ids.iter().any(|id| changes.contains_key(id)));
+        if !prototype_touched {
+            continue;
+        }
+
+        let capacity = old_chunks[0].1.logical_ids.len();
+        let contiguous_multi_chunk = old_chunks.len() >= 2
+            && capacity > 0
+            && old_chunks
+                .iter()
+                .enumerate()
+                .all(|(idx, (chunk_index, chunk))| {
+                    *chunk_index == idx
+                        && if idx + 1 == old_chunks.len() {
+                            chunk.logical_ids.len() <= capacity
+                        } else {
+                            chunk.logical_ids.len() == capacity
+                        }
+                });
+
+        if !contiguous_multi_chunk {
+            for (chunk_index, old_chunk) in &old_chunks {
+                if !old_chunk
+                    .logical_ids
+                    .iter()
+                    .any(|id| changes.contains_key(id))
+                {
+                    continue;
+                }
+                let rows = apply_chunk_transform_changes(old_chunk, changes);
+                let (new_chunk, new_bounds) =
+                    InstanceChunk::new(&rows, old_chunk.sphere, Some(old_chunk));
+                if Arc::ptr_eq(&new_chunk, old_chunk) {
+                    continue;
+                }
+                for &(_, part_entity) in &chunks[chunk_index] {
+                    if let Some(mut draw) = world.get::<UsdInstancedDraw>(part_entity).cloned() {
+                        draw.chunk = new_chunk.clone();
+                        world.entity_mut(part_entity).insert((draw, new_bounds));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let sphere = old_chunks[0].1.sphere;
+        let total_rows: usize = old_chunks
+            .iter()
+            .map(|(_, chunk)| chunk.logical_ids.len())
+            .sum();
+
+        // When `PrototypeSpatialState` was not yet persisted (e.g. direct chunk
+        // setup), establish the baseline from the pre-patch chunk layout so the
+        // first multi-chunk transform patch can still detect spatial bloat.
+        let prev_state = spatial_state
+            .prototype(prototype)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut baseline_rows = Vec::with_capacity(total_rows);
+                for (_, old_chunk) in &old_chunks {
+                    for ((&logical_id, &transform), &enabled) in old_chunk
+                        .logical_ids
+                        .iter()
+                        .zip(&old_chunk.instances)
+                        .zip(&old_chunk.enabled)
+                    {
+                        baseline_rows.push(PackedRow {
+                            logical_id,
+                            transform,
+                            enabled,
+                        });
+                    }
+                }
+                spatial_chunks::PrototypeCoherenceState::from_ordered_rows(
+                    &baseline_rows,
+                    capacity,
+                    sphere,
+                )
+            });
+
+        let mut patched_rows = Vec::with_capacity(total_rows);
+        for (_, old_chunk) in &old_chunks {
+            patched_rows.extend(apply_chunk_transform_changes(old_chunk, changes));
+        }
+
+        let (outcome, next_state) = spatial_chunks::rebalance_ordered_rows(
+            &mut patched_rows,
+            capacity,
+            sphere,
+            Some(&prev_state),
+        );
+        spatial_state.set_prototype(prototype, next_state);
+        spatial_state_updated = true;
+
+        if matches!(
+            outcome,
+            SpatialOrderOutcome::MigratedOutliers | SpatialOrderOutcome::Reclustered
+        ) {
+            bevy::log::debug!(
+                target: "usd_bevy::route::gpu_instancing",
+                prototype,
+                ?outcome,
+                rows = patched_rows.len(),
+                chunks = old_chunks.len(),
+                "healed multi-chunk spatial ordering during transform patch"
+            );
+        }
+
+        for (chunk_index, chunk_rows) in patched_rows.chunks(capacity).enumerate() {
+            let (_, old_chunk) = &old_chunks[chunk_index];
+            let (new_chunk, new_bounds) = InstanceChunk::new(chunk_rows, sphere, Some(old_chunk));
+            if Arc::ptr_eq(&new_chunk, old_chunk) {
+                continue;
+            }
+            for &(_, part_entity) in &chunks[&chunk_index] {
+                if let Some(mut draw) = world.get::<UsdInstancedDraw>(part_entity).cloned() {
+                    draw.chunk = new_chunk.clone();
+                    world.entity_mut(part_entity).insert((draw, new_bounds));
+                }
+            }
+        }
+    }
+
+    if spatial_state_updated {
+        world.entity_mut(instancer).insert(spatial_state);
     }
     if let Some(picker) = world.get_resource::<GpuPointPicker>() {
         picker.invalidate_representation(false);
     }
+}
+
+fn apply_chunk_transform_changes(
+    old: &InstanceChunk,
+    changes: &HashMap<i64, Transform>,
+) -> Vec<PackedRow> {
+    old.logical_ids
+        .iter()
+        .zip(&old.instances)
+        .zip(&old.enabled)
+        .map(|((&logical_id, previous), &enabled)| PackedRow {
+            logical_id,
+            enabled,
+            transform: changes.get(&logical_id).map_or(*previous, |transform| {
+                GpuInstance::new(transform.translation, transform.rotation, transform.scale)
+            }),
+        })
+        .collect()
 }
 
 pub(crate) fn existing_draws(world: &World, instancer: Entity) -> HashMap<DrawKey, Entity> {
@@ -1543,7 +1700,7 @@ pub(in crate::route) fn reconcile_draws(
 }
 
 /// The bounding sphere of a prototype's meshes, in prototype space.
-fn prototype_sphere(world: &World, meshes: &[PreparedGpuMesh]) -> Vec4 {
+pub(in crate::route) fn prototype_sphere(world: &World, meshes: &[PreparedGpuMesh]) -> Vec4 {
     let assets = world.resource::<Assets<Mesh>>();
     let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     for PreparedGpuMesh { mesh, part, .. } in meshes {

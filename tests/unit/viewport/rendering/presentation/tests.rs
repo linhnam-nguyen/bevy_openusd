@@ -1,4 +1,4 @@
-use super::edge::{EdgeOverlay, EdgeOverlayMaterial, mesh as edge_mesh};
+use super::edge::{EdgeOverlay, mesh as edge_mesh};
 use super::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
@@ -119,6 +119,7 @@ fn full_renderer_configuration_matrix_preserves_each_independent_option() {
         .init_resource::<EdgeOverlayStats>()
         .init_resource::<ShadowProjectionState>()
         .insert_resource(bevy::pbr::wireframe::WireframeConfig::default())
+        .add_systems(Startup, init_edge_overlay_material)
         .add_systems(
             Update,
             (
@@ -131,11 +132,6 @@ fn full_renderer_configuration_matrix_preserves_each_independent_option() {
                 .chain(),
         );
 
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(material));
     let source_mesh = app
         .world_mut()
         .resource_mut::<Assets<Mesh>>()
@@ -210,12 +206,8 @@ fn edge_overlay_is_independent_from_wireframe_for_all_four_combinations() {
         .init_resource::<EdgeOverlayCache>()
         .init_resource::<EdgeOverlayStats>()
         .insert_resource(bevy::pbr::wireframe::WireframeConfig::default())
+        .add_systems(Startup, init_edge_overlay_material)
         .add_systems(Update, (apply_wireframe_toggle, sync_edge_overlays).chain());
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(material));
     let source_mesh = app
         .world_mut()
         .resource_mut::<Assets<Mesh>>()
@@ -339,13 +331,8 @@ fn feature_edges_overlay_suppresses_quad_diagonal_and_keeps_wireframe_off() {
         .init_resource::<EdgeOverlayCache>()
         .init_resource::<EdgeOverlayStats>()
         .insert_resource(bevy::pbr::wireframe::WireframeConfig::default())
+        .add_systems(Startup, init_edge_overlay_material)
         .add_systems(Update, (apply_wireframe_toggle, sync_edge_overlays).chain());
-
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(material));
 
     let mut quad = Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -392,324 +379,6 @@ fn feature_edges_overlay_suppresses_quad_diagonal_and_keeps_wireframe_off() {
     assert_eq!(stats.crease_segments, 0);
 }
 
-fn edge_cache_with_budget(max_segments: usize) -> EdgeOverlayCache {
-    let mut cache = EdgeOverlayCache::default();
-    cache.budget = edge::EdgeSegmentBudget::new(max_segments, 0.75, 0.05);
-    cache
-}
-
-fn is_edge_visible(world: &World, source: Entity) -> bool {
-    edge_child(world, source).is_some_and(|child| {
-        world
-            .get::<Visibility>(child)
-            .is_some_and(|vis| *vis != Visibility::Hidden)
-    })
-}
-
-#[test]
-fn wireframe_edges_bypass_segment_budget_and_dimming_under_fixed_policy() {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .add_plugins(bevy::asset::AssetPlugin::default())
-        .init_asset::<Mesh>()
-        .init_asset::<StandardMaterial>()
-        .insert_resource(DisplayToggles {
-            renderer: RendererConfiguration {
-                edges: true,
-                feature_edges: false,
-                quality_policy: viewport_protocol::QualityPolicy::Fixed,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        // Tight budget (3 segments) strictly smaller than the 6 wireframe
-        // segments emitted by two triangles: deleting the Fixed bypass must fail.
-        .insert_resource(edge_cache_with_budget(3))
-        .init_resource::<EdgeOverlayStats>()
-        .add_systems(Update, sync_edge_overlays);
-
-    let mat_handle = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color: Color::srgba(0.12, 0.80, 1.0, 0.9),
-            ..default()
-        });
-    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
-
-    let tri_handle = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(triangle_mesh());
-    let first = app
-        .world_mut()
-        .spawn((UsdPrimRef::new("/A"), Mesh3d(tri_handle.clone())))
-        .id();
-    let second = app
-        .world_mut()
-        .spawn((UsdPrimRef::new("/B"), Mesh3d(tri_handle)))
-        .id();
-
-    app.update();
-
-    let stats = *app.world().resource::<EdgeOverlayStats>();
-    assert!(stats.enabled);
-    assert!(!stats.grouped_outline_fallback);
-    assert_eq!(stats.total_segments, 6);
-    assert!(is_edge_visible(app.world(), first));
-    assert!(is_edge_visible(app.world(), second));
-    let alpha = app
-        .world()
-        .resource::<Assets<StandardMaterial>>()
-        .get(&mat_handle)
-        .unwrap()
-        .base_color
-        .to_srgba()
-        .alpha;
-    assert!((alpha - 0.9).abs() < 1e-3);
-
-    // Flipping policy to Adaptive without touching Mesh3d must immediately
-    // engage the tight budget and dim the overlay material.
-    app.world_mut()
-        .resource_mut::<DisplayToggles>()
-        .renderer
-        .quality_policy = viewport_protocol::QualityPolicy::Adaptive;
-    app.update();
-
-    let adaptive_stats = *app.world().resource::<EdgeOverlayStats>();
-    assert!(adaptive_stats.grouped_outline_fallback);
-    assert!(adaptive_stats.total_segments <= 3);
-    let adaptive_alpha = app
-        .world()
-        .resource::<Assets<StandardMaterial>>()
-        .get(&mat_handle)
-        .unwrap()
-        .base_color
-        .to_srgba()
-        .alpha;
-    assert!(adaptive_alpha < 0.9 - 1e-3);
-}
-
-#[test]
-fn feature_edges_react_dynamically_to_hover_and_selection_without_mesh_changes() {
-    use crate::viewport::navigation::selection::SelectionBaseMaterial;
-
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .add_plugins(bevy::asset::AssetPlugin::default())
-        .init_asset::<Mesh>()
-        .init_asset::<StandardMaterial>()
-        .insert_resource(DisplayToggles {
-            renderer: RendererConfiguration {
-                edges: false,
-                feature_edges: true,
-                feature_edge_crease_angle_deg: 30,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        // 3 triangles = 9 segments > 6-segment cap: unpinned meshes enter
-        // grouped fallback (0 admitted) until hovered or selected.
-        .insert_resource(edge_cache_with_budget(6))
-        .init_resource::<EdgeOverlayStats>()
-        .init_resource::<HoveredTarget>()
-        .add_systems(Update, sync_edge_overlays);
-
-    let mat_handle = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
-
-    let tri_handle = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(triangle_mesh());
-    let first = app
-        .world_mut()
-        .spawn((UsdPrimRef::new("/A"), Mesh3d(tri_handle.clone())))
-        .id();
-    let second = app
-        .world_mut()
-        .spawn((UsdPrimRef::new("/B"), Mesh3d(tri_handle.clone())))
-        .id();
-    let third = app
-        .world_mut()
-        .spawn((UsdPrimRef::new("/C"), Mesh3d(tri_handle)))
-        .id();
-
-    // Frame 1: unpinned under tight cap -> all three evicted.
-    app.update();
-    let frame1 = *app.world().resource::<EdgeOverlayStats>();
-    assert!(frame1.grouped_outline_fallback);
-    assert_eq!(frame1.total_segments, 0);
-    assert!(!is_edge_visible(app.world(), first));
-    assert!(!is_edge_visible(app.world(), second));
-    assert!(!is_edge_visible(app.world(), third));
-
-    // Frame 2: hover /C without touching Mesh3d -> /C promoted solely via hovered_changed.
-    app.world_mut().resource_mut::<HoveredTarget>().anchor =
-        Some(viewport_protocol::SceneAnchor::active_session("/C"));
-    app.update();
-    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 3);
-    assert!(is_edge_visible(app.world(), third));
-    assert!(!is_edge_visible(app.world(), first));
-
-    // Frame 3: keep HoveredTarget unchanged and select /A -> promoted solely via added_selection.
-    app.world_mut()
-        .entity_mut(first)
-        .insert(SelectionBaseMaterial(mat_handle.clone()));
-    app.update();
-    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
-    assert!(is_edge_visible(app.world(), first));
-    assert!(is_edge_visible(app.world(), third));
-    assert!(!is_edge_visible(app.world(), second));
-
-    // Frame 4: clear hover and select /B so both /A and /B are selected.
-    app.world_mut().resource_mut::<HoveredTarget>().anchor = None;
-    app.world_mut()
-        .entity_mut(second)
-        .insert(SelectionBaseMaterial(mat_handle));
-    app.update();
-    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
-    assert!(is_edge_visible(app.world(), first));
-    assert!(is_edge_visible(app.world(), second));
-    assert!(!is_edge_visible(app.world(), third));
-
-    // Frame 5: batch-deselect both /A and /B in the same frame -> both demoted via removed_selection.
-    app.world_mut()
-        .entity_mut(first)
-        .remove::<SelectionBaseMaterial>();
-    app.world_mut()
-        .entity_mut(second)
-        .remove::<SelectionBaseMaterial>();
-    app.update();
-    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 0);
-    assert!(!is_edge_visible(app.world(), first));
-    assert!(!is_edge_visible(app.world(), second));
-
-    // Frame 6: sentinel check proving RemovedComponents drained every deselection
-    // event in Frame 5 instead of leaving the second removal unread for Frame 6.
-    app.world_mut()
-        .resource_mut::<EdgeOverlayStats>()
-        .total_segments = 999;
-    app.update();
-    assert_eq!(
-        app.world().resource::<EdgeOverlayStats>().total_segments,
-        999
-    );
-}
-
-#[test]
-fn feature_edges_react_to_governor_budget_scale_without_mesh_changes() {
-    use std::time::{Duration, Instant};
-
-    use crate::viewport::rendering::governor::{
-        FrameSampleCondition, GovernorFrameSample, ViewQualityGovernor,
-    };
-
-    let mut governor = ViewQualityGovernor::default();
-    governor.sync_configuration(
-        viewport_protocol::QualityPolicy::Adaptive,
-        viewport_protocol::QualityFloor::Low,
-    );
-
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .add_plugins(bevy::asset::AssetPlugin::default())
-        .init_asset::<Mesh>()
-        .init_asset::<StandardMaterial>()
-        .insert_resource(DisplayToggles {
-            renderer: RendererConfiguration {
-                edges: false,
-                feature_edges: true,
-                feature_edge_crease_angle_deg: 30,
-                quality_policy: viewport_protocol::QualityPolicy::Adaptive,
-                quality_floor: viewport_protocol::QualityFloor::Low,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        // Cap = 6 admits both 3-segment triangles at scale 1.0, but drops to
-        // round(6 * 0.85) = 5 < 6 once the governor steps down to High.
-        .insert_resource(edge_cache_with_budget(6))
-        .insert_resource(governor)
-        .init_resource::<EdgeOverlayStats>()
-        .add_systems(Update, sync_edge_overlays);
-
-    let mat_handle = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color: Color::srgba(0.12, 0.80, 1.0, 0.9),
-            ..default()
-        });
-    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
-
-    let tri_handle = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(triangle_mesh());
-    let first = app
-        .world_mut()
-        .spawn((UsdPrimRef::new("/A"), Mesh3d(tri_handle.clone())))
-        .id();
-    let second = app
-        .world_mut()
-        .spawn((UsdPrimRef::new("/B"), Mesh3d(tri_handle)))
-        .id();
-
-    // Frame 1: scale 1.0 admits both triangles (6 segments).
-    app.update();
-    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
-    assert!(
-        !app.world()
-            .resource::<EdgeOverlayStats>()
-            .grouped_outline_fallback
-    );
-    assert!(is_edge_visible(app.world(), first));
-    assert!(is_edge_visible(app.world(), second));
-
-    // Drive sustained slow samples to step the governor down without touching Mesh3d.
-    let start = Instant::now();
-    {
-        let mut gov = app.world_mut().resource_mut::<ViewQualityGovernor>();
-        for step in 0..6u64 {
-            let _ = gov.observe(
-                GovernorFrameSample {
-                    epoch: 0,
-                    target_frame_ms: 16.666,
-                    cpu_duration_ms: 35.0,
-                    gpu_duration_ms: None,
-                    upload_duration_ms: None,
-                    rendered_triangles: 100_000,
-                    draw_calls: 200,
-                    condition: FrameSampleCondition::SteadyState,
-                },
-                start + Duration::from_millis(step * 20),
-            );
-        }
-        assert!(gov.edge_budget_scale() < 1.0);
-    }
-
-    // Frame 2: budget_scale_changed must shrink admitted overlays without mesh changes.
-    app.update();
-    let degraded = *app.world().resource::<EdgeOverlayStats>();
-    assert!(degraded.grouped_outline_fallback);
-    assert_eq!(degraded.total_segments, 0);
-    assert!(!is_edge_visible(app.world(), first));
-    assert!(!is_edge_visible(app.world(), second));
-    let alpha = app
-        .world()
-        .resource::<Assets<StandardMaterial>>()
-        .get(&mat_handle)
-        .unwrap()
-        .base_color
-        .to_srgba()
-        .alpha;
-    assert!(alpha < 0.9 - 1e-3);
-}
-
 fn quad_mesh() -> Mesh {
     let mut quad = Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -750,16 +419,11 @@ fn disabled_edges_do_zero_extraction_or_overlay_work_when_source_mesh_changes() 
         .init_resource::<EdgeOverlayCache>()
         .init_resource::<EdgeOverlayStats>()
         .init_resource::<ChangedOverlayMeshes>()
+        .add_systems(Startup, init_edge_overlay_material)
         .add_systems(
             Update,
             (sync_edge_overlays, record_changed_overlay_meshes).chain(),
         );
-
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(material));
 
     let mesh_a = app
         .world_mut()
@@ -807,16 +471,11 @@ fn changing_one_source_mesh_does_not_mark_unrelated_overlays_changed() {
         .init_resource::<EdgeOverlayCache>()
         .init_resource::<EdgeOverlayStats>()
         .init_resource::<ChangedOverlayMeshes>()
+        .add_systems(Startup, init_edge_overlay_material)
         .add_systems(
             Update,
             (sync_edge_overlays, record_changed_overlay_meshes).chain(),
         );
-
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(material));
 
     let tri_a = app
         .world_mut()
@@ -876,13 +535,8 @@ fn mode_and_crease_changes_evict_prior_variant_entries_and_replace_mesh_clears_o
         })
         .init_resource::<EdgeOverlayCache>()
         .init_resource::<EdgeOverlayStats>()
+        .add_systems(Startup, init_edge_overlay_material)
         .add_systems(Update, sync_edge_overlays);
-
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(material));
 
     let tri_handle = app
         .world_mut()
@@ -930,72 +584,261 @@ fn mode_and_crease_changes_evict_prior_variant_entries_and_replace_mesh_clears_o
 }
 
 #[test]
-fn budget_tie_breaking_is_deterministic_across_selection_archetype_changes() {
-    use crate::viewport::navigation::selection::SelectionBaseMaterial;
+fn adaptive_shadow_governor_scales_and_restores_exact_baseline_without_altering_toggles() {
+    use std::time::{Duration, Instant};
+
+    use crate::viewport::rendering::governor::{
+        FrameSampleCondition, GovernorFrameSample, ViewQualityGovernor,
+    };
 
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .add_plugins(bevy::asset::AssetPlugin::default())
-        .init_asset::<Mesh>()
-        .init_asset::<StandardMaterial>()
-        .insert_resource(DisplayToggles {
-            renderer: RendererConfiguration {
-                edges: false,
-                feature_edges: true,
-                feature_edge_crease_angle_deg: 30,
-                ..Default::default()
-            },
+    app.insert_resource(DisplayToggles {
+        renderer: RendererConfiguration {
+            shadows: true,
+            quality_policy: QualityPolicy::Adaptive,
+            quality_floor: viewport_protocol::QualityFloor::Low,
             ..Default::default()
-        })
-        // 4 triangles (12 segments) under a 6-segment cap: only 2 pinned entities fit.
-        .insert_resource(edge_cache_with_budget(6))
-        .init_resource::<EdgeOverlayStats>()
-        .add_systems(Update, sync_edge_overlays);
+        },
+        ..Default::default()
+    })
+    .insert_resource(ShadowProjectionState::default())
+    .insert_resource(bevy::light::DirectionalLightShadowMap { size: 2048 })
+    .insert_resource(ViewQualityGovernor::default())
+    .add_systems(
+        Update,
+        (
+            capture_original_shadow_settings,
+            apply_shadow_toggle,
+            sync_shadow_cascade_distance,
+        )
+            .chain(),
+    );
 
-    let mat_handle = app
+    let baseline_cascades: bevy::light::CascadeShadowConfig =
+        bevy::light::CascadeShadowConfigBuilder {
+            num_cascades: 4,
+            first_cascade_far_bound: 10.0,
+            minimum_distance: 0.1,
+            overlap_proportion: 0.2,
+            maximum_distance: 200.0,
+        }
+        .into();
+    let dir_light = app
         .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.insert_resource(EdgeOverlayMaterial(mat_handle.clone()));
-
-    let tri_handle = app
+        .spawn((
+            DirectionalLight {
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            baseline_cascades.clone(),
+        ))
+        .id();
+    let spot_light = app
         .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(triangle_mesh());
-    let mut entities: Vec<Entity> = ["/A", "/B", "/C", "/D"]
-        .into_iter()
-        .map(|path| {
-            app.world_mut()
-                .spawn((UsdPrimRef::new(path), Mesh3d(tri_handle.clone())))
-                .id()
+        .spawn(SpotLight {
+            shadow_maps_enabled: true,
+            ..default()
         })
-        .collect();
-    entities.sort_by_key(|entity| entity.to_bits());
-    let [first, second, third, _fourth] = [entities[0], entities[1], entities[2], entities[3]];
+        .id();
 
-    // Select first three entities; lowest two entity bits must be admitted.
-    for entity in [first, second, third] {
-        app.world_mut()
-            .entity_mut(entity)
-            .insert(SelectionBaseMaterial(mat_handle.clone()));
+    app.world_mut()
+        .resource_mut::<ViewQualityGovernor>()
+        .sync_configuration(
+            QualityPolicy::Adaptive,
+            viewport_protocol::QualityFloor::Low,
+        );
+
+    // Frame 1 (Full tier): exact baseline preserved.
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<bevy::light::CascadeShadowConfig>(dir_light)
+            .unwrap()
+            .bounds
+            .len(),
+        4
+    );
+    assert_eq!(
+        app.world()
+            .resource::<bevy::light::DirectionalLightShadowMap>()
+            .size,
+        2048
+    );
+
+    // Upload bottleneck must leave shadows completely at baseline.
+    let mut now = Instant::now();
+    {
+        let mut gov = app.world_mut().resource_mut::<ViewQualityGovernor>();
+        for _ in 0..18 {
+            let _ = gov.observe(
+                GovernorFrameSample {
+                    epoch: 0,
+                    target_frame_ms: 16.666,
+                    cpu_duration_ms: 25.0,
+                    gpu_duration_ms: Some(5.0),
+                    gpu_timing_available: true,
+                    upload_duration_ms: Some(18.0),
+                    submitted_draw_batches: Some(200),
+                    submitted_triangles: Some(100_000),
+                    draw_counters_complete: true,
+                    includes_gpu_indirect_culling: false,
+                    condition: FrameSampleCondition::SteadyState,
+                },
+                now,
+            );
+            now += Duration::from_millis(60);
+        }
     }
     app.update();
-    assert!(is_edge_visible(app.world(), first));
-    assert!(is_edge_visible(app.world(), second));
-    assert!(!is_edge_visible(app.world(), third));
+    assert_eq!(
+        app.world()
+            .get::<bevy::light::CascadeShadowConfig>(dir_light)
+            .unwrap()
+            .bounds
+            .len(),
+        4
+    );
+    assert_eq!(
+        app.world()
+            .resource::<bevy::light::DirectionalLightShadowMap>()
+            .size,
+        2048
+    );
 
-    // Move `first` out of and back into the selected archetype, changing table iteration order.
-    app.world_mut()
-        .entity_mut(first)
-        .remove::<SelectionBaseMaterial>();
+    // GpuGeometry pressure at Medium/Low reduces cascades, distance, and shadow map size,
+    // and marks active SpotLight changed while leaving toggles & OriginalShadowEnabled intact.
+    let before_tick = app.world().read_change_tick();
+    {
+        let mut gov = app.world_mut().resource_mut::<ViewQualityGovernor>();
+        for _ in 0..18 {
+            let _ = gov.observe(
+                GovernorFrameSample {
+                    epoch: 0,
+                    target_frame_ms: 16.666,
+                    cpu_duration_ms: 8.0,
+                    gpu_duration_ms: Some(32.0),
+                    gpu_timing_available: true,
+                    upload_duration_ms: None,
+                    submitted_draw_batches: Some(3_000),
+                    submitted_triangles: Some(1_000_000),
+                    draw_counters_complete: true,
+                    includes_gpu_indirect_culling: false,
+                    condition: FrameSampleCondition::SteadyState,
+                },
+                now,
+            );
+            now += Duration::from_millis(60);
+        }
+    }
     app.update();
-    app.world_mut()
-        .entity_mut(first)
-        .insert(SelectionBaseMaterial(mat_handle));
-    app.update();
+    let adapted_cascades = app
+        .world()
+        .get::<bevy::light::CascadeShadowConfig>(dir_light)
+        .unwrap();
+    assert!(adapted_cascades.bounds.len() < 4);
+    assert!(adapted_cascades.bounds.last().copied().unwrap() < 200.0);
+    let adapted_map_size = app
+        .world()
+        .resource::<bevy::light::DirectionalLightShadowMap>()
+        .size;
+    assert!(adapted_map_size < 2048);
+    assert!(adapted_map_size.is_power_of_two());
+    assert!(app.world().resource::<DisplayToggles>().renderer.shadows);
+    assert_eq!(
+        app.world()
+            .get::<OriginalShadowEnabled>(dir_light)
+            .map(|authored| authored.0),
+        Some(true)
+    );
+    let after_tick = app.world().read_change_tick();
+    let spot_ticks = app
+        .world()
+        .entity(spot_light)
+        .get_change_ticks::<SpotLight>()
+        .unwrap();
+    assert!(
+        spot_ticks.is_changed(before_tick, after_tick),
+        "changing DirectionalLightShadowMap.size must mark active SpotLight changed"
+    );
 
-    // Stable entity-bit tie-breaking must admit the exact same pair [first, second].
-    assert!(is_edge_visible(app.world(), first));
-    assert!(is_edge_visible(app.world(), second));
-    assert!(!is_edge_visible(app.world(), third));
+    // Returning to Fixed restores exact baseline cascades, distance, and shadow map size.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .quality_policy = QualityPolicy::Fixed;
+    app.world_mut()
+        .resource_mut::<ViewQualityGovernor>()
+        .sync_configuration(QualityPolicy::Fixed, viewport_protocol::QualityFloor::Low);
+    app.update();
+    let restored = app
+        .world()
+        .get::<bevy::light::CascadeShadowConfig>(dir_light)
+        .unwrap();
+    assert_eq!(restored.bounds.len(), 4);
+    assert!((restored.bounds.last().copied().unwrap() - 200.0).abs() < 1e-3);
+    assert_eq!(
+        app.world()
+            .resource::<bevy::light::DirectionalLightShadowMap>()
+            .size,
+        2048
+    );
+
+    // When user shadows toggle is false, Adaptive mode must not enable shadows or shrink map size.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .shadows = false;
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .quality_policy = QualityPolicy::Adaptive;
+    app.world_mut()
+        .resource_mut::<ViewQualityGovernor>()
+        .sync_configuration(
+            QualityPolicy::Adaptive,
+            viewport_protocol::QualityFloor::Low,
+        );
+    {
+        let mut gov = app.world_mut().resource_mut::<ViewQualityGovernor>();
+        for _ in 0..18 {
+            let _ = gov.observe(
+                GovernorFrameSample {
+                    epoch: 0,
+                    target_frame_ms: 16.666,
+                    cpu_duration_ms: 8.0,
+                    gpu_duration_ms: Some(32.0),
+                    gpu_timing_available: true,
+                    upload_duration_ms: None,
+                    submitted_draw_batches: Some(3_000),
+                    submitted_triangles: Some(1_000_000),
+                    draw_counters_complete: true,
+                    includes_gpu_indirect_culling: false,
+                    condition: FrameSampleCondition::SteadyState,
+                },
+                now,
+            );
+            now += Duration::from_millis(60);
+        }
+    }
+    app.update();
+    assert!(
+        !app.world()
+            .get::<DirectionalLight>(dir_light)
+            .unwrap()
+            .shadow_maps_enabled
+    );
+    assert_eq!(
+        app.world()
+            .resource::<bevy::light::DirectionalLightShadowMap>()
+            .size,
+        2048
+    );
+    assert_eq!(
+        app.world()
+            .get::<bevy::light::CascadeShadowConfig>(dir_light)
+            .unwrap()
+            .bounds
+            .len(),
+        4
+    );
 }

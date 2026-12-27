@@ -1,13 +1,21 @@
-//! Renderer-side mesh preparation and buffer upload timing for mesh benchmarks.
+//! Renderer-side mesh preparation and buffer upload timing.
+//!
+//! Records both cumulative totals for mesh benchmark reports and per-frame
+//! deltas for the adaptive quality governor. When no telemetry consumer is
+//! active, the render-world hooks return immediately on an atomic flag check.
+
+use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy::render::mesh::{RenderMesh, allocator::allocate_and_free_meshes};
 use bevy::render::render_asset::{ExtractedAssets, RenderAsset, prepare_assets};
 use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 
-/// Main-world aggregate for the renderer-side mesh preparation window.
+use super::gpu_timestamps::GpuTimestampBridge;
+
+/// Main-world aggregate and latest per-frame measurement for the renderer-side
+/// mesh preparation window.
 ///
 /// The elapsed time covers Bevy's mesh allocator/upload system and the
 /// `RenderMesh` preparation system. It is a CPU-side renderer measurement of
@@ -18,6 +26,14 @@ pub struct GeometryRenderPreparation {
     pub render_prepared_meshes: u64,
     pub render_prepared_bytes: u64,
     pub render_prepare_windows: u64,
+    #[serde(default)]
+    pub last_frame_prepare_upload_ms: f64,
+    #[serde(default)]
+    pub last_frame_prepared_meshes: u64,
+    #[serde(default)]
+    pub last_frame_prepared_bytes: u64,
+    #[serde(default)]
+    pub last_frame_id: u64,
 }
 
 #[derive(Resource, Default)]
@@ -28,6 +44,9 @@ struct GeometryRenderPreparationWindow {
 }
 
 pub(super) fn install(app: &mut App) {
+    if app.world().contains_resource::<GeometryRenderPreparation>() {
+        return;
+    }
     app.init_resource::<GeometryRenderPreparation>();
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
@@ -53,9 +72,20 @@ pub(super) fn snapshot(world: &World, enabled: bool) -> Option<GeometryRenderPre
 }
 
 fn begin_geometry_render_preparation(
+    bridge: Option<Res<GpuTimestampBridge>>,
     mut window: ResMut<GeometryRenderPreparationWindow>,
     extracted: Res<ExtractedAssets<RenderMesh>>,
 ) {
+    if bridge
+        .as_deref()
+        .is_some_and(|bridge| !bridge.is_collection_enabled())
+    {
+        window.started_at = None;
+        window.prepared_meshes = 0;
+        window.prepared_bytes = 0;
+        return;
+    }
+
     window.started_at = Some(Instant::now());
     window.prepared_meshes = extracted.extracted.len() as u64;
     window.prepared_bytes = extracted
@@ -79,6 +109,11 @@ fn finish_geometry_render_preparation(
     window.prepared_meshes = 0;
     window.prepared_bytes = 0;
 
+    report.last_frame_prepare_upload_ms = elapsed_ms;
+    report.last_frame_prepared_meshes = prepared_meshes;
+    report.last_frame_prepared_bytes = prepared_bytes;
+    report.last_frame_id = report.last_frame_id.saturating_add(1);
+
     report.render_mesh_prepare_upload_ms += elapsed_ms;
     report.render_prepared_meshes += prepared_meshes;
     report.render_prepared_bytes += prepared_bytes;
@@ -86,9 +121,16 @@ fn finish_geometry_render_preparation(
 }
 
 fn extract_geometry_render_preparation(
+    bridge: Option<Res<GpuTimestampBridge>>,
     render_report: Res<GeometryRenderPreparation>,
     mut main_world: ResMut<MainWorld>,
 ) {
+    if bridge
+        .as_deref()
+        .is_some_and(|bridge| !bridge.is_collection_enabled())
+    {
+        return;
+    }
     let Some(mut main_report) = main_world.get_resource_mut::<GeometryRenderPreparation>() else {
         return;
     };

@@ -11,15 +11,26 @@ fn sample(
         target_frame_ms: 16.666,
         cpu_duration_ms: cpu_ms,
         gpu_duration_ms: gpu_ms,
+        gpu_timing_available: gpu_ms.is_some(),
         upload_duration_ms: None,
-        rendered_triangles: 100_000,
-        draw_calls: 200,
+        submitted_draw_batches: Some(200),
+        submitted_triangles: Some(100_000),
+        draw_counters_complete: true,
+        includes_gpu_indirect_culling: false,
         condition,
     }
 }
 
+fn drive_downgrade(governor: &mut ViewQualityGovernor, obs: GovernorFrameSample, steps: usize) {
+    let mut now = Instant::now();
+    for _ in 0..steps {
+        let _ = governor.observe(obs, now);
+        now += Duration::from_millis(60);
+    }
+}
+
 #[test]
-fn fixed_policy_never_downgrades_under_sustained_slow_frames() {
+fn fixed_policy_never_downgrades_and_keeps_baseline_directives_under_slow_frames() {
     let mut governor = ViewQualityGovernor::default();
     let start = Instant::now();
     for step in 0..24 {
@@ -29,6 +40,7 @@ fn fixed_policy_never_downgrades_under_sustained_slow_frames() {
         );
         assert_eq!(outcome, GovernorStepOutcome::FixedUnchanged);
         assert_eq!(governor.current_level(), AdaptiveQualityLevel::Full);
+        assert_eq!(governor.directives(), AdaptiveQualityDirectives::baseline());
     }
 }
 
@@ -109,44 +121,85 @@ fn adaptive_policy_enforces_hysteresis_settle_interval_and_quality_floor() {
 }
 
 #[test]
-fn bottleneck_classification_never_guesses_gpu_when_timestamps_unavailable() {
+fn bottleneck_classification_requires_complete_verified_provenance() {
     let mut governor = ViewQualityGovernor::default();
     let now = Instant::now();
 
-    // Missing GPU timestamps with slow CPU => CpuSubmit (never GpuGeometry/GpuPixel).
+    // Missing GPU timestamps with slow CPU => CpuSubmit (never Gpu*).
     let _ = governor.observe(
         GovernorFrameSample {
-            rendered_triangles: 5_000_000,
-            draw_calls: 10_000,
+            submitted_triangles: Some(5_000_000),
+            submitted_draw_batches: Some(10_000),
             ..sample(0, 28.0, None, FrameSampleCondition::SteadyState)
         },
         now,
     );
     assert_eq!(governor.bottleneck(), BottleneckKind::CpuSubmit);
 
-    // Real GPU timestamps + high triangle/draw pressure => GpuGeometry.
+    // Real GPU timestamps + verified high triangle/draw pressure => GpuGeometry.
     let _ = governor.observe(
         GovernorFrameSample {
-            rendered_triangles: 1_000_000,
-            draw_calls: 3_000,
+            submitted_triangles: Some(1_000_000),
+            submitted_draw_batches: Some(3_000),
             ..sample(0, 8.0, Some(25.0), FrameSampleCondition::SteadyState)
         },
         now,
     );
     assert_eq!(governor.bottleneck(), BottleneckKind::GpuGeometry);
 
-    // Real GPU timestamps + low geometry pressure => GpuPixel.
+    // Real GPU timestamps + complete uncapped non-indirect low geometry => GpuPixel.
     let _ = governor.observe(
         GovernorFrameSample {
-            rendered_triangles: 5_000,
-            draw_calls: 10,
+            submitted_triangles: Some(5_000),
+            submitted_draw_batches: Some(10),
+            draw_counters_complete: true,
+            includes_gpu_indirect_culling: false,
             ..sample(0, 6.0, Some(24.0), FrameSampleCondition::SteadyState)
         },
         now,
     );
     assert_eq!(governor.bottleneck(), BottleneckKind::GpuPixel);
 
-    // Dominant upload duration => Upload.
+    // Incomplete/stale/capped/main-world-only counters must NEVER guess GpuPixel.
+    let _ = governor.observe(
+        GovernorFrameSample {
+            submitted_triangles: Some(0),
+            submitted_draw_batches: Some(0),
+            draw_counters_complete: false,
+            includes_gpu_indirect_culling: false,
+            ..sample(0, 6.0, Some(24.0), FrameSampleCondition::SteadyState)
+        },
+        now,
+    );
+    assert_eq!(governor.bottleneck(), BottleneckKind::GpuUnknown);
+
+    // Indirect GPU-culled draws with unknown triangle count must NEVER guess GpuPixel.
+    let _ = governor.observe(
+        GovernorFrameSample {
+            submitted_triangles: None,
+            submitted_draw_batches: Some(25),
+            draw_counters_complete: true,
+            includes_gpu_indirect_culling: true,
+            ..sample(0, 6.0, Some(24.0), FrameSampleCondition::SteadyState)
+        },
+        now,
+    );
+    assert_eq!(governor.bottleneck(), BottleneckKind::GpuUnknown);
+
+    // Indirect GPU-culled draws whose verified batch count already exceeds threshold => GpuGeometry.
+    let _ = governor.observe(
+        GovernorFrameSample {
+            submitted_triangles: None,
+            submitted_draw_batches: Some(2_500),
+            draw_counters_complete: true,
+            includes_gpu_indirect_culling: true,
+            ..sample(0, 6.0, Some(24.0), FrameSampleCondition::SteadyState)
+        },
+        now,
+    );
+    assert_eq!(governor.bottleneck(), BottleneckKind::GpuGeometry);
+
+    // Dominant per-frame upload duration => Upload.
     let _ = governor.observe(
         GovernorFrameSample {
             upload_duration_ms: Some(12.0),
@@ -155,6 +208,94 @@ fn bottleneck_classification_never_guesses_gpu_when_timestamps_unavailable() {
         now,
     );
     assert_eq!(governor.bottleneck(), BottleneckKind::Upload);
+}
+
+#[test]
+fn directives_route_adaptation_by_bottleneck_and_restore_baseline_on_fixed() {
+    let baseline = AdaptiveQualityDirectives::baseline();
+
+    // 1. Upload bottleneck throttles upload/streaming only; shadows, edges, and LOD stay baseline.
+    let mut upload_gov = ViewQualityGovernor::default();
+    upload_gov.sync_configuration(QualityPolicy::Adaptive, QualityFloor::Low);
+    drive_downgrade(
+        &mut upload_gov,
+        GovernorFrameSample {
+            upload_duration_ms: Some(18.0),
+            ..sample(0, 24.0, Some(5.0), FrameSampleCondition::SteadyState)
+        },
+        18,
+    );
+    assert_eq!(upload_gov.bottleneck(), BottleneckKind::Upload);
+    assert!(upload_gov.current_level() >= AdaptiveQualityLevel::Medium);
+    let upload_dir = upload_gov.directives();
+    assert!(upload_dir.upload_budget_scale < 1.0);
+    assert!(upload_dir.visual_streaming_rate_scale < 1.0);
+    assert_eq!(upload_dir.edge_budget_scale, baseline.edge_budget_scale);
+    assert_eq!(upload_dir.lod_threshold_scale, baseline.lod_threshold_scale);
+    assert_eq!(upload_dir.shadow_cascade_cap, baseline.shadow_cascade_cap);
+    assert_eq!(
+        upload_dir.shadow_distance_scale,
+        baseline.shadow_distance_scale
+    );
+    assert_eq!(
+        upload_dir.shadow_map_size_scale,
+        baseline.shadow_map_size_scale
+    );
+
+    // 2. GpuPixel bottleneck scales shadows while keeping upload/streaming/LOD/edges baseline.
+    let mut pixel_gov = ViewQualityGovernor::default();
+    pixel_gov.sync_configuration(QualityPolicy::Adaptive, QualityFloor::Low);
+    drive_downgrade(
+        &mut pixel_gov,
+        GovernorFrameSample {
+            submitted_draw_batches: Some(25),
+            submitted_triangles: Some(10_000),
+            draw_counters_complete: true,
+            includes_gpu_indirect_culling: false,
+            ..sample(0, 6.0, Some(30.0), FrameSampleCondition::SteadyState)
+        },
+        18,
+    );
+    assert_eq!(pixel_gov.bottleneck(), BottleneckKind::GpuPixel);
+    let pixel_dir = pixel_gov.directives();
+    assert!(pixel_dir.shadow_cascade_cap < baseline.shadow_cascade_cap);
+    assert!(pixel_dir.shadow_distance_scale < 1.0);
+    assert!(pixel_dir.shadow_map_size_scale < 1.0);
+    assert_eq!(pixel_dir.upload_budget_scale, 1.0);
+    assert_eq!(pixel_dir.visual_streaming_rate_scale, 1.0);
+    assert_eq!(pixel_dir.lod_threshold_scale, 1.0);
+    assert_eq!(pixel_dir.edge_budget_scale, 1.0);
+
+    // 3. GpuGeometry bottleneck scales LOD, shadows, and edges while leaving upload baseline.
+    let mut geom_gov = ViewQualityGovernor::default();
+    geom_gov.sync_configuration(QualityPolicy::Adaptive, QualityFloor::Low);
+    drive_downgrade(
+        &mut geom_gov,
+        GovernorFrameSample {
+            submitted_draw_batches: Some(3_000),
+            submitted_triangles: Some(1_000_000),
+            draw_counters_complete: true,
+            includes_gpu_indirect_culling: false,
+            ..sample(0, 6.0, Some(30.0), FrameSampleCondition::SteadyState)
+        },
+        18,
+    );
+    assert_eq!(geom_gov.bottleneck(), BottleneckKind::GpuGeometry);
+    let geom_dir = geom_gov.directives();
+    assert!(geom_dir.edge_budget_scale < 1.0);
+    assert!(geom_dir.lod_threshold_scale > 1.0);
+    assert!(geom_dir.shadow_cascade_cap < baseline.shadow_cascade_cap);
+    assert!(geom_dir.shadow_distance_scale < 1.0);
+    assert_eq!(geom_dir.upload_budget_scale, 1.0);
+    assert_eq!(geom_dir.visual_streaming_rate_scale, 1.0);
+    assert!(matches!(
+        geom_dir.resolution_sampling,
+        ResolutionSamplingAdaptation::RetainedFixed { .. }
+    ));
+
+    // Switching back to Fixed immediately restores exact baseline directives.
+    geom_gov.sync_configuration(QualityPolicy::Fixed, QualityFloor::Low);
+    assert_eq!(geom_gov.directives(), baseline);
 }
 
 #[test]
@@ -296,8 +437,8 @@ fn same_workload_compares_fixed_and_adaptive_policies_with_production_percentile
     }
 
     assert_eq!(fixed.current_level(), AdaptiveQualityLevel::Full);
-    assert_eq!(fixed.edge_budget_scale(), 1.0);
+    assert_eq!(fixed.directives().edge_budget_scale, 1.0);
     assert!(adaptive.current_level() > AdaptiveQualityLevel::Full);
     assert!(adaptive.current_level() <= AdaptiveQualityLevel::Medium);
-    assert!(adaptive.edge_budget_scale() < 1.0);
+    assert!(adaptive.directives().edge_budget_scale < 1.0);
 }

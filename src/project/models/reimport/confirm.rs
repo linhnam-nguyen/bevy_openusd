@@ -24,8 +24,9 @@ use super::{
     resolve_common_profile, validate_protocol_version,
 };
 use crate::project::models::closure_staging::{
-    copy_dir_recursive, enqueue_model_cache_invalidation, publish_closure_and_manifest_atomic,
-    purge_stale_profile_cache, transaction_dir, validate_staged_model_wrapper,
+    ClosurePublishError, copy_dir_recursive, enqueue_model_cache_invalidation,
+    publish_closure_and_manifest_atomic, purge_stale_profile_cache, transaction_dir,
+    validate_staged_model_wrapper,
 };
 use crate::project::models::wrapper::closure_directory_fingerprint;
 use crate::project::service::{ProjectApplicationService, inspection};
@@ -417,22 +418,33 @@ pub(crate) fn confirm_model_reimport(
         manifest_candidate.canonicalized() != context.manifest.raw().canonicalized();
 
     // Step 2: Atomically replace the canonical Model import closure and manifest
-    // with preimage backup and rollback on failure.
-    publish_closure_and_manifest_atomic(
+    // with preimage revalidation, backup, and rollback on failure.
+    if let Err(error) = publish_closure_and_manifest_atomic(
         &context.project_root,
         &context.ours_dir,
         &staged_merged_dir,
         &transaction_dir,
         &manifest_candidate,
         manifest_changed,
+        &context.ours_fingerprint,
+        &context.manifest_fingerprint,
         "Model reimport",
-    )
-    .map_err(|error| {
-        log::warn!("Model reimport atomic publication failed: {error:#}");
-        ProjectWriteError::Failed {
-            code: ProjectWriteErrorCode::FilesystemFailure,
+    ) {
+        match error {
+            ClosurePublishError::PreimageConflict(reason) => {
+                return Ok(ReimportConfirmOutcome::NeedsReplan {
+                    code: ProjectWriteErrorCode::ReimportStalePlan,
+                    reason,
+                });
+            }
+            ClosurePublishError::Filesystem(error) => {
+                log::warn!("Model reimport atomic publication failed: {error:#}");
+                return Err(ProjectWriteError::Failed {
+                    code: ProjectWriteErrorCode::FilesystemFailure,
+                });
+            }
         }
-    })?;
+    }
 
     // Step 3: Enqueue cache invalidation for the Model, ProjectRoot, and all
     // transitive referencing Scenes, and surgically purge stale profile semantic

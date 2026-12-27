@@ -1830,9 +1830,13 @@ fn run_restoration_under_unchanged_record_scenario(
 
     // Restore only the CAS blob bytes under the cache lock without touching the record JSON.
     let shared_store = FilesystemBlobStore::new(fixture.layout().shared_cache_objects_dir())?;
+    let mut staged_restore = shared_store.stage_temp_object(
+        &saved_blob_bytes,
+        DEFAULT_LAYER_MIRROR_BUDGET.max_artifact_bytes,
+    )?;
     let restored_blob = with_cache_lock(&fixture.root, "layer-mirror", || {
-        shared_store.put_bounded(
-            &saved_blob_bytes,
+        shared_store.publish_staged_object_locked(
+            &mut staged_restore,
             DEFAULT_LAYER_MIRROR_BUDGET.max_artifact_bytes,
         )
     })?;
@@ -2452,5 +2456,203 @@ fn extra_layer_mirror_gc_enforces_default_cap_byte_budget_and_newest_first_evict
             "zero-extra GC policy must sweep unreferenced mirror blobs"
         );
     }
+    Ok(())
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn operational_read_failure_on_layer_mirror_record_aborts_gc_and_preserves_records_and_blobs()
+-> Result<()> {
+    let fixture = ThreeLayerSceneFixture::create("Operational Mirror Read Failure", 0.0, "rev1")?;
+    let (_desc, _id, mirrors) = warm_scene_ready(&fixture)?;
+    let store = fixture.mirror_store();
+    let layout = fixture.layout();
+
+    fixture.cache_store().retire_scene(fixture.scene_id)?;
+    let revisions_dir = layout.cache_revisions_dir();
+    if revisions_dir.is_dir() {
+        fs::remove_dir_all(&revisions_dir)?;
+    }
+
+    let detail_rel = mirror_relative_path(&fixture, "detail.usda");
+    let detail_record = mirrors[&detail_rel].clone();
+    let locked_record_path = store.mirror_record_path(detail_record.mirror_key);
+
+    #[cfg(windows)]
+    let _read_blocker = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_record_path)
+            .context("open mirror record with exclusive share_mode(0)")?
+    };
+
+    #[cfg(unix)]
+    struct PermissionRestoreGuard {
+        path: PathBuf,
+        original_mode: u32,
+    }
+    #[cfg(unix)]
+    impl Drop for PermissionRestoreGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.original_mode));
+        }
+    }
+    #[cfg(unix)]
+    let _read_blocker = {
+        use std::os::unix::fs::PermissionsExt;
+        let original_mode = fs::metadata(&locked_record_path)?.permissions().mode();
+        fs::set_permissions(&locked_record_path, fs::Permissions::from_mode(0o000))?;
+        PermissionRestoreGuard {
+            path: locked_record_path.clone(),
+            original_mode,
+        }
+    };
+
+    let report = collect_garbage(
+        &fixture.root,
+        GcPolicy {
+            max_retained_revisions_per_target: 0,
+            collect_orphaned_temps: true,
+        },
+    )?;
+    assert!(
+        report.aborted_reason.is_some(),
+        "operational read failure on a mirror record must abort GC conservatively"
+    );
+    assert_eq!(report.removed_blobs, 0);
+    assert_eq!(report.removed_revisions, 0);
+
+    drop(_read_blocker);
+
+    let shared_store = FilesystemBlobStore::new(layout.shared_cache_objects_dir())?;
+    for record in mirrors.values() {
+        let record_path = store.mirror_record_path(record.mirror_key);
+        assert!(
+            record_path.is_file(),
+            "aborted GC must preserve all mirror records ({})",
+            record_path.display()
+        );
+        assert!(
+            shared_store.contains(&record.blob_id)?,
+            "aborted GC must preserve all shared CAS blobs ({})",
+            record.blob_id.0
+        );
+    }
+
+    let after_unlock = collect_garbage(&fixture.root, GcPolicy::default())?;
+    assert!(
+        after_unlock.aborted_reason.is_none(),
+        "GC should succeed once operational read blocker clears: {:?}",
+        after_unlock.aborted_reason
+    );
+    Ok(())
+}
+
+#[test]
+fn proven_malformed_and_oversized_layer_mirror_records_are_swept_without_aborting_gc() -> Result<()>
+{
+    let fixture = ThreeLayerSceneFixture::create("Malformed Oversized Mirrors", 0.0, "rev1")?;
+    let (_desc, _id, mirrors) = warm_scene_ready(&fixture)?;
+    let store = fixture.mirror_store();
+    let layout = fixture.layout();
+    let mirrors_dir = layout.cache_layer_mirrors_dir();
+
+    let malformed_record = mirrors_dir.join(format!("{}.json", "d".repeat(64)));
+    let oversized_record = mirrors_dir.join(format!("{}.json", "e".repeat(64)));
+    fs::write(&malformed_record, b"{truncated-json")?;
+    let oversized_bytes = vec![b' '; (super::MAX_LAYER_MIRROR_RECORD_BYTES as usize) + 1];
+    fs::write(&oversized_record, &oversized_bytes)?;
+
+    let report = collect_garbage(&fixture.root, GcPolicy::default())?;
+    assert!(
+        report.aborted_reason.is_none(),
+        "proven malformed/oversized mirror records must not abort GC: {:?}",
+        report.aborted_reason
+    );
+    assert!(
+        !malformed_record.exists(),
+        "proven malformed mirror record must be removed"
+    );
+    assert!(
+        !oversized_record.exists(),
+        "proven oversized mirror record must be removed"
+    );
+
+    let shared_store = FilesystemBlobStore::new(layout.shared_cache_objects_dir())?;
+    for record in mirrors.values() {
+        assert!(
+            store.mirror_record_path(record.mirror_key).is_file(),
+            "valid mirror record must remain intact"
+        );
+        assert!(
+            shared_store.contains(&record.blob_id)?,
+            "valid shared CAS blob must remain intact"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn outside_lock_streaming_verification_and_staging_run_while_project_lock_is_held() -> Result<()> {
+    let fixture = ThreeLayerSceneFixture::create("Concurrent Lock Availability", 0.0, "rev1")?;
+    let shared_store = FilesystemBlobStore::new(fixture.layout().shared_cache_objects_dir())?;
+    let revision_store = crate::cache::retention::ImmutableRevisionStore::new(&fixture.root);
+
+    let existing_payload = vec![0x3Cu8; 2 * 1024 * 1024 + 97];
+    let existing_blob = shared_store.put(&existing_payload)?;
+    let staged_payload = vec![0xA5u8; 1024 * 1024 + 31];
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_root = fixture.root.clone();
+    let lock_holder = std::thread::spawn(move || -> Result<()> {
+        with_cache_lock(&holder_root, "concurrent-holder", || {
+            locked_tx
+                .send(())
+                .expect("signal project.lock acquired by holder");
+            release_rx
+                .recv()
+                .expect("wait for outside-lock operations to finish");
+            Ok(())
+        })
+    });
+
+    locked_rx
+        .recv()
+        .expect("project.lock is held by background thread");
+
+    // Both streaming verification (direct and revision preverify) and temp staging
+    // must complete cleanly without blocking on `project.lock`.
+    let (verified_outcome, verified_evidence) = shared_store
+        .verify_bounded_with_evidence(&existing_blob, MAX_LAYER_MIRROR_ARTIFACT_BYTES)?;
+    assert_eq!(
+        verified_outcome,
+        crate::cache::blobs::BoundedBlobVerifyOutcome::Valid
+    );
+    assert_eq!(
+        verified_evidence.map(|ev| ev.len()),
+        Some(existing_payload.len() as u64)
+    );
+    let preverified =
+        revision_store.preverify_binary_mirror_blobs(std::slice::from_ref(&existing_blob))?;
+    let mut staged =
+        shared_store.stage_temp_object(&staged_payload, MAX_LAYER_MIRROR_ARTIFACT_BYTES)?;
+
+    release_tx
+        .send(())
+        .expect("release project.lock after outside-lock work completed");
+    lock_holder.join().expect("lock holder thread succeeded")?;
+
+    // Once `project.lock` is released, O(1) locked publish completes cleanly.
+    let published_id = with_cache_lock(&fixture.root, "publish-staged", || {
+        shared_store.publish_staged_object_locked(&mut staged, MAX_LAYER_MIRROR_ARTIFACT_BYTES)
+    })?
+    .context("staged blob should publish under project.lock")?;
+    assert!(shared_store.contains(&published_id)?);
+    drop(preverified);
     Ok(())
 }

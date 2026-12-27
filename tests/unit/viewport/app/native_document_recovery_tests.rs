@@ -252,3 +252,74 @@ fn history_mutation_invalidates_even_a_still_dirty_decision_stamp() {
     };
     assert_ne!(captured, modified);
 }
+
+#[test]
+fn original_owner_recovery_save_rejects_external_canonical_modification() {
+    use super::{DocumentDecision, NativeErrorKind};
+    use std::error::Error;
+
+    let dir = tempfile::tempdir().expect("temporary recovery fixture");
+    let path = dir.path().join("canonical_recovery.usda");
+    let initial = openusd::usd::Stage::builder()
+        .in_memory("canonical_recovery_seed.usda")
+        .expect("seed stage");
+    initial
+        .define_prim("/Seed")
+        .expect("seed prim")
+        .set_type_name("Xform")
+        .expect("seed type");
+    initial
+        .root_layer()
+        .export(path.to_str().expect("utf8 path"))
+        .expect("export seed file");
+
+    let live = usd_bevy::LiveStage::open_document(&path).expect("open canonical recovery doc");
+    live.stage
+        .define_prim("/UnsavedRecoveryEdit")
+        .expect("author edit")
+        .set_type_name("Xform")
+        .expect("author edit type");
+
+    let mut world = World::new();
+    world.insert_non_send(live);
+    world.insert_resource(crate::viewport::stage::StageHandle {
+        path: path.clone(),
+        error: None,
+    });
+
+    let mut owner = DocumentRecovery::default();
+    let revision = decision_revision(&owner, &world);
+
+    // External modification lands on the canonical file before recovery save.
+    let external = openusd::usd::Stage::open(path.to_str().expect("utf8 path")).expect("open");
+    external
+        .define_prim("/ExternalRecoveryConflict")
+        .expect("author external prim")
+        .set_type_name("Xform")
+        .expect("author external type");
+    external
+        .root_layer()
+        .export(path.to_str().expect("utf8 path"))
+        .expect("write external file");
+    let external_bytes = std::fs::read(&path).expect("read external bytes");
+
+    let error = owner
+        .resolve(&mut world, true, DocumentDecision::Save, Some(revision))
+        .expect_err("externally modified canonical file must reject recovery save");
+    assert_eq!(error.kind(), NativeErrorKind::Retirement);
+    let source = error.source().expect("conflict cause retained");
+    assert!(
+        source.to_string().contains("canonical layer conflict"),
+        "recovery save error must surface canonical conflict cause, got: {source}"
+    );
+    assert_eq!(std::fs::read(&path).expect("read disk"), external_bytes);
+    assert_eq!(
+        owner.status(&world, true),
+        DocumentRecoveryStatus::DecisionRequired { revision }
+    );
+    let retained_live = world
+        .get_non_send::<usd_bevy::LiveStage>()
+        .expect("owner stage retained after conflict");
+    assert!(!retained_live.is_authoring_frozen());
+    assert!(!retained_live.snapshot_persisted_changes().is_empty());
+}

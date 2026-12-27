@@ -6,12 +6,13 @@
 //! A future remote backend can implement [`BlobStore`] without changing the
 //! payload references stored in the project model.
 
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ use super::mesh_codec;
 use crate::project::storage::CACHE_OBJECTS_RELATIVE_PATH;
 
 pub(crate) const OBJECTS_DIRECTORY: &str = CACHE_OBJECTS_RELATIVE_PATH;
+const STREAM_VERIFY_BUFFER_BYTES: usize = 64 * 1024;
+static NEXT_TEMP_BLOB_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 pub(super) struct BlobDigestMismatch {
@@ -84,6 +87,104 @@ pub(crate) enum BoundedBlobVerifyOutcome {
     SizeLimitExceeded { observed_bytes: u64 },
 }
 
+/// Lightweight filesystem metadata snapshot captured alongside an outside-lock
+/// verification so locked publication can revalidate in O(1) via `fs::metadata`
+/// without re-reading or re-hashing the payload under `project.lock`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BlobFileEvidence {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    file_attributes: u32,
+}
+
+impl BlobFileEvidence {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                creation_time: metadata.creation_time(),
+                last_write_time: metadata.last_write_time(),
+                file_attributes: metadata.file_attributes(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+/// Outcome of reading a bounded CAS blob together with filesystem evidence
+/// captured from the open handle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BoundedBlobReadOutcome {
+    Valid { bytes: Vec<u8> },
+    Missing,
+    DigestMismatch { evidence: Option<BlobFileEvidence> },
+    SizeLimitExceeded { observed_bytes: u64 },
+}
+
+/// Temporary CAS object written and synced outside `project.lock`.
+///
+/// Dropping an unpublished instance removes its temporary file automatically.
+#[derive(Debug)]
+pub(crate) struct StagedBlobObject {
+    blob_id: BlobId,
+    byte_len: usize,
+    temp_path: PathBuf,
+    published: bool,
+}
+
+impl Drop for StagedBlobObject {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+enum StreamVerifyDetail {
+    Valid,
+    Missing,
+    DigestMismatch { actual: String },
+    SizeLimitExceeded { observed_bytes: u64 },
+}
+
 /// Immutable mesh payload prepared on the Bevy owner thread and persisted by
 /// the runtime-delivery worker.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -118,15 +219,17 @@ impl FilesystemBlobStore {
 
     fn temporary_path(&self, id: &BlobId) -> Result<PathBuf> {
         validate_blob_id(id)?;
-        let nonce = SystemTime::now()
+        let time_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
+        let sequence = NEXT_TEMP_BLOB_NONCE.fetch_add(1, Ordering::Relaxed);
         Ok(self.root.join(format!(
-            ".{}.{}.{}.tmp.blob",
+            ".{}.{}.{}{:06}.tmp.blob",
             id.0,
             std::process::id(),
-            nonce
+            time_nanos,
+            sequence
         )))
     }
 }
@@ -138,9 +241,9 @@ impl BlobStore for FilesystemBlobStore {
         if super::sync::qualify_cache_file(&destination, false)? {
             // Only a proved digest mismatch may be repaired. Operational
             // errors and aliases must never be treated as corrupt content.
-            match self.get(&id) {
-                Ok(Some(_)) => return Ok(id),
-                Ok(None) => {}
+            match self.contains(&id) {
+                Ok(true) => return Ok(id),
+                Ok(false) => {}
                 Err(error) if error.downcast_ref::<BlobDigestMismatch>().is_some() => {}
                 Err(error) => return Err(error),
             }
@@ -162,9 +265,20 @@ impl BlobStore for FilesystemBlobStore {
     }
 
     fn contains(&self, id: &BlobId) -> Result<bool> {
-        // Validate the digest as well as existence. This makes corruption
-        // observable to callers instead of reporting a bad object as usable.
-        Ok(self.get(id)?.is_some())
+        // Validate the digest as well as existence using bounded streaming I/O.
+        // This makes corruption observable without buffering full blobs in RAM.
+        match self.stream_verify_object(id, None)? {
+            (StreamVerifyDetail::Valid, _) => Ok(true),
+            (StreamVerifyDetail::Missing, _) => Ok(false),
+            (StreamVerifyDetail::DigestMismatch { actual }, _) => Err(BlobDigestMismatch {
+                expected: id.0.clone(),
+                actual,
+            }
+            .into()),
+            (StreamVerifyDetail::SizeLimitExceeded { observed_bytes }, _) => {
+                bail!("unbounded blob verification hit unexpected size limit ({observed_bytes})")
+            }
+        }
     }
 }
 
@@ -174,25 +288,106 @@ impl FilesystemBlobStore {
         id: &BlobId,
         max_bytes: usize,
     ) -> Result<BoundedBlobVerifyOutcome> {
-        match self.read_object(id, Some(max_bytes)) {
-            Ok(Some(_)) => Ok(BoundedBlobVerifyOutcome::Valid),
-            Ok(None) => Ok(BoundedBlobVerifyOutcome::Missing),
-            Err(error) if error.downcast_ref::<BlobDigestMismatch>().is_some() => {
-                Ok(BoundedBlobVerifyOutcome::DigestMismatch)
+        self.verify_bounded_with_evidence(id, max_bytes)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn verify_bounded_with_evidence(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+    ) -> Result<(BoundedBlobVerifyOutcome, Option<BlobFileEvidence>)> {
+        let (detail, evidence) = self.stream_verify_object(id, Some(max_bytes))?;
+        let outcome = match detail {
+            StreamVerifyDetail::Valid => BoundedBlobVerifyOutcome::Valid,
+            StreamVerifyDetail::Missing => BoundedBlobVerifyOutcome::Missing,
+            StreamVerifyDetail::DigestMismatch { .. } => BoundedBlobVerifyOutcome::DigestMismatch,
+            StreamVerifyDetail::SizeLimitExceeded { observed_bytes } => {
+                BoundedBlobVerifyOutcome::SizeLimitExceeded { observed_bytes }
             }
-            Err(error) => {
-                if let Some(limit) = error.downcast_ref::<BlobSizeLimitExceeded>() {
-                    Ok(BoundedBlobVerifyOutcome::SizeLimitExceeded {
-                        observed_bytes: limit.observed_bytes,
-                    })
-                } else {
-                    Err(error)
-                }
-            }
+        };
+        Ok((outcome, evidence))
+    }
+
+    /// Perform an O(1) qualified metadata check on an existing CAS object
+    /// without opening or hashing its bytes.
+    pub(crate) fn stat_object(&self, id: &BlobId) -> Result<Option<BlobFileEvidence>> {
+        let path = self.object_path(id)?;
+        if !super::sync::qualify_cache_file(&path, false)? {
+            return Ok(None);
+        }
+        match fs::metadata(&path) {
+            Ok(metadata) => Ok(Some(BlobFileEvidence::from_metadata(&metadata))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("stat blob {}", path.display())),
         }
     }
 
-    pub(crate) fn put_bounded(&self, bytes: &[u8], max_bytes: usize) -> Result<Option<BlobId>> {
+    /// Read and digest-verify a bounded CAS object while capturing filesystem
+    /// evidence from the open handle so callers can detect concurrent replacement.
+    pub(crate) fn read_bounded_with_evidence(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+    ) -> Result<BoundedBlobReadOutcome> {
+        let path = self.object_path(id)?;
+        if !super::sync::qualify_cache_file(&path, false)? {
+            return Ok(BoundedBlobReadOutcome::Missing);
+        }
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BoundedBlobReadOutcome::Missing);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("read blob {}", path.display()));
+            }
+        };
+        let before_meta = file
+            .metadata()
+            .with_context(|| format!("stat blob {}", path.display()))?;
+        let before_evidence = BlobFileEvidence::from_metadata(&before_meta);
+        if before_meta.len() > max_bytes as u64 {
+            return Ok(BoundedBlobReadOutcome::SizeLimitExceeded {
+                observed_bytes: before_meta.len(),
+            });
+        }
+        let mut bytes = Vec::with_capacity(before_meta.len().min(max_bytes as u64) as usize);
+        let mut limited = file.take((max_bytes as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read blob {}", path.display()))?;
+        let file = limited.into_inner();
+        if bytes.len() > max_bytes {
+            return Ok(BoundedBlobReadOutcome::SizeLimitExceeded {
+                observed_bytes: bytes.len() as u64,
+            });
+        }
+        let after_meta = file
+            .metadata()
+            .with_context(|| format!("stat blob {}", path.display()))?;
+        let after_evidence = BlobFileEvidence::from_metadata(&after_meta);
+        let stable_evidence = (before_evidence == after_evidence
+            && bytes.len() as u64 == after_evidence.len())
+        .then_some(after_evidence);
+
+        let actual = blake3::hash(&bytes).to_hex();
+        if actual.as_str() != id.0 {
+            return Ok(BoundedBlobReadOutcome::DigestMismatch {
+                evidence: stable_evidence,
+            });
+        }
+        Ok(BoundedBlobReadOutcome::Valid { bytes })
+    }
+
+    /// Write and `sync_all` a candidate CAS object to a private temporary file
+    /// outside `project.lock`. Callers should hold a `CachePinGuard` so GC does
+    /// not sweep the temporary file before locked publication.
+    pub(crate) fn stage_temp_object(
+        &self,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<StagedBlobObject> {
         let id = BlobId(blake3::hash(bytes).to_hex().to_string());
         if bytes.len() > max_bytes {
             return Err(BlobSizeLimitExceeded {
@@ -202,19 +397,167 @@ impl FilesystemBlobStore {
             }
             .into());
         }
-        let destination = self.object_path(&id)?;
-        if super::sync::qualify_cache_file(&destination, false)? {
-            match self.verify_bounded(&id, max_bytes)? {
-                BoundedBlobVerifyOutcome::Valid => return Ok(Some(id)),
-                BoundedBlobVerifyOutcome::Missing | BoundedBlobVerifyOutcome::DigestMismatch => {}
-                BoundedBlobVerifyOutcome::SizeLimitExceeded { .. } => return Ok(None),
+        let temp_path = self.temporary_path(&id)?;
+        ensure!(
+            !super::sync::qualify_cache_file(&temp_path, true)?,
+            "cache temporary blob file already exists"
+        );
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .with_context(|| format!("create temporary blob file {}", temp_path.display()))?;
+        let staged = StagedBlobObject {
+            blob_id: id,
+            byte_len: bytes.len(),
+            temp_path: temp_path.clone(),
+            published: false,
+        };
+        file.write_all(bytes)
+            .with_context(|| format!("write temporary blob file {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temporary blob file {}", temp_path.display()))?;
+        drop(file);
+        Ok(staged)
+    }
+
+    /// Publish an outside-lock staged CAS object under `project.lock` using O(1)
+    /// qualification, metadata ceiling check, and atomic rename.
+    ///
+    /// Returns `Ok(None)` without overwriting if an existing object at the
+    /// destination strictly exceeds `max_bytes`.
+    pub(crate) fn publish_staged_object_locked(
+        &self,
+        staged: &mut StagedBlobObject,
+        max_bytes: usize,
+    ) -> Result<Option<BlobId>> {
+        if staged.byte_len > max_bytes {
+            return Err(BlobSizeLimitExceeded {
+                blob_id: staged.blob_id.0.clone(),
+                max_bytes,
+                observed_bytes: staged.byte_len as u64,
             }
+            .into());
+        }
+        ensure!(
+            !staged.published,
+            "staged blob object {} was already published",
+            staged.blob_id.0
+        );
+        ensure!(
+            super::sync::qualify_cache_file(&staged.temp_path, false)?,
+            "staged temporary blob file {} is missing",
+            staged.temp_path.display()
+        );
+        let destination = self.object_path(&staged.blob_id)?;
+        if let Some(existing) = self.stat_object(&staged.blob_id)?
+            && existing.len() > max_bytes as u64
+        {
+            return Ok(None);
         }
         super::sync::qualify_cache_file(&destination, true)?;
-        let temporary = self.temporary_path(&id)?;
-        super::sync::write_bytes_atomic_durable(&temporary, &destination, bytes)
-            .with_context(|| format!("publish blob {}", id.0))?;
-        Ok(Some(id))
+        fs::rename(&staged.temp_path, &destination).with_context(|| {
+            format!(
+                "publish staged blob {} as {}",
+                staged.temp_path.display(),
+                destination.display()
+            )
+        })?;
+        staged.published = true;
+        if let Some(parent) = destination.parent()
+            && let Ok(directory) = fs::File::open(parent)
+        {
+            let _ = directory.sync_all();
+        }
+        Ok(Some(staged.blob_id.clone()))
+    }
+
+    fn stream_verify_object(
+        &self,
+        id: &BlobId,
+        max_bytes: Option<usize>,
+    ) -> Result<(StreamVerifyDetail, Option<BlobFileEvidence>)> {
+        let path = self.object_path(id)?;
+        if !super::sync::qualify_cache_file(&path, false)? {
+            return Ok((StreamVerifyDetail::Missing, None));
+        }
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((StreamVerifyDetail::Missing, None));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("read blob {}", path.display()));
+            }
+        };
+        let before_meta = file
+            .metadata()
+            .with_context(|| format!("stat blob {}", path.display()))?;
+        let before_evidence = BlobFileEvidence::from_metadata(&before_meta);
+        if let Some(limit) = max_bytes
+            && before_meta.len() > limit as u64
+        {
+            return Ok((
+                StreamVerifyDetail::SizeLimitExceeded {
+                    observed_bytes: before_meta.len(),
+                },
+                Some(before_evidence),
+            ));
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = [0u8; STREAM_VERIFY_BUFFER_BYTES];
+        let mut total_bytes = 0u64;
+        loop {
+            let max_read = if let Some(limit) = max_bytes {
+                let remaining = (limit as u64).saturating_sub(total_bytes);
+                remaining.saturating_add(1).min(buffer.len() as u64) as usize
+            } else {
+                buffer.len()
+            };
+            let read = match file.read(&mut buffer[..max_read]) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read blob {}", path.display()));
+                }
+            };
+            total_bytes = total_bytes.saturating_add(read as u64);
+            if let Some(limit) = max_bytes
+                && total_bytes > limit as u64
+            {
+                let after_evidence = file
+                    .metadata()
+                    .ok()
+                    .map(|meta| BlobFileEvidence::from_metadata(&meta))
+                    .or(Some(before_evidence));
+                return Ok((
+                    StreamVerifyDetail::SizeLimitExceeded {
+                        observed_bytes: total_bytes,
+                    },
+                    after_evidence,
+                ));
+            }
+            hasher.update(&buffer[..read]);
+        }
+
+        let after_meta = file
+            .metadata()
+            .with_context(|| format!("stat blob {}", path.display()))?;
+        let after_evidence = BlobFileEvidence::from_metadata(&after_meta);
+        let stable_evidence = (before_evidence == after_evidence
+            && total_bytes == after_evidence.len())
+        .then_some(after_evidence);
+
+        let actual = hasher.finalize().to_hex().to_string();
+        if actual != id.0 {
+            return Ok((
+                StreamVerifyDetail::DigestMismatch { actual },
+                stable_evidence,
+            ));
+        }
+        Ok((StreamVerifyDetail::Valid, stable_evidence))
     }
 
     fn read_object(&self, id: &BlobId, max_bytes: Option<usize>) -> Result<Option<Vec<u8>>> {

@@ -15,10 +15,10 @@ use usd_project::{
 use uuid::Uuid;
 
 use super::domain::{apply_generated_timeline, recompute_scene_stage_timeline};
-use super::publication::publish_staged_layers_atomic;
 use super::{
-    PROJECT_METADATA_DIRECTORY, TRANSACTIONS_DIRECTORY, TimelineStageOverrides,
-    TimelineUpdateOutcome,
+    PROJECT_METADATA_DIRECTORY, StagedLayerWrite, TRANSACTIONS_DIRECTORY, TimelineStageOverrides,
+    TimelineUpdateOutcome, capture_canonical_file_digest, publish_staged_layers_atomic,
+    verify_canonical_file_preimage,
 };
 use crate::project::scene::authoring::{
     REFERENCES_FIELD, read_scene_members, scene_member_path_for_stage, scene_path,
@@ -106,7 +106,7 @@ pub(crate) fn affected_ancestors_child_first(
 /// project publication owns the transaction directory and its recovery preimages.
 pub(crate) struct PreparedAncestorTimelines {
     directory: PathBuf,
-    layers: Vec<(SceneId, PathBuf, PathBuf)>,
+    layers: Vec<StagedLayerWrite<SceneId>>,
 }
 
 impl PreparedAncestorTimelines {
@@ -115,7 +115,7 @@ impl PreparedAncestorTimelines {
             return Ok(Vec::new());
         }
         publish_staged_layers_atomic(&self.directory, &self.layers)?;
-        Ok(self.layers.into_iter().map(|(id, _, _)| id).collect())
+        Ok(self.layers.into_iter().map(|layer| layer.key).collect())
     }
 }
 
@@ -127,7 +127,7 @@ fn stage_ancestor_updates(
     ancestors: &[SceneId],
     directory: &Path,
     overrides: &mut TimelineStageOverrides,
-    staged: &mut Vec<(SceneId, PathBuf, PathBuf)>,
+    staged: &mut Vec<StagedLayerWrite<SceneId>>,
 ) -> Result<()> {
     for &ancestor_id in ancestors {
         let final_path = overrides
@@ -135,6 +135,7 @@ fn stage_ancestor_updates(
             .get(&ancestor_id)
             .cloned()
             .unwrap_or_else(|| scene_path(project_root, ancestor_id));
+        let expected_preimage_digest = capture_canonical_file_digest(&final_path)?;
         let members = scene_members
             .get(&ancestor_id)
             .context("missing required ancestor graph node")?;
@@ -150,7 +151,12 @@ fn stage_ancestor_updates(
                 .with_context(|| format!("export ancestor Scene {ancestor_id}"))?;
             validate_scene_file(&temporary, ancestor_id, members)?;
             overrides.scenes.insert(ancestor_id, temporary.clone());
-            staged.push((ancestor_id, temporary, final_path));
+            staged.push(StagedLayerWrite {
+                key: ancestor_id,
+                temp_path: temporary,
+                final_path,
+                expected_preimage_digest,
+            });
         }
     }
     Ok(())
@@ -229,6 +235,7 @@ pub(crate) fn prepare_scene_member_timelines(
             .get(&id)
             .cloned()
             .unwrap_or_else(|| scene_path(project_root, id));
+        let expected_preimage_digest = capture_canonical_file_digest(&path)?;
         let members = graph.get(&id).context("missing affected Scene")?;
         let temp = directory.join(format!("{id}.tmp.usda"));
         if replacements.contains_key(&id) {
@@ -252,7 +259,12 @@ pub(crate) fn prepare_scene_member_timelines(
             validate_scene_file(&temp, id, members)?;
         }
         overrides.scenes.insert(id, temp.clone());
-        prepared.layers.push((id, temp, path));
+        prepared.layers.push(StagedLayerWrite {
+            key: id,
+            temp_path: temp,
+            final_path: path,
+            expected_preimage_digest,
+        });
     }
     Ok(prepared)
 }
@@ -296,14 +308,16 @@ pub(crate) fn save_scene_with_timelines_atomic(
     manifest: &ProjectManifestV1,
     scene_id: SceneId,
     destination: &Path,
+    expected_preimage_digest: [u8; 32],
 ) -> Result<Vec<SceneId>> {
+    verify_canonical_file_preimage(destination, expected_preimage_digest)?;
     let transaction_dir = project_root
         .join(PROJECT_METADATA_DIRECTORY)
         .join(TRANSACTIONS_DIRECTORY)
         .join(format!("scene-save-{}", Uuid::new_v4()));
     fs::create_dir_all(&transaction_dir)?;
     let candidate = destination.with_file_name(format!(".scene-save-{}.tmp.usda", Uuid::new_v4()));
-    let mut staged = Vec::new();
+    let mut staged: Vec<StagedLayerWrite<SceneId>> = Vec::new();
     let mut seed_outcome = TimelineUpdateOutcome::PreservedUserRange;
     let prepared = (|| -> Result<()> {
         let mut overrides = TimelineStageOverrides::default();
@@ -327,7 +341,12 @@ pub(crate) fn save_scene_with_timelines_atomic(
         all_scenes_child_first(&graph, manifest)?;
         let ancestors = affected_ancestors_child_first(&graph, &[scene_id])?;
         overrides.scenes.insert(scene_id, candidate.clone());
-        staged.push((scene_id, candidate.clone(), destination.to_owned()));
+        staged.push(StagedLayerWrite {
+            key: scene_id,
+            temp_path: candidate.clone(),
+            final_path: destination.to_owned(),
+            expected_preimage_digest,
+        });
         stage_ancestor_updates(
             project_root,
             &graph,
@@ -343,7 +362,10 @@ pub(crate) fn save_scene_with_timelines_atomic(
         let _ = fs::remove_dir_all(&transaction_dir);
         return Err(error);
     }
-    publish_staged_layers_atomic(&transaction_dir, &staged)?;
+    if let Err(error) = publish_staged_layers_atomic(&transaction_dir, &staged) {
+        let _ = fs::remove_file(&candidate);
+        return Err(error);
+    }
     let _ = fs::remove_dir_all(&transaction_dir);
     if let TimelineUpdateOutcome::Updated(range) = seed_outcome {
         // Canonical publication has succeeded. Keep the active authored stage
@@ -351,12 +373,10 @@ pub(crate) fn save_scene_with_timelines_atomic(
         if let Err(error) =
             apply_generated_timeline(edited_stage, edited_stage.time_codes_per_second(), range)
         {
-            log::warn!(
-                "canonical Scene saved; active timeline refresh requires reload: {error:#}"
-            );
+            log::warn!("canonical Scene saved; active timeline refresh requires reload: {error:#}");
         }
     }
-    Ok(staged.into_iter().map(|(id, _, _)| id).collect())
+    Ok(staged.into_iter().map(|layer| layer.key).collect())
 }
 
 /// Update one member reference's `LayerOffset` (`offset`, `scale`) on a parent
@@ -385,6 +405,7 @@ pub(crate) fn retime_scene_member_atomic(
         .get(&parent_scene_id)
         .cloned()
         .unwrap_or_else(|| scene_path(project_root, parent_scene_id));
+    let expected_parent_preimage = capture_canonical_file_digest(&parent_path)?;
     let members = read_scene_members(&parent_path, parent_scene_id)?;
     ensure!(
         members.iter().any(|member| member.id == member_id),
@@ -432,10 +453,9 @@ pub(crate) fn retime_scene_member_atomic(
         .join(PROJECT_METADATA_DIRECTORY)
         .join(TRANSACTIONS_DIRECTORY)
         .join(format!("retime-{}", Uuid::new_v4()));
-    fs::create_dir_all(&transaction_dir)
-        .context("create member retiming transaction directory")?;
+    fs::create_dir_all(&transaction_dir).context("create member retiming transaction directory")?;
 
-    let mut staged_updates: Vec<(SceneId, PathBuf, PathBuf)> = Vec::new();
+    let mut staged_updates: Vec<StagedLayerWrite<SceneId>> = Vec::new();
     let prepare_result = (|| -> Result<()> {
         let temp_parent = transaction_dir.join(format!("{parent_scene_id}.tmp.usda"));
         stage
@@ -446,7 +466,12 @@ pub(crate) fn retime_scene_member_atomic(
         staged_overrides
             .scenes
             .insert(parent_scene_id, temp_parent.clone());
-        staged_updates.push((parent_scene_id, temp_parent, parent_path));
+        staged_updates.push(StagedLayerWrite {
+            key: parent_scene_id,
+            temp_path: temp_parent,
+            final_path: parent_path,
+            expected_preimage_digest: expected_parent_preimage,
+        });
 
         let scene_members = read_all_scene_members(project_root, manifest)?;
         all_scenes_child_first(&scene_members, manifest)?;
@@ -469,10 +494,7 @@ pub(crate) fn retime_scene_member_atomic(
 
     publish_staged_layers_atomic(&transaction_dir, &staged_updates)?;
     let _ = fs::remove_dir_all(&transaction_dir);
-    Ok(staged_updates
-        .into_iter()
-        .map(|(scene_id, _, _)| scene_id)
-        .collect())
+    Ok(staged_updates.into_iter().map(|layer| layer.key).collect())
 }
 
 pub(super) fn read_all_scene_members(

@@ -1,9 +1,14 @@
 //! Derived StandardMaterial variants for the existing mode and color owners.
 //! No USD state is mutated; an authored handle remains the restoration source.
 
-use bevy::pbr::StandardMaterial;
-use bevy::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+use bevy::asset::{AssetEvent, AssetId};
+use bevy::ecs::system::{SystemParam, SystemState};
+use bevy::pbr::{MeshMaterial3d, StandardMaterial};
+use bevy::prelude::*;
+
+use crate::cache::render_derivative::RenderDerivativeIndex;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SurfaceVariants {
@@ -317,6 +322,113 @@ pub(crate) fn same_material_content(a: &StandardMaterial, b: &StandardMaterial) 
         && std::mem::discriminant(&a.opaque_render_method)
             == std::mem::discriminant(&b.opaque_render_method)
         && a.has_same_optional_texture_inputs(b)
+}
+
+/// Returns `true` when a runtime `StandardMaterial` requires canonical
+/// intra-mesh triangle draw order (non-opaque alpha or transmissive surface).
+#[must_use]
+pub(crate) fn requires_canonical_triangle_order(material: &StandardMaterial) -> bool {
+    material.alpha_mode != AlphaMode::Opaque
+        || material.specular_transmission > 0.0
+        || material.diffuse_transmission > 0.0
+}
+
+#[derive(SystemParam)]
+pub(crate) struct MaterialTransparencyRestoreParams<'w, 's> {
+    materials: Option<Res<'w, Assets<StandardMaterial>>>,
+    derivatives: Option<Res<'w, RenderDerivativeIndex>>,
+    changed_bindings: Query<
+        'w,
+        's,
+        (&'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>),
+        Or<(Changed<MeshMaterial3d<StandardMaterial>>, Changed<Mesh3d>)>,
+    >,
+    all_bindings: Query<'w, 's, (&'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>)>,
+    material_events: Option<MessageReader<'w, 's, AssetEvent<StandardMaterial>>>,
+}
+
+/// Restores canonical triangle draw order in-place for any reordered render
+/// derivative mesh whose runtime `StandardMaterial` binding or material asset
+/// became non-opaque or transmissive.
+pub(crate) fn restore_transparent_derivative_meshes(
+    world: &mut World,
+    params: &mut SystemState<MaterialTransparencyRestoreParams<'static, 'static>>,
+) {
+    let mesh_ids_to_restore: Vec<AssetId<Mesh>> = {
+        let Ok(mut state) = params.get_mut(world) else {
+            return;
+        };
+        let mut dirty_materials = HashSet::new();
+        let scan_all_bindings = if let Some(events) = state.material_events.as_mut() {
+            for event in events.read() {
+                if let AssetEvent::Added { id } | AssetEvent::Modified { id } = event {
+                    dirty_materials.insert(*id);
+                }
+            }
+            false
+        } else {
+            true
+        };
+        let (Some(materials), Some(derivatives)) =
+            (state.materials.as_deref(), state.derivatives.as_deref())
+        else {
+            return;
+        };
+        if !derivatives.has_any_reordered() {
+            return;
+        }
+        let mut to_restore = HashSet::new();
+        if scan_all_bindings {
+            for (mesh3d, material_handle) in &state.all_bindings {
+                let mesh_id = mesh3d.0.id();
+                if derivatives.has_reordered_triangles(mesh_id)
+                    && materials
+                        .get(&material_handle.0)
+                        .is_some_and(requires_canonical_triangle_order)
+                {
+                    to_restore.insert(mesh_id);
+                }
+            }
+        } else {
+            for (mesh3d, material_handle) in &state.changed_bindings {
+                let mesh_id = mesh3d.0.id();
+                if derivatives.has_reordered_triangles(mesh_id)
+                    && materials
+                        .get(&material_handle.0)
+                        .is_some_and(requires_canonical_triangle_order)
+                {
+                    to_restore.insert(mesh_id);
+                }
+            }
+            dirty_materials.retain(|id| {
+                materials
+                    .get(*id)
+                    .is_some_and(requires_canonical_triangle_order)
+            });
+            if !dirty_materials.is_empty() {
+                for (mesh3d, material_handle) in &state.all_bindings {
+                    let mesh_id = mesh3d.0.id();
+                    if dirty_materials.contains(&material_handle.0.id())
+                        && derivatives.has_reordered_triangles(mesh_id)
+                    {
+                        to_restore.insert(mesh_id);
+                    }
+                }
+            }
+        }
+        to_restore.into_iter().collect()
+    };
+
+    if mesh_ids_to_restore.is_empty() {
+        return;
+    }
+    world.resource_scope(|world, mut derivatives: Mut<RenderDerivativeIndex>| {
+        if let Some(mut meshes) = world.get_resource_mut::<Assets<Mesh>>() {
+            for mesh_id in mesh_ids_to_restore {
+                derivatives.restore_canonical_triangle_order(mesh_id, &mut meshes);
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -148,3 +148,101 @@ fn invalid_blob_id_cannot_escape_store_root() -> Result<()> {
     assert!(error.to_string().contains("invalid blob id"));
     Ok(())
 }
+
+#[test]
+fn streaming_verify_bounded_and_contains_handle_multi_mib_valid_corrupt_and_oversized() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let store = FilesystemBlobStore::new(directory.path().join("objects"))?;
+
+    // Span dozens of 64 KiB streaming chunks plus an unaligned trailing tail.
+    let payload_len = 3 * 1024 * 1024 + 123;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|index: usize| ((index.wrapping_mul(31)) ^ (index >> 8)) as u8)
+        .collect();
+    let id = store.put(&payload)?;
+
+    let (valid_outcome, valid_evidence) = store.verify_bounded_with_evidence(&id, payload_len)?;
+    assert_eq!(valid_outcome, BoundedBlobVerifyOutcome::Valid);
+    assert_eq!(
+        valid_evidence.map(|evidence| evidence.len()),
+        Some(payload_len as u64)
+    );
+    assert!(store.contains(&id)?);
+
+    // Ceiling strictly smaller than payload_len (cap + 1 boundary) rejects without reading full payload.
+    assert_eq!(
+        store.verify_bounded(&id, payload_len - 1)?,
+        BoundedBlobVerifyOutcome::SizeLimitExceeded {
+            observed_bytes: payload_len as u64,
+        }
+    );
+
+    // Flip a single byte well past the first 64 KiB chunk.
+    let object_path = store.object_path(&id)?;
+    let mut flipped = payload.clone();
+    flipped[2 * 1024 * 1024 + 17] ^= 0x80;
+    fs::write(&object_path, &flipped)?;
+
+    assert_eq!(
+        store.verify_bounded(&id, payload_len)?,
+        BoundedBlobVerifyOutcome::DigestMismatch
+    );
+    let contains_err = store
+        .contains(&id)
+        .expect_err("streaming contains must report digest mismatch");
+    assert!(contains_err.to_string().contains("digest mismatch"));
+    Ok(())
+}
+
+#[test]
+fn staged_temp_object_cleans_up_on_drop_and_preserves_oversized_destination_on_publish()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let objects_dir = directory.path().join("objects");
+    let store = FilesystemBlobStore::new(&objects_dir)?;
+
+    // Dropping an unpublished staged object removes its temporary file.
+    let unpublished_payload = b"unpublished-staged-blob-payload";
+    let staged = store.stage_temp_object(unpublished_payload, 1024)?;
+    let temp_path = staged.temp_path.clone();
+    assert!(temp_path.is_file());
+    drop(staged);
+    assert!(
+        !temp_path.exists(),
+        "dropping an unpublished staged blob must remove its temp file"
+    );
+
+    // Publishing a valid staged object places it cleanly under its shard path.
+    let payload = b"published-staged-blob-payload";
+    let mut staged_publish = store.stage_temp_object(payload, 1024)?;
+    let published_id = store
+        .publish_staged_object_locked(&mut staged_publish, 1024)?
+        .expect("staged blob should publish");
+    assert_eq!(
+        store.get(&published_id)?.as_deref(),
+        Some(payload.as_slice())
+    );
+
+    // Oversized destination strictly exceeding max_bytes must never be overwritten.
+    let cap = payload.len();
+    let oversized_destination_bytes = vec![0x5Au8; cap + 1];
+    let object_path = store.object_path(&published_id)?;
+    fs::write(&object_path, &oversized_destination_bytes)?;
+
+    let mut replacement = store.stage_temp_object(payload, cap)?;
+    let replacement_temp = replacement.temp_path.clone();
+    assert!(
+        store
+            .publish_staged_object_locked(&mut replacement, cap)?
+            .is_none(),
+        "oversized existing blob must not be overwritten by staged publish"
+    );
+    drop(replacement);
+    assert!(
+        !replacement_temp.exists(),
+        "rejected staged replacement temp file must be cleaned up on drop"
+    );
+    assert_eq!(fs::read(&object_path)?, oversized_destination_bytes);
+    Ok(())
+}

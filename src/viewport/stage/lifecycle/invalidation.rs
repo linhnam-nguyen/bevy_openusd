@@ -78,6 +78,11 @@ pub(super) fn reset_derived_state(world: &mut World, activation_generation: u64)
     {
         selected_prim.0 = None;
     }
+    if let Some(mut derivatives) =
+        world.get_resource_mut::<crate::cache::render_derivative::RenderDerivativeIndex>()
+    {
+        derivatives.reset_for_stage_boundary();
+    }
 }
 
 /// Resets only source/semantic state while a validated Scene-cache
@@ -113,6 +118,11 @@ pub(super) fn reset_source_derived_state(world: &mut World, activation_generatio
         .copied()
     {
         (hooks.on_reset_source_derived)(world, activation_generation);
+    }
+    if let Some(mut derivatives) =
+        world.get_resource_mut::<crate::cache::render_derivative::RenderDerivativeIndex>()
+    {
+        derivatives.promote_pending_stage_entries();
     }
 }
 

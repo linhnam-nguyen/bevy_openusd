@@ -32,6 +32,7 @@ pub(super) fn auto_save_live_scene_with_timelines(
     project_root: &Path,
     manifest: &ValidatedProjectManifest,
     snapshot: &ProjectRuntimeSnapshot,
+    expected_preimage_digest: [u8; 32],
 ) -> Result<Vec<String>> {
     let scene_entry = manifest
         .scene(snapshot.scene_id)
@@ -51,6 +52,7 @@ pub(super) fn auto_save_live_scene_with_timelines(
         manifest.raw(),
         snapshot.scene_id,
         &destination,
+        expected_preimage_digest,
     )?;
 
     let mut saved_paths = BTreeSet::new();

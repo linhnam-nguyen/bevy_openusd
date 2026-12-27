@@ -435,7 +435,7 @@ impl CappedWriter {
         let initial_capacity = header_len.max(4096.min(max_bytes));
         let mut bytes = Vec::new();
         bytes
-            .try_reserve(initial_capacity)
+            .try_reserve_exact(initial_capacity)
             .map_err(|_| BulkErrorCode::Budget)?;
         bytes.resize(header_len, 0);
         Ok(Self {
@@ -471,12 +471,21 @@ impl io::Write for CappedWriter {
                 "bulk frame byte cap exceeded",
             ));
         }
-        if self.bytes.try_reserve(buf.len()).is_err() {
-            self.allocation_failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "bulk frame allocation budget exhausted",
-            ));
+        if next_len > self.bytes.capacity() {
+            let target_cap = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(next_len)
+                .min(self.max_bytes);
+            let additional = target_cap.saturating_sub(self.bytes.len());
+            if self.bytes.try_reserve_exact(additional).is_err() {
+                self.allocation_failed = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "bulk frame allocation budget exhausted",
+                ));
+            }
         }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())

@@ -18,12 +18,22 @@ use uuid::Uuid;
 use crate::cache::ProjectCacheTarget;
 use crate::project::assets::closure::collect_owned_usda_layers;
 use crate::project::catalog::manifest_store::{ManifestStore, manifest_path};
-use crate::project::scene::timeline::{restore_timeline_preimage, sync_file_durable};
+use crate::project::models::wrapper::closure_directory_fingerprint;
 use crate::project::service::ProjectApplicationService;
 use crate::project::storage::ProjectStorageLayout;
 use crate::semantic::store::{
     SEMANTIC_CACHE_RELATIVE_PATH, purge_stale_profile_derived_entries_blocking,
 };
+
+/// Error returned by preimage-checked Model closure or manifest publication.
+#[derive(Debug)]
+pub(super) enum ClosurePublishError {
+    /// Canonical Model closure or manifest changed externally before directory
+    /// swap or manifest rename.
+    PreimageConflict(String),
+    /// Filesystem or rollback error during atomic publication.
+    Filesystem(anyhow::Error),
+}
 
 const PROJECT_METADATA_DIRECTORY: &str = ".usdhub";
 const TRANSACTIONS_DIRECTORY: &str = ".transactions";
@@ -350,34 +360,139 @@ pub(super) fn validate_staged_model_wrapper(
     Ok(())
 }
 
+/// Revalidate that `ours_dir` is still a regular non-symlink directory whose
+/// content fingerprint matches `expected_ours_fingerprint`.
+pub(super) fn verify_closure_preimage(
+    ours_dir: &Path,
+    expected_ours_fingerprint: &str,
+) -> std::result::Result<(), ClosurePublishError> {
+    let metadata = match fs::symlink_metadata(ours_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ClosurePublishError::PreimageConflict(
+                "Local Model working-tree directory disappeared before publication.".to_owned(),
+            ));
+        }
+        Err(error) => {
+            return Err(ClosurePublishError::Filesystem(
+                anyhow::Error::from(error).context("inspect canonical Model closure before swap"),
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ClosurePublishError::PreimageConflict(
+            "Local Model working-tree directory changed type or became a symlink before publication."
+                .to_owned(),
+        ));
+    }
+    let current = closure_directory_fingerprint(ours_dir).map_err(|error| {
+        ClosurePublishError::Filesystem(
+            error.context("fingerprint canonical Model closure before swap"),
+        )
+    })?;
+    if current != expected_ours_fingerprint {
+        return Err(ClosurePublishError::PreimageConflict(
+            "Local Model working-tree files changed externally before publication; refresh preview before applying."
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Revalidate that `project.json` is still a regular non-symlink file whose
+/// BLAKE3 fingerprint matches `expected_manifest_fingerprint`.
+pub(super) fn verify_manifest_preimage(
+    project_root: &Path,
+    expected_manifest_fingerprint: &str,
+) -> std::result::Result<(), ClosurePublishError> {
+    let manifest_file = manifest_path(project_root);
+    let metadata = match fs::symlink_metadata(&manifest_file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ClosurePublishError::PreimageConflict(
+                "Project manifest disappeared before publication.".to_owned(),
+            ));
+        }
+        Err(error) => {
+            return Err(ClosurePublishError::Filesystem(
+                anyhow::Error::from(error).context("inspect Project manifest before publish"),
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ClosurePublishError::PreimageConflict(
+            "Project manifest changed type or became a symlink before publication.".to_owned(),
+        ));
+    }
+    let bytes = fs::read(&manifest_file).map_err(|error| {
+        ClosurePublishError::Filesystem(
+            anyhow::Error::from(error).context("read Project manifest before publish"),
+        )
+    })?;
+    let current = blake3::hash(&bytes).to_hex();
+    if current.as_str() != expected_manifest_fingerprint {
+        return Err(ClosurePublishError::PreimageConflict(
+            "Project manifest changed externally before publication; refresh preview before applying."
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Revalidate `manifest_fingerprint` immediately before atomically replacing
+/// `project.json`.
+pub(super) fn publish_manifest_checked_atomic(
+    project_root: &Path,
+    manifest_candidate: &ProjectManifestV1,
+    expected_manifest_fingerprint: &str,
+    operation_label: &str,
+) -> std::result::Result<(), ClosurePublishError> {
+    verify_manifest_preimage(project_root, expected_manifest_fingerprint)?;
+    ManifestStore::write_manifest_atomic(project_root, manifest_candidate).map_err(|error| {
+        ClosurePublishError::Filesystem(error.context(format!(
+            "publish updated Project manifest after {operation_label}"
+        )))
+    })
+}
+
 /// Atomically replaces `ours_dir` with `staged_dir` using `transaction_dir`
-/// for preimage backup and automatic rollback on rename failure.
+/// for preimage backup and automatic rollback on rename failure, after
+/// revalidating `expected_ours_fingerprint` immediately before directory swap.
 pub(super) fn swap_closure_directory_atomic(
     ours_dir: &Path,
     staged_dir: &Path,
     transaction_dir: &Path,
-) -> Result<()> {
+    expected_ours_fingerprint: &str,
+) -> std::result::Result<(), ClosurePublishError> {
+    verify_closure_preimage(ours_dir, expected_ours_fingerprint)?;
     let backup_ours_dir = transaction_dir.join("ours-backup");
-    ensure!(
-        ours_dir.is_dir(),
-        "canonical Model import directory is missing before swap"
-    );
-    fs::rename(ours_dir, &backup_ours_dir)
-        .context("move existing canonical Model closure to transaction backup")?;
+    fs::rename(ours_dir, &backup_ours_dir).map_err(|error| {
+        ClosurePublishError::Filesystem(
+            anyhow::Error::from(error)
+                .context("move existing canonical Model closure to transaction backup"),
+        )
+    })?;
     if let Err(error) = fs::rename(staged_dir, ours_dir) {
         if let Err(restore_err) = fs::rename(&backup_ours_dir, ours_dir) {
-            return Err(error).with_context(|| {
-                format!("publish staged Model closure and rollback failed: {restore_err}")
-            });
+            return Err(ClosurePublishError::Filesystem(
+                anyhow::Error::from(error).context(format!(
+                    "publish staged Model closure and rollback failed: {restore_err}"
+                )),
+            ));
         }
-        return Err(error).context("publish staged Model closure");
+        return Err(ClosurePublishError::Filesystem(
+            anyhow::Error::from(error).context("publish staged Model closure"),
+        ));
     }
     Ok(())
 }
 
 /// Atomically publishes a staged Model closure together with an updated
-/// `project.json` manifest, rolling back both closure and manifest preimages
-/// on any failure.
+/// `project.json` manifest, revalidating expected closure and manifest
+/// fingerprints immediately before directory swap and manifest rename and
+/// rolling back `ours_dir` on any post-swap failure or conflict without
+/// overwriting externally modified `project.json` bytes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_closure_and_manifest_atomic(
     project_root: &Path,
     ours_dir: &Path,
@@ -385,23 +500,62 @@ pub(super) fn publish_closure_and_manifest_atomic(
     transaction_dir: &Path,
     manifest_candidate: &ProjectManifestV1,
     manifest_changed: bool,
+    expected_ours_fingerprint: &str,
+    expected_manifest_fingerprint: &str,
     operation_label: &str,
-) -> Result<()> {
-    let manifest_file = manifest_path(project_root);
-    let manifest_backup = transaction_dir.join("manifest-preimage.json");
-    fs::copy(&manifest_file, &manifest_backup).context("capture Project manifest preimage")?;
-    sync_file_durable(&manifest_backup)?;
+) -> std::result::Result<(), ClosurePublishError> {
+    publish_closure_and_manifest_atomic_with_hook(
+        project_root,
+        ours_dir,
+        staged_dir,
+        transaction_dir,
+        manifest_candidate,
+        manifest_changed,
+        expected_ours_fingerprint,
+        expected_manifest_fingerprint,
+        operation_label,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_closure_and_manifest_atomic_with_hook<F: FnOnce()>(
+    project_root: &Path,
+    ours_dir: &Path,
+    staged_dir: &Path,
+    transaction_dir: &Path,
+    manifest_candidate: &ProjectManifestV1,
+    manifest_changed: bool,
+    expected_ours_fingerprint: &str,
+    expected_manifest_fingerprint: &str,
+    operation_label: &str,
+    after_swap: F,
+) -> std::result::Result<(), ClosurePublishError> {
+    // Cheap pre-flight check on `project.json` before moving `ours_dir`;
+    // `swap_closure_directory_atomic` performs the single authoritative
+    // closure fingerprint verification immediately before `fs::rename`.
+    verify_manifest_preimage(project_root, expected_manifest_fingerprint)?;
 
     let backup_ours_dir = transaction_dir.join("ours-backup");
     let mut swapped_closure = false;
 
-    let result = (|| -> Result<()> {
-        swap_closure_directory_atomic(ours_dir, staged_dir, transaction_dir)?;
+    let result = (|| -> std::result::Result<(), ClosurePublishError> {
+        swap_closure_directory_atomic(
+            ours_dir,
+            staged_dir,
+            transaction_dir,
+            expected_ours_fingerprint,
+        )?;
         swapped_closure = true;
 
+        after_swap();
+
         if manifest_changed {
-            ManifestStore::write_manifest_atomic(project_root, manifest_candidate).with_context(
-                || format!("publish updated Project manifest after {operation_label}"),
+            publish_manifest_checked_atomic(
+                project_root,
+                manifest_candidate,
+                expected_manifest_fingerprint,
+                operation_label,
             )?;
         }
         Ok(())
@@ -421,14 +575,18 @@ pub(super) fn publish_closure_and_manifest_atomic(
                 rollback_errors.push(format!("restore original closure: {restore_err}"));
             }
         }
-        if let Err(restore_err) = restore_timeline_preimage(&manifest_file, &manifest_backup) {
-            rollback_errors.push(format!("restore manifest preimage: {restore_err:#}"));
-        }
+        // `ManifestStore::write_manifest_atomic` is the final atomic step
+        // inside the transaction and leaves `project.json` untouched on error,
+        // so never overwrite an externally modified `project.json` during rollback.
         if !rollback_errors.is_empty() {
-            return Err(error.context(format!(
+            let detail = match error {
+                ClosurePublishError::PreimageConflict(reason) => anyhow::anyhow!(reason),
+                ClosurePublishError::Filesystem(inner) => inner,
+            };
+            return Err(ClosurePublishError::Filesystem(detail.context(format!(
                 "{operation_label} rollback incomplete: {}",
                 rollback_errors.join("; ")
-            )));
+            ))));
         }
         return Err(error);
     }
@@ -491,3 +649,7 @@ pub(super) fn purge_stale_profile_cache(
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/project/models/closure_staging_tests.rs"]
+mod tests;

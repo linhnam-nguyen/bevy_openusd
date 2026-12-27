@@ -296,3 +296,76 @@ fn shared_wire_contract_types_round_trip_serde_json() {
         serde_json::from_str(&serde_json::to_string(&poll).unwrap()).unwrap();
     assert!(matches!(decoded_poll, BulkPollResult::Offer { .. }));
 }
+
+#[test]
+fn capped_writer_and_encoder_clamp_allocation_capacity_to_max_frame_bytes() {
+    use std::io::Write;
+
+    // Encoding a ~15.9 MiB payload must never overshoot MAX_BULK_FRAME_BYTES
+    // when trailing JSON fields push past the initial string write capacity.
+    let near_max_reply = polled_delivery(88, "a".repeat(15_900_000));
+    let frame = encode_retained_frame(
+        &near_max_reply,
+        88,
+        BULK_APP_PROTOCOL_VERSION,
+        MAX_BULK_FRAME_BYTES,
+    )
+    .unwrap();
+    assert!(frame.len() <= MAX_BULK_FRAME_BYTES);
+    assert!(
+        frame.capacity() <= MAX_BULK_FRAME_BYTES,
+        "encoded frame capacity {} exceeded MAX_BULK_FRAME_BYTES {}",
+        frame.capacity(),
+        MAX_BULK_FRAME_BYTES
+    );
+
+    // Custom tight frame cap must also clamp capacity strictly at every step.
+    let tight_cap = 300 * 1024;
+    let tight_reply = polled_delivery(89, "b".repeat(295 * 1024));
+    let tight_frame =
+        encode_retained_frame(&tight_reply, 89, BULK_APP_PROTOCOL_VERSION, tight_cap).unwrap();
+    assert!(tight_frame.len() <= tight_cap);
+    assert!(
+        tight_frame.capacity() <= tight_cap,
+        "encoded frame capacity {} exceeded tight cap {}",
+        tight_frame.capacity(),
+        tight_cap
+    );
+
+    // Direct CappedWriter writes must keep capacity <= max_bytes after every write,
+    // both for a single large write followed by small writes and for incremental chunks.
+    let max_bytes = 64 * 1024;
+    let mut writer = CappedWriter::new_with_zero_header(BULK_HEADER_BYTES, max_bytes).unwrap();
+    assert!(writer.bytes.capacity() <= max_bytes);
+    writer.write_all(&vec![b'x'; 63 * 1024]).unwrap();
+    assert!(
+        writer.bytes.capacity() <= max_bytes,
+        "capacity {} exceeded cap {} after large write",
+        writer.bytes.capacity(),
+        max_bytes
+    );
+    for _ in 0..99 {
+        writer.write_all(b"0123456789").unwrap();
+        assert!(
+            writer.bytes.capacity() <= max_bytes,
+            "capacity {} exceeded cap {} after trailing write",
+            writer.bytes.capacity(),
+            max_bytes
+        );
+    }
+    assert!(writer.write_all(b"0123456789").is_err());
+    assert!(writer.overflowed);
+    assert!(writer.bytes.capacity() <= max_bytes);
+
+    let mut incremental = CappedWriter::new_with_zero_header(BULK_HEADER_BYTES, max_bytes).unwrap();
+    let chunk = [b'y'; 513];
+    while incremental.len() + chunk.len() <= max_bytes {
+        incremental.write_all(&chunk).unwrap();
+        assert!(
+            incremental.bytes.capacity() <= max_bytes,
+            "incremental capacity {} exceeded cap {}",
+            incremental.bytes.capacity(),
+            max_bytes
+        );
+    }
+}

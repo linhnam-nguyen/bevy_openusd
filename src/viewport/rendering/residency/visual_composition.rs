@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bevy::camera::{CameraProjection, Projection};
+use bevy::camera::Projection;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::{LiveStage, ProgressiveProjectionState};
@@ -8,6 +8,7 @@ use usd_model::Bounds3;
 
 use crate::cache::contract::{SceneCacheOccurrence, SceneCacheState};
 use crate::viewport::navigation::camera::CameraMount;
+use crate::viewport::rendering::governor::ViewQualityGovernor;
 use crate::viewport::rendering::scene::{SceneAnchorIndex, SelectedTargets};
 use crate::viewport::stage::{SceneCachePresentation, VerifiedSceneVisualInputs};
 
@@ -264,6 +265,29 @@ pub(super) fn restore_visual_owners(
     false
 }
 
+const MIN_ADAPTIVE_VISUAL_NEW_BYTES_PER_FRAME: u64 = 4 * 1024 * 1024;
+
+fn effective_visual_policy_config(
+    base: VisualPolicyConfig,
+    streaming_rate_scale: f32,
+) -> VisualPolicyConfig {
+    if !streaming_rate_scale.is_finite() || (streaming_rate_scale - 1.0).abs() <= f32::EPSILON {
+        return base;
+    }
+    let scale = f64::from(streaming_rate_scale.clamp(0.0, 1.0));
+    let max_changes = ((base.max_changes_per_frame as f64) * scale).round() as usize;
+    let min_bytes = base
+        .max_new_bytes_per_frame
+        .min(MIN_ADAPTIVE_VISUAL_NEW_BYTES_PER_FRAME);
+    let max_new_bytes = ((base.max_new_bytes_per_frame as f64) * scale).round() as u64;
+    VisualPolicyConfig {
+        max_changes_per_frame: max_changes.clamp(1, base.max_changes_per_frame.max(1)),
+        max_new_bytes_per_frame: max_new_bytes.clamp(min_bytes, base.max_new_bytes_per_frame),
+        ..base
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn synchronize_visual_composition(
     stage: Option<NonSend<LiveStage>>,
     progressive: Option<Res<ProgressiveProjectionState>>,
@@ -273,6 +297,7 @@ pub(super) fn synchronize_visual_composition(
     verified: Option<Res<VerifiedSceneVisualInputs>>,
     selected: Option<Res<SelectedTargets>>,
     mount: Option<Res<CameraMount>>,
+    governor: Option<Res<ViewQualityGovernor>>,
     cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     enabled: Res<VisualStreaming>,
     mut edit_pins: ResMut<EditPayloadPins>,
@@ -511,12 +536,14 @@ pub(super) fn synchronize_visual_composition(
             estimated_bytes: *bytes,
         }
     }).collect();
-    let plan = state.policy.plan(
-        VisualPolicyConfig::default(),
-        &paths,
-        &state.loaded,
-        &candidates,
-    );
+    let streaming_rate_scale = governor.as_deref().map_or(1.0, |governor| {
+        governor.directives().visual_streaming_rate_scale
+    });
+    let policy_config =
+        effective_visual_policy_config(VisualPolicyConfig::default(), streaming_rate_scale);
+    let plan = state
+        .policy
+        .plan(policy_config, &paths, &state.loaded, &candidates);
     if plan.load.is_empty() && plan.unload.is_empty() {
         edit_pins.settle(&state.owners, &state.loaded);
         return;
@@ -570,3 +597,7 @@ pub(super) fn synchronize_visual_composition(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/viewport/residency/visual_composition_tests.rs"]
+mod tests;

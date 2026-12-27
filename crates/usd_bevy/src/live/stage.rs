@@ -46,6 +46,19 @@ impl PersistedChangeAccumulator {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CanonicalRootBaseline {
+    path: std::path::PathBuf,
+    digest: [u8; 32],
+}
+
+fn canonical_baseline_from_visual(visual: &VisualStage) -> Option<CanonicalRootBaseline> {
+    let root_bytes = visual.opened_root_bytes()?;
+    let path = visual.opened_source_path().to_path_buf();
+    let digest = *blake3::hash(root_bytes.as_ref()).as_bytes();
+    Some(CanonicalRootBaseline { path, digest })
+}
+
 /// Identity of a published visual document context, including its projection epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VisualContextId {
@@ -64,6 +77,7 @@ pub struct VisualContextId {
 pub struct LiveStage {
     pub stage: Stage,
     visual: RefCell<Option<VisualStage>>,
+    canonical_root_baseline: RefCell<Option<CanonicalRootBaseline>>,
     session_id: u64,
     stage_generation: u64,
     queue: Rc<RefCell<Vec<StageChange>>>,
@@ -269,8 +283,27 @@ impl LiveStage {
     ) -> anyhow::Result<Self> {
         let live = Self::new(stage);
         live.persisted_changes.borrow_mut().source_root = visual.opened_root_bytes();
+        live.canonical_root_baseline
+            .replace(canonical_baseline_from_visual(&visual));
         live.visual.replace(Some(visual));
         Ok(live)
+    }
+
+    /// Cache-independent canonical root path and BLAKE3 digest last opened or
+    /// verified-saved by this live stage. Never cleared by incremental cache
+    /// baseline resets or notice truncation.
+    pub fn canonical_root_baseline(&self) -> Option<(std::path::PathBuf, [u8; 32])> {
+        self.canonical_root_baseline
+            .borrow()
+            .as_ref()
+            .map(|baseline| (baseline.path.clone(), baseline.digest))
+    }
+
+    /// Update the canonical root baseline after a verified canonical write
+    /// succeeds.
+    pub fn record_canonical_root_baseline(&self, path: std::path::PathBuf, digest: [u8; 32]) {
+        self.canonical_root_baseline
+            .replace(Some(CanonicalRootBaseline { path, digest }));
     }
 
     /// Immutable root file bytes captured when the authoritative document opened.
@@ -403,6 +436,7 @@ impl LiveStage {
         Self {
             stage,
             visual: RefCell::default(),
+            canonical_root_baseline: RefCell::default(),
             session_id: NEXT_LIVE_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             stage_generation: 0,
             queue,
@@ -463,8 +497,10 @@ impl LiveStage {
                 generation: authoring_generation.clone(),
             })
             .expect("stage sink registration failed");
+        let next_baseline = visual.as_ref().and_then(canonical_baseline_from_visual);
         self.stage = stage;
         self.visual.replace(visual);
+        self.canonical_root_baseline.replace(next_baseline);
         self.stage_generation = self
             .stage_generation
             .checked_add(1)

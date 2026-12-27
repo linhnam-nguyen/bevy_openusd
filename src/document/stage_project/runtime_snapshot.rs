@@ -75,8 +75,12 @@ fn runtime_snapshot_response_inner(
             uuid::Uuid::new_v4().to_string(),
             live.session_id(),
             live.authoring_generation().0,
-            live.opened_root_bytes()
-                .map(|bytes| *blake3::hash(bytes.as_ref()).as_bytes()),
+            live.canonical_root_baseline()
+                .map(|(_, digest)| digest)
+                .or_else(|| {
+                    live.opened_root_bytes()
+                        .map(|bytes| *blake3::hash(bytes.as_ref()).as_bytes())
+                }),
         )
     };
     if let Some(before_claim) = before_claim {

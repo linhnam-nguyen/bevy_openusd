@@ -4,7 +4,8 @@
 //! explicit fixed-quality user selection. In [`QualityPolicy::Adaptive`] mode
 //! it applies EWMA smoothing, hysteretic slow/fast sample thresholds, a minimum
 //! settle interval, and explicit bottleneck classification that never guesses
-//! GPU-bound when hardware GPU timestamps are unavailable.
+//! GPU-bound when hardware GPU timestamps are unavailable and never guesses
+//! pixel-bound when render-world draw/triangle provenance is incomplete.
 
 use std::time::{Duration, Instant};
 
@@ -21,15 +22,21 @@ const DEFAULT_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GEOMETRY_PRESSURE_TRIANGLES: u64 = 500_000;
 const GEOMETRY_PRESSURE_DRAW_CALLS: u64 = 2_000;
 
+const RETAINED_FIXED_RESOLUTION_REASON: &str =
+    "offscreen_frame_size_lock_and_msaa_pipeline_invariants";
+
 /// Explicit frame bottleneck classification.
 ///
 /// GPU bottlenecks are only classified when real hardware GPU timestamps are
-/// available; missing timestamps never produce speculative GPU attribution.
+/// available; missing timestamps never produce speculative GPU attribution,
+/// and incomplete, stale, capped, or GPU-indirect-culled draw counters report
+/// [`BottleneckKind::GpuUnknown`] rather than guessing pixel-bound work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum BottleneckKind {
     CpuSubmit,
     GpuGeometry,
     GpuPixel,
+    GpuUnknown,
     Upload,
     #[default]
     Unknown,
@@ -72,15 +79,115 @@ impl AdaptiveQualityLevel {
         }
     }
 
-    /// Relative edge-segment budget multiplier applied when adaptive quality
-    /// scales down under sustained frame-budget pressure.
-    #[must_use]
     fn edge_budget_scale(self) -> f32 {
         match self {
             Self::Full => 1.0,
             Self::High => 0.85,
             Self::Medium => 0.65,
             Self::Low => 0.45,
+        }
+    }
+
+    fn lod_threshold_scale(self) -> f32 {
+        match self {
+            Self::Full => 1.0,
+            Self::High => 1.25,
+            Self::Medium => 1.60,
+            Self::Low => 2.20,
+        }
+    }
+
+    fn shadow_cascade_cap(self) -> usize {
+        match self {
+            Self::Full => 4,
+            Self::High => 3,
+            Self::Medium => 2,
+            Self::Low => 1,
+        }
+    }
+
+    fn shadow_distance_scale(self) -> f32 {
+        match self {
+            Self::Full => 1.0,
+            Self::High => 0.85,
+            Self::Medium => 0.65,
+            Self::Low => 0.50,
+        }
+    }
+
+    fn shadow_map_size_scale(self) -> f32 {
+        match self {
+            Self::Full | Self::High => 1.0,
+            Self::Medium => 0.5,
+            Self::Low => 0.25,
+        }
+    }
+
+    fn upload_budget_scale(self) -> f32 {
+        match self {
+            Self::Full => 1.0,
+            Self::High => 0.75,
+            Self::Medium => 0.50,
+            Self::Low => 0.25,
+        }
+    }
+
+    fn mild_upload_budget_scale(self) -> f32 {
+        match self {
+            Self::Full => 1.0,
+            Self::High => 0.90,
+            Self::Medium => 0.75,
+            Self::Low => 0.60,
+        }
+    }
+}
+
+/// Explicit resolution and sampling adaptation posture reported by the
+/// governor.
+///
+/// Arbitrary dynamic `OffscreenTarget` scaling breaks native presentation
+/// frame-size matching (`OffscreenTarget` dimensions must match the host
+/// compositor's requested physical surface size), and dynamic `Msaa` toggling
+/// triggers pipeline re-specialization hitches while violating occlusion,
+/// OIT, and selection-coverage invariants. Resolution and MSAA therefore remain
+/// fixed at host/user configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolutionSamplingAdaptation {
+    RetainedFixed { reason: &'static str },
+}
+
+/// Bottleneck-directed adaptation directives exposed by
+/// [`ViewQualityGovernor`].
+///
+/// Always equals [`AdaptiveQualityDirectives::baseline`] whenever
+/// [`QualityPolicy::Fixed`] is configured or the active tier is
+/// [`AdaptiveQualityLevel::Full`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AdaptiveQualityDirectives {
+    pub(crate) edge_budget_scale: f32,
+    pub(crate) lod_threshold_scale: f32,
+    pub(crate) shadow_cascade_cap: usize,
+    pub(crate) shadow_distance_scale: f32,
+    pub(crate) shadow_map_size_scale: f32,
+    pub(crate) upload_budget_scale: f32,
+    pub(crate) visual_streaming_rate_scale: f32,
+    pub(crate) resolution_sampling: ResolutionSamplingAdaptation,
+}
+
+impl AdaptiveQualityDirectives {
+    #[must_use]
+    pub(crate) const fn baseline() -> Self {
+        Self {
+            edge_budget_scale: 1.0,
+            lod_threshold_scale: 1.0,
+            shadow_cascade_cap: 4,
+            shadow_distance_scale: 1.0,
+            shadow_map_size_scale: 1.0,
+            upload_budget_scale: 1.0,
+            visual_streaming_rate_scale: 1.0,
+            resolution_sampling: ResolutionSamplingAdaptation::RetainedFixed {
+                reason: RETAINED_FIXED_RESOLUTION_REASON,
+            },
         }
     }
 }
@@ -101,9 +208,12 @@ pub(crate) struct GovernorFrameSample {
     pub(crate) target_frame_ms: f64,
     pub(crate) cpu_duration_ms: f64,
     pub(crate) gpu_duration_ms: Option<f64>,
+    pub(crate) gpu_timing_available: bool,
     pub(crate) upload_duration_ms: Option<f64>,
-    pub(crate) rendered_triangles: u64,
-    pub(crate) draw_calls: u64,
+    pub(crate) submitted_draw_batches: Option<u64>,
+    pub(crate) submitted_triangles: Option<u64>,
+    pub(crate) draw_counters_complete: bool,
+    pub(crate) includes_gpu_indirect_culling: bool,
     pub(crate) condition: FrameSampleCondition,
 }
 
@@ -205,9 +315,74 @@ impl ViewQualityGovernor {
         self.bottleneck
     }
 
+    /// Computes bottleneck-directed adaptation targets for qualified renderer
+    /// owners. Always returns neutral baseline values when policy is `Fixed`
+    /// or the governor is at [`AdaptiveQualityLevel::Full`].
     #[must_use]
-    pub(crate) fn edge_budget_scale(&self) -> f32 {
-        self.current_level().edge_budget_scale()
+    pub(crate) fn directives(&self) -> AdaptiveQualityDirectives {
+        let level = self.current_level();
+        if self.policy == QualityPolicy::Fixed || level == AdaptiveQualityLevel::Full {
+            return AdaptiveQualityDirectives::baseline();
+        }
+
+        let baseline = AdaptiveQualityDirectives::baseline();
+        let edge_budget_scale = match self.bottleneck {
+            BottleneckKind::CpuSubmit
+            | BottleneckKind::GpuGeometry
+            | BottleneckKind::GpuUnknown
+            | BottleneckKind::Unknown => level.edge_budget_scale(),
+            BottleneckKind::Upload | BottleneckKind::GpuPixel => baseline.edge_budget_scale,
+        };
+        let lod_threshold_scale = match self.bottleneck {
+            BottleneckKind::GpuGeometry
+            | BottleneckKind::CpuSubmit
+            | BottleneckKind::GpuUnknown
+            | BottleneckKind::Unknown => level.lod_threshold_scale(),
+            BottleneckKind::Upload | BottleneckKind::GpuPixel => baseline.lod_threshold_scale,
+        };
+        let (shadow_cascade_cap, shadow_distance_scale, shadow_map_size_scale) =
+            match self.bottleneck {
+                BottleneckKind::GpuPixel
+                | BottleneckKind::GpuGeometry
+                | BottleneckKind::GpuUnknown
+                | BottleneckKind::CpuSubmit
+                | BottleneckKind::Unknown => (
+                    level.shadow_cascade_cap(),
+                    level.shadow_distance_scale(),
+                    level.shadow_map_size_scale(),
+                ),
+                BottleneckKind::Upload => (
+                    baseline.shadow_cascade_cap,
+                    baseline.shadow_distance_scale,
+                    baseline.shadow_map_size_scale,
+                ),
+            };
+        let (upload_budget_scale, visual_streaming_rate_scale) = match self.bottleneck {
+            BottleneckKind::Upload | BottleneckKind::CpuSubmit => {
+                (level.upload_budget_scale(), level.upload_budget_scale())
+            }
+            BottleneckKind::Unknown => (
+                level.mild_upload_budget_scale(),
+                level.mild_upload_budget_scale(),
+            ),
+            BottleneckKind::GpuPixel | BottleneckKind::GpuGeometry | BottleneckKind::GpuUnknown => {
+                (
+                    baseline.upload_budget_scale,
+                    baseline.visual_streaming_rate_scale,
+                )
+            }
+        };
+
+        AdaptiveQualityDirectives {
+            edge_budget_scale,
+            lod_threshold_scale,
+            shadow_cascade_cap,
+            shadow_distance_scale,
+            shadow_map_size_scale,
+            upload_budget_scale,
+            visual_streaming_rate_scale,
+            resolution_sampling: baseline.resolution_sampling,
+        }
     }
 
     #[must_use]
@@ -245,7 +420,10 @@ impl ViewQualityGovernor {
             return GovernorStepOutcome::FixedUnchanged;
         }
 
-        let measured_ms = match sample.gpu_duration_ms {
+        let measured_ms = match sample
+            .gpu_duration_ms
+            .filter(|_| sample.gpu_timing_available)
+        {
             Some(gpu_ms) => sample.cpu_duration_ms.max(gpu_ms),
             None => sample.cpu_duration_ms,
         };
@@ -335,14 +513,27 @@ fn classify_bottleneck(sample: &GovernorFrameSample) -> BottleneckKind {
         return BottleneckKind::Upload;
     }
 
-    match sample.gpu_duration_ms {
+    let valid_gpu_ms = sample
+        .gpu_duration_ms
+        .filter(|_| sample.gpu_timing_available);
+    match valid_gpu_ms {
         Some(gpu_ms) if gpu_ms > sample.target_frame_ms && gpu_ms >= sample.cpu_duration_ms => {
-            if sample.rendered_triangles >= GEOMETRY_PRESSURE_TRIANGLES
-                || sample.draw_calls >= GEOMETRY_PRESSURE_DRAW_CALLS
-            {
+            let high_draws = sample
+                .submitted_draw_batches
+                .is_some_and(|batches| batches >= GEOMETRY_PRESSURE_DRAW_CALLS);
+            let high_triangles = sample
+                .submitted_triangles
+                .is_some_and(|triangles| triangles >= GEOMETRY_PRESSURE_TRIANGLES);
+            if sample.draw_counters_complete && (high_draws || high_triangles) {
                 BottleneckKind::GpuGeometry
-            } else {
+            } else if sample.draw_counters_complete
+                && !sample.includes_gpu_indirect_culling
+                && sample.submitted_draw_batches.is_some()
+                && sample.submitted_triangles.is_some()
+            {
                 BottleneckKind::GpuPixel
+            } else {
+                BottleneckKind::GpuUnknown
             }
         }
         Some(_) if sample.cpu_duration_ms > sample.target_frame_ms => BottleneckKind::CpuSubmit,

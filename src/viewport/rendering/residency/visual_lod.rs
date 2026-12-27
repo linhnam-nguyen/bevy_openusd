@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bevy::camera::{CameraProjection, Projection};
+use bevy::camera::Projection;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::{LiveStage, ProgressiveProjectionState};
 use usd_model::Bounds3;
 
 use crate::cache::contract::SceneCacheOccurrence;
+use crate::viewport::rendering::governor::ViewQualityGovernor;
 use crate::viewport::rendering::scene::{SectionBoxState, SelectedTargets};
 use crate::viewport::stage::{SceneCachePresentation, VerifiedSceneVisualInputs};
 
@@ -101,6 +102,19 @@ fn named_detail(name: &str) -> Option<usize> {
     }
 }
 
+fn scaled_lod_thresholds(base: LodThresholds, scale: f32) -> LodThresholds {
+    let factor = if scale.is_finite() && scale >= 1.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    LodThresholds {
+        high_pixels: base.high_pixels * factor,
+        medium_pixels: base.medium_pixels * factor,
+        hysteresis: base.hysteresis,
+    }
+}
+
 pub(super) fn synchronize_authored_lod(
     stage: Option<NonSend<LiveStage>>,
     progressive: Option<Res<ProgressiveProjectionState>>,
@@ -108,6 +122,7 @@ pub(super) fn synchronize_authored_lod(
     verified: Option<Res<VerifiedSceneVisualInputs>>,
     selection: Option<Res<SelectedTargets>>,
     section: Option<Res<SectionBoxState>>,
+    governor: Option<Res<ViewQualityGovernor>>,
     cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     mut authority: ResMut<super::ResidencyAuthority>,
     mut health: ResMut<super::VisualStreamingHealth>,
@@ -238,6 +253,10 @@ pub(super) fn synchronize_authored_lod(
     let Some(viewport) = camera.physical_viewport_size() else {
         return;
     };
+    let lod_threshold_scale = governor
+        .as_deref()
+        .map_or(1.0, |governor| governor.directives().lod_threshold_scale);
+    let thresholds = scaled_lod_thresholds(LodThresholds::default(), lod_threshold_scale);
     let source_position =
         (stage.stage_orientation().inverse() * transform.translation()).as_dvec3();
     let scale = f64::from(projection.get_clip_from_view().y_axis.y.abs());
@@ -267,7 +286,7 @@ pub(super) fn synchronize_authored_lod(
                     pixels,
                     candidate.active_detail,
                     false,
-                    LodThresholds::default(),
+                    thresholds,
                 )
             })
             .flatten()
@@ -309,3 +328,7 @@ pub(super) fn synchronize_authored_lod(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/viewport/residency/visual_lod_tests.rs"]
+mod tests;

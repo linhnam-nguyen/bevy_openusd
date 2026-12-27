@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use usd_git::GitRepository;
 
@@ -188,31 +188,52 @@ fn is_valid_lower_hex_64(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+/// Outcome of reading a cache file under an explicit byte ceiling.
+///
+/// Separates proven size-limit violations from operational OS/filesystem I/O
+/// errors so conservative callers can sweep proven corrupt/oversized artifacts
+/// without misclassifying transient read failures.
+enum BoundedFileRead {
+    Bytes(Vec<u8>),
+    ExceedsLimit { observed_bytes: u64, max_bytes: u64 },
+}
+
+fn read_bounded_file_checked(path: &Path, max_bytes: u64) -> Result<BoundedFileRead> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let file_len = file
         .metadata()
         .with_context(|| format!("stat {}", path.display()))?
         .len();
-    ensure!(
-        file_len <= max_bytes,
-        "file {} exceeds byte limit ({} > {})",
-        path.display(),
-        file_len,
-        max_bytes
-    );
+    if file_len > max_bytes {
+        return Ok(BoundedFileRead::ExceedsLimit {
+            observed_bytes: file_len,
+            max_bytes,
+        });
+    }
     let mut bytes = Vec::with_capacity(file_len.min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("read {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 <= max_bytes,
-        "file {} exceeds byte limit ({} > {})",
-        path.display(),
-        bytes.len(),
-        max_bytes
-    );
-    Ok(bytes)
+    if bytes.len() as u64 > max_bytes {
+        return Ok(BoundedFileRead::ExceedsLimit {
+            observed_bytes: bytes.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(BoundedFileRead::Bytes(bytes))
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    match read_bounded_file_checked(path, max_bytes)? {
+        BoundedFileRead::Bytes(bytes) => Ok(bytes),
+        BoundedFileRead::ExceedsLimit {
+            observed_bytes,
+            max_bytes,
+        } => bail!(
+            "file {} exceeds byte limit ({observed_bytes} > {max_bytes})",
+            path.display()
+        ),
+    }
 }
 
 #[cfg(test)]

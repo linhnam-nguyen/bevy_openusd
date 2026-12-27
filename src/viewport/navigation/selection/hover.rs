@@ -13,12 +13,16 @@ use bevy::camera::primitives::MeshAabb;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::MeshMaterial3d;
-use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings};
+use bevy::picking::mesh_picking::ray_cast::{
+    MeshRayCast, MeshRayCastSettings, RayCastBackfaces, RayMeshHit,
+};
 use bevy::prelude::*;
 use bevy::render::render_resource::Face;
 use usd_bevy::route::gpu_instancing::GpuPointPicker;
 use viewport_protocol::SceneAnchor;
 use viewport_protocol::viewport::interaction::SelectionOperation;
+
+use crate::cache::render_derivative::RenderDerivativeIndex;
 
 use crate::viewport::navigation::input::navigation::{GestureEdge, GesturePhase, PickGestureKind};
 use crate::viewport::navigation::input::{
@@ -132,6 +136,7 @@ pub(crate) struct HoveredTarget {
     pub(crate) raw_hit: Option<viewport_protocol::viewport::interaction::GeometricHit>,
     surface_normal: Option<Vec3>,
     surface_entity: Option<Entity>,
+    surface_triangle: Option<u32>,
     pick_valid: bool,
     pick_ray: Option<Ray3d>,
     last_pointer_position: Option<Vec2>,
@@ -881,6 +886,14 @@ pub(crate) fn select_point_click(
                 let automatic =
                     input.surface_pick_active() && next.kind == PickGestureKind::Selection;
                 let frame = click.rectangle_work.qualified_frame(next.source_revision);
+                if let Some(canonical_triangle) = hovered.surface_triangle {
+                    bevy::log::trace!(
+                        target: "viewport::selection",
+                        entity = ?hovered.surface_entity,
+                        canonical_triangle,
+                        "resolved canonical source triangle for surface pick"
+                    );
+                }
                 let surface = raw_hit
                     .zip(hovered.surface_normal)
                     .zip(hovered.surface_entity)
@@ -1101,6 +1114,8 @@ pub(crate) fn update_hover_target(
             &InheritedVisibility,
         )>,
         Res<Assets<Mesh>>,
+        Option<Res<RenderDerivativeIndex>>,
+        Query<(&Mesh3d, &GlobalTransform, Has<RayCastBackfaces>)>,
     ),
     gpu_picker: Option<Res<GpuPointPicker>>,
     clicks: Res<PointClick>,
@@ -1114,6 +1129,7 @@ pub(crate) fn update_hover_target(
         hovered.raw_hit = None;
         hovered.surface_normal = None;
         hovered.surface_entity = None;
+        hovered.surface_triangle = None;
         hovered.pick_ray = None;
         hovered.last_pick_view = None;
         hovered.pending_gpu_point_pick = None;
@@ -1124,7 +1140,7 @@ pub(crate) fn update_hover_target(
         return;
     }
     let (section_box, section_clip, caps) = section_view;
-    let (generated_meshes, meshes) = generated_source;
+    let (generated_meshes, meshes, derivatives, ordinary_meshes) = generated_source;
     let Ok((camera_entity, camera, camera_global, camera_local, projection)) = cameras.single()
     else {
         clear_hovered_overlay(hovered_overlay.as_deref_mut());
@@ -1132,6 +1148,7 @@ pub(crate) fn update_hover_target(
         hovered.raw_hit = None;
         hovered.surface_normal = None;
         hovered.surface_entity = None;
+        hovered.surface_triangle = None;
         hovered.last_pick_view = None;
         hovered.anchor = None;
         hovered.pending_gpu_point_pick = None;
@@ -1148,6 +1165,7 @@ pub(crate) fn update_hover_target(
         hovered.raw_hit = None;
         hovered.surface_normal = None;
         hovered.surface_entity = None;
+        hovered.surface_triangle = None;
         hovered.anchor = None;
         hovered.pending_gpu_point_pick = None;
         hovered.last_pick_view = None;
@@ -1190,6 +1208,7 @@ pub(crate) fn update_hover_target(
         hovered.raw_hit = None;
         hovered.surface_normal = None;
         hovered.surface_entity = None;
+        hovered.surface_triangle = None;
         hovered.pick_ray = None;
         hovered.pending_gpu_point_pick = None;
         hovered.anchor = None;
@@ -1273,6 +1292,7 @@ pub(crate) fn update_hover_target(
                             });
                             hovered.surface_normal = None;
                             hovered.surface_entity = None;
+                            hovered.surface_triangle = None;
                             hovered.anchor = Some(anchor);
                         } else {
                             hovered.pick_valid = false;
@@ -1311,6 +1331,7 @@ pub(crate) fn update_hover_target(
     hovered.raw_hit = None;
     hovered.surface_normal = None;
     hovered.surface_entity = None;
+    hovered.surface_triangle = None;
     hovered.pick_ray = None;
     hovered.pick_valid = false;
     clear_hovered_overlay(hovered_overlay.as_deref_mut());
@@ -1342,14 +1363,22 @@ pub(crate) fn update_hover_target(
                         .iter()
                         .find_map(|(entity, hit)| {
                             anchor_for_hit(*entity, &scene_index, &child_of).map(|anchor| {
-                                (
+                                let (distance, normal, canonical_triangle) =
+                                    resolve_ordinary_ray_hit(
+                                        *entity,
+                                        hit,
+                                        ray,
+                                        &ordinary_meshes,
+                                        &meshes,
+                                        derivatives.as_deref(),
+                                    );
+                                ResolvedHoverHit {
                                     anchor,
-                                    hit.distance,
-                                    hit.triangle.and_then(
-                                        crate::viewport::navigation::interaction::face_normal,
-                                    ),
-                                    Some(*entity),
-                                )
+                                    distance,
+                                    normal,
+                                    entity: Some(*entity),
+                                    canonical_triangle,
+                                }
                             })
                         });
                 let mut hit = ordinary;
@@ -1363,15 +1392,22 @@ pub(crate) fn update_hover_target(
                     let Some(mesh) = meshes.get(&full.0) else {
                         continue;
                     };
-                    if let Ok(Some(distance)) = nearest_section_clip_triangle(
+                    if let Ok(Some(clip_hit)) = nearest_section_clip_triangle_with_derivatives(
                         ray,
                         mesh,
+                        derivatives.as_deref().map(|index| (index, full.0.id())),
                         transform,
                         Some(bevy::render::render_resource::Face::Back),
                         |point| section_clip.as_ref().is_none_or(|clip| clip.keeps_occurrence_point(entity, point)),
-                    ) && hit.as_ref().is_none_or(|(_, best, _, _)| distance < *best)
+                    ) && hit.as_ref().is_none_or(|best| clip_hit.distance < best.distance)
                     {
-                        hit = Some((anchor, distance, None, None));
+                        hit = Some(ResolvedHoverHit {
+                            anchor,
+                            distance: clip_hit.distance,
+                            normal: None,
+                            entity: None,
+                            canonical_triangle: Some(clip_hit.canonical_triangle),
+                        });
                     }
                 }
                 for (entity, mesh3d, transform, material_handle, visibility) in &clipped_meshes {
@@ -1392,17 +1428,24 @@ pub(crate) fn update_hover_target(
                             "section-clipped mesh or material unavailable for exact picking");
                         continue;
                     };
-                    match nearest_section_clip_triangle(
+                    match nearest_section_clip_triangle_with_derivatives(
                         ray,
                         mesh,
+                        derivatives.as_deref().map(|index| (index, mesh3d.0.id())),
                         transform,
                         material.base.cull_mode,
                         |point| material.extension.keeps_world_point(point),
                     ) {
-                        Ok(Some(distance))
-                            if hit.as_ref().is_none_or(|(_, best, _, _)| distance < *best) =>
+                        Ok(Some(clip_hit))
+                            if hit.as_ref().is_none_or(|best| clip_hit.distance < best.distance) =>
                         {
-                            hit = Some((anchor, distance, None, None));
+                            hit = Some(ResolvedHoverHit {
+                                anchor,
+                                distance: clip_hit.distance,
+                                normal: None,
+                                entity: None,
+                                canonical_triangle: Some(clip_hit.canonical_triangle),
+                            });
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -1420,7 +1463,7 @@ pub(crate) fn update_hover_target(
                     &clipped,
                     clip_materials.as_deref(),
                 );
-                let live_depth = hit.as_ref().map_or(f32::INFINITY, |(_, depth, _, _)| *depth);
+                let live_depth = hit.as_ref().map_or(f32::INFINITY, |resolved| resolved.distance);
                 if let Some((ghost_entity, overlay_depth)) = overlay_hit
                     && overlay_depth < live_depth
                 {
@@ -1443,15 +1486,16 @@ pub(crate) fn update_hover_target(
                     {
                         hovered.pending_gpu_point_pick = Some((picker.request(ray), live_depth));
                     }
-                    hit.map(|(anchor, depth, normal, entity)| {
-                        hovered.surface_normal = normal;
-                        hovered.surface_entity = normal.and(entity);
+                    hit.map(|resolved| {
+                        hovered.surface_normal = resolved.normal;
+                        hovered.surface_entity = resolved.normal.and(resolved.entity);
+                        hovered.surface_triangle = resolved.canonical_triangle;
                         hovered.raw_hit =
                             Some(viewport_protocol::viewport::interaction::GeometricHit {
-                                anchor: anchor.clone(),
-                                world_point: ray.get_point(depth).to_array(),
+                                anchor: resolved.anchor.clone(),
+                                world_point: ray.get_point(resolved.distance).to_array(),
                             });
-                        anchor
+                        resolved.anchor
                     })
                 }
             })
@@ -1469,6 +1513,63 @@ pub(crate) fn update_hover_target(
     }
 }
 
+struct ResolvedHoverHit {
+    anchor: SceneAnchor,
+    distance: f32,
+    normal: Option<Vec3>,
+    entity: Option<Entity>,
+    canonical_triangle: Option<u32>,
+}
+
+fn resolve_ordinary_ray_hit(
+    entity: Entity,
+    hit: &RayMeshHit,
+    ray: Ray3d,
+    ordinary_meshes: &Query<(&Mesh3d, &GlobalTransform, Has<RayCastBackfaces>)>,
+    meshes: &Assets<Mesh>,
+    derivatives: Option<&RenderDerivativeIndex>,
+) -> (f32, Option<Vec3>, Option<u32>) {
+    let default_normal = hit
+        .triangle
+        .and_then(crate::viewport::navigation::interaction::face_normal);
+    let default_triangle = hit
+        .triangle_index
+        .and_then(|triangle| u32::try_from(triangle).ok());
+    let Some(derivatives) = derivatives else {
+        return (hit.distance, default_normal, default_triangle);
+    };
+    let Ok((mesh3d, transform, include_backfaces)) = ordinary_meshes.get(entity) else {
+        return (hit.distance, default_normal, default_triangle);
+    };
+    let mesh_id = mesh3d.0.id();
+    let mapped_triangle = hit.triangle_index.and_then(|derived_triangle| {
+        derivatives
+            .canonical_triangle_index(mesh_id, derived_triangle)
+            .or_else(|| u32::try_from(derived_triangle).ok())
+    });
+    if !derivatives.has_reordered_triangles(mesh_id) {
+        return (hit.distance, default_normal, mapped_triangle);
+    }
+    let cull_mode = (!include_backfaces).then_some(Face::Back);
+    if let Some(mesh) = meshes.get(&mesh3d.0)
+        && let Ok(Some(resolved)) = nearest_section_clip_triangle_with_derivatives(
+            ray,
+            mesh,
+            Some((derivatives, mesh_id)),
+            transform,
+            cull_mode,
+            |_| true,
+        )
+    {
+        return (
+            hit.distance,
+            resolved.face_normal.or(default_normal),
+            Some(resolved.canonical_triangle),
+        );
+    }
+    (hit.distance, default_normal, mapped_triangle)
+}
+
 /// Clip-aware ray intersection for one projected mesh. Unlike MeshRayCast,
 /// this traverses later triangles of the *same* mesh after a clipped hit.
 /// Return world-space ray distance so ordinary, clipped and GPU hits share
@@ -1480,6 +1581,13 @@ enum ClipPickError {
     InvalidTransform,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClipTriangleHit {
+    distance: f32,
+    canonical_triangle: u32,
+    face_normal: Option<Vec3>,
+}
+
 fn nearest_section_clip_triangle(
     ray: Ray3d,
     mesh: &Mesh,
@@ -1487,6 +1595,25 @@ fn nearest_section_clip_triangle(
     cull_mode: Option<Face>,
     keeps_world_point: impl Fn(Vec3) -> bool,
 ) -> Result<Option<f32>, ClipPickError> {
+    nearest_section_clip_triangle_with_derivatives(
+        ray,
+        mesh,
+        None,
+        transform,
+        cull_mode,
+        keeps_world_point,
+    )
+    .map(|hit| hit.map(|resolved| resolved.distance))
+}
+
+fn nearest_section_clip_triangle_with_derivatives(
+    ray: Ray3d,
+    mesh: &Mesh,
+    derivative: Option<(&RenderDerivativeIndex, AssetId<Mesh>)>,
+    transform: &GlobalTransform,
+    cull_mode: Option<Face>,
+    keeps_world_point: impl Fn(Vec3) -> bool,
+) -> Result<Option<ClipTriangleHit>, ClipPickError> {
     if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
         return Err(ClipPickError::UnsupportedTopology);
     }
@@ -1514,7 +1641,7 @@ fn nearest_section_clip_triangle(
     }
     let indices = mesh.indices();
     let vertex_count = indices.map_or(positions.len(), Indices::len);
-    let mut nearest: Option<f32> = None;
+    let mut nearest: Option<ClipTriangleHit> = None;
     let winding = world_from_mesh.determinant().signum();
     for start in (0..vertex_count.saturating_sub(2)).step_by(3) {
         let vertex = |offset: usize| -> Option<Vec3> {
@@ -1540,8 +1667,28 @@ fn nearest_section_clip_triangle(
             continue;
         }
         let distance = (hit_world - ray.origin).dot(ray.direction.as_vec3());
-        if distance.is_finite() && distance > 0.0 && nearest.is_none_or(|best| distance < best) {
-            nearest = Some(distance);
+        if !distance.is_finite() || distance <= 0.0 {
+            continue;
+        }
+        let derived_triangle = start / 3;
+        let canonical_triangle = derivative
+            .and_then(|(index, mesh_id)| index.canonical_triangle_index(mesh_id, derived_triangle))
+            .unwrap_or_else(|| u32::try_from(derived_triangle).unwrap_or(u32::MAX));
+        let is_better = nearest.is_none_or(|best| {
+            distance < best.distance
+                || (distance == best.distance && canonical_triangle < best.canonical_triangle)
+        });
+        if is_better {
+            let world_triangle = [
+                world_from_mesh.transform_point3(a),
+                world_from_mesh.transform_point3(b),
+                world_from_mesh.transform_point3(c),
+            ];
+            nearest = Some(ClipTriangleHit {
+                distance,
+                canonical_triangle,
+                face_normal: crate::viewport::navigation::interaction::face_normal(world_triangle),
+            });
         }
     }
     Ok(nearest)

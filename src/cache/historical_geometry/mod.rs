@@ -7,15 +7,16 @@
 
 use std::collections::HashMap;
 
-use bevy::asset::Assets;
+use bevy::asset::{Assets, Handle};
 use bevy::mesh::{Mesh, Mesh3d};
 use bevy::prelude::{Resource, World};
 use usd_bevy::{PathStore, UsdPrimRef};
-use usd_model::SemanticSnapshot;
+use usd_model::{BlobId, SemanticSnapshot};
 
 use super::blobs::{
     FilesystemBlobStore, OBJECTS_DIRECTORY, PreparedMeshBlob, prepare_mesh_payload, put_mesh,
 };
+use super::render_derivative::RenderDerivativeIndex;
 use crate::document::runtime::payload::PreparedRuntimePayloads;
 pub(crate) use crate::document::runtime::payload::prepare_runtime_payloads;
 use crate::document::stages::recovery::RecoverySettings;
@@ -69,12 +70,17 @@ pub(crate) fn attach_render_blobs(world: &mut World, snapshot: &mut SemanticSnap
 
     let handle_count = mesh_handles.len() as u64;
     let entity_count = snapshot.entities.len() as u64;
+    let derivatives = world.get_resource::<RenderDerivativeIndex>();
     let mut captured = HashMap::new();
     let mut failures = 0;
     for (path, handle) in mesh_handles {
         let Some(mesh) = meshes.get(&handle) else {
             continue;
         };
+        if let Some(canonical_blob_id) = resolve_canonical_blob_id(&handle, derivatives) {
+            captured.entry(path).or_insert(canonical_blob_id);
+            continue;
+        }
         match put_mesh(&store, mesh) {
             Ok(blob_id) => {
                 captured.entry(path).or_insert(blob_id);
@@ -168,12 +174,17 @@ pub(crate) fn attach_render_blobs_for_entities(
     };
 
     let handle_count = mesh_handles.len() as u64;
+    let derivatives = world.get_resource::<RenderDerivativeIndex>();
     let mut captured = HashMap::new();
     let mut failures = 0;
     for (path, handle) in mesh_handles {
         let Some(mesh) = meshes.get(&handle) else {
             continue;
         };
+        if let Some(canonical_blob_id) = resolve_canonical_blob_id(&handle, derivatives) {
+            captured.entry(path).or_insert(canonical_blob_id);
+            continue;
+        }
         match put_mesh(&store, mesh) {
             Ok(blob_id) => {
                 captured.entry(path).or_insert(blob_id);
@@ -227,29 +238,9 @@ pub(crate) fn prepare_render_blobs(
 
     let handle_count = mesh_handles.len() as u64;
     let entity_count = snapshot.entities.len() as u64;
-    let mut captured = HashMap::new();
-    let mut prepared = HashMap::new();
-    let mut failures = 0;
-    for (path, handle) in mesh_handles {
-        let Some(mesh) = meshes.get(&handle) else {
-            continue;
-        };
-        match prepare_mesh_payload(mesh) {
-            Ok(payload) => {
-                captured
-                    .entry(path.clone())
-                    .or_insert_with(|| payload.blob_id.clone());
-                prepared.entry(path).or_insert(payload);
-            }
-            Err(error) => {
-                failures += 1;
-                bevy::log::debug!(
-                    "[ghost-cache] mesh at {} is not blob-serializable: {error:#}",
-                    handle.id()
-                );
-            }
-        }
-    }
+    let derivatives = world.get_resource::<RenderDerivativeIndex>();
+    let (captured, prepared, failures) =
+        capture_prepared_mesh_blobs(mesh_handles, meshes, derivatives);
     let mut attached = 0;
     for entity in snapshot.entities.values_mut() {
         let Some(geometry) = entity.geometry.as_mut() else {
@@ -306,29 +297,9 @@ pub(crate) fn prepare_render_blobs_for_entities(
 
     let entity_count = entities.len() as u64;
     let handle_count = mesh_handles.len() as u64;
-    let mut captured = HashMap::new();
-    let mut prepared = HashMap::new();
-    let mut failures = 0;
-    for (path, handle) in mesh_handles {
-        let Some(mesh) = meshes.get(&handle) else {
-            continue;
-        };
-        match prepare_mesh_payload(mesh) {
-            Ok(payload) => {
-                captured
-                    .entry(path.clone())
-                    .or_insert_with(|| payload.blob_id.clone());
-                prepared.entry(path).or_insert(payload);
-            }
-            Err(error) => {
-                failures += 1;
-                bevy::log::debug!(
-                    "[ghost-cache] mesh at {} is not blob-serializable: {error:#}",
-                    handle.id()
-                );
-            }
-        }
-    }
+    let derivatives = world.get_resource::<RenderDerivativeIndex>();
+    let (captured, prepared, failures) =
+        capture_prepared_mesh_blobs(mesh_handles, meshes, derivatives);
     let mut attached = 0;
     for entity in entities.iter_mut() {
         let Some(geometry) = entity.geometry.as_mut() else {
@@ -351,6 +322,54 @@ pub(crate) fn prepare_render_blobs_for_entities(
         cache.semantic_entities_scanned += entity_count;
     }
     prepared.into_values().collect()
+}
+
+fn resolve_canonical_blob_id(
+    handle: &Handle<Mesh>,
+    derivatives: Option<&RenderDerivativeIndex>,
+) -> Option<BlobId> {
+    derivatives
+        .and_then(|index| index.canonical_blob_id(handle.id()))
+        .cloned()
+}
+
+fn capture_prepared_mesh_blobs(
+    mesh_handles: HashMap<String, Handle<Mesh>>,
+    meshes: &Assets<Mesh>,
+    derivatives: Option<&RenderDerivativeIndex>,
+) -> (
+    HashMap<String, BlobId>,
+    HashMap<String, PreparedMeshBlob>,
+    u64,
+) {
+    let mut captured = HashMap::new();
+    let mut prepared = HashMap::new();
+    let mut failures = 0;
+    for (path, handle) in mesh_handles {
+        let Some(mesh) = meshes.get(&handle) else {
+            continue;
+        };
+        if let Some(canonical_blob_id) = resolve_canonical_blob_id(&handle, derivatives) {
+            captured.entry(path).or_insert(canonical_blob_id);
+            continue;
+        }
+        match prepare_mesh_payload(mesh) {
+            Ok(payload) => {
+                captured
+                    .entry(path.clone())
+                    .or_insert_with(|| payload.blob_id.clone());
+                prepared.entry(path).or_insert(payload);
+            }
+            Err(error) => {
+                failures += 1;
+                bevy::log::debug!(
+                    "[ghost-cache] mesh at {} is not blob-serializable: {error:#}",
+                    handle.id()
+                );
+            }
+        }
+    }
+    (captured, prepared, failures)
 }
 
 fn collect_mesh_handles(world: &mut World) -> Option<HashMap<String, bevy::asset::Handle<Mesh>>> {
