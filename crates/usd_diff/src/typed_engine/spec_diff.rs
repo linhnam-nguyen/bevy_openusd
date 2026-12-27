@@ -16,7 +16,9 @@ use crate::typed_engine::CollisionContext;
 use crate::typed_engine::technical::{
     ResolvedScope, SideIndex, TechnicalDiffContext, TechnicalEmitter,
 };
-use crate::typed_engine::values::{diff_time_samples, extract_text_value, opt_canonical_value_eq};
+use crate::typed_engine::values::{
+    custom_data_diff_is_nemeton_only, diff_time_samples, extract_text_value, opt_canonical_value_eq,
+};
 
 const ORDERED_LIST_FIELDS: [&str; 11] = [
     "primOrder",
@@ -48,9 +50,50 @@ struct SpecFieldContext<'a> {
     owning_prop: Option<&'a str>,
     owning_attr_field: Option<&'a TypedAuthoredField>,
     collisions: &'a CollisionContext,
+    profile_active: bool,
+    migrated_prims: &'a BTreeSet<(String, String)>,
 }
 
 impl<'a> SpecFieldContext<'a> {
+    fn is_migration_only_custom_data_change(
+        &self,
+        logical_name: &str,
+        old_field: Option<&TypedAuthoredField>,
+        new_field: Option<&TypedAuthoredField>,
+    ) -> bool {
+        if logical_name != "customData"
+            || !self.profile_active
+            || !matches!(
+                self.new_spec.key.spec_kind(),
+                TechnicalSpecKind::Prim | TechnicalSpecKind::Variant
+            )
+        {
+            return false;
+        }
+        let old_lookup = (
+            self.old_spec.key.logical_layer_id().to_owned(),
+            self.old_spec.prim_path.clone(),
+        );
+        let new_lookup = (
+            self.new_spec.key.logical_layer_id().to_owned(),
+            self.new_spec.prim_path.clone(),
+        );
+        if !self.migrated_prims.contains(&old_lookup) && !self.migrated_prims.contains(&new_lookup)
+        {
+            return false;
+        }
+        if old_field.is_some_and(|f| !f.time_samples.is_empty() || !f.ordered_targets.is_empty())
+            || new_field
+                .is_some_and(|f| !f.time_samples.is_empty() || !f.ordered_targets.is_empty())
+        {
+            return false;
+        }
+        custom_data_diff_is_nemeton_only(
+            old_field.and_then(|f| f.default_value.as_ref()),
+            new_field.and_then(|f| f.default_value.as_ref()),
+        )
+    }
+
     fn classify(
         &self,
         logical_name: &str,
@@ -182,6 +225,8 @@ pub(crate) fn diff_spec_pair(
         owning_prop: owning_prop.as_deref(),
         owning_attr_field,
         collisions: ctx.collisions,
+        profile_active: ctx.baseline.provenance.profile_hash.is_some(),
+        migrated_prims: ctx.migrated_prims,
     };
 
     for field_key in field_keys {
@@ -508,11 +553,25 @@ fn emit_one_sided_field(
         temporal,
     );
     attach_one_sided_field(&mut record, authored, is_added);
-    emitter.push(
-        record,
-        classification.is_unclassified,
-        ctx.scope.shared_material_root.clone(),
-    );
+    let migration_only = if is_added {
+        ctx.is_migration_only_custom_data_change(logical_name, None, Some(authored))
+    } else {
+        ctx.is_migration_only_custom_data_change(logical_name, Some(authored), None)
+    };
+    if migration_only {
+        record.engineering_suppressed = true;
+        record.classification_reason =
+            "profile migration metadata-only customData.nemeton change (suppressed from engineering delta)"
+                .to_owned();
+        emitter.record_migration_only_change();
+        emitter.push(record, false, ctx.scope.shared_material_root.clone());
+    } else {
+        emitter.push(
+            record,
+            classification.is_unclassified,
+            ctx.scope.shared_material_root.clone(),
+        );
+    }
 }
 
 fn diff_existing_field_pair(
@@ -630,11 +689,20 @@ fn diff_existing_field_pair(
             record.old_ordered_targets = old_f.ordered_targets.clone();
             record.new_ordered_targets = new_f.ordered_targets.clone();
         }
-        emitter.push(
-            record,
-            classification.is_unclassified,
-            ctx.scope.shared_material_root.clone(),
-        );
+        if ctx.is_migration_only_custom_data_change(logical_name, Some(old_f), Some(new_f)) {
+            record.engineering_suppressed = true;
+            record.classification_reason =
+                "profile migration metadata-only customData.nemeton change (suppressed from engineering delta)"
+                    .to_owned();
+            emitter.record_migration_only_change();
+            emitter.push(record, false, ctx.scope.shared_material_root.clone());
+        } else {
+            emitter.push(
+                record,
+                classification.is_unclassified,
+                ctx.scope.shared_material_root.clone(),
+            );
+        }
     }
 
     if let Some(temporal_detail) = time_samples_detail {

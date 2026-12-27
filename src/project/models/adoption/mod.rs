@@ -11,9 +11,8 @@ mod preview;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
 use project_protocol::{
     AdoptionBoundaryProposal, AdoptionConflictItem, AdoptionConflictKind, AdoptionDiagnostic,
     AdoptionDiagnosticSeverity, AdoptionMatchedPrim, AdoptionPatternSelector,
@@ -34,9 +33,10 @@ use usd_semantic::{
     SelectiveAdoptionSpec, SubtreeSummary,
 };
 
-use crate::project::assets::closure::collect_owned_usda_layers;
 use crate::project::catalog::manifest_store::{ManifestStore, manifest_path};
-use crate::project::models::closure_staging::resolve_model_entrypoint_optional;
+use crate::project::models::closure_staging::{
+    check_writable_permission, discover_owned_usda_closure,
+};
 use crate::project::models::wrapper::closure_directory_fingerprint;
 use crate::project::service::ProjectApplicationService;
 use crate::project::storage::ProjectStorageLayout;
@@ -50,8 +50,6 @@ pub(super) const GENERIC_ADOPTION_CAPABILITY_NOTE: &str = "Generic selective ado
 
 const BINDING_PREVIEW_HASH_DOMAIN: &[u8] = b"USDHub generic adoption binding preview hash v1\0";
 const SERVICE_CONFLICT_ID_DOMAIN: &[u8] = b"USDHub generic adoption service conflict id v1\0";
-const READ_ONLY_NON_USDA_REASON: &str =
-    "Packaged .usdz or non-USDA model closure is read-only for generic selective adoption.";
 
 /// Read-only snapshot of repository, manifest, closure, live-edit, and permission
 /// state for a registered Project Model.
@@ -177,12 +175,15 @@ pub(super) fn capture_generic_adoption_context(
             }
         })?;
 
-    let (writable_permission, read_only_reason) =
-        check_writable_permission(&project_root, &ours_dir, &owned_usda_layers).map_err(|_| {
-            ProjectWriteError::Failed {
-                code: ProjectWriteErrorCode::FilesystemFailure,
-            }
-        })?;
+    let (writable_permission, read_only_reason) = check_writable_permission(
+        &project_root,
+        &ours_dir,
+        &owned_usda_layers,
+        "generic selective adoption",
+    )
+    .map_err(|_| ProjectWriteError::Failed {
+        code: ProjectWriteErrorCode::FilesystemFailure,
+    })?;
 
     let index_has_conflicts = index_snapshot.has_conflicts();
     let source_generation = GenericAdoptionSourceGeneration {
@@ -207,110 +208,6 @@ pub(super) fn capture_generic_adoption_context(
         writable_permission,
         read_only_reason,
     })
-}
-
-fn discover_owned_usda_closure(
-    project_root: &Path,
-    model_entry: &ModelManifestEntry,
-    ours_dir: &Path,
-) -> Result<(Option<String>, Vec<PathBuf>)> {
-    let entrypoint = resolve_model_entrypoint_optional(project_root, model_entry, ours_dir)?;
-    let Some(entry_name) = entrypoint else {
-        return Ok((None, Vec::new()));
-    };
-    let is_usda = Path::new(&entry_name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("usda"));
-    if !is_usda {
-        return Ok((Some(entry_name), Vec::new()));
-    }
-    let root_layer = ours_dir.join(&entry_name);
-    let layers = collect_owned_usda_layers(ours_dir, &root_layer)?;
-    Ok((Some(entry_name), layers))
-}
-
-/// Checks read-only filesystem permissions for `project_root`, `ours_dir.parent()`,
-/// `ours_dir`, and every discovered owned `.usda` layer without performing any disk writes.
-fn check_writable_permission(
-    project_root: &Path,
-    ours_dir: &Path,
-    owned_usda_layers: &[PathBuf],
-) -> Result<(bool, Option<String>)> {
-    if owned_usda_layers.is_empty() {
-        return Ok((false, Some(READ_ONLY_NON_USDA_REASON.to_owned())));
-    }
-    if path_is_readonly(project_root)? {
-        return Ok((
-            false,
-            Some(
-                "Project root directory is read-only; generic selective adoption requires write permission."
-                    .to_owned(),
-            ),
-        ));
-    }
-    if let Some(models_parent) = ours_dir.parent()
-        && path_is_readonly(models_parent)?
-    {
-        return Ok((
-            false,
-            Some(
-                "Canonical Model imports parent directory is read-only; generic selective adoption requires write permission."
-                    .to_owned(),
-            ),
-        ));
-    }
-    if path_is_readonly(ours_dir)? {
-        return Ok((
-            false,
-            Some(
-                "Canonical Model import directory is read-only; generic selective adoption requires write permission."
-                    .to_owned(),
-            ),
-        ));
-    }
-    for layer_path in owned_usda_layers {
-        if path_is_readonly(layer_path)? {
-            let rel = relative_posix_path(ours_dir, layer_path);
-            return Ok((
-                false,
-                Some(format!(
-                    "Canonical Model layer '{rel}' is read-only; generic selective adoption requires write permission."
-                )),
-            ));
-        }
-        let mut cursor = layer_path.parent();
-        while let Some(dir) = cursor {
-            if dir == ours_dir {
-                break;
-            }
-            if path_is_readonly(dir)? {
-                let rel = relative_posix_path(ours_dir, dir);
-                return Ok((
-                    false,
-                    Some(format!(
-                        "Canonical Model directory '{rel}' is read-only; generic selective adoption requires write permission."
-                    )),
-                ));
-            }
-            cursor = dir.parent();
-        }
-    }
-    Ok((true, None))
-}
-
-fn path_is_readonly(path: &Path) -> Result<bool> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("inspect filesystem permissions for {}", path.display()))?;
-    Ok(meta.permissions().readonly())
-}
-
-fn relative_posix_path(base: &Path, target: &Path) -> String {
-    target
-        .strip_prefix(base)
-        .unwrap_or(target)
-        .to_string_lossy()
-        .replace('\\', "/")
 }
 
 /// Builds the authoritative immutable preview binding shared by preview and apply.

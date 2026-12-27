@@ -23,6 +23,7 @@ pub use comparison::{
     EngineeringEntityChange, FieldMetadataDelta, GenericTechnicalChange, GeometryComparisonMode,
     GeometryEquivalenceConfig, GeometryEquivalenceMethod, GeometryEquivalenceOutcome,
     GeometryEquivalenceRecord, ImpactCause, ImpactCauseKind, ImpactedOccurrence, PresenceCounts,
+    ProfileMigrationEntry, ProfileMigrationMappingStatus, ProfileMigrationSummary,
     SemanticComparisonResult, SharedMaterialChange, StageLayerChange, TechnicalChangeKind,
     TechnicalChangeRecord, TechnicalScopeKind, TemporalChangeDetail, TemporalQualifier,
     UncertainImpactReason, UncertainImpactRecord,

@@ -93,6 +93,7 @@ fn base_input<'a>(
         revision_id: "rev-0001".to_owned(),
         is_dirty_working: false,
         profile,
+        prior_profile_hash: None,
         logical_root_dir: None,
         layer_source_scopes: BTreeMap::new(),
         placement_prefix: Vec::new(),

@@ -42,8 +42,10 @@ pub use profile::{
     DerivedTypeRecord, EngineeringProfile, EnrichedPrimRecord, EnrichmentDiagnostic,
     EnrichmentError, EnrichmentOutcome, EnrichmentReport, IMPORT_PROFILES_DIR_ENV,
     NEMETON_CUSTOM_DATA_KEY, NormalizationDiagnostic, NormalizationSkipReason,
-    NormalizedParentRecord, ProfileRegistry, ProfileRegistryError, ProfileValidationError,
-    ValidatedEngineeringProfile, enrich_canonical_closure,
+    NormalizedParentRecord, PreparedProfileMigration, ProfileMigrationApplyError,
+    ProfileMigrationApplyReport, ProfileMigrationPlan, ProfileRegistry, ProfileRegistryError,
+    ProfileValidationError, ValidatedEngineeringProfile, enrich_canonical_closure,
+    plan_profile_migration,
 };
 pub use transform::{compute_world_transform_matrix, extract_transform};
 pub use units::{UnitConversionError, UnitDefinition, UnitRegistry};

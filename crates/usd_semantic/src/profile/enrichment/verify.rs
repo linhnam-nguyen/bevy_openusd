@@ -17,6 +17,11 @@ use usd_model::{EngineeringEntityKey, EngineeringRole, EntityKey, SourceDocument
 use crate::profile::enrichment::confinement::{OwnedLayerTarget, open_owned_layer};
 use crate::profile::enrichment::{EnrichmentError, NEMETON_CUSTOM_DATA_KEY};
 
+pub(crate) enum CustomDataEdit {
+    Set(Dictionary),
+    Clear,
+}
+
 pub(crate) struct ExpectedEnrichedPrim {
     pub(crate) prim_path: SdfPath,
     pub(crate) expected_nemeton: Dictionary,
@@ -24,18 +29,43 @@ pub(crate) struct ExpectedEnrichedPrim {
     pub(crate) expected_entity_key: EntityKey,
 }
 
+pub(crate) struct ExpectedRemovedNemetonPrim {
+    pub(crate) prim_path: SdfPath,
+    pub(crate) expected_unrelated_custom_data: HashMap<String, Value>,
+}
+
 pub(crate) struct LayerPlan {
     pub(crate) baseline_data: Option<Data>,
     pub(crate) expected_prim_children: BTreeMap<SdfPath, Vec<Token>>,
     pub(crate) planned_prim_children_edits: Vec<(SdfPath, Vec<Token>)>,
-    pub(crate) planned_custom_data_edits: Vec<(SdfPath, Dictionary)>,
+    pub(crate) planned_custom_data_edits: Vec<(SdfPath, CustomDataEdit)>,
     pub(crate) expected_prims: Vec<ExpectedEnrichedPrim>,
+    pub(crate) expected_removed_prims: Vec<ExpectedRemovedNemetonPrim>,
 }
 
 impl LayerPlan {
     pub(crate) fn has_edits(&self) -> bool {
         !self.planned_prim_children_edits.is_empty() || !self.planned_custom_data_edits.is_empty()
     }
+}
+
+pub(crate) fn snapshot_existing_prim_children(
+    target: &OwnedLayerTarget,
+    data: &dyn AbstractData,
+) -> Result<BTreeMap<SdfPath, Vec<Token>>, EnrichmentError> {
+    let mut expected: BTreeMap<SdfPath, Vec<Token>> = BTreeMap::new();
+    for spec_path in data.spec_paths() {
+        let raw_children = data
+            .try_field(&spec_path, ChildrenKey::PrimChildren.as_str())
+            .map_err(|err| EnrichmentError::LayerIo {
+                path: target.path.clone(),
+                message: format!("failed to read primChildren at {spec_path}: {err}"),
+            })?;
+        if let Some(Value::TokenVec(tokens)) = raw_children.as_deref() {
+            expected.insert(spec_path, tokens.clone());
+        }
+    }
+    Ok(expected)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -184,6 +214,11 @@ pub(super) fn verify_layer_round_trip(
         .iter()
         .map(|item| (&item.prim_path, item))
         .collect();
+    let expected_removed_map: HashMap<&SdfPath, &ExpectedRemovedNemetonPrim> = plan
+        .expected_removed_prims
+        .iter()
+        .map(|item| (&item.prim_path, item))
+        .collect();
 
     for path in &baseline_paths {
         let baseline_spec_type = baseline.spec_type(path);
@@ -209,6 +244,7 @@ pub(super) fn verify_layer_round_trip(
             .collect();
 
         let expected_enriched = expected_enriched_map.get(path).copied();
+        let expected_removed = expected_removed_map.get(path).copied();
 
         for added_field in reopened_fields.difference(&baseline_fields) {
             let allowed_addition =
@@ -222,6 +258,12 @@ pub(super) fn verify_layer_round_trip(
         }
 
         for dropped_field in baseline_fields.difference(&reopened_fields) {
+            let allowed_custom_data_removal = dropped_field == FieldKey::CustomData.as_str()
+                && expected_removed
+                    .is_some_and(|removed| removed.expected_unrelated_custom_data.is_empty());
+            if allowed_custom_data_removal {
+                continue;
+            }
             let baseline_val = baseline.try_field(path, dropped_field).map_err(|err| {
                 EnrichmentError::RoundTripVerification {
                     layer: target.rel_posix.clone(),
@@ -248,6 +290,28 @@ pub(super) fn verify_layer_round_trip(
                     expected.prim_path
                 ),
             });
+        }
+
+        if let Some(removed) = expected_removed {
+            let has_custom_data = reopened_fields.contains(FieldKey::CustomData.as_str());
+            if removed.expected_unrelated_custom_data.is_empty() && has_custom_data {
+                return Err(EnrichmentError::RoundTripVerification {
+                    layer: target.rel_posix.clone(),
+                    reason: format!(
+                        "boundary-removed prim {} still contains customData after clearing nemeton",
+                        removed.prim_path
+                    ),
+                });
+            }
+            if !removed.expected_unrelated_custom_data.is_empty() && !has_custom_data {
+                return Err(EnrichmentError::RoundTripVerification {
+                    layer: target.rel_posix.clone(),
+                    reason: format!(
+                        "boundary-removed prim {} lost unrelated customData after export",
+                        removed.prim_path
+                    ),
+                });
+            }
         }
 
         for field_name in &reopened_fields {
@@ -281,17 +345,21 @@ pub(super) fn verify_layer_round_trip(
                 continue;
             }
 
-            if field_name == FieldKey::CustomData.as_str()
-                && let Some(expected) = expected_enriched
-            {
-                verify_enriched_custom_data(
-                    target,
-                    expected,
-                    reopened_val.as_ref(),
-                    source_scope,
-                    verified_keys,
-                )?;
-                continue;
+            if field_name == FieldKey::CustomData.as_str() {
+                if let Some(expected) = expected_enriched {
+                    verify_enriched_custom_data(
+                        target,
+                        expected,
+                        reopened_val.as_ref(),
+                        source_scope,
+                        verified_keys,
+                    )?;
+                    continue;
+                }
+                if let Some(removed) = expected_removed {
+                    verify_removed_nemeton_custom_data(target, removed, reopened_val.as_ref())?;
+                    continue;
+                }
             }
 
             let baseline_val = baseline.field(path, field_name).map_err(|err| {
@@ -425,6 +493,55 @@ fn verify_enriched_custom_data(
         }
     }
 
+    Ok(())
+}
+
+fn verify_removed_nemeton_custom_data(
+    target: &OwnedLayerTarget,
+    expected: &ExpectedRemovedNemetonPrim,
+    reopened_val: &Value,
+) -> Result<(), EnrichmentError> {
+    let prim_str = expected.prim_path.as_str();
+    let Value::Dictionary(dict) = reopened_val else {
+        return Err(EnrichmentError::RoundTripVerification {
+            layer: target.rel_posix.clone(),
+            reason: format!("prim {prim_str} customData is not a dictionary after removal"),
+        });
+    };
+    if dict.contains_key(NEMETON_CUSTOM_DATA_KEY) {
+        return Err(EnrichmentError::RoundTripVerification {
+            layer: target.rel_posix.clone(),
+            reason: format!(
+                "prim {prim_str} still contains customData.{NEMETON_CUSTOM_DATA_KEY} after boundary removal"
+            ),
+        });
+    }
+    if dict.len() != expected.expected_unrelated_custom_data.len() {
+        return Err(EnrichmentError::RoundTripVerification {
+            layer: target.rel_posix.clone(),
+            reason: format!(
+                "prim {prim_str} unrelated customData key count changed after boundary removal"
+            ),
+        });
+    }
+    for (key, expected_value) in &expected.expected_unrelated_custom_data {
+        let Some(actual_value) = dict.get(key) else {
+            return Err(EnrichmentError::RoundTripVerification {
+                layer: target.rel_posix.clone(),
+                reason: format!(
+                    "prim {prim_str} unrelated customData key '{key}' was dropped during removal"
+                ),
+            });
+        };
+        if !values_equal_strict(actual_value, expected_value) {
+            return Err(EnrichmentError::RoundTripVerification {
+                layer: target.rel_posix.clone(),
+                reason: format!(
+                    "prim {prim_str} unrelated customData key '{key}' changed during removal"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 

@@ -21,7 +21,7 @@ use crate::cache::contract::SceneCacheOccurrence;
 use crate::semantic::store::{
     DerivedIndexLoadSource, SEMANTIC_CACHE_RELATIVE_PATH, compute_portable_stage_source_proof_hash,
     get_or_rebuild_derived_index, match_stage_engineering_profile,
-    resolve_project_layer_source_scopes,
+    resolve_project_layer_source_scopes, resolve_project_prior_profile_hash,
 };
 use crate::viewport::stage::{
     SceneCacheOwnershipContext, SceneCachePresentation, SceneDerivedMetadata,
@@ -45,12 +45,7 @@ pub(super) fn extract_or_load_live_derived_index(
     live_revision: LiveRevision,
     preserve_cached_profile: bool,
 ) -> DerivedSyncOutcome {
-    let profile_registry = load_or_cached_profile_registry(world);
-    let matched_profile = resolve_or_cached_stage_profile(
-        world,
-        profile_registry.as_deref(),
-        preserve_cached_profile,
-    );
+    let matched_profile = resolve_live_stage_profile(world, preserve_cached_profile);
 
     let Some(live) = world.get_non_send::<LiveStage>() else {
         return DerivedSyncOutcome::Failed;
@@ -80,12 +75,17 @@ pub(super) fn extract_or_load_live_derived_index(
     );
     let source_scope = build_live_source_scope(live, scene_id, session_id);
 
+    let prior_profile_hash = project_root
+        .as_deref()
+        .and_then(|root| resolve_project_prior_profile_hash(root, matched_profile.as_deref()));
+
     let mut input = DerivedExtractionInput {
         source_scope,
         source_proof_hash,
         revision_id,
         is_dirty_working,
         profile: matched_profile.as_deref(),
+        prior_profile_hash,
         logical_root_dir: project_root.clone(),
         layer_source_scopes: BTreeMap::new(),
         placement_prefix: Vec::new(),
@@ -154,55 +154,66 @@ pub(super) fn extract_or_load_live_derived_index(
     }
 }
 
-fn load_or_cached_profile_registry(world: &mut World) -> Option<Arc<ProfileRegistry>> {
-    if let Some(cached) = world
-        .resource::<SemanticSyncState>()
-        .profile_registry
-        .as_ref()
-        .map(Arc::clone)
-    {
-        return Some(cached);
-    }
-    match ProfileRegistry::load_latest_installed() {
-        Ok(registry) => {
-            let shared = Arc::new(registry);
-            world.resource_mut::<SemanticSyncState>().profile_registry = Some(Arc::clone(&shared));
-            Some(shared)
+fn resolve_live_stage_profile(
+    world: &mut World,
+    preserve_cached_profile: bool,
+) -> Option<Arc<ValidatedEngineeringProfile>> {
+    if preserve_cached_profile {
+        let state = world.resource::<SemanticSyncState>();
+        if state.profile_registry.is_some()
+            && let Some(cached) = state.matched_profile.as_ref()
+        {
+            return cached.as_ref().map(Arc::clone);
         }
+    }
+
+    let registry = match ProfileRegistry::load_latest_installed() {
+        Ok(registry) => Some(Arc::new(registry)),
         Err(error) => {
             bevy::log::warn!(
                 target: "semantic_sync",
                 "[semantic-sync] engineering profile registry unavailable; continuing with generic derived extraction: {error}"
             );
-            None
+            world
+                .resource::<SemanticSyncState>()
+                .profile_registry
+                .as_ref()
+                .map(Arc::clone)
         }
-    }
-}
+    };
 
-fn resolve_or_cached_stage_profile(
-    world: &mut World,
-    registry: Option<&ProfileRegistry>,
-    preserve_cached_profile: bool,
-) -> Option<Arc<ValidatedEngineeringProfile>> {
-    if preserve_cached_profile
-        && let Some(cached) = world
-            .resource::<SemanticSyncState>()
-            .matched_profile
-            .as_ref()
-    {
-        return cached.as_ref().map(Arc::clone);
-    }
+    let old_matched_hash = world
+        .resource::<SemanticSyncState>()
+        .matched_profile
+        .as_ref()
+        .map(|opt| {
+            opt.as_deref()
+                .map(ValidatedEngineeringProfile::profile_hash)
+        });
 
-    let matched = {
+    let new_matched = {
         let live = world.get_non_send::<LiveStage>()?;
         registry
+            .as_deref()
             .and_then(|reg| match_stage_engineering_profile(&live.stage, reg))
             .cloned()
             .map(Arc::new)
     };
-    world.resource_mut::<SemanticSyncState>().matched_profile =
-        Some(matched.as_ref().map(Arc::clone));
-    matched
+    let new_matched_hash = new_matched
+        .as_deref()
+        .map(ValidatedEngineeringProfile::profile_hash);
+
+    let mut state = world.resource_mut::<SemanticSyncState>();
+    let profile_changed = old_matched_hash.is_some_and(|old_hash| old_hash != new_matched_hash);
+    if let Some(shared) = registry {
+        if profile_changed {
+            state.invalidate_for_profile_upgrade(shared);
+        } else {
+            state.profile_registry = Some(shared);
+        }
+    }
+    state.matched_profile = Some(new_matched.as_ref().map(Arc::clone));
+    new_matched
 }
 
 fn populate_lazy_extraction_inputs(

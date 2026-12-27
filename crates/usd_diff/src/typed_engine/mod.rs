@@ -15,7 +15,8 @@ use usd_model::{
     ComparisonSummary, DERIVED_EXTRACTION_RECIPE_VERSION, DERIVED_INDEX_SCHEMA_VERSION,
     DerivedSemanticIndex, EngineeringEntityChange, EngineeringEntityKey,
     EngineeringIdentityProvenance, EngineeringRole, ExtractionDiagnostic,
-    GeometryEquivalenceOutcome, HashDigest, OccurrenceEngineeringBinding, SemanticComparisonResult,
+    GeometryEquivalenceOutcome, HashDigest, OccurrenceEngineeringBinding, ProfileMigrationEntry,
+    ProfileMigrationMappingStatus, ProfileMigrationSummary, SemanticComparisonResult,
     TechnicalSpecKey, TechnicalSpecKind, TypeAttributionStatus,
 };
 
@@ -184,8 +185,11 @@ pub fn compare_derived_indices(
     }
 
     let (collisions, mut diagnostics) = collect_collisions_and_diagnostics(baseline, target);
+    let (migrated_prims, migration_summary, migration_diagnostics) =
+        collect_profile_migration_context(baseline, target);
+    diagnostics.extend(migration_diagnostics);
 
-    let technical = run_technical_diff(baseline, target, config, &collisions);
+    let technical = run_technical_diff(baseline, target, config, &collisions, &migrated_prims);
     let mut aggregated = aggregate_comparison(baseline, target, config, &collisions, &technical);
     let impact = propagate_impacts(&ImpactPropagationInput {
         baseline,
@@ -228,6 +232,15 @@ pub fn compare_derived_indices(
         .count();
     aggregated.summary.uncertain_impact_count = impact.uncertain_impacts.len();
 
+    let profile_migration = finalize_profile_migration_summary(
+        migration_summary,
+        aggregated.summary.migration_only_change_count,
+    );
+    if let Some(summary) = profile_migration.as_ref() {
+        aggregated.summary.migration_reconciled_count = summary.reconciled_count;
+        aggregated.summary.migration_unresolved_count = summary.unresolved_count;
+    }
+
     diagnostics.extend(technical.diagnostics);
     diagnostics.extend(aggregated.extra_diagnostics);
     diagnostics.extend(impact.extra_diagnostics);
@@ -249,6 +262,7 @@ pub fn compare_derived_indices(
         uncertain_impacts: impact.uncertain_impacts,
         diagnostics,
         fast_path_unchanged: false,
+        profile_migration,
     })
 }
 
@@ -340,6 +354,10 @@ fn can_use_unchanged_fast_path(
         && !target.has_identity_collisions()
         && baseline.diagnostics.is_empty()
         && target.diagnostics.is_empty()
+        && baseline.migration_entries.is_empty()
+        && target.migration_entries.is_empty()
+        && baseline.prior_profile_hash.is_none()
+        && target.prior_profile_hash.is_none()
         && stage_units_equal(&baseline.stage_units, &target.stage_units)
         && baseline.technical_specs.len() == target.technical_specs.len()
         && baseline.engineering_entities.len() == target.engineering_entities.len()
@@ -424,7 +442,183 @@ fn build_fast_path_unchanged(
         uncertain_impacts: Vec::new(),
         diagnostics: Vec::new(),
         fast_path_unchanged: true,
+        profile_migration: None,
     }
+}
+
+fn collect_profile_migration_context(
+    baseline: &DerivedSemanticIndex,
+    target: &DerivedSemanticIndex,
+) -> (
+    BTreeSet<(String, String)>,
+    ProfileMigrationSummary,
+    Vec<ComparisonDiagnostic>,
+) {
+    let mut migrated_prims: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut merged_entries: BTreeMap<(String, String), ProfileMigrationEntry> = BTreeMap::new();
+    let mut base_unresolved: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut target_unresolved: BTreeMap<(String, String), String> = BTreeMap::new();
+
+    for entry in &baseline.migration_entries {
+        let key = (entry.layer_id.clone(), entry.prim_path.clone());
+        match entry.status {
+            ProfileMigrationMappingStatus::Preserved
+            | ProfileMigrationMappingStatus::Reconciled
+            | ProfileMigrationMappingStatus::BoundaryAdded
+            | ProfileMigrationMappingStatus::BoundaryRemoved => {
+                migrated_prims.insert(key.clone());
+            }
+            ProfileMigrationMappingStatus::Unresolved => {
+                base_unresolved
+                    .entry(key.clone())
+                    .or_insert_with(|| entry.reason.clone());
+            }
+        }
+        merge_migration_entry(&mut merged_entries, key, entry);
+    }
+
+    for entry in &target.migration_entries {
+        let key = (entry.layer_id.clone(), entry.prim_path.clone());
+        match entry.status {
+            ProfileMigrationMappingStatus::Preserved
+            | ProfileMigrationMappingStatus::Reconciled
+            | ProfileMigrationMappingStatus::BoundaryAdded
+            | ProfileMigrationMappingStatus::BoundaryRemoved => {
+                migrated_prims.insert(key.clone());
+            }
+            ProfileMigrationMappingStatus::Unresolved => {
+                target_unresolved
+                    .entry(key.clone())
+                    .or_insert_with(|| entry.reason.clone());
+            }
+        }
+        merge_migration_entry(&mut merged_entries, key, entry);
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut summary_diagnostics = Vec::new();
+    let mut all_unresolved_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    all_unresolved_keys.extend(base_unresolved.keys().cloned());
+    all_unresolved_keys.extend(target_unresolved.keys().cloned());
+
+    for (layer_id, prim_path) in all_unresolved_keys {
+        let lookup = (layer_id.clone(), prim_path.clone());
+        let (side, reason) = match (base_unresolved.get(&lookup), target_unresolved.get(&lookup)) {
+            (Some(b_reason), Some(_)) => (ComparisonSide::Both, b_reason.clone()),
+            (Some(b_reason), None) => (ComparisonSide::Baseline, b_reason.clone()),
+            (None, Some(t_reason)) => (ComparisonSide::Target, t_reason.clone()),
+            (None, None) => continue,
+        };
+        summary_diagnostics.push(format!("{layer_id}:{prim_path} ({side}): {reason}"));
+        diagnostics.push(ComparisonDiagnostic::ProfileMigrationUnresolved {
+            layer_id,
+            prim_path,
+            side,
+            reason,
+        });
+    }
+
+    let prior_profile_hash = baseline
+        .prior_profile_hash
+        .filter(|hash| Some(*hash) != target.provenance.profile_hash)
+        .or_else(|| {
+            target
+                .prior_profile_hash
+                .filter(|hash| Some(*hash) != baseline.provenance.profile_hash)
+        })
+        .or(baseline.prior_profile_hash)
+        .or(target.prior_profile_hash);
+
+    let active_systems: BTreeSet<&str> = merged_entries
+        .values()
+        .filter_map(|entry| entry.current_key.as_ref().map(|k| k.source_system()))
+        .collect();
+    let prior_systems: BTreeSet<&str> = merged_entries
+        .values()
+        .filter_map(|entry| entry.prior_key.as_ref().map(|k| k.source_system()))
+        .collect();
+    let unambiguous_same_family = !prior_systems.is_empty()
+        && prior_systems.len() == 1
+        && (active_systems.is_empty() || active_systems == prior_systems);
+    let prior_profile_id = if unambiguous_same_family
+        || (prior_profile_hash.is_some()
+            && prior_profile_hash != target.provenance.profile_hash
+            && prior_systems.len() <= 1)
+    {
+        target.provenance.profile_id.clone()
+    } else {
+        None
+    };
+
+    let entries: Vec<ProfileMigrationEntry> = merged_entries.into_values().collect();
+    let mut summary = ProfileMigrationSummary {
+        prior_profile_id,
+        prior_profile_version: None,
+        prior_profile_hash,
+        active_profile_id: target.provenance.profile_id.clone(),
+        active_profile_version: target.provenance.profile_version.clone(),
+        active_profile_hash: target.provenance.profile_hash,
+        preserved_count: 0,
+        reconciled_count: 0,
+        boundary_added_count: 0,
+        boundary_removed_count: 0,
+        unresolved_count: 0,
+        entries,
+        diagnostics: summary_diagnostics,
+    };
+
+    for entry in &summary.entries {
+        match entry.status {
+            ProfileMigrationMappingStatus::Preserved => summary.preserved_count += 1,
+            ProfileMigrationMappingStatus::Reconciled => summary.reconciled_count += 1,
+            ProfileMigrationMappingStatus::BoundaryAdded => summary.boundary_added_count += 1,
+            ProfileMigrationMappingStatus::BoundaryRemoved => summary.boundary_removed_count += 1,
+            ProfileMigrationMappingStatus::Unresolved => summary.unresolved_count += 1,
+        }
+    }
+
+    (migrated_prims, summary, diagnostics)
+}
+
+fn merge_migration_entry(
+    merged: &mut BTreeMap<(String, String), ProfileMigrationEntry>,
+    key: (String, String),
+    incoming: &ProfileMigrationEntry,
+) {
+    match merged.get(&key) {
+        None => {
+            merged.insert(key, incoming.clone());
+        }
+        Some(existing)
+            if migration_status_priority(incoming.status)
+                > migration_status_priority(existing.status) =>
+        {
+            merged.insert(key, incoming.clone());
+        }
+        Some(_) => {}
+    }
+}
+
+const fn migration_status_priority(status: ProfileMigrationMappingStatus) -> u8 {
+    match status {
+        ProfileMigrationMappingStatus::Preserved => 0,
+        ProfileMigrationMappingStatus::BoundaryAdded => 1,
+        ProfileMigrationMappingStatus::BoundaryRemoved => 2,
+        ProfileMigrationMappingStatus::Reconciled => 3,
+        ProfileMigrationMappingStatus::Unresolved => 4,
+    }
+}
+
+fn finalize_profile_migration_summary(
+    summary: ProfileMigrationSummary,
+    migration_only_change_count: usize,
+) -> Option<ProfileMigrationSummary> {
+    let has_non_trivial_migration = summary.reconciled_count > 0
+        || summary.boundary_added_count > 0
+        || summary.boundary_removed_count > 0
+        || summary.unresolved_count > 0
+        || migration_only_change_count > 0;
+    has_non_trivial_migration.then_some(summary)
 }
 
 #[derive(Default)]

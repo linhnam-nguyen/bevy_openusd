@@ -169,6 +169,10 @@ path = "tests/performance/render_optimization_baseline.rs"
 name = "render_optimization_qualification"
 path = "tests/integration/render_optimization_qualification.rs"
 
+[[test]]
+name = "engineering_lifecycle_qualification"
+path = "tests/integration/engineering_lifecycle_qualification.rs"
+
 [[example]]
 name = "pack_usdz"
 path = "examples/pack_usdz.rs"

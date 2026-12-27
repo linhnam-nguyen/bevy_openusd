@@ -11,6 +11,7 @@ use crate::comparison::engineering::{
 };
 use crate::comparison::geometry::GeometryEquivalenceRecord;
 use crate::comparison::impact::{ImpactedOccurrence, UncertainImpactRecord};
+use crate::comparison::migration::ProfileMigrationSummary;
 use crate::comparison::technical::TechnicalChangeRecord;
 use crate::hash::HashDigest;
 use crate::index::push_length_prefixed;
@@ -248,6 +249,12 @@ pub struct ComparisonSummary {
     pub direct_impacted_occurrence_count: usize,
     pub indirect_impacted_occurrence_count: usize,
     pub uncertain_impact_count: usize,
+    #[serde(default)]
+    pub migration_reconciled_count: usize,
+    #[serde(default)]
+    pub migration_unresolved_count: usize,
+    #[serde(default)]
+    pub migration_only_change_count: usize,
 }
 
 /// Complete deterministic result of comparing two derived semantic indices.
@@ -266,6 +273,8 @@ pub struct SemanticComparisonResult {
     pub uncertain_impacts: Vec<UncertainImpactRecord>,
     pub diagnostics: Vec<ComparisonDiagnostic>,
     pub fast_path_unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_migration: Option<ProfileMigrationSummary>,
 }
 
 impl SemanticComparisonResult {

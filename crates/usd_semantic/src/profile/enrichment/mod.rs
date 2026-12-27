@@ -21,7 +21,7 @@ use crate::profile::enrichment::confinement::{
 };
 use crate::profile::enrichment::plan::{EnrichmentAccumulator, plan_layer_canonicalization};
 use crate::profile::enrichment::verify::{
-    LayerPlan, capture_composed_stage_snapshot, verify_composed_stage_round_trip,
+    CustomDataEdit, LayerPlan, capture_composed_stage_snapshot, verify_composed_stage_round_trip,
     verify_layer_round_trip, verify_unedited_layer_identities,
 };
 use crate::profile::registry::{ProfileRegistry, ProfileRegistryError, read_layer_creator};
@@ -313,12 +313,19 @@ pub(crate) fn apply_and_verify_layer_plans(
                             Value::TokenVec(sorted_children.clone()),
                         );
                     }
-                    for (prim_path, merged_custom_data) in &plan.planned_custom_data_edits {
-                        data.set_field(
-                            prim_path,
-                            FieldKey::CustomData.as_str(),
-                            Value::Dictionary(merged_custom_data.clone()),
-                        );
+                    for (prim_path, edit_action) in &plan.planned_custom_data_edits {
+                        match edit_action {
+                            CustomDataEdit::Set(merged_custom_data) => {
+                                data.set_field(
+                                    prim_path,
+                                    FieldKey::CustomData.as_str(),
+                                    Value::Dictionary(merged_custom_data.clone()),
+                                );
+                            }
+                            CustomDataEdit::Clear => {
+                                data.erase_field(prim_path, FieldKey::CustomData.as_str());
+                            }
+                        }
                     }
                     Ok(())
                 })

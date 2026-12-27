@@ -110,6 +110,7 @@ pub enum ProjectWriteErrorCode {
     ReadOnlyPermissionDenied,
     AdoptionConflict,
     AdoptionSelectorInvalid,
+    ProfileMigrationUnresolved,
 }
 
 /// Typed write failures safe to return through the native host.

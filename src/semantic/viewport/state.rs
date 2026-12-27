@@ -85,9 +85,10 @@ impl SemanticSyncState {
         self.activation_generation
     }
 
-    /// Publishes a generation- and configuration-fenced derived semantic index
-    /// for the active canonical stage. Returns `false` and rejects stale work
-    /// when either `activation_generation` or `config_hash` does not match.
+    /// Publishes a generation-, configuration-, and active-profile-fenced derived
+    /// semantic index for the active canonical stage. Returns `false` and rejects
+    /// stale work when `activation_generation`, `config_hash`, or the resolved
+    /// engineering profile hash does not match.
     pub(super) fn set_derived_index(
         &mut self,
         derived_index: Arc<DerivedSemanticIndex>,
@@ -98,12 +99,29 @@ impl SemanticSyncState {
         {
             return false;
         }
+        if let Some(expected_profile) = self.matched_profile.as_ref() {
+            let expected_hash = expected_profile
+                .as_deref()
+                .map(ValidatedEngineeringProfile::profile_hash);
+            if derived_index.provenance.profile_hash != expected_hash {
+                return false;
+            }
+        }
         self.derived_index = Some(derived_index);
         true
     }
 
     pub(super) fn clear_derived_index(&mut self) {
         self.derived_index = None;
+    }
+
+    /// Refreshes the cached profile registry after an installed profile upgrade,
+    /// invalidating only derived semantic index state while leaving viewport
+    /// geometry and mesh caches untouched.
+    pub(super) fn invalidate_for_profile_upgrade(&mut self, registry: Arc<ProfileRegistry>) {
+        self.profile_registry = Some(registry);
+        self.derived_index = None;
+        self.matched_profile = None;
     }
 
     /// Invalidates all derived semantic state at a successful stage boundary.

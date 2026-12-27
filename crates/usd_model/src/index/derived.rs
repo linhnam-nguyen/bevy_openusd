@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::comparison::ProfileMigrationEntry;
 use crate::hash::HashDigest;
 use crate::identity::EngineeringEntityKey;
 use crate::index::{
@@ -92,6 +93,10 @@ pub struct DerivedSemanticIndex {
     pub physical_occurrences: BTreeMap<PhysicalOccurrenceKey, PhysicalOccurrenceRecord>,
     pub dependencies: Vec<DependencyEdge>,
     pub diagnostics: Vec<ExtractionDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migration_entries: Vec<ProfileMigrationEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_profile_hash: Option<HashDigest>,
 }
 
 impl DerivedSemanticIndex {

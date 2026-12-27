@@ -24,7 +24,7 @@ use usd_semantic::{
 use crate::project::service::ProjectApplicationService;
 use crate::semantic::store::{
     SEMANTIC_CACHE_RELATIVE_PATH, match_stage_engineering_profile,
-    resolve_project_layer_source_scopes,
+    resolve_project_layer_source_scopes, resolve_project_prior_profile_hash,
 };
 
 use super::cache_executor::TursoCacheExecutor;
@@ -91,12 +91,14 @@ impl ComparisonSession {
         opened: &OpenedRevisionStage,
         profile: Option<&ValidatedEngineeringProfile>,
     ) -> Result<DerivedSemanticIndex, CommitHistoryError> {
+        let prior_profile_hash = resolve_project_prior_profile_hash(&opened.stage_root, profile);
         let mut input = DerivedExtractionInput {
             source_scope: opened.source_scope.clone(),
             source_proof_hash: opened.source_proof_hash,
             revision_id: opened.revision_id.clone(),
             is_dirty_working: opened.is_dirty_working,
             profile,
+            prior_profile_hash,
             logical_root_dir: Some(opened.stage_root.clone()),
             layer_source_scopes: BTreeMap::new(),
             placement_prefix: Vec::new(),

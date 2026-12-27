@@ -216,6 +216,7 @@ fn revision_comparison_request_and_response_round_trip_with_semantic_result() {
         uncertain_impacts: Vec::new(),
         diagnostics: Vec::new(),
         fast_path_unchanged: false,
+        profile_migration: None,
     };
 
     let working_tree_persistence = WorkingTreePersistenceStatus {

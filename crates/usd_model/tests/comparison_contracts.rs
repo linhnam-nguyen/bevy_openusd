@@ -10,6 +10,7 @@ use usd_model::{
     GeometryEquivalenceConfig, GeometryEquivalenceMethod, GeometryEquivalenceOutcome,
     GeometryEquivalenceRecord, HashDigest, ImpactCause, ImpactCauseKind, ImpactedOccurrence,
     MeasurementMetadata, OccurrenceEngineeringBinding, PhysicalOccurrenceKey, PresenceCounts,
+    ProfileMigrationEntry, ProfileMigrationMappingStatus, ProfileMigrationSummary,
     SemanticComparisonResult, SharedMaterialChange, SourceDocumentScope, StageLayerChange,
     TechnicalChangeKind, TechnicalChangeRecord, TechnicalScopeKind, TechnicalSpecKey,
     TechnicalSpecKind, TechnicalSpecRecord, TemporalChangeDetail, TemporalQualifier,
@@ -617,13 +618,16 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
     summary.stage_and_layers.record(ChangePresence::Modified);
     summary.generic_technical.record(ChangePresence::Created);
     summary.technical_change_count = 1;
-    summary.diagnostic_count = 9;
+    summary.diagnostic_count = 10;
     summary.geometry_proven_equivalent_count = 1;
     summary.geometry_uncertain_count = 1;
     summary.impacted_occurrence_count = 1;
     summary.direct_impacted_occurrence_count = 1;
     summary.indirect_impacted_occurrence_count = 1;
     summary.uncertain_impact_count = 1;
+    summary.migration_reconciled_count = 1;
+    summary.migration_unresolved_count = 1;
+    summary.migration_only_change_count = 1;
 
     let diagnostics = vec![
         ComparisonDiagnostic::AmbiguousEngineeringIdentity {
@@ -673,6 +677,12 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
             instance_keys: vec![instance_key.clone()],
             detail: "shared geometry prim changed without a verified type owner".to_owned(),
         },
+        ComparisonDiagnostic::ProfileMigrationUnresolved {
+            layer_id: "model.usda".to_owned(),
+            prim_path: "/World/Pump_002".to_owned(),
+            side: ComparisonSide::Baseline,
+            reason: "native identity attribute missing under active profile".to_owned(),
+        },
     ];
 
     let mut sorted_diagnostics = diagnostics.clone();
@@ -690,6 +700,7 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
         "uncertain_dependency",
         "geometry_equivalence_uncertain",
         "unattributed_shared_geometry_change",
+        "profile_migration_unresolved",
     ];
     for (diagnostic, expected_kind) in diagnostics.iter().zip(expected_kinds) {
         let value = serde_json::to_value(diagnostic).expect("serialize ComparisonDiagnostic");
@@ -798,7 +809,39 @@ fn semantic_comparison_result_round_trips_and_checks_identity() {
         uncertain_impacts,
         diagnostics,
         fast_path_unchanged: false,
+        profile_migration: Some(ProfileMigrationSummary {
+            prior_profile_id: Some("revit_profile".to_owned()),
+            prior_profile_version: Some("1.0.0".to_owned()),
+            prior_profile_hash: Some(digest(10)),
+            active_profile_id: Some("revit_profile".to_owned()),
+            active_profile_version: Some("2.0.0".to_owned()),
+            active_profile_hash: Some(digest(11)),
+            preserved_count: 1,
+            reconciled_count: 1,
+            boundary_added_count: 0,
+            boundary_removed_count: 0,
+            unresolved_count: 1,
+            entries: vec![ProfileMigrationEntry {
+                layer_id: "model.usda".to_owned(),
+                prim_path: "/World/Pump_001".to_owned(),
+                status: ProfileMigrationMappingStatus::Reconciled,
+                prior_key: Some(eng_key(EngineeringRole::Instance, "OLD-001")),
+                current_key: Some(eng_key(EngineeringRole::Instance, "PUMP-001")),
+                prior_type_key: None,
+                current_type_key: Some(eng_key(EngineeringRole::Type, "TYPE-PUMP-A")),
+                reason: "reconciled to upgraded profile selector".to_owned(),
+            }],
+            diagnostics: vec!["one unresolved prim".to_owned()],
+        }),
     };
+
+    assert!(
+        result
+            .profile_migration
+            .as_ref()
+            .expect("profile migration summary present")
+            .has_migration_effects()
+    );
 
     assert!(result.matches_identity(&identity));
     let mut different_identity = identity;
@@ -1110,4 +1153,49 @@ fn dependency_impact_contracts_round_trip_and_order_deterministically() {
     let decoded_records: Vec<UncertainImpactRecord> =
         serde_json::from_str(&records_json).expect("deserialize Vec<UncertainImpactRecord>");
     assert_eq!(decoded_records, records);
+}
+
+#[test]
+fn profile_migration_mapping_status_and_summary_effects_round_trip() {
+    let statuses = [
+        (ProfileMigrationMappingStatus::Preserved, "preserved"),
+        (ProfileMigrationMappingStatus::Reconciled, "reconciled"),
+        (
+            ProfileMigrationMappingStatus::BoundaryAdded,
+            "boundary_added",
+        ),
+        (
+            ProfileMigrationMappingStatus::BoundaryRemoved,
+            "boundary_removed",
+        ),
+        (ProfileMigrationMappingStatus::Unresolved, "unresolved"),
+    ];
+    for (status, expected) in statuses {
+        assert_eq!(status.as_str(), expected);
+        assert_eq!(status.to_string(), expected);
+        let json = serde_json::to_string(&status).expect("serialize status");
+        assert_eq!(json, format!("\"{expected}\""));
+        let decoded: ProfileMigrationMappingStatus =
+            serde_json::from_str(&json).expect("deserialize status");
+        assert_eq!(decoded, status);
+    }
+
+    let empty = ProfileMigrationSummary::default();
+    assert!(!empty.has_migration_effects());
+
+    let same_hash = ProfileMigrationSummary {
+        prior_profile_hash: Some(digest(7)),
+        active_profile_hash: Some(digest(7)),
+        preserved_count: 3,
+        ..ProfileMigrationSummary::default()
+    };
+    assert!(!same_hash.has_migration_effects());
+
+    let changed_hash = ProfileMigrationSummary {
+        prior_profile_hash: Some(digest(7)),
+        active_profile_hash: Some(digest(8)),
+        preserved_count: 3,
+        ..ProfileMigrationSummary::default()
+    };
+    assert!(changed_hash.has_migration_effects());
 }

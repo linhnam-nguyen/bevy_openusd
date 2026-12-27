@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use openusd::sdf::{FieldKey, Layer, Path as SdfPath};
+use openusd::sdf::{AbstractData, FieldKey, Layer, Path as SdfPath};
 use openusd::vt::Value;
 use thiserror::Error;
 
@@ -288,8 +288,13 @@ impl ProfileRegistry {
 }
 
 pub(crate) fn read_layer_creator(layer: &Layer) -> Result<Option<String>, String> {
-    let Some(value) = layer
-        .data()
+    read_layer_creator_from_data(layer.data())
+}
+
+pub(crate) fn read_layer_creator_from_data(
+    data: &dyn AbstractData,
+) -> Result<Option<String>, String> {
+    let Some(value) = data
         .try_field(&SdfPath::abs_root(), FieldKey::CustomLayerData.as_str())
         .map_err(|err| err.to_string())?
     else {

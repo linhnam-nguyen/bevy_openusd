@@ -251,6 +251,10 @@ fn validate_stage_semantic_identities(
         revision_id: "merge-candidate".to_owned(),
         is_dirty_working: false,
         profile,
+        prior_profile_hash: crate::semantic::store::resolve_project_prior_profile_hash(
+            candidate_root,
+            profile,
+        ),
         logical_root_dir: Some(candidate_root.to_path_buf()),
         layer_source_scopes,
         placement_prefix: Vec::new(),

@@ -373,6 +373,20 @@ impl ProjectApplicationService {
         crate::project::models::adoption::apply_generic_adoption(self, request)
     }
 
+    pub fn preview_profile_migration(
+        &self,
+        request: project_protocol::ProfileMigrationPreviewRequest,
+    ) -> Result<project_protocol::ProfileMigrationPreview, ProjectWriteError> {
+        crate::project::models::profile_migration::preview_profile_migration(self, request)
+    }
+
+    pub fn apply_profile_migration(
+        &mut self,
+        request: project_protocol::ProfileMigrationApplyRequest,
+    ) -> Result<project_protocol::ProfileMigrationApplyOutcome, ProjectWriteError> {
+        crate::project::models::profile_migration::apply_profile_migration(self, request)
+    }
+
     /// Inspect a Project's current working tree read-only for legacy wrappers
     /// or composed Scenes missing playback timeline metadata.
     pub fn inspect_timeline_repairs(

@@ -12,8 +12,9 @@ use usd_semantic::{ProfileRegistry, SemanticConfig};
 
 use super::merge_layer::analyze_three_way_closures;
 use super::{
-    TheirsPreparation, build_approval_binding, capture_reimport_context,
-    check_derived_identity_collisions, extract_closure_derived_index, prepare_theirs_closure,
+    TheirsPreparation, append_profile_migration_diagnostics, build_approval_binding,
+    capture_reimport_context, check_derived_identity_collisions, effective_reimport_profile_hash,
+    extract_closure_derived_index, parse_optional_profile_hash, prepare_theirs_closure,
     resolve_common_profile, validate_protocol_version,
 };
 use crate::project::models::wrapper::closure_directory_fingerprint;
@@ -128,10 +129,16 @@ pub(crate) fn plan_model_reimport(
         }
     };
 
-    let theirs_profile_hash = prepared_theirs
-        .engineering_profile
-        .as_ref()
-        .map(|profile| profile.profile_hash.clone());
+    let fallback_common_profile = resolve_common_profile(
+        &profiles,
+        &[
+            (&prepared_theirs.dir_path, &prepared_theirs.entrypoint_name),
+            (&context.ours_dir, &context.ours_entrypoint),
+        ],
+        prepared_theirs.source_extension.as_deref(),
+    );
+    let fallback_profile_hash =
+        effective_reimport_profile_hash(&prepared_theirs, fallback_common_profile);
     let mut diagnostics = Vec::new();
 
     let Some(baseline) = context.model_entry.source_baseline.clone() else {
@@ -140,7 +147,7 @@ pub(crate) fn plan_model_reimport(
             &context,
             None,
             prepared_theirs.fingerprint,
-            theirs_profile_hash,
+            fallback_profile_hash,
         );
         return Ok(ReimportPlan {
             protocol_version: PROJECT_REIMPORT_PROTOCOL_VERSION,
@@ -183,7 +190,7 @@ pub(crate) fn plan_model_reimport(
                 &context,
                 None,
                 prepared_theirs.fingerprint,
-                theirs_profile_hash,
+                fallback_profile_hash,
             );
             return Ok(ReimportPlan {
                 protocol_version: PROJECT_REIMPORT_PROTOCOL_VERSION,
@@ -225,6 +232,15 @@ pub(crate) fn plan_model_reimport(
         ],
         prepared_theirs.source_extension.as_deref(),
     );
+    let effective_profile_hash = effective_reimport_profile_hash(&prepared_theirs, common_profile);
+    let base_prior_profile_hash = parse_optional_profile_hash(baseline.profile_hash.as_deref());
+    let ours_prior_profile_hash = parse_optional_profile_hash(
+        context
+            .model_entry
+            .engineering_profile
+            .as_ref()
+            .map(|profile| profile.profile_hash.as_str()),
+    );
     let semantic_config = SemanticConfig::default();
 
     let derived_base = extract_closure_derived_index(
@@ -235,6 +251,7 @@ pub(crate) fn plan_model_reimport(
         &baseline.snapshot_id,
         false,
         common_profile,
+        base_prior_profile_hash,
         &semantic_config,
     )
     .map_err(|_| ProjectWriteError::Failed {
@@ -248,6 +265,7 @@ pub(crate) fn plan_model_reimport(
         "working-tree",
         true,
         common_profile,
+        ours_prior_profile_hash,
         &semantic_config,
     )
     .map_err(|_| ProjectWriteError::Failed {
@@ -261,6 +279,7 @@ pub(crate) fn plan_model_reimport(
         "incoming-source",
         false,
         common_profile,
+        None,
         &semantic_config,
     )
     .map_err(|_| ProjectWriteError::Failed {
@@ -272,7 +291,7 @@ pub(crate) fn plan_model_reimport(
         &context,
         Some(baseline.snapshot_id.clone()),
         prepared_theirs.fingerprint,
-        theirs_profile_hash,
+        effective_profile_hash,
     );
 
     if let Some(reason) =
@@ -303,6 +322,30 @@ pub(crate) fn plan_model_reimport(
         .map_err(|_| ProjectWriteError::Failed {
         code: ProjectWriteErrorCode::CompositionValidationFailed,
     })?;
+
+    append_profile_migration_diagnostics("ours", &comparison_ours, &mut diagnostics);
+    append_profile_migration_diagnostics("theirs", &comparison_theirs, &mut diagnostics);
+
+    let migration_unresolved = comparison_ours.summary.migration_unresolved_count
+        + comparison_theirs.summary.migration_unresolved_count;
+    if migration_unresolved > 0 {
+        return Ok(ReimportPlan {
+            protocol_version: PROJECT_REIMPORT_PROTOCOL_VERSION,
+            project_id: request.project_id,
+            model_id: request.model_id,
+            model_name,
+            status: ReimportPlanStatus::Blocked {
+                code: ProjectWriteErrorCode::ProfileMigrationUnresolved,
+                reason: format!(
+                    "Engineering profile migration encountered {migration_unresolved} unresolved identity mapping(s); resolve missing or ambiguous native IDs before reimporting."
+                ),
+            },
+            binding,
+            comparison_ours: Some(comparison_ours),
+            comparison_theirs: Some(comparison_theirs),
+            diagnostics,
+        });
+    }
 
     let analysis = analyze_three_way_closures(
         &base_dir,

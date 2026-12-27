@@ -22,7 +22,9 @@ pub(crate) use derived::{
     ComparisonLoadSource, DerivedIndexLoadSource, DerivedIndexMissGuard, DerivedIndexProbeOutcome,
     compute_portable_stage_source_proof_hash, get_or_compute_comparison_result,
     get_or_rebuild_derived_index, load_cached_comparison_by_key, match_stage_engineering_profile,
-    persist_rebuilt_derived_index, probe_derived_index_cache, resolve_project_layer_source_scopes,
+    persist_rebuilt_derived_index, probe_derived_index_cache,
+    purge_stale_profile_derived_entries_blocking, resolve_project_layer_source_scopes,
+    resolve_project_prior_profile_hash,
 };
 pub(crate) use turso::{DerivedStoreOpenStatus, TursoSemanticStore};
 

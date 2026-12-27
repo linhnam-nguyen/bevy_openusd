@@ -278,12 +278,16 @@ fn persist_committed_derived_index(
         .as_ref()
         .and_then(|registry| match_stage_engineering_profile(stage, registry));
 
+    let prior_profile_hash =
+        crate::semantic::store::resolve_project_prior_profile_hash(staging, profile);
+
     let mut input = DerivedExtractionInput {
         source_scope,
         source_proof_hash,
         revision_id: format!("git:{revision}"),
         is_dirty_working: false,
         profile,
+        prior_profile_hash,
         logical_root_dir: Some(staging.to_path_buf()),
         layer_source_scopes: BTreeMap::new(),
         placement_prefix: Vec::new(),

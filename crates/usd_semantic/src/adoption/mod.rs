@@ -21,7 +21,7 @@ pub use preview::{
 pub use selector::AdoptionSelectorInput;
 
 /// Canonical `customData.nemeton.source` identifier authored by generic USD selective adoption.
-pub(super) const GENERIC_ADOPTION_SOURCE_SYSTEM: &str = "generic_adoption";
+pub(crate) const GENERIC_ADOPTION_SOURCE_SYSTEM: &str = "generic_adoption";
 
 /// Maximum number of composed/authored prims traversed during inspection or preview.
 pub(super) const MAX_INSPECTED_PRIMS: usize = 50_000;

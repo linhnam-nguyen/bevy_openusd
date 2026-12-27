@@ -15,6 +15,7 @@ mod generic_adoption;
 mod location;
 mod model_preparation;
 mod placement;
+mod profile_migration;
 mod progress;
 mod read;
 mod reimport;
@@ -73,6 +74,11 @@ pub use model_preparation::{
     ProjectModelPreparationReply, ProjectModelPreparationRequest, ProjectModelPreparationResult,
 };
 pub use placement::{PlacementSpec, PlacementValidationError};
+pub use profile_migration::{
+    PROJECT_PROFILE_MIGRATION_PROTOCOL_VERSION, ProfileMigrationApplyOutcome,
+    ProfileMigrationApplyRequest, ProfileMigrationBinding, ProfileMigrationPreview,
+    ProfileMigrationPreviewRequest, ProfileMigrationStatus, ProfileProvenanceBadge,
+};
 pub use progress::{
     PROJECT_IMPORT_PROGRESS_PROTOCOL_VERSION, ProjectImportPhase, ProjectImportProgress,
     ProjectImportProgressCommand, ProjectImportProgressReply, ProjectImportProgressRequest,
@@ -92,6 +98,7 @@ pub use usd_model::comparison::{
     ChangeCategory, ChangeCategorySet, ChangePresence, ComparisonDiagnostic, ComparisonIdentity,
     ComparisonSummary, EngineeringEntityChange, GenericTechnicalChange, GeometryEquivalenceOutcome,
     GeometryEquivalenceRecord, ImpactCause, ImpactCauseKind, ImpactedOccurrence, PresenceCounts,
+    ProfileMigrationEntry, ProfileMigrationMappingStatus, ProfileMigrationSummary,
     SemanticComparisonResult, SharedMaterialChange, StageLayerChange, TechnicalChangeRecord,
     TemporalQualifier, UncertainImpactReason, UncertainImpactRecord,
 };

@@ -336,6 +336,7 @@ fn enrich_canonical_candidate(
                 enriched_instance_count: report.enriched_prims.len() as u64,
                 derived_type_count: report.derived_types.len() as u64,
                 normalization_recipe_hash: Some(report.normalization_recipe_hash.to_hex()),
+                previous_profiles: Vec::new(),
             }))
         }
     }

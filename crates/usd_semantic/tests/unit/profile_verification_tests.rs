@@ -94,6 +94,7 @@ fn build_plan_from_layer(layer: &Layer, doc_scope: &SourceDocumentScope) -> Laye
             expected_unrelated_custom_data: unrelated,
             expected_entity_key: eng_key.to_entity_key(),
         }],
+        expected_removed_prims: Vec::new(),
     }
 }
 

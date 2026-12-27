@@ -15,6 +15,7 @@ use usd_model::{
     DerivedSemanticIndex, HashDigest, SemanticComparisonResult, SemanticIndexProvenance,
     SourceDocumentScope,
 };
+use usd_project::{ProjectManifestV1, ProjectRoot};
 use usd_semantic::{
     ProfileRegistry, ProfileRegistryError, ValidatedEngineeringProfile, normalize_layer_logical_id,
     normalize_portable_relative_path,
@@ -22,6 +23,7 @@ use usd_semantic::{
 
 use super::SemanticStore;
 use super::turso::{DerivedStoreOpenStatus, TursoSemanticStore, is_transient_or_access_error};
+use crate::project::catalog::manifest_store::ManifestStore;
 
 const MODEL_ROOT_SPEC_PATH: &str = "/ModelRoot";
 const MODEL_ID_METADATA: &str = "usdhub:modelId";
@@ -286,6 +288,113 @@ where
         "rebuilt derived semantic index provenance does not match expected provenance"
     );
     Ok(rebuilt)
+}
+
+/// Surgically purges stale derived semantic indices and comparisons belonging
+/// to `profile_id` whose recorded profile hash differs from `active_profile_hash`,
+/// leaving canonical snapshots, other profiles, and geometry caches untouched.
+///
+/// Returns `(deleted_derived_indices, deleted_derived_comparisons)` and succeeds
+/// with `(0, 0)` without creating a file when `database_path` does not exist.
+pub(super) async fn purge_stale_profile_derived_entries(
+    database_path: &Path,
+    profile_id: &str,
+    active_profile_hash: HashDigest,
+) -> Result<(usize, usize)> {
+    if !database_path.is_file() {
+        return Ok((0, 0));
+    }
+    let mut store = TursoSemanticStore::open(database_path).await?;
+    store
+        .purge_stale_profile_derived_entries(profile_id, active_profile_hash)
+        .await
+}
+
+/// Synchronous wrapper around [`purge_stale_profile_derived_entries`] safe to
+/// call from both synchronous services and threads inside an existing Tokio runtime.
+pub(crate) fn purge_stale_profile_derived_entries_blocking(
+    database_path: &Path,
+    profile_id: &str,
+    active_profile_hash: HashDigest,
+) -> Result<(usize, usize)> {
+    if !database_path.is_file() {
+        return Ok((0, 0));
+    }
+    let run_purge = |db_path: &Path, id: &str, hash: HashDigest| -> Result<(usize, usize)> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("building current-thread runtime for stale profile cache purge")?;
+        runtime.block_on(purge_stale_profile_derived_entries(db_path, id, hash))
+    };
+
+    if tokio::runtime::Handle::try_current().is_err() {
+        return run_purge(database_path, profile_id, active_profile_hash);
+    }
+
+    let owned_path = database_path.to_path_buf();
+    let owned_id = profile_id.to_owned();
+    std::thread::spawn(move || run_purge(&owned_path, &owned_id, active_profile_hash))
+        .join()
+        .map_err(|_| anyhow::anyhow!("stale profile cache purge worker thread panicked"))?
+}
+
+/// Resolves the previously recorded engineering profile hash for `stage_root`
+/// from its `project.json` manifest (if present) for reconciliation against
+/// `active_profile`.
+pub(crate) fn resolve_project_prior_profile_hash(
+    stage_root: &Path,
+    active_profile: Option<&ValidatedEngineeringProfile>,
+) -> Option<HashDigest> {
+    let active_profile = active_profile?;
+    let manifest = ManifestStore::read_validated(stage_root).ok()?;
+    resolve_manifest_prior_profile_hash(manifest.raw(), active_profile)
+}
+
+fn resolve_manifest_prior_profile_hash(
+    manifest: &ProjectManifestV1,
+    active_profile: &ValidatedEngineeringProfile,
+) -> Option<HashDigest> {
+    let active_id = active_profile.profile().profile_id.as_str();
+    let active_hash = active_profile.profile_hash();
+
+    if let ProjectRoot::Model(model_id) = manifest.root
+        && let Some(model) = manifest.models.iter().find(|entry| entry.id == model_id)
+        && let Some(prov) = model.engineering_profile.as_ref()
+        && let Ok(digest) = HashDigest::from_hex(&prov.profile_hash)
+    {
+        return Some(digest);
+    }
+
+    let mut matching_same_id: Vec<HashDigest> = Vec::new();
+    let mut all_distinct_hashes: BTreeSet<HashDigest> = BTreeSet::new();
+    for model in &manifest.models {
+        let Some(prov) = model.engineering_profile.as_ref() else {
+            continue;
+        };
+        let Ok(digest) = HashDigest::from_hex(&prov.profile_hash) else {
+            continue;
+        };
+        all_distinct_hashes.insert(digest);
+        if prov.profile_id == active_id {
+            matching_same_id.push(digest);
+        }
+    }
+
+    if let Some(upgraded) = matching_same_id
+        .iter()
+        .copied()
+        .find(|digest| *digest != active_hash)
+    {
+        return Some(upgraded);
+    }
+    if let Some(first) = matching_same_id.first().copied() {
+        return Some(first);
+    }
+    if all_distinct_hashes.len() == 1 {
+        return all_distinct_hashes.into_iter().next();
+    }
+    None
 }
 
 /// Loads a previously persisted [`SemanticComparisonResult`] from the derived

@@ -4,9 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use openusd::sdf::{AbstractData, ChildrenKey, Data, Layer, Path as SdfPath};
-use openusd::tf::Token;
-use openusd::vt::{Dictionary, Value};
+use openusd::sdf::{Data, Layer, Path as SdfPath};
+use openusd::vt::Dictionary;
 use thiserror::Error;
 use usd_model::{HashDigest, SourceDocumentScope};
 
@@ -17,7 +16,9 @@ use crate::adoption::preview::{
 use crate::profile::enrichment::confinement::{
     OwnedLayerTarget, open_owned_layer, validate_owned_layers,
 };
-use crate::profile::enrichment::verify::{ExpectedEnrichedPrim, LayerPlan};
+use crate::profile::enrichment::verify::{
+    CustomDataEdit, ExpectedEnrichedPrim, LayerPlan, snapshot_existing_prim_children,
+};
 use crate::profile::enrichment::{EnrichmentError, apply_and_verify_layer_plans};
 
 /// Fail-closed error returned when selective adoption cannot safely apply.
@@ -146,8 +147,12 @@ impl PreparedSelectiveAdoption {
                 baseline_data,
                 expected_prim_children,
                 planned_prim_children_edits: Vec::new(),
-                planned_custom_data_edits: custom_data_edits,
+                planned_custom_data_edits: custom_data_edits
+                    .into_iter()
+                    .map(|(path, dict)| (path, CustomDataEdit::Set(dict)))
+                    .collect(),
                 expected_prims,
+                expected_removed_prims: Vec::new(),
             });
             opened_targets.push((target, layer));
         }
@@ -193,23 +198,4 @@ pub fn prepare_selective_adoption(
         planned,
         source_scope: source_scope.clone(),
     })
-}
-
-fn snapshot_existing_prim_children(
-    target: &OwnedLayerTarget,
-    data: &dyn AbstractData,
-) -> Result<BTreeMap<SdfPath, Vec<Token>>, EnrichmentError> {
-    let mut expected: BTreeMap<SdfPath, Vec<Token>> = BTreeMap::new();
-    for spec_path in data.spec_paths() {
-        let raw_children = data
-            .try_field(&spec_path, ChildrenKey::PrimChildren.as_str())
-            .map_err(|err| EnrichmentError::LayerIo {
-                path: target.path.clone(),
-                message: format!("failed to read primChildren at {spec_path}: {err}"),
-            })?;
-        if let Some(Value::TokenVec(tokens)) = raw_children.as_deref() {
-            expected.insert(spec_path, tokens.clone());
-        }
-    }
-    Ok(expected)
 }

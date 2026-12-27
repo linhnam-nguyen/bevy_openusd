@@ -45,6 +45,7 @@ pub(crate) fn aggregate_comparison(
             .filter(|rec| rec.change_kind == TechnicalChangeKind::RepresentationOrderOnly)
             .count(),
         unresolved_identity_count: collisions.colliding_keys.len(),
+        migration_only_change_count: technical.migration_only_change_count,
         ..ComparisonSummary::default()
     };
 

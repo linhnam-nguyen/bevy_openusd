@@ -4,6 +4,7 @@ mod category;
 mod engineering;
 mod geometry;
 mod impact;
+mod migration;
 mod result;
 mod technical;
 
@@ -19,6 +20,9 @@ pub use geometry::{
 };
 pub use impact::{
     ImpactCause, ImpactCauseKind, ImpactedOccurrence, UncertainImpactReason, UncertainImpactRecord,
+};
+pub use migration::{
+    ProfileMigrationEntry, ProfileMigrationMappingStatus, ProfileMigrationSummary,
 };
 pub use result::{
     COMPARISON_ENGINE_RECIPE_VERSION, COMPARISON_RESULT_SCHEMA_VERSION, CategoryCounts,

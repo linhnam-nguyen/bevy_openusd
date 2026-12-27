@@ -320,6 +320,30 @@ pub struct SceneManifestEntry {
     pub display_name: String,
 }
 
+/// Historical record of an engineering profile previously applied to a Model
+/// before upgrading to a newer installed profile.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PriorEngineeringProfileRecord {
+    pub profile_id: String,
+    pub profile_version: String,
+    pub profile_hash: String,
+    pub source_system: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalization_recipe_hash: Option<String>,
+}
+
+impl PriorEngineeringProfileRecord {
+    fn from_active(active: &EngineeringProfileProvenance) -> Self {
+        Self {
+            profile_id: active.profile_id.clone(),
+            profile_version: active.profile_version.clone(),
+            profile_hash: active.profile_hash.clone(),
+            source_system: active.source_system.clone(),
+            normalization_recipe_hash: active.normalization_recipe_hash.clone(),
+        }
+    }
+}
+
 /// Historical provenance of the engineering profile applied when a Model was
 /// ingested. Future imports always resolve the latest installed profile.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -332,6 +356,42 @@ pub struct EngineeringProfileProvenance {
     pub derived_type_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalization_recipe_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_profiles: Vec<PriorEngineeringProfileRecord>,
+}
+
+impl EngineeringProfileProvenance {
+    /// Returns `next` with this provenance recorded into `previous_profiles`
+    /// while carrying existing history forward and deduplicating identical
+    /// `(profile_id, profile_version, profile_hash)` records.
+    #[must_use]
+    pub fn with_migrated_profile(&self, mut next: Self) -> Self {
+        let mut history: Vec<PriorEngineeringProfileRecord> = Vec::new();
+        for record in self
+            .previous_profiles
+            .iter()
+            .chain(next.previous_profiles.iter())
+        {
+            if same_active_profile_identity(record, &next) {
+                continue;
+            }
+            if !history
+                .iter()
+                .any(|existing| same_prior_profile_identity(existing, record))
+            {
+                history.push(record.clone());
+            }
+        }
+
+        let current_as_prior = PriorEngineeringProfileRecord::from_active(self);
+        if !same_active_profile_identity(&current_as_prior, &next) {
+            history.retain(|existing| !same_prior_profile_identity(existing, &current_as_prior));
+            history.push(current_as_prior);
+        }
+
+        next.previous_profiles = history;
+        next
+    }
 }
 
 /// Association between a canonical Project Model and its retained immutable
@@ -381,15 +441,71 @@ fn is_valid_snapshot_id(value: &str) -> bool {
         || is_lowercase_hex_with_len(value, PROFILE_HASH_HEX_LEN)
 }
 
+fn same_prior_profile_identity(
+    left: &PriorEngineeringProfileRecord,
+    right: &PriorEngineeringProfileRecord,
+) -> bool {
+    left.profile_id == right.profile_id
+        && left.profile_version == right.profile_version
+        && left.profile_hash == right.profile_hash
+}
+
+fn same_active_profile_identity(
+    record: &PriorEngineeringProfileRecord,
+    active: &EngineeringProfileProvenance,
+) -> bool {
+    record.profile_id == active.profile_id
+        && record.profile_version == active.profile_version
+        && record.profile_hash == active.profile_hash
+}
+
+fn is_valid_prior_profile_record(record: &PriorEngineeringProfileRecord) -> bool {
+    is_valid_provenance_token(&record.profile_id)
+        && is_valid_provenance_token(&record.profile_version)
+        && is_valid_provenance_token(&record.source_system)
+        && is_valid_sha256_hex(&record.profile_hash)
+        && record
+            .normalization_recipe_hash
+            .as_deref()
+            .is_none_or(is_valid_sha256_hex)
+}
+
 fn is_valid_engineering_profile_provenance(provenance: &EngineeringProfileProvenance) -> bool {
-    is_valid_provenance_token(&provenance.profile_id)
+    let active_valid = is_valid_provenance_token(&provenance.profile_id)
         && is_valid_provenance_token(&provenance.profile_version)
         && is_valid_provenance_token(&provenance.source_system)
         && is_valid_sha256_hex(&provenance.profile_hash)
         && provenance
             .normalization_recipe_hash
             .as_deref()
-            .is_none_or(is_valid_sha256_hex)
+            .is_none_or(is_valid_sha256_hex);
+    if !active_valid {
+        return false;
+    }
+
+    if !provenance
+        .previous_profiles
+        .iter()
+        .all(is_valid_prior_profile_record)
+    {
+        return false;
+    }
+
+    if provenance
+        .previous_profiles
+        .windows(2)
+        .any(|pair| same_prior_profile_identity(&pair[0], &pair[1]))
+    {
+        return false;
+    }
+
+    if let Some(last) = provenance.previous_profiles.last()
+        && same_active_profile_identity(last, provenance)
+    {
+        return false;
+    }
+
+    true
 }
 
 fn is_valid_source_baseline(model_id: ModelId, baseline: &SourceBaselineAssociation) -> bool {

@@ -29,7 +29,7 @@ use project_protocol::{
 };
 use tempfile::TempDir;
 use usd_git::GitRepository as _;
-use usd_model::{DerivedSemanticIndex, HashDigest, SourceDocumentScope};
+use usd_model::{DerivedSemanticIndex, HashDigest, SemanticComparisonResult, SourceDocumentScope};
 use usd_project::{
     EngineeringProfileProvenance, ModelId, ModelManifestEntry, ModelSourceKind, ProjectId,
     ValidatedProjectManifest,
@@ -450,6 +450,7 @@ pub(super) fn resolve_common_profile<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_closure_derived_index(
     closure_dir: &Path,
     entrypoint_name: &str,
@@ -458,6 +459,7 @@ pub(super) fn extract_closure_derived_index(
     revision_id: &str,
     is_dirty_working: bool,
     common_profile: Option<&ValidatedEngineeringProfile>,
+    prior_profile_hash: Option<HashDigest>,
     config: &SemanticConfig,
 ) -> Result<DerivedSemanticIndex> {
     let entrypoint = closure_dir.join(entrypoint_name);
@@ -482,6 +484,7 @@ pub(super) fn extract_closure_derived_index(
         revision_id: revision_id.to_owned(),
         is_dirty_working,
         profile: common_profile,
+        prior_profile_hash,
         logical_root_dir: Some(closure_dir.to_path_buf()),
         layer_source_scopes: BTreeMap::new(),
         placement_prefix: Vec::new(),
@@ -489,6 +492,45 @@ pub(super) fn extract_closure_derived_index(
         runtime_occurrence_bindings: BTreeMap::new(),
     };
     extract_derived_index(&stage, &input, config)
+}
+
+pub(super) fn parse_optional_profile_hash(raw: Option<&str>) -> Option<HashDigest> {
+    raw.and_then(|hex| HashDigest::from_hex(hex).ok())
+}
+
+pub(super) fn effective_reimport_profile_hash(
+    prepared_theirs: &PreparedTheirs,
+    common_profile: Option<&ValidatedEngineeringProfile>,
+) -> Option<String> {
+    prepared_theirs
+        .engineering_profile
+        .as_ref()
+        .map(|profile| profile.profile_hash.clone())
+        .or_else(|| common_profile.map(|profile| profile.profile_hash().to_hex()))
+}
+
+pub(super) fn append_profile_migration_diagnostics(
+    side_label: &str,
+    comparison: &SemanticComparisonResult,
+    diagnostics: &mut Vec<String>,
+) {
+    let Some(migration) = comparison.profile_migration.as_ref() else {
+        return;
+    };
+    if !migration.has_migration_effects() && comparison.summary.migration_only_change_count == 0 {
+        return;
+    }
+    diagnostics.push(format!(
+        "profile migration ({side_label}): preserved={}, reconciled={}, boundary_added={}, boundary_removed={}, unresolved={}",
+        migration.preserved_count,
+        migration.reconciled_count,
+        migration.boundary_added_count,
+        migration.boundary_removed_count,
+        migration.unresolved_count,
+    ));
+    for item in &migration.diagnostics {
+        diagnostics.push(format!("profile migration ({side_label}): {item}"));
+    }
 }
 
 pub(super) fn check_derived_identity_collisions(

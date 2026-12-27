@@ -5,6 +5,7 @@ mod authored;
 mod authored_edges;
 mod composed;
 mod engineering;
+mod profile_reconcile;
 mod signature;
 mod value;
 mod value_json;
@@ -44,6 +45,7 @@ pub struct DerivedExtractionInput<'a> {
     pub revision_id: String,
     pub is_dirty_working: bool,
     pub profile: Option<&'a ValidatedEngineeringProfile>,
+    pub prior_profile_hash: Option<HashDigest>,
     pub logical_root_dir: Option<PathBuf>,
     pub layer_source_scopes: BTreeMap<String, SourceDocumentScope>,
     pub placement_prefix: Vec<String>,
@@ -124,6 +126,7 @@ pub fn build_empty_derived_index(
     let mut physical_occurrences = BTreeMap::new();
     let dependencies = Vec::new();
     let diagnostics = Vec::new();
+    let migration_entries = Vec::new();
 
     let index_id = signature::finalize_derived_signatures(&mut DerivedIndexSections {
         provenance: &provenance,
@@ -134,6 +137,8 @@ pub fn build_empty_derived_index(
         physical_occurrences: &mut physical_occurrences,
         dependencies: &dependencies,
         diagnostics: &diagnostics,
+        migration_entries: &migration_entries,
+        prior_profile_hash: None,
     });
 
     DerivedSemanticIndex {
@@ -146,6 +151,8 @@ pub fn build_empty_derived_index(
         physical_occurrences,
         dependencies,
         diagnostics,
+        migration_entries,
+        prior_profile_hash: None,
     }
 }
 
@@ -263,6 +270,7 @@ pub fn extract_derived_index(
     let mut authored = authored::extract_authored_layers(&layers, input, config)?;
     let mut dependencies = std::mem::take(&mut authored.dependencies);
     let mut diagnostics = std::mem::take(&mut authored.diagnostics);
+    let mut migration_entries = std::mem::take(&mut authored.migration_entries);
 
     let engineering_ctx = EngineeringPassContext {
         stage,
@@ -294,6 +302,8 @@ pub fn extract_derived_index(
     dependencies.dedup();
     diagnostics.sort();
     diagnostics.dedup();
+    migration_entries.sort();
+    migration_entries.dedup();
 
     let mut sections = DerivedIndexSections {
         provenance: &provenance,
@@ -304,6 +314,8 @@ pub fn extract_derived_index(
         physical_occurrences: &mut physical_occurrences,
         dependencies: &dependencies,
         diagnostics: &diagnostics,
+        migration_entries: &migration_entries,
+        prior_profile_hash: input.prior_profile_hash,
     };
     let index_id = signature::finalize_derived_signatures(&mut sections);
 
@@ -317,6 +329,8 @@ pub fn extract_derived_index(
         physical_occurrences,
         dependencies,
         diagnostics,
+        migration_entries,
+        prior_profile_hash: input.prior_profile_hash,
     })
 }
 

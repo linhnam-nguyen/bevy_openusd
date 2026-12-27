@@ -1,11 +1,8 @@
 //! Concurrency-checked confirmation and atomic publication for Model reimport.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
-use openusd::usd::{PrimPredicate, Stage};
 use project_protocol::{
     ProjectWriteError, ProjectWriteErrorCode, ReimportApprovalBinding, ReimportConfirmOutcome,
     ReimportConfirmRequest, ReimportConflictChoice, ReimportConflictItem,
@@ -13,6 +10,7 @@ use project_protocol::{
 };
 use usd_diff::{TypedDiffConfig, compare_derived_indices};
 use usd_git::{GitRepository as _, RevisionId};
+use usd_model::HashDigest;
 use usd_project::SourceBaselineAssociation;
 use usd_semantic::{ProfileRegistry, SemanticConfig};
 
@@ -21,16 +19,16 @@ use super::merge_layer::{
 };
 use super::{
     PreparedTheirs, ReimportContext, TheirsPreparation, capture_reimport_context,
-    check_derived_identity_collisions, extract_closure_derived_index, prepare_theirs_closure,
+    check_derived_identity_collisions, effective_reimport_profile_hash,
+    extract_closure_derived_index, parse_optional_profile_hash, prepare_theirs_closure,
     resolve_common_profile, validate_protocol_version,
 };
-use crate::cache::ProjectCacheTarget;
-use crate::project::catalog::manifest_store::{ManifestStore, manifest_path};
-use crate::project::models::closure_staging::{copy_dir_recursive, transaction_dir};
+use crate::project::models::closure_staging::{
+    copy_dir_recursive, enqueue_model_cache_invalidation, publish_closure_and_manifest_atomic,
+    purge_stale_profile_cache, transaction_dir, validate_staged_model_wrapper,
+};
 use crate::project::models::wrapper::closure_directory_fingerprint;
-use crate::project::scene::timeline::{restore_timeline_preimage, sync_file_durable};
 use crate::project::service::{ProjectApplicationService, inspection};
-use crate::project::storage::ProjectStorageLayout;
 
 /// Validates approval bindings under the Project publication lock, applies
 /// resolved three-way edits (or explicit initial re-baseline), retains unmerged
@@ -91,17 +89,8 @@ pub(crate) fn confirm_model_reimport(
         }
     };
 
-    let theirs_profile_hash = prepared_theirs
-        .engineering_profile
-        .as_ref()
-        .map(|profile| profile.profile_hash.clone());
-
-    if let Some(reason) = check_non_baseline_staleness(
-        &context,
-        &prepared_theirs,
-        theirs_profile_hash.as_deref(),
-        &request.binding,
-    ) {
+    if let Some(reason) = check_non_baseline_staleness(&context, &prepared_theirs, &request.binding)
+    {
         return Ok(ReimportConfirmOutcome::NeedsReplan {
             code: ProjectWriteErrorCode::ReimportStalePlan,
             reason,
@@ -146,6 +135,24 @@ pub(crate) fn confirm_model_reimport(
 
     let (applied_resolutions, changed_closure_paths) = match verified_baseline {
         None => {
+            let fallback_common_profile = resolve_common_profile(
+                &profiles,
+                &[
+                    (&prepared_theirs.dir_path, &prepared_theirs.entrypoint_name),
+                    (&context.ours_dir, &context.ours_entrypoint),
+                ],
+                prepared_theirs.source_extension.as_deref(),
+            );
+            let effective_profile_hash =
+                effective_reimport_profile_hash(&prepared_theirs, fallback_common_profile);
+            if effective_profile_hash.as_deref() != request.binding.profile_hash.as_deref() {
+                return Ok(ReimportConfirmOutcome::NeedsReplan {
+                    code: ProjectWriteErrorCode::ReimportStalePlan,
+                    reason:
+                        "Installed engineering profile changed since the reimport plan was computed."
+                            .to_owned(),
+                });
+            }
             if !request.allow_initial_rebaseline {
                 return Ok(ReimportConfirmOutcome::Blocked {
                     code: ProjectWriteErrorCode::MissingSourceBaseline,
@@ -184,6 +191,25 @@ pub(crate) fn confirm_model_reimport(
                 ],
                 prepared_theirs.source_extension.as_deref(),
             );
+            let effective_profile_hash =
+                effective_reimport_profile_hash(&prepared_theirs, common_profile);
+            if effective_profile_hash.as_deref() != request.binding.profile_hash.as_deref() {
+                return Ok(ReimportConfirmOutcome::NeedsReplan {
+                    code: ProjectWriteErrorCode::ReimportStalePlan,
+                    reason:
+                        "Installed engineering profile changed since the reimport plan was computed."
+                            .to_owned(),
+                });
+            }
+            let base_prior_profile_hash =
+                parse_optional_profile_hash(baseline.profile_hash.as_deref());
+            let ours_prior_profile_hash = parse_optional_profile_hash(
+                context
+                    .model_entry
+                    .engineering_profile
+                    .as_ref()
+                    .map(|profile| profile.profile_hash.as_str()),
+            );
             let semantic_config = SemanticConfig::default();
 
             let derived_base = extract_closure_derived_index(
@@ -194,6 +220,7 @@ pub(crate) fn confirm_model_reimport(
                 &baseline.snapshot_id,
                 false,
                 common_profile,
+                base_prior_profile_hash,
                 &semantic_config,
             )
             .map_err(|_| ProjectWriteError::Failed {
@@ -207,6 +234,7 @@ pub(crate) fn confirm_model_reimport(
                 "working-tree",
                 true,
                 common_profile,
+                ours_prior_profile_hash,
                 &semantic_config,
             )
             .map_err(|_| ProjectWriteError::Failed {
@@ -220,6 +248,7 @@ pub(crate) fn confirm_model_reimport(
                 "incoming-source",
                 false,
                 common_profile,
+                None,
                 &semantic_config,
             )
             .map_err(|_| ProjectWriteError::Failed {
@@ -248,6 +277,17 @@ pub(crate) fn confirm_model_reimport(
                         code: ProjectWriteErrorCode::CompositionValidationFailed,
                     },
                 )?;
+
+            let migration_unresolved = comparison_ours.summary.migration_unresolved_count
+                + comparison_theirs.summary.migration_unresolved_count;
+            if migration_unresolved > 0 {
+                return Ok(ReimportConfirmOutcome::Blocked {
+                    code: ProjectWriteErrorCode::ProfileMigrationUnresolved,
+                    reason: format!(
+                        "Engineering profile migration encountered {migration_unresolved} unresolved identity mapping(s); resolve missing or ambiguous native IDs before confirming reimport."
+                    ),
+                });
+            }
 
             let analysis = analyze_three_way_closures(
                 &base_dir,
@@ -326,6 +366,10 @@ pub(crate) fn confirm_model_reimport(
             code: ProjectWriteErrorCode::RepositoryUnavailable,
         })?;
 
+    let theirs_profile_hash = prepared_theirs
+        .engineering_profile
+        .as_ref()
+        .map(|profile| profile.profile_hash.clone());
     let new_association = SourceBaselineAssociation {
         snapshot_id: new_snapshot.snapshot_id.as_str().to_owned(),
         ref_name: new_snapshot.ref_name.clone(),
@@ -349,7 +393,21 @@ pub(crate) fn confirm_model_reimport(
         });
     };
     entry.source_baseline = Some(new_association);
-    entry.engineering_profile = prepared_theirs.engineering_profile.clone();
+    entry.engineering_profile = match (
+        &entry.engineering_profile,
+        prepared_theirs.engineering_profile.clone(),
+    ) {
+        (Some(existing), Some(next)) if existing.profile_hash != next.profile_hash => {
+            Some(existing.with_migrated_profile(next))
+        }
+        (Some(existing), Some(mut next)) => {
+            next.previous_profiles = existing.previous_profiles.clone();
+            Some(next)
+        }
+        (None, Some(next)) => Some(next),
+        (_, None) => None,
+    };
+    let applied_profile = entry.engineering_profile.clone();
     manifest_candidate
         .validate()
         .map_err(|_| ProjectWriteError::Failed {
@@ -360,13 +418,14 @@ pub(crate) fn confirm_model_reimport(
 
     // Step 2: Atomically replace the canonical Model import closure and manifest
     // with preimage backup and rollback on failure.
-    publish_merged_closure_and_manifest(
+    publish_closure_and_manifest_atomic(
         &context.project_root,
         &context.ours_dir,
         &staged_merged_dir,
         &transaction_dir,
         &manifest_candidate,
         manifest_changed,
+        "Model reimport",
     )
     .map_err(|error| {
         log::warn!("Model reimport atomic publication failed: {error:#}");
@@ -376,20 +435,26 @@ pub(crate) fn confirm_model_reimport(
     })?;
 
     // Step 3: Enqueue cache invalidation for the Model, ProjectRoot, and all
-    // transitive referencing Scenes.
-    let initial_targets = vec![
-        ProjectCacheTarget::Model {
-            id: request.model_id.to_string(),
-        },
-        ProjectCacheTarget::ProjectRoot,
-    ];
-    let expanded_targets =
-        crate::cache::warming::expand_affected_targets(&context.project_root, initial_targets);
-    if let Err(error) = service
-        .cache_warm
-        .enqueue_targets_for_mutation(&context.project_root, expanded_targets)
+    // transitive referencing Scenes, and surgically purge stale profile semantic
+    // cache rows when the Model's engineering profile upgraded.
+    enqueue_model_cache_invalidation(
+        service,
+        &context.project_root,
+        request.model_id,
+        "Model reimport",
+    );
+    if let Some(applied) = applied_profile.as_ref()
+        && let Some(prior) = context.model_entry.engineering_profile.as_ref()
+        && (prior.profile_hash != applied.profile_hash || prior.profile_id != applied.profile_id)
+        && let Ok(active_hash) = HashDigest::from_hex(&applied.profile_hash)
     {
-        log::warn!("Model reimport published; cache warm enqueue deferred: {error:#}");
+        purge_stale_profile_cache(
+            &context.project_root,
+            Some(prior.profile_id.as_str()),
+            &applied.profile_id,
+            active_hash,
+            "Model reimport",
+        );
     }
 
     let mut changed_paths: Vec<String> = changed_closure_paths
@@ -421,7 +486,6 @@ pub(crate) fn confirm_model_reimport(
 fn check_non_baseline_staleness(
     context: &ReimportContext,
     prepared_theirs: &PreparedTheirs,
-    theirs_profile_hash: Option<&str>,
     binding: &ReimportApprovalBinding,
 ) -> Option<String> {
     if context.branch != binding.branch {
@@ -450,12 +514,6 @@ fn check_non_baseline_staleness(
     if prepared_theirs.fingerprint != binding.theirs_fingerprint {
         return Some(
             "Incoming source file contents changed since the reimport plan was computed."
-                .to_owned(),
-        );
-    }
-    if theirs_profile_hash != binding.profile_hash.as_deref() {
-        return Some(
-            "Installed engineering profile changed since the reimport plan was computed."
                 .to_owned(),
         );
     }
@@ -514,39 +572,18 @@ fn validate_staged_merged_closure(
     prepared_theirs: &PreparedTheirs,
     profiles: &ProfileRegistry,
 ) -> std::result::Result<(), String> {
-    let layout = ProjectStorageLayout::new(&context.project_root);
-    let existing_wrapper = layout.canonical_model_wrapper_path(&context.model_entry);
     let merged_entrypoint = if staged_merged_dir.join(&context.ours_entrypoint).is_file() {
         context.ours_entrypoint.as_str()
     } else {
         prepared_theirs.entrypoint_name.as_str()
     };
 
-    if existing_wrapper.is_file() {
-        let staged_wrapper = ProjectStorageLayout::new(transaction_dir)
-            .canonical_model_wrapper_path(&context.model_entry);
-        let Some(wrapper_parent) = staged_wrapper.parent() else {
-            return Err("Staged Model wrapper path has no parent directory.".to_owned());
-        };
-        fs::create_dir_all(wrapper_parent)
-            .map_err(|err| format!("Failed to stage Model wrapper for validation: {err}"))?;
-        fs::copy(&existing_wrapper, &staged_wrapper)
-            .map_err(|err| format!("Failed to copy Model wrapper for validation: {err}"))?;
-        let wrapper_str = staged_wrapper
-            .to_str()
-            .ok_or_else(|| "Staged Model wrapper path is not valid UTF-8.".to_owned())?;
-        let stage = Stage::open(wrapper_str)
-            .map_err(|err| format!("Merged Model wrapper failed to open: {err}"))?;
-        stage
-            .traverse(PrimPredicate::ALL, |_| {})
-            .map_err(|err| format!("Merged Model wrapper traversal failed: {err}"))?;
-        let errors = stage.composition_errors();
-        if !errors.is_empty() {
-            return Err(format!(
-                "Merged Model wrapper has composition errors: {errors:?}"
-            ));
-        }
-    }
+    validate_staged_model_wrapper(
+        &context.project_root,
+        &context.model_entry,
+        transaction_dir,
+        "Merged",
+    )?;
 
     let merged_fingerprint = closure_directory_fingerprint(staged_merged_dir)
         .map_err(|err| format!("Failed to fingerprint merged closure: {err:#}"))?;
@@ -563,76 +600,12 @@ fn validate_staged_merged_closure(
         "staged-merged",
         false,
         common_profile,
+        None,
         &SemanticConfig::default(),
     )
     .map_err(|err| format!("Merged Model closure failed semantic validation: {err:#}"))?;
     if derived.has_identity_collisions() {
         return Err("Merged Model closure contains duplicate engineering identities.".to_owned());
     }
-    Ok(())
-}
-
-fn publish_merged_closure_and_manifest(
-    project_root: &Path,
-    ours_dir: &Path,
-    staged_merged_dir: &Path,
-    transaction_dir: &Path,
-    manifest_candidate: &usd_project::ProjectManifestV1,
-    manifest_changed: bool,
-) -> Result<()> {
-    let manifest_file = manifest_path(project_root);
-    let manifest_backup = transaction_dir.join("manifest-preimage.json");
-    fs::copy(&manifest_file, &manifest_backup).context("capture Project manifest preimage")?;
-    sync_file_durable(&manifest_backup)?;
-
-    let backup_ours_dir = transaction_dir.join("ours-backup");
-    let mut swapped_closure = false;
-
-    let result = (|| -> Result<()> {
-        ensure!(
-            ours_dir.is_dir(),
-            "canonical Model import directory is missing before swap"
-        );
-        fs::rename(ours_dir, &backup_ours_dir)
-            .context("move existing canonical Model closure to transaction backup")?;
-        if let Err(error) = fs::rename(staged_merged_dir, ours_dir) {
-            let _ = fs::rename(&backup_ours_dir, ours_dir);
-            return Err(error).context("publish staged merged Model closure");
-        }
-        swapped_closure = true;
-
-        if manifest_changed {
-            ManifestStore::write_manifest_atomic(project_root, manifest_candidate)
-                .context("publish updated Project manifest after Model reimport")?;
-        }
-        Ok(())
-    })();
-
-    if let Err(error) = result {
-        let mut rollback_errors = Vec::new();
-        if swapped_closure {
-            if ours_dir.exists() {
-                if let Err(rm_err) = fs::remove_dir_all(ours_dir) {
-                    rollback_errors.push(format!("remove published closure: {rm_err}"));
-                }
-            }
-            if backup_ours_dir.exists() {
-                if let Err(restore_err) = fs::rename(&backup_ours_dir, ours_dir) {
-                    rollback_errors.push(format!("restore original closure: {restore_err}"));
-                }
-            }
-        }
-        if let Err(restore_err) = restore_timeline_preimage(&manifest_file, &manifest_backup) {
-            rollback_errors.push(format!("restore manifest preimage: {restore_err:#}"));
-        }
-        if !rollback_errors.is_empty() {
-            return Err(error.context(format!(
-                "Model reimport rollback incomplete: {}",
-                rollback_errors.join("; ")
-            )));
-        }
-        return Err(error);
-    }
-
     Ok(())
 }

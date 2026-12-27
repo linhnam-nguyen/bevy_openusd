@@ -114,6 +114,7 @@ fn sample_comparison_result(baseline_rev: &str, target_rev: &str) -> SemanticCom
         uncertain_impacts: Vec::new(),
         diagnostics: Vec::new(),
         fast_path_unchanged: false,
+        profile_migration: None,
     }
 }
 

@@ -905,6 +905,7 @@ fn overlay_plan_enforces_presence_precedence_and_filters_without_double_drawing(
             },
         },
         summary: ComparisonSummary::default(),
+        profile_migration: None,
         engineering_instances: vec![
             EngineeringEntityChange {
                 key: eng_key("created-1"),
@@ -1238,6 +1239,7 @@ fn select_historical_occurrence_enforces_per_side_provenance_and_displaced_indir
             },
         },
         summary: ComparisonSummary::default(),
+        profile_migration: None,
         engineering_instances: vec![
             EngineeringEntityChange {
                 key: eng_key("created-unit"),

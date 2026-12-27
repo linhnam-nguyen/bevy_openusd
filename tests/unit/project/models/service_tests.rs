@@ -9,6 +9,8 @@ use crate::project::service::test_support::service_with_project;
 
 #[path = "generic_adoption_tests.rs"]
 mod generic_adoption_tests;
+#[path = "profile_migration_tests.rs"]
+mod profile_migration_tests;
 #[path = "reimport_tests.rs"]
 mod reimport_tests;
 

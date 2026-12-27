@@ -81,6 +81,8 @@ impl IndexBuilder {
                 physical_occurrences: BTreeMap::new(),
                 dependencies: Vec::new(),
                 diagnostics: Vec::new(),
+                migration_entries: Vec::new(),
+                prior_profile_hash: None,
             },
         };
         builder.add_pseudo_root(ROOT_LAYER, BTreeMap::new());

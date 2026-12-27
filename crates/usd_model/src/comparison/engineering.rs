@@ -148,4 +148,10 @@ pub enum ComparisonDiagnostic {
         instance_keys: Vec<EngineeringEntityKey>,
         detail: String,
     },
+    ProfileMigrationUnresolved {
+        layer_id: String,
+        prim_path: String,
+        side: ComparisonSide,
+        reason: String,
+    },
 }

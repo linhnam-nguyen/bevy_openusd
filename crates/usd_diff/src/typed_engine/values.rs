@@ -295,3 +295,203 @@ fn parse_json_string_array(input: &str) -> Vec<String> {
     }
     result
 }
+
+/// Returns `true` when comparing two optional `customData` values shows a change
+/// restricted exclusively to the top-level `"nemeton"` key while every unrelated
+/// key/value pair is identical.
+///
+/// Fails closed (`false`) if either side is non-JSON or not a valid JSON object,
+/// or if neither side contains `"nemeton"`.
+#[must_use]
+pub(crate) fn custom_data_diff_is_nemeton_only(
+    old: Option<&CanonicalValue>,
+    new: Option<&CanonicalValue>,
+) -> bool {
+    let Some((old_has_nemeton, old_unrelated)) = split_custom_data_unrelated(old) else {
+        return false;
+    };
+    let Some((new_has_nemeton, new_unrelated)) = split_custom_data_unrelated(new) else {
+        return false;
+    };
+    (old_has_nemeton || new_has_nemeton) && old_unrelated == new_unrelated
+}
+
+fn split_custom_data_unrelated(
+    value: Option<&CanonicalValue>,
+) -> Option<(bool, BTreeMap<String, String>)> {
+    match value {
+        None => Some((false, BTreeMap::new())),
+        Some(CanonicalValue::Json(raw)) => {
+            let mut entries = parse_json_object_top_level(raw)?;
+            let had_nemeton = entries.remove("nemeton").is_some();
+            Some((had_nemeton, entries))
+        }
+        Some(_) => None,
+    }
+}
+
+fn parse_json_object_top_level(raw: &str) -> Option<BTreeMap<String, String>> {
+    let bytes = raw.as_bytes();
+    let mut pos = skip_json_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos = skip_json_ws(bytes, pos + 1);
+
+    let mut entries = BTreeMap::new();
+    if bytes.get(pos) == Some(&b'}') {
+        pos = skip_json_ws(bytes, pos + 1);
+        return (pos == bytes.len()).then_some(entries);
+    }
+
+    loop {
+        let (key, next_pos) = parse_json_string(raw, pos)?;
+        pos = skip_json_ws(bytes, next_pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos = skip_json_ws(bytes, pos + 1);
+        let value_start = pos;
+        let value_end = skip_json_value(bytes, pos)?;
+        let value_slice = raw[value_start..value_end].trim().to_owned();
+        entries.insert(key, value_slice);
+
+        pos = skip_json_ws(bytes, value_end);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos = skip_json_ws(bytes, pos + 1);
+            }
+            Some(&b'}') => {
+                pos = skip_json_ws(bytes, pos + 1);
+                return (pos == bytes.len()).then_some(entries);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(&b) = bytes.get(pos) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn parse_json_string(raw: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = raw.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut pos = start + 1;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'"' {
+            return Some((out, pos + 1));
+        }
+        if b == b'\\' {
+            pos += 1;
+            let esc = *bytes.get(pos)?;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000c}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let hex = raw.get(pos + 1..pos + 5)?;
+                    let code = u32::from_str_radix(hex, 16).ok()?;
+                    let ch = char::from_u32(code)?;
+                    out.push(ch);
+                    pos += 4;
+                }
+                _ => return None,
+            }
+            pos += 1;
+        } else {
+            let ch = raw[pos..].chars().next()?;
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => skip_json_string_bytes(bytes, start),
+        b'{' | b'[' => {
+            let mut stack = vec![first];
+            let mut pos = start + 1;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'"' => {
+                        pos = skip_json_string_bytes(bytes, pos)?;
+                    }
+                    b'{' | b'[' => {
+                        stack.push(bytes[pos]);
+                        pos += 1;
+                    }
+                    b'}' => {
+                        if stack.pop() != Some(b'{') {
+                            return None;
+                        }
+                        pos += 1;
+                        if stack.is_empty() {
+                            return Some(pos);
+                        }
+                    }
+                    b']' => {
+                        if stack.pop() != Some(b'[') {
+                            return None;
+                        }
+                        pos += 1;
+                        if stack.is_empty() {
+                            return Some(pos);
+                        }
+                    }
+                    _ => pos += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut pos = start;
+            while let Some(&b) = bytes.get(pos) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                pos += 1;
+            }
+            (pos > start).then_some(pos)
+        }
+    }
+}
+
+fn skip_json_string_bytes(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut pos = start + 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'"' => return Some(pos + 1),
+            b'\\' => {
+                if pos + 1 >= bytes.len() {
+                    return None;
+                }
+                pos += 2;
+            }
+            _ => pos += 1,
+        }
+    }
+    None
+}

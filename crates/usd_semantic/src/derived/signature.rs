@@ -8,9 +8,10 @@ use usd_model::{
     DependencyNodeRef, EdgeProvenance, EngineeringEntityKey, EngineeringIdentityProvenance,
     EngineeringRecord, EngineeringRole, EngineeringTypeRecord, ExtractionDiagnostic,
     GeometrySignature, HashDigest, MeasurementMetadata, OccurrenceEngineeringBinding,
-    PhysicalOccurrenceKey, PhysicalOccurrenceRecord, RuntimeOccurrenceRef, SemanticIndexProvenance,
-    StageUnitContext, TechnicalSpecKey, TechnicalSpecKind, TechnicalSpecRecord, TimedValueSample,
-    TransformSignature, TypeAttributionStatus, TypedAuthoredField,
+    PhysicalOccurrenceKey, PhysicalOccurrenceRecord, ProfileMigrationEntry,
+    ProfileMigrationMappingStatus, RuntimeOccurrenceRef, SemanticIndexProvenance, StageUnitContext,
+    TechnicalSpecKey, TechnicalSpecKind, TechnicalSpecRecord, TimedValueSample, TransformSignature,
+    TypeAttributionStatus, TypedAuthoredField,
 };
 
 const TECHNICAL_SPEC_DOMAIN: &[u8] = b"nemeton.technical-spec.v1\0";
@@ -31,6 +32,8 @@ pub(super) struct DerivedIndexSections<'a> {
         &'a mut BTreeMap<PhysicalOccurrenceKey, PhysicalOccurrenceRecord>,
     pub(super) dependencies: &'a [DependencyEdge],
     pub(super) diagnostics: &'a [ExtractionDiagnostic],
+    pub(super) migration_entries: &'a [ProfileMigrationEntry],
+    pub(super) prior_profile_hash: Option<HashDigest>,
 }
 
 pub(super) fn finalize_derived_signatures(sections: &mut DerivedIndexSections<'_>) -> HashDigest {
@@ -164,6 +167,13 @@ fn compute_derived_index_signature(sections: &DerivedIndexSections<'_>) -> HashD
     for diagnostic in sections.diagnostics {
         h.diagnostic(diagnostic);
     }
+
+    h.u64(sections.migration_entries.len() as u64);
+    for entry in sections.migration_entries {
+        h.migration_entry(entry);
+    }
+
+    h.opt_digest(sections.prior_profile_hash);
 
     h.finish()
 }
@@ -664,6 +674,23 @@ impl FrameHasher {
                 self.str(detail);
             }
         }
+    }
+
+    fn migration_entry(&mut self, entry: &ProfileMigrationEntry) {
+        self.str(&entry.layer_id);
+        self.str(&entry.prim_path);
+        self.tag(match entry.status {
+            ProfileMigrationMappingStatus::Preserved => 0,
+            ProfileMigrationMappingStatus::Reconciled => 1,
+            ProfileMigrationMappingStatus::BoundaryAdded => 2,
+            ProfileMigrationMappingStatus::BoundaryRemoved => 3,
+            ProfileMigrationMappingStatus::Unresolved => 4,
+        });
+        self.opt_engineering_key(entry.prior_key.as_ref());
+        self.opt_engineering_key(entry.current_key.as_ref());
+        self.opt_engineering_key(entry.prior_type_key.as_ref());
+        self.opt_engineering_key(entry.current_type_key.as_ref());
+        self.str(&entry.reason);
     }
 
     fn finish(self) -> HashDigest {

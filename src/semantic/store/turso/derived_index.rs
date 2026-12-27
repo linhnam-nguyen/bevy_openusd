@@ -6,8 +6,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use usd_model::{
     DERIVED_EXTRACTION_RECIPE_VERSION, DERIVED_INDEX_SCHEMA_VERSION, DerivedSemanticIndex,
-    EngineeringEntityKey, OccurrenceEngineeringBinding, SemanticIndexProvenance, TechnicalSpecKey,
+    EngineeringEntityKey, HashDigest, OccurrenceEngineeringBinding, SemanticIndexProvenance,
+    TechnicalSpecKey,
 };
+
+const DERIVED_INDEX_TABLES: [&str; 7] = [
+    "derived_dependencies",
+    "derived_runtime_occurrence_map",
+    "derived_occurrences",
+    "derived_engineering_specs",
+    "derived_type_instances",
+    "derived_engineering_entities",
+    "derived_indices",
+];
 
 use super::TursoSemanticStore;
 use super::entity::optional_text;
@@ -194,18 +205,8 @@ impl TursoSemanticStore {
             }
         }
 
-        const DERIVED_TABLES: [&str; 7] = [
-            "derived_dependencies",
-            "derived_runtime_occurrence_map",
-            "derived_occurrences",
-            "derived_engineering_specs",
-            "derived_type_instances",
-            "derived_engineering_entities",
-            "derived_indices",
-        ];
-
         for index_id in &index_ids {
-            for table in DERIVED_TABLES {
+            for table in DERIVED_INDEX_TABLES {
                 transaction
                     .execute(
                         &format!("DELETE FROM {table} WHERE index_id = ?1"),
@@ -224,6 +225,164 @@ impl TursoSemanticStore {
             .context("committing derived semantic index purge transaction")?;
         Ok(index_ids.len())
     }
+
+    /// Surgically deletes derived semantic indices and derived comparisons that
+    /// belong to `profile_id` with a stale (missing or non-matching) profile
+    /// hash in one atomic transaction.
+    ///
+    /// Leaves `snapshots`, `entities`, `properties`, `snapshot_aliases`, rows
+    /// for other profiles, and rows already matching `active_profile_hash`
+    /// completely untouched.
+    pub(in crate::semantic::store) async fn purge_stale_profile_derived_entries(
+        &mut self,
+        profile_id: &str,
+        active_profile_hash: HashDigest,
+    ) -> Result<(usize, usize)> {
+        let active_hash_hex = active_profile_hash.to_hex();
+        let transaction = self
+            .connection
+            .transaction()
+            .await
+            .context("starting stale profile derived cache purge transaction")?;
+
+        let mut stale_index_ids = Vec::new();
+        {
+            let mut rows = transaction
+                .query(
+                    "SELECT index_id
+                       FROM derived_indices
+                      WHERE profile_id = ?1
+                        AND (profile_hash IS NULL OR profile_hash != ?2)",
+                    turso::params![profile_id.to_owned(), active_hash_hex.clone()],
+                )
+                .await
+                .with_context(|| {
+                    format!("listing stale derived_indices rows for profile '{profile_id}'")
+                })?;
+            while let Some(row) = rows
+                .next()
+                .await
+                .context("reading stale derived_indices row id")?
+            {
+                stale_index_ids.push(
+                    row.get::<String>(0)
+                        .context("decoding stale derived_indices row id")?,
+                );
+            }
+        }
+
+        for index_id in &stale_index_ids {
+            for table in DERIVED_INDEX_TABLES {
+                transaction
+                    .execute(
+                        &format!("DELETE FROM {table} WHERE index_id = ?1"),
+                        turso::params![index_id.clone()],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "purging stale profile rows from {table} for derived index {index_id}"
+                        )
+                    })?;
+            }
+        }
+
+        let stale_index_set: BTreeSet<&str> = stale_index_ids.iter().map(String::as_str).collect();
+        let mut stale_comparison_ids = Vec::new();
+        {
+            let mut rows = transaction
+                .query(
+                    "SELECT comparison_id, baseline_index_id, target_index_id, result_json
+                       FROM derived_comparisons",
+                    (),
+                )
+                .await
+                .context("listing derived_comparisons rows for stale profile purge")?;
+            while let Some(row) = rows
+                .next()
+                .await
+                .context("reading derived_comparisons row for stale profile purge")?
+            {
+                let comparison_id: String = row
+                    .get(0)
+                    .context("decoding derived_comparisons comparison_id")?;
+                let baseline_index_id: String = row
+                    .get(1)
+                    .context("decoding derived_comparisons baseline_index_id")?;
+                let target_index_id: String = row
+                    .get(2)
+                    .context("decoding derived_comparisons target_index_id")?;
+                let result_json: String = row
+                    .get(3)
+                    .context("decoding derived_comparisons result_json")?;
+
+                let references_stale_index = stale_index_set.contains(baseline_index_id.as_str())
+                    || stale_index_set.contains(target_index_id.as_str());
+                let carries_stale_profile = comparison_json_matches_stale_profile(
+                    &result_json,
+                    profile_id,
+                    &active_hash_hex,
+                );
+                if references_stale_index || carries_stale_profile {
+                    stale_comparison_ids.push(comparison_id);
+                }
+            }
+        }
+
+        for comparison_id in &stale_comparison_ids {
+            transaction
+                .execute(
+                    "DELETE FROM derived_comparisons WHERE comparison_id = ?1",
+                    turso::params![comparison_id.clone()],
+                )
+                .await
+                .with_context(|| {
+                    format!("purging stale profile derived comparison {comparison_id}")
+                })?;
+        }
+
+        transaction
+            .commit()
+            .await
+            .context("committing stale profile derived cache purge transaction")?;
+        Ok((stale_index_ids.len(), stale_comparison_ids.len()))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ComparisonProfileEnvelope {
+    identity: ComparisonIdentityProfileEnvelope,
+}
+
+#[derive(serde::Deserialize)]
+struct ComparisonIdentityProfileEnvelope {
+    recipe: ComparisonRecipeProfileEnvelope,
+}
+
+#[derive(serde::Deserialize)]
+struct ComparisonRecipeProfileEnvelope {
+    profile_id: Option<String>,
+    profile_hash: Option<HashDigest>,
+}
+
+fn comparison_json_matches_stale_profile(
+    result_json: &str,
+    profile_id: &str,
+    active_hash_hex: &str,
+) -> bool {
+    let Ok(envelope) = serde_json::from_str::<ComparisonProfileEnvelope>(result_json) else {
+        return false;
+    };
+    if envelope.identity.recipe.profile_id.as_deref() != Some(profile_id) {
+        return false;
+    }
+    envelope
+        .identity
+        .recipe
+        .profile_hash
+        .map(HashDigest::to_hex)
+        .as_deref()
+        != Some(active_hash_hex)
 }
 
 fn build_provenance_where(expected: &SemanticIndexProvenance) -> (String, Vec<turso::Value>) {

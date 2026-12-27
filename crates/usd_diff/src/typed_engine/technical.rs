@@ -26,6 +26,7 @@ pub(crate) struct TechnicalDiffOutput<'a> {
     pub(crate) diagnostics: Vec<ComparisonDiagnostic>,
     pub(crate) geometry_evaluations: Vec<GeometryEquivalenceRecord>,
     pub(crate) shared_material_roots: BTreeMap<u32, String>,
+    pub(crate) migration_only_change_count: usize,
     pub(crate) base_side: SideIndex<'a>,
     pub(crate) target_side: SideIndex<'a>,
 }
@@ -146,6 +147,7 @@ pub(crate) struct TechnicalDiffContext<'a> {
     pub(crate) base_side: SideIndex<'a>,
     pub(crate) target_side: SideIndex<'a>,
     pub(crate) collisions: &'a CollisionContext,
+    pub(crate) migrated_prims: &'a BTreeSet<(String, String)>,
     pub(crate) config: &'a TypedDiffConfig,
 }
 
@@ -165,6 +167,7 @@ pub(crate) struct TechnicalEmitter<'a> {
     pub(super) diagnostics: Vec<ComparisonDiagnostic>,
     shared_material_roots: BTreeMap<u32, String>,
     captured_pseudo_root_fields: BTreeSet<String>,
+    migration_only_change_count: usize,
     next_id: u32,
 }
 
@@ -176,8 +179,13 @@ impl<'a> TechnicalEmitter<'a> {
             diagnostics: Vec::new(),
             shared_material_roots: BTreeMap::new(),
             captured_pseudo_root_fields: BTreeSet::new(),
+            migration_only_change_count: 0,
             next_id: 1,
         }
+    }
+
+    pub(crate) fn record_migration_only_change(&mut self) {
+        self.migration_only_change_count += 1;
     }
 
     pub(crate) fn push(
@@ -244,6 +252,7 @@ pub(crate) fn run_technical_diff<'a>(
     target: &'a DerivedSemanticIndex,
     config: &'a TypedDiffConfig,
     collisions: &'a CollisionContext,
+    migrated_prims: &'a BTreeSet<(String, String)>,
 ) -> TechnicalDiffOutput<'a> {
     let ctx = TechnicalDiffContext {
         baseline,
@@ -251,6 +260,7 @@ pub(crate) fn run_technical_diff<'a>(
         base_side: SideIndex::build(baseline, collisions),
         target_side: SideIndex::build(target, collisions),
         collisions,
+        migrated_prims,
         config,
     };
 
@@ -368,6 +378,7 @@ pub(crate) fn run_technical_diff<'a>(
         diagnostics: emitter.diagnostics,
         geometry_evaluations,
         shared_material_roots: emitter.shared_material_roots,
+        migration_only_change_count: emitter.migration_only_change_count,
         base_side: ctx.base_side,
         target_side: ctx.target_side,
     }

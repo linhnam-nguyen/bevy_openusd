@@ -164,6 +164,7 @@ fn valid_provenance() -> EngineeringProfileProvenance {
         enriched_instance_count: 12,
         derived_type_count: 4,
         normalization_recipe_hash: Some("fedcba9876543210".repeat(4)),
+        previous_profiles: Vec::new(),
     }
 }
 
@@ -230,6 +231,7 @@ fn provenance_without_normalization_recipe_hash_remains_backward_compatible() {
         .as_ref()
         .expect("engineering_profile must deserialize");
     assert_eq!(provenance.normalization_recipe_hash, None);
+    assert!(provenance.previous_profiles.is_empty());
 
     let reserialized = serde_json::to_value(&decoded).unwrap();
     let provenance_object = reserialized["models"][0]["engineering_profile"]
@@ -239,6 +241,246 @@ fn provenance_without_normalization_recipe_hash_remains_backward_compatible() {
         !provenance_object.contains_key("normalization_recipe_hash"),
         "None normalization_recipe_hash must be omitted on serialization"
     );
+    assert!(
+        !provenance_object.contains_key("previous_profiles"),
+        "empty previous_profiles must be omitted on serialization"
+    );
+}
+
+#[test]
+fn engineering_profile_migration_history_records_deduplicates_and_validates() {
+    let model_id = ModelId::new_v4();
+    let v1 = valid_provenance();
+    let v2 = EngineeringProfileProvenance {
+        profile_id: "revit-default".to_owned(),
+        profile_version: "2.0.0".to_owned(),
+        profile_hash: "aaaaaaaaaaaaaaaa".repeat(4),
+        source_system: "revit".to_owned(),
+        enriched_instance_count: 15,
+        derived_type_count: 5,
+        normalization_recipe_hash: Some("bbbbbbbbbbbbbbbb".repeat(4)),
+        previous_profiles: Vec::new(),
+    };
+    let v3 = EngineeringProfileProvenance {
+        profile_id: "revit-default".to_owned(),
+        profile_version: "3.0.0".to_owned(),
+        profile_hash: "cccccccccccccccc".repeat(4),
+        source_system: "revit".to_owned(),
+        enriched_instance_count: 16,
+        derived_type_count: 6,
+        normalization_recipe_hash: None,
+        previous_profiles: Vec::new(),
+    };
+
+    let migrated_v2 = v1.with_migrated_profile(v2.clone());
+    assert_eq!(migrated_v2.previous_profiles.len(), 1);
+    assert_eq!(migrated_v2.previous_profiles[0].profile_version, "1.0.0");
+    assert_eq!(
+        migrated_v2.previous_profiles[0].profile_hash,
+        v1.profile_hash
+    );
+
+    // Re-applying identical active profile does not append a duplicate entry.
+    let idempotent_v2 = migrated_v2.with_migrated_profile(v2);
+    assert_eq!(idempotent_v2.previous_profiles.len(), 1);
+
+    let migrated_v3 = idempotent_v2.with_migrated_profile(v3);
+    assert_eq!(migrated_v3.previous_profiles.len(), 2);
+    assert_eq!(migrated_v3.previous_profiles[0].profile_version, "1.0.0");
+    assert_eq!(migrated_v3.previous_profiles[1].profile_version, "2.0.0");
+
+    let manifest = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Migrated Profile Project",
+        ProjectRoot::Model(model_id),
+        Vec::new(),
+        vec![ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: storage_key("model-a"),
+            display_name: "Model A".to_owned(),
+            engineering_profile: Some(migrated_v3.clone()),
+            source_baseline: None,
+        }],
+    );
+    assert_eq!(manifest.validate(), Ok(()));
+
+    let encoded = serde_json::to_string_pretty(&manifest).unwrap();
+    let decoded: ProjectManifestV1 = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, manifest);
+    assert_eq!(decoded.models[0].engineering_profile, Some(migrated_v3));
+
+    // Reject duplicate consecutive previous_profiles entries.
+    let mut dup_consecutive = valid_provenance();
+    let prior = PriorEngineeringProfileRecord {
+        profile_id: "revit-default".to_owned(),
+        profile_version: "0.9.0".to_owned(),
+        profile_hash: "1111111111111111".repeat(4),
+        source_system: "revit".to_owned(),
+        normalization_recipe_hash: None,
+    };
+    dup_consecutive.previous_profiles = vec![prior.clone(), prior];
+    let dup_manifest = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Dup History",
+        ProjectRoot::Model(model_id),
+        Vec::new(),
+        vec![ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: storage_key("model-a"),
+            display_name: "Model A".to_owned(),
+            engineering_profile: Some(dup_consecutive),
+            source_baseline: None,
+        }],
+    );
+    assert_eq!(
+        dup_manifest.validate(),
+        Err(ProjectManifestError::InvalidEngineeringProfileProvenance { id: model_id })
+    );
+
+    // Reject previous_profiles whose final entry duplicates the active profile.
+    let mut self_dup = valid_provenance();
+    self_dup.previous_profiles = vec![PriorEngineeringProfileRecord {
+        profile_id: self_dup.profile_id.clone(),
+        profile_version: self_dup.profile_version.clone(),
+        profile_hash: self_dup.profile_hash.clone(),
+        source_system: self_dup.source_system.clone(),
+        normalization_recipe_hash: self_dup.normalization_recipe_hash.clone(),
+    }];
+    let self_dup_manifest = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Self Dup History",
+        ProjectRoot::Model(model_id),
+        Vec::new(),
+        vec![ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: storage_key("model-a"),
+            display_name: "Model A".to_owned(),
+            engineering_profile: Some(self_dup),
+            source_baseline: None,
+        }],
+    );
+    assert_eq!(
+        self_dup_manifest.validate(),
+        Err(ProjectManifestError::InvalidEngineeringProfileProvenance { id: model_id })
+    );
+
+    // Reject malformed previous_profiles entry hash.
+    let mut malformed_prior = valid_provenance();
+    malformed_prior.previous_profiles = vec![PriorEngineeringProfileRecord {
+        profile_id: "revit-default".to_owned(),
+        profile_version: "0.9.0".to_owned(),
+        profile_hash: "not-a-sha256".to_owned(),
+        source_system: "revit".to_owned(),
+        normalization_recipe_hash: None,
+    }];
+    let malformed_manifest = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Malformed History",
+        ProjectRoot::Model(model_id),
+        Vec::new(),
+        vec![ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: storage_key("model-a"),
+            display_name: "Model A".to_owned(),
+            engineering_profile: Some(malformed_prior),
+            source_baseline: None,
+        }],
+    );
+    assert_eq!(
+        malformed_manifest.validate(),
+        Err(ProjectManifestError::InvalidEngineeringProfileProvenance { id: model_id })
+    );
+}
+
+#[test]
+fn engineering_profile_rollback_and_reupgrade_cycles_remain_valid() {
+    let model_id = ModelId::new_v4();
+    let v1 = valid_provenance();
+    let v2 = EngineeringProfileProvenance {
+        profile_id: "revit-default".to_owned(),
+        profile_version: "2.0.0".to_owned(),
+        profile_hash: "aaaaaaaaaaaaaaaa".repeat(4),
+        source_system: "revit".to_owned(),
+        enriched_instance_count: 15,
+        derived_type_count: 5,
+        normalization_recipe_hash: Some("bbbbbbbbbbbbbbbb".repeat(4)),
+        previous_profiles: Vec::new(),
+    };
+    let v3 = EngineeringProfileProvenance {
+        profile_id: "revit-default".to_owned(),
+        profile_version: "3.0.0".to_owned(),
+        profile_hash: "cccccccccccccccc".repeat(4),
+        source_system: "revit".to_owned(),
+        enriched_instance_count: 16,
+        derived_type_count: 6,
+        normalization_recipe_hash: None,
+        previous_profiles: Vec::new(),
+    };
+
+    // Cycle: v1 -> v2 -> v1 -> v2 must end with previous_profiles == [v1] and validate cleanly.
+    let cycle_a = v1
+        .with_migrated_profile(v2.clone())
+        .with_migrated_profile(v1.clone())
+        .with_migrated_profile(v2.clone());
+    assert_eq!(cycle_a.profile_version, "2.0.0");
+    assert_eq!(
+        cycle_a
+            .previous_profiles
+            .iter()
+            .map(|r| r.profile_version.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1.0.0"]
+    );
+    let manifest_a = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Rollback History Project One",
+        ProjectRoot::Model(model_id),
+        Vec::new(),
+        vec![ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: storage_key("model-a"),
+            display_name: "Model A".to_owned(),
+            engineering_profile: Some(cycle_a),
+            source_baseline: None,
+        }],
+    );
+    assert_eq!(manifest_a.validate(), Ok(()));
+
+    // Cycle: v1 -> v2 -> v3 -> v1 -> v2 must end with previous_profiles == [v3, v1] and validate cleanly.
+    let cycle_b = v1
+        .with_migrated_profile(v2.clone())
+        .with_migrated_profile(v3)
+        .with_migrated_profile(v1)
+        .with_migrated_profile(v2);
+    assert_eq!(cycle_b.profile_version, "2.0.0");
+    assert_eq!(
+        cycle_b
+            .previous_profiles
+            .iter()
+            .map(|r| r.profile_version.as_str())
+            .collect::<Vec<_>>(),
+        vec!["3.0.0", "1.0.0"]
+    );
+    let manifest_b = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Rollback History Project Two",
+        ProjectRoot::Model(model_id),
+        Vec::new(),
+        vec![ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: storage_key("model-a"),
+            display_name: "Model A".to_owned(),
+            engineering_profile: Some(cycle_b),
+            source_baseline: None,
+        }],
+    );
+    assert_eq!(manifest_b.validate(), Ok(()));
 }
 
 #[test]

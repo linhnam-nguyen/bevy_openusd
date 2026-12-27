@@ -76,6 +76,8 @@ fn synthetic_derived_index(
         physical_occurrences: BTreeMap::new(),
         dependencies: Vec::new(),
         diagnostics: Vec::new(),
+        prior_profile_hash: None,
+        migration_entries: Vec::new(),
     })
 }
 
@@ -615,4 +617,81 @@ fn semantic_diff_state_tracks_typed_summary_incompatible_errors_and_resets_clean
     assert!(!diff_state.has_baseline());
     assert!(diff_state.typed_summary().is_none());
     assert!(diff_state.typed_diff_error().is_none());
+}
+
+#[test]
+fn set_derived_index_rejects_stale_prior_profile_and_profile_upgrade_refreshes_cleanly() {
+    let config = SemanticConfig::default();
+    let mut state = SemanticSyncState::with_config(config.clone());
+    state.reset_for_activation(11);
+
+    let registry = Arc::new(
+        usd_semantic::ProfileRegistry::load_builtin().expect("builtin profile registry loads"),
+    );
+    let active_profile = Arc::new(
+        registry
+            .match_layer_creator(Some("RevitOmniPlugin 203.0"), Some("usda"))
+            .expect("profile match succeeds")
+            .expect("builtin profile matches")
+            .clone(),
+    );
+    let active_hash = active_profile.profile_hash();
+    let stale_hash = HashDigest::new([0x99; HashDigest::BYTE_LEN]);
+    assert_ne!(active_hash, stale_hash);
+
+    state.profile_registry = Some(Arc::clone(&registry));
+    state.matched_profile = Some(Some(Arc::clone(&active_profile)));
+
+    let mut stale_derived = (*synthetic_derived_index(&config, "clean:scene:1")).clone();
+    stale_derived.provenance.profile_id = Some(active_profile.profile().profile_id.clone());
+    stale_derived.provenance.profile_version =
+        Some(active_profile.profile().profile_version.clone());
+    stale_derived.provenance.profile_hash = Some(stale_hash);
+    assert!(
+        !state.set_derived_index(Arc::new(stale_derived), 11),
+        "derived index from a stale prior profile hash must be rejected"
+    );
+    assert!(state.derived_index.is_none());
+
+    let mut generic_derived = (*synthetic_derived_index(&config, "clean:scene:1")).clone();
+    generic_derived.provenance.profile_hash = None;
+    assert!(
+        !state.set_derived_index(Arc::new(generic_derived), 11),
+        "generic derived index must be rejected when an engineering profile is active"
+    );
+
+    let mut matching_derived = (*synthetic_derived_index(&config, "clean:scene:1")).clone();
+    matching_derived.provenance.profile_id = Some(active_profile.profile().profile_id.clone());
+    matching_derived.provenance.profile_version =
+        Some(active_profile.profile().profile_version.clone());
+    matching_derived.provenance.profile_hash = Some(active_hash);
+    let matching_derived = Arc::new(matching_derived);
+    assert!(
+        state.set_derived_index(Arc::clone(&matching_derived), 11),
+        "derived index matching active generation, config, and profile hash must publish"
+    );
+    assert!(state.derived_index.is_some());
+
+    // Simulate a profile upgrade: only derived_index and matched_profile are cleared;
+    // generation and cached snapshot/bim_index remain preserved (and geometry caches untouched).
+    let snapshot = SemanticSnapshot {
+        snapshot_id: SnapshotId("profile-upgrade-preserve".to_owned()),
+        source: SnapshotSource::Working {
+            session: "s1".to_owned(),
+            live_revision: 2,
+        },
+        config_hash: config.hash(),
+        entities: HashMap::new(),
+    };
+    state.snapshot = Some(Arc::new(snapshot));
+    state.invalidate_for_profile_upgrade(Arc::clone(&registry));
+
+    assert!(state.derived_index.is_none());
+    assert!(state.matched_profile.is_none());
+    assert!(state.profile_registry.is_some());
+    assert!(
+        state.snapshot.is_some(),
+        "profile upgrade invalidation must not wipe unrelated live snapshot state"
+    );
+    assert_eq!(state.activation_generation(), 11);
 }

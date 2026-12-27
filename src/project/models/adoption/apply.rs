@@ -1,12 +1,10 @@
 //! Explicit user-authorized canonical publication for generic USD selective adoption.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
 use openusd::ar::DefaultResolver;
-use openusd::usd::{InitialLoadSet, PrimPredicate, Stage};
+use openusd::usd::{InitialLoadSet, Stage};
 use project_protocol::{
     GenericAdoptionApplyOutcome, GenericAdoptionApplyRequest, GenericAdoptionSourceGeneration,
     ProjectWriteError, ProjectWriteErrorCode,
@@ -23,11 +21,12 @@ use super::{
     map_enrichment_error_code, map_semantic_conflict, model_source_scope,
     permission_denied_conflict, unsaved_live_edits_conflict, validate_protocol_version,
 };
-use crate::cache::ProjectCacheTarget;
-use crate::project::models::closure_staging::{copy_dir_recursive, transaction_dir};
+use crate::project::models::closure_staging::{
+    copy_dir_recursive, enqueue_model_cache_invalidation, mirror_owned_layer_paths,
+    swap_closure_directory_atomic, transaction_dir, validate_staged_model_wrapper,
+};
 use crate::project::models::wrapper::closure_directory_fingerprint;
 use crate::project::service::{ProjectApplicationService, inspection};
-use crate::project::storage::ProjectStorageLayout;
 
 /// Validates preview bindings under the Project publication lock, applies
 /// user-approved selective `customData.nemeton` enrichment in a staged copy,
@@ -241,20 +240,12 @@ pub(crate) fn apply_generic_adoption(
         },
     )?;
 
-    let initial_targets = vec![
-        ProjectCacheTarget::Model {
-            id: request.model_id.to_string(),
-        },
-        ProjectCacheTarget::ProjectRoot,
-    ];
-    let expanded_targets =
-        crate::cache::warming::expand_affected_targets(&context.project_root, initial_targets);
-    if let Err(error) = service
-        .cache_warm
-        .enqueue_targets_for_mutation(&context.project_root, expanded_targets)
-    {
-        log::warn!("Generic selective adoption published; cache warm enqueue deferred: {error:#}");
-    }
+    enqueue_model_cache_invalidation(
+        service,
+        &context.project_root,
+        request.model_id,
+        "Generic selective adoption",
+    );
 
     let mut changed_paths: Vec<String> = apply_report
         .modified_layers
@@ -319,58 +310,18 @@ fn describe_source_generation_drift(
     None
 }
 
-fn mirror_owned_layer_paths(
-    ours_dir: &Path,
-    staged_dir: &Path,
-    owned_usda_layers: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
-    let mut staged = Vec::with_capacity(owned_usda_layers.len());
-    for layer in owned_usda_layers {
-        let rel = layer.strip_prefix(ours_dir).with_context(|| {
-            format!(
-                "owned layer '{}' is not under canonical closure '{}'",
-                layer.display(),
-                ours_dir.display()
-            )
-        })?;
-        staged.push(staged_dir.join(rel));
-    }
-    Ok(staged)
-}
-
 fn validate_staged_adopted_closure(
     context: &GenericAdoptionContext,
     transaction_dir: &Path,
     staged_dir: &Path,
     source_scope: &SourceDocumentScope,
 ) -> std::result::Result<(), String> {
-    let layout = ProjectStorageLayout::new(&context.project_root);
-    let existing_wrapper = layout.canonical_model_wrapper_path(&context.model_entry);
-    if existing_wrapper.is_file() {
-        let staged_wrapper = ProjectStorageLayout::new(transaction_dir)
-            .canonical_model_wrapper_path(&context.model_entry);
-        let Some(wrapper_parent) = staged_wrapper.parent() else {
-            return Err("Staged Model wrapper path has no parent directory.".to_owned());
-        };
-        fs::create_dir_all(wrapper_parent)
-            .map_err(|err| format!("Failed to stage Model wrapper for validation: {err}"))?;
-        fs::copy(&existing_wrapper, &staged_wrapper)
-            .map_err(|err| format!("Failed to copy Model wrapper for validation: {err}"))?;
-        let wrapper_str = staged_wrapper
-            .to_str()
-            .ok_or_else(|| "Staged Model wrapper path is not valid UTF-8.".to_owned())?;
-        let stage = Stage::open(wrapper_str)
-            .map_err(|err| format!("Adopted Model wrapper failed to open: {err}"))?;
-        stage
-            .traverse(PrimPredicate::ALL, |_| {})
-            .map_err(|err| format!("Adopted Model wrapper traversal failed: {err}"))?;
-        let errors = stage.composition_errors();
-        if !errors.is_empty() {
-            return Err(format!(
-                "Adopted Model wrapper has composition errors: {errors:?}"
-            ));
-        }
-    }
+    validate_staged_model_wrapper(
+        &context.project_root,
+        &context.model_entry,
+        transaction_dir,
+        "Adopted",
+    )?;
 
     let entrypoint_name = context
         .entrypoint_name
@@ -402,6 +353,7 @@ fn validate_staged_adopted_closure(
         revision_id: "staged-generic-adoption".to_owned(),
         is_dirty_working: true,
         profile: None,
+        prior_profile_hash: None,
         logical_root_dir: Some(staged_dir.to_path_buf()),
         layer_source_scopes: BTreeMap::new(),
         placement_prefix: Vec::new(),
@@ -414,29 +366,6 @@ fn validate_staged_adopted_closure(
         return Err(
             "Staged adopted Model closure contains duplicate engineering identities.".to_owned(),
         );
-    }
-    Ok(())
-}
-
-fn swap_closure_directory_atomic(
-    ours_dir: &Path,
-    staged_dir: &Path,
-    transaction_dir: &Path,
-) -> Result<()> {
-    let backup_ours_dir = transaction_dir.join("ours-backup");
-    ensure!(
-        ours_dir.is_dir(),
-        "canonical Model import directory is missing before swap"
-    );
-    fs::rename(ours_dir, &backup_ours_dir)
-        .context("move existing canonical Model closure to transaction backup")?;
-    if let Err(error) = fs::rename(staged_dir, ours_dir) {
-        if let Err(restore_err) = fs::rename(&backup_ours_dir, ours_dir) {
-            return Err(error).with_context(|| {
-                format!("publish staged Model closure and rollback failed: {restore_err}")
-            });
-        }
-        return Err(error).context("publish staged Model closure");
     }
     Ok(())
 }

@@ -43,6 +43,7 @@ fn extract_stage_usda(
         revision_id: revision_id.to_owned(),
         is_dirty_working: false,
         profile: None,
+        prior_profile_hash: None,
         logical_root_dir: Some(rev_root),
         layer_source_scopes: BTreeMap::new(),
         placement_prefix: Vec::new(),

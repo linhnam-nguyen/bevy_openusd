@@ -1,6 +1,7 @@
 //! Per-layer authored normalization and engineering identity enrichment planning.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::str::FromStr;
 
 use openusd::sdf::{
     AbstractData, Data, FieldKey, ListOpType, Path as SdfPath, PathComponent, SpecType, Specifier,
@@ -12,7 +13,7 @@ use crate::profile::enrichment::confinement::OwnedLayerTarget;
 use crate::profile::enrichment::normalize::{
     NormalizationContext, NormalizationDiagnostic, NormalizedParentRecord, plan_layer_normalization,
 };
-use crate::profile::enrichment::verify::{ExpectedEnrichedPrim, LayerPlan};
+use crate::profile::enrichment::verify::{CustomDataEdit, ExpectedEnrichedPrim, LayerPlan};
 use crate::profile::enrichment::{
     DerivedTypeRecord, EnrichedPrimRecord, EnrichmentDiagnostic, EnrichmentError,
     NEMETON_CUSTOM_DATA_KEY,
@@ -70,7 +71,7 @@ pub(super) fn plan_layer_canonicalization(
         .extend(norm_plan.normalization_diagnostics);
 
     let mut identified_in_layer: BTreeSet<SdfPath> = BTreeSet::new();
-    let mut planned_custom_data_edits: Vec<(SdfPath, Dictionary)> = Vec::new();
+    let mut planned_custom_data_edits: Vec<(SdfPath, CustomDataEdit)> = Vec::new();
     let mut expected_prims: Vec<ExpectedEnrichedPrim> = Vec::new();
 
     for prim_path in &prim_paths {
@@ -185,22 +186,7 @@ pub(super) fn plan_layer_canonicalization(
             &mut acc.derived_types,
         )?;
 
-        let mut nemeton = Dictionary::new();
-        nemeton.insert(
-            "id".to_owned(),
-            Value::String(eng_key.native_id().to_owned()),
-        );
-        nemeton.insert(
-            "source".to_owned(),
-            Value::String(eng_key.source_system().to_owned()),
-        );
-        nemeton.insert(
-            "role".to_owned(),
-            Value::String(eng_key.role().as_str().to_owned()),
-        );
-        if let Some(name) = &display_name {
-            nemeton.insert("name".to_owned(), Value::String(name.clone()));
-        }
+        let nemeton = build_nemeton_dictionary(&eng_key, display_name.as_deref());
 
         let existing_custom_data = data
             .try_field(prim_path, FieldKey::CustomData.as_str())
@@ -216,7 +202,7 @@ pub(super) fn plan_layer_canonicalization(
                     NEMETON_CUSTOM_DATA_KEY.to_owned(),
                     Value::Dictionary(nemeton.clone()),
                 );
-                planned_custom_data_edits.push((prim_path.clone(), merged));
+                planned_custom_data_edits.push((prim_path.clone(), CustomDataEdit::Set(merged)));
                 (false, HashMap::new())
             }
             Some(Value::Dictionary(existing_dict)) => {
@@ -232,7 +218,8 @@ pub(super) fn plan_layer_canonicalization(
                             NEMETON_CUSTOM_DATA_KEY.to_owned(),
                             Value::Dictionary(nemeton.clone()),
                         );
-                        planned_custom_data_edits.push((prim_path.clone(), merged));
+                        planned_custom_data_edits
+                            .push((prim_path.clone(), CustomDataEdit::Set(merged)));
                         (false, unrelated)
                     }
                     Some(Value::Dictionary(existing_nemeton)) => {
@@ -313,7 +300,93 @@ pub(super) fn plan_layer_canonicalization(
         planned_prim_children_edits: norm_plan.planned_prim_children_edits,
         planned_custom_data_edits,
         expected_prims,
+        expected_removed_prims: Vec::new(),
     })
+}
+
+pub(crate) fn build_nemeton_dictionary(
+    eng_key: &EngineeringEntityKey,
+    display_name: Option<&str>,
+) -> Dictionary {
+    let mut nemeton = Dictionary::new();
+    nemeton.insert(
+        "id".to_owned(),
+        Value::String(eng_key.native_id().to_owned()),
+    );
+    nemeton.insert(
+        "source".to_owned(),
+        Value::String(eng_key.source_system().to_owned()),
+    );
+    nemeton.insert(
+        "role".to_owned(),
+        Value::String(eng_key.role().as_str().to_owned()),
+    );
+    if let Some(name) = display_name {
+        nemeton.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    nemeton
+}
+
+pub(crate) fn parse_nemeton_identity(
+    raw: &Value,
+    source_scope: &SourceDocumentScope,
+) -> Result<(EngineeringEntityKey, Option<String>, Option<String>), String> {
+    let Value::Dictionary(nemeton) = raw else {
+        return Err("customData.nemeton must be a dictionary".to_owned());
+    };
+    let id = read_required_nemeton_text(nemeton, "id")
+        .ok_or_else(|| "customData.nemeton.id must be a non-empty string or token".to_owned())?;
+    let source = read_required_nemeton_text(nemeton, "source").ok_or_else(|| {
+        "customData.nemeton.source must be a non-empty string or token".to_owned()
+    })?;
+    let role_text = read_required_nemeton_text(nemeton, "role")
+        .ok_or_else(|| "customData.nemeton.role must be \"instance\" or \"type\"".to_owned())?;
+    let role = EngineeringRole::from_str(&role_text).map_err(|err| err.to_string())?;
+    let display_name = match nemeton.get("name") {
+        None => None,
+        Some(value) => Some(read_nemeton_string_or_token(value).ok_or_else(|| {
+            "customData.nemeton.name must be a non-empty string or token".to_owned()
+        })?),
+    };
+    let type_id = match nemeton.get("type_id") {
+        None => None,
+        Some(value) => Some(read_nemeton_string_or_token(value).ok_or_else(|| {
+            "customData.nemeton.type_id must be a non-empty string or token".to_owned()
+        })?),
+    };
+    let eng_key = EngineeringEntityKey::try_new(source_scope.clone(), source, role, id)
+        .map_err(|err| err.to_string())?;
+    Ok((eng_key, display_name, type_id))
+}
+
+fn read_required_nemeton_text(dict: &HashMap<String, Value>, key: &str) -> Option<String> {
+    dict.get(key).and_then(read_nemeton_string_or_token)
+}
+
+fn read_nemeton_string_or_token(value: &Value) -> Option<String> {
+    let raw = value_as_token_or_string(Some(value))?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub(crate) fn matches_creator_selector(
+    profile: &EngineeringProfile,
+    creator: Option<&str>,
+) -> bool {
+    let Some(creator) = creator else {
+        return false;
+    };
+    if let Some(prefix) = profile.selector.layer_creator_prefix.as_deref()
+        && !creator.starts_with(prefix)
+    {
+        return false;
+    }
+    if let Some(contains) = profile.selector.layer_creator_contains.as_deref()
+        && !creator.contains(contains)
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn collect_class_subtrees(
@@ -321,9 +394,19 @@ pub(crate) fn collect_class_subtrees(
     data: &dyn AbstractData,
     prim_paths: &[SdfPath],
 ) -> Result<BTreeSet<SdfPath>, EnrichmentError> {
+    collect_class_subtrees_from_data(data, prim_paths).map_err(|message| EnrichmentError::LayerIo {
+        path: target.path.clone(),
+        message,
+    })
+}
+
+pub(crate) fn collect_class_subtrees_from_data(
+    data: &dyn AbstractData,
+    prim_paths: &[SdfPath],
+) -> Result<BTreeSet<SdfPath>, String> {
     let mut class_subtrees: BTreeSet<SdfPath> = BTreeSet::new();
     for prim_path in prim_paths {
-        if read_prim_specifier(target, data, prim_path)? == Some(Specifier::Class) {
+        if read_prim_specifier_from_data(data, prim_path)? == Some(Specifier::Class) {
             class_subtrees.insert(prim_path.clone());
         }
     }
@@ -335,14 +418,23 @@ pub(crate) fn collect_internal_prototype_prefixes(
     data: &dyn AbstractData,
     prim_paths: &[SdfPath],
 ) -> Result<BTreeSet<SdfPath>, EnrichmentError> {
+    collect_internal_prototype_prefixes_from_data(data, prim_paths).map_err(|message| {
+        EnrichmentError::LayerIo {
+            path: target.path.clone(),
+            message,
+        }
+    })
+}
+
+pub(crate) fn collect_internal_prototype_prefixes_from_data(
+    data: &dyn AbstractData,
+    prim_paths: &[SdfPath],
+) -> Result<BTreeSet<SdfPath>, String> {
     let mut prefixes: BTreeSet<SdfPath> = BTreeSet::new();
     for prim_path in prim_paths {
         let is_instanceable = matches!(
             data.try_field(prim_path, FieldKey::Instanceable.as_str())
-                .map_err(|err| EnrichmentError::LayerIo {
-                    path: target.path.clone(),
-                    message: format!("failed to read instanceable on {prim_path}: {err}"),
-                })?
+                .map_err(|err| format!("failed to read instanceable on {prim_path}: {err}"))?
                 .as_deref(),
             Some(Value::Bool(true))
         );
@@ -351,10 +443,7 @@ pub(crate) fn collect_internal_prototype_prefixes(
         }
         if let Some(Value::ReferenceListOp(op)) = data
             .try_field(prim_path, FieldKey::References.as_str())
-            .map_err(|err| EnrichmentError::LayerIo {
-                path: target.path.clone(),
-                message: format!("failed to read references on {prim_path}: {err}"),
-            })?
+            .map_err(|err| format!("failed to read references on {prim_path}: {err}"))?
             .as_deref()
         {
             for ty in [
@@ -372,10 +461,7 @@ pub(crate) fn collect_internal_prototype_prefixes(
         }
         match data
             .try_field(prim_path, FieldKey::Payload.as_str())
-            .map_err(|err| EnrichmentError::LayerIo {
-                path: target.path.clone(),
-                message: format!("failed to read payload on {prim_path}: {err}"),
-            })?
+            .map_err(|err| format!("failed to read payload on {prim_path}: {err}"))?
             .as_deref()
         {
             Some(Value::PayloadListOp(op)) => {
@@ -403,7 +489,7 @@ pub(crate) fn collect_internal_prototype_prefixes(
     Ok(prefixes)
 }
 
-pub(super) fn is_excluded_prim(
+pub(crate) fn is_excluded_prim(
     prim_path: &SdfPath,
     profile: &EngineeringProfile,
     prototype_prefixes: &BTreeSet<SdfPath>,
@@ -438,12 +524,19 @@ pub(crate) fn read_prim_specifier(
     data: &dyn AbstractData,
     prim_path: &SdfPath,
 ) -> Result<Option<Specifier>, EnrichmentError> {
+    read_prim_specifier_from_data(data, prim_path).map_err(|message| EnrichmentError::LayerIo {
+        path: target.path.clone(),
+        message,
+    })
+}
+
+pub(crate) fn read_prim_specifier_from_data(
+    data: &dyn AbstractData,
+    prim_path: &SdfPath,
+) -> Result<Option<Specifier>, String> {
     let specifier = data
         .try_field(prim_path, FieldKey::Specifier.as_str())
-        .map_err(|err| EnrichmentError::LayerIo {
-            path: target.path.clone(),
-            message: format!("failed to read specifier on {prim_path}: {err}"),
-        })?;
+        .map_err(|err| format!("failed to read specifier on {prim_path}: {err}"))?;
     Ok(match specifier.as_deref() {
         Some(Value::Specifier(spec)) => Some(*spec),
         _ => None,
@@ -457,6 +550,20 @@ fn matches_boundary(
     specifier: Option<Specifier>,
     profile: &EngineeringProfile,
 ) -> Result<bool, EnrichmentError> {
+    matches_boundary_from_data(data, prim_path, specifier, profile).map_err(|message| {
+        EnrichmentError::LayerIo {
+            path: target.path.clone(),
+            message,
+        }
+    })
+}
+
+pub(crate) fn matches_boundary_from_data(
+    data: &dyn AbstractData,
+    prim_path: &SdfPath,
+    specifier: Option<Specifier>,
+    profile: &EngineeringProfile,
+) -> Result<bool, String> {
     let Some(spec) = specifier else {
         return Ok(false);
     };
@@ -471,10 +578,7 @@ fn matches_boundary(
 
     let type_name = data
         .try_field(prim_path, FieldKey::TypeName.as_str())
-        .map_err(|err| EnrichmentError::LayerIo {
-            path: target.path.clone(),
-            message: format!("failed to read typeName on {prim_path}: {err}"),
-        })?;
+        .map_err(|err| format!("failed to read typeName on {prim_path}: {err}"))?;
     let Some(type_name_str) = value_as_token_or_string(type_name.as_deref()) else {
         return Ok(false);
     };
@@ -490,10 +594,7 @@ fn matches_boundary(
     if !profile.boundary.allowed_kinds.is_empty() {
         let kind = data
             .try_field(prim_path, FieldKey::Kind.as_str())
-            .map_err(|err| EnrichmentError::LayerIo {
-                path: target.path.clone(),
-                message: format!("failed to read kind on {prim_path}: {err}"),
-            })?;
+            .map_err(|err| format!("failed to read kind on {prim_path}: {err}"))?;
         let Some(kind_str) = value_as_token_or_string(kind.as_deref()) else {
             return Ok(false);
         };
@@ -530,12 +631,22 @@ fn read_identity_value(
     attr_path: &SdfPath,
     allowed_types: &[ProfileValueType],
 ) -> Result<Result<String, String>, EnrichmentError> {
+    read_identity_value_from_data(data, attr_path, allowed_types).map_err(|message| {
+        EnrichmentError::LayerIo {
+            path: target.path.clone(),
+            message,
+        }
+    })
+}
+
+pub(crate) fn read_identity_value_from_data(
+    data: &dyn AbstractData,
+    attr_path: &SdfPath,
+    allowed_types: &[ProfileValueType],
+) -> Result<Result<String, String>, String> {
     let value = data
         .try_field(attr_path, FieldKey::Default.as_str())
-        .map_err(|err| EnrichmentError::LayerIo {
-            path: target.path.clone(),
-            message: format!("failed to read attribute default at {attr_path}: {err}"),
-        })?;
+        .map_err(|err| format!("failed to read attribute default at {attr_path}: {err}"))?;
     let Some(value) = value.as_deref() else {
         return Ok(Err(
             "identity attribute has no authored default value".to_owned()
@@ -574,55 +685,64 @@ fn read_optional_display_name(
     let Some(attr_name) = display_attr else {
         return Ok(None);
     };
-    let attr_path =
-        prim_path
-            .append_property(attr_name)
-            .map_err(|err| EnrichmentError::LayerIo {
-                path: target.path.clone(),
-                message: format!("invalid display attribute path on {prim_path}: {err}"),
-            })?;
+    match read_optional_display_name_from_data(data, prim_path, Some(attr_name)).map_err(
+        |message| EnrichmentError::LayerIo {
+            path: target.path.clone(),
+            message,
+        },
+    )? {
+        Ok(name) => Ok(name),
+        Err(reason) => {
+            unqualified_diagnostics.push(EnrichmentDiagnostic::UnqualifiedDisplayAttribute {
+                layer: target.rel_posix.clone(),
+                prim_path: prim_path.as_str().to_owned(),
+                attribute: attr_name.to_owned(),
+                reason,
+            });
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn read_optional_display_name_from_data(
+    data: &dyn AbstractData,
+    prim_path: &SdfPath,
+    display_attr: Option<&str>,
+) -> Result<Result<Option<String>, String>, String> {
+    let Some(attr_name) = display_attr else {
+        return Ok(Ok(None));
+    };
+    let attr_path = prim_path
+        .append_property(attr_name)
+        .map_err(|err| format!("invalid display attribute path on {prim_path}: {err}"))?;
     if data.spec_type(&attr_path) != Some(SpecType::Attribute) {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     let value = data
         .try_field(&attr_path, FieldKey::Default.as_str())
-        .map_err(|err| EnrichmentError::LayerIo {
-            path: target.path.clone(),
-            message: format!("failed to read display attribute at {attr_path}: {err}"),
-        })?;
+        .map_err(|err| format!("failed to read display attribute at {attr_path}: {err}"))?;
     let Some(value) = value.as_deref() else {
-        unqualified_diagnostics.push(EnrichmentDiagnostic::UnqualifiedDisplayAttribute {
-            layer: target.rel_posix.clone(),
-            prim_path: prim_path.as_str().to_owned(),
-            attribute: attr_name.to_owned(),
-            reason: "display attribute has no authored default value".to_owned(),
-        });
-        return Ok(None);
+        return Ok(Err(
+            "display attribute has no authored default value".to_owned()
+        ));
     };
     let raw = match value {
         Value::String(text) => text.as_str(),
         Value::Token(token) => token.as_str(),
         other => {
-            unqualified_diagnostics.push(EnrichmentDiagnostic::UnqualifiedDisplayAttribute {
-                layer: target.rel_posix.clone(),
-                prim_path: prim_path.as_str().to_owned(),
-                attribute: attr_name.to_owned(),
-                reason: format!("unexpected display value type '{}'", ValueKind::from(other)),
-            });
-            return Ok(None);
+            return Ok(Err(format!(
+                "unexpected display value type '{}'",
+                ValueKind::from(other)
+            )));
         }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() || raw.chars().any(char::is_control) {
-        unqualified_diagnostics.push(EnrichmentDiagnostic::UnqualifiedDisplayAttribute {
-            layer: target.rel_posix.clone(),
-            prim_path: prim_path.as_str().to_owned(),
-            attribute: attr_name.to_owned(),
-            reason: "display attribute value is empty or contains control characters".to_owned(),
-        });
-        return Ok(None);
+        return Ok(Err(
+            "display attribute value is empty or contains control characters".to_owned(),
+        ));
     }
-    Ok(Some(trimmed.to_owned()))
+    Ok(Ok(Some(trimmed.to_owned())))
 }
 
 fn record_optional_derived_type(
@@ -634,42 +754,15 @@ fn record_optional_derived_type(
     instance_key: &EntityKey,
     derived_types: &mut BTreeMap<EntityKey, DerivedTypeRecord>,
 ) -> Result<Option<EntityKey>, EnrichmentError> {
-    let Some(type_mapping) = &profile.type_mapping else {
+    let Some((type_eng_key, type_name)) =
+        read_optional_derived_type_from_data(data, prim_path, profile, source_scope).map_err(
+            |message| EnrichmentError::LayerIo {
+                path: target.path.clone(),
+                message,
+            },
+        )?
+    else {
         return Ok(None);
-    };
-    let type_attr_path = prim_path
-        .append_property(type_mapping.type_id_attribute.as_str())
-        .map_err(|err| EnrichmentError::LayerIo {
-            path: target.path.clone(),
-            message: format!("invalid type attribute path on {prim_path}: {err}"),
-        })?;
-    if data.spec_type(&type_attr_path) != Some(SpecType::Attribute) {
-        return Ok(None);
-    }
-    let value = data
-        .try_field(&type_attr_path, FieldKey::Default.as_str())
-        .map_err(|err| EnrichmentError::LayerIo {
-            path: target.path.clone(),
-            message: format!("failed to read type attribute at {type_attr_path}: {err}"),
-        })?;
-    let Some(Value::String(raw_type_id)) = value.as_deref() else {
-        return Ok(None);
-    };
-    if raw_type_id.trim().is_empty() || raw_type_id.chars().any(char::is_control) {
-        return Ok(None);
-    }
-    let Ok(type_eng_key) = EngineeringEntityKey::try_new(
-        source_scope.clone(),
-        profile.source_system.as_str(),
-        EngineeringRole::Type,
-        raw_type_id.as_str(),
-    ) else {
-        return Ok(None);
-    };
-
-    let type_name = match type_mapping.type_name_attribute.as_deref() {
-        Some(attr_name) => read_optional_string_attr(target, data, prim_path, attr_name)?,
-        None => None,
     };
 
     let type_entity_key = type_eng_key.to_entity_key();
@@ -688,29 +781,62 @@ fn record_optional_derived_type(
     Ok(Some(type_entity_key))
 }
 
-fn read_optional_string_attr(
-    target: &OwnedLayerTarget,
+pub(crate) fn read_optional_derived_type_from_data(
+    data: &dyn AbstractData,
+    prim_path: &SdfPath,
+    profile: &EngineeringProfile,
+    source_scope: &SourceDocumentScope,
+) -> Result<Option<(EngineeringEntityKey, Option<String>)>, String> {
+    let Some(type_mapping) = &profile.type_mapping else {
+        return Ok(None);
+    };
+    let type_attr_path = prim_path
+        .append_property(type_mapping.type_id_attribute.as_str())
+        .map_err(|err| format!("invalid type attribute path on {prim_path}: {err}"))?;
+    if data.spec_type(&type_attr_path) != Some(SpecType::Attribute) {
+        return Ok(None);
+    }
+    let value = data
+        .try_field(&type_attr_path, FieldKey::Default.as_str())
+        .map_err(|err| format!("failed to read type attribute at {type_attr_path}: {err}"))?;
+    let Some(raw_type_id) = value_as_token_or_string(value.as_deref()) else {
+        return Ok(None);
+    };
+    if raw_type_id.trim().is_empty() || raw_type_id.chars().any(char::is_control) {
+        return Ok(None);
+    }
+    let Ok(type_eng_key) = EngineeringEntityKey::try_new(
+        source_scope.clone(),
+        profile.source_system.as_str(),
+        EngineeringRole::Type,
+        raw_type_id,
+    ) else {
+        return Ok(None);
+    };
+
+    let type_name = match type_mapping.type_name_attribute.as_deref() {
+        Some(attr_name) => read_optional_string_attr_from_data(data, prim_path, attr_name)?,
+        None => None,
+    };
+
+    Ok(Some((type_eng_key, type_name)))
+}
+
+fn read_optional_string_attr_from_data(
     data: &dyn AbstractData,
     prim_path: &SdfPath,
     attr_name: &str,
-) -> Result<Option<String>, EnrichmentError> {
-    let attr_path =
-        prim_path
-            .append_property(attr_name)
-            .map_err(|err| EnrichmentError::LayerIo {
-                path: target.path.clone(),
-                message: format!("invalid attribute path '{attr_name}' on {prim_path}: {err}"),
-            })?;
+) -> Result<Option<String>, String> {
+    let attr_path = prim_path
+        .append_property(attr_name)
+        .map_err(|err| format!("invalid attribute path '{attr_name}' on {prim_path}: {err}"))?;
     if data.spec_type(&attr_path) != Some(SpecType::Attribute) {
         return Ok(None);
     }
     let value = data
         .try_field(&attr_path, FieldKey::Default.as_str())
-        .map_err(|err| EnrichmentError::LayerIo {
-            path: target.path.clone(),
-            message: format!("failed to read attribute default at {attr_path}: {err}"),
-        })?;
-    let Some(Value::String(text)) = value.as_deref() else {
+        .map_err(|err| format!("failed to read attribute default at {attr_path}: {err}"))?;
+    let Some(text) = value_as_token_or_string(value.as_deref()) else {
         return Ok(None);
     };
     let trimmed = text.trim();

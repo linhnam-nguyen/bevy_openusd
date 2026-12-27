@@ -1,26 +1,27 @@
 //! Pass 1: authored USD layer spec extraction, typed field normalization,
 //! `customData.nemeton` identity validation, and measurement metadata attachment.
 
-use std::collections::{BTreeMap, HashMap};
-use std::str::FromStr;
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use openusd::sdf::{AbstractData, ChildrenKey, FieldKey, Path as SdfPath, SpecType, Specifier};
 use openusd::vt::Value;
 use usd_model::{
-    DependencyEdge, EngineeringEntityKey, EngineeringRole, ExtractionDiagnostic, SemanticProperty,
-    SourceDocumentScope, TechnicalSpecKey, TechnicalSpecKind, TechnicalSpecRecord,
-    TimedValueSample, TypedAuthoredField,
+    DependencyEdge, EngineeringEntityKey, ExtractionDiagnostic, ProfileMigrationEntry,
+    ProfileMigrationMappingStatus, SemanticProperty, TechnicalSpecKey, TechnicalSpecKind,
+    TechnicalSpecRecord, TimedValueSample, TypedAuthoredField,
 };
 
 use crate::config::SemanticConfig;
 use crate::derived::authored_edges::emit_authored_edges;
+use crate::derived::profile_reconcile::{
+    read_authored_nemeton_for_prim, reconcile_layer_prims_with_profile,
+};
 use crate::derived::value::{
     convert_authored_value, decode_text_value, extract_container_targets,
     extract_ordered_path_targets,
 };
 use crate::derived::{DerivedExtractionInput, PLACEHOLDER_DIGEST, ParticipatingLayers};
-use crate::profile::NEMETON_CUSTOM_DATA_KEY;
 
 #[derive(Clone, Debug)]
 pub(super) struct AuthoredIdentityOrigin {
@@ -37,10 +38,11 @@ pub(super) struct AuthoredExtraction {
     pub(super) colliding_keys: BTreeMap<EngineeringEntityKey, String>,
     pub(super) dependencies: Vec<DependencyEdge>,
     pub(super) diagnostics: Vec<ExtractionDiagnostic>,
+    pub(super) migration_entries: Vec<ProfileMigrationEntry>,
 }
 
 #[derive(Default)]
-struct IdentityTracker {
+pub(super) struct IdentityTracker {
     authored_by_origin: BTreeMap<(String, String), EngineeringEntityKey>,
     first_origins: BTreeMap<EngineeringEntityKey, AuthoredIdentityOrigin>,
     colliding_keys: BTreeMap<EngineeringEntityKey, String>,
@@ -55,6 +57,11 @@ pub(super) fn extract_authored_layers(
     let mut identity_tracker = IdentityTracker::default();
     let mut dependencies: Vec<DependencyEdge> = Vec::new();
     let mut diagnostics: Vec<ExtractionDiagnostic> = Vec::new();
+    let mut candidate_layer_migrations: Vec<(bool, Vec<ProfileMigrationEntry>)> = Vec::new();
+
+    let active_profile = input
+        .profile
+        .filter(|profile| profile.supports_engineering_identity());
 
     for layer in layers.iter() {
         let guard = layer
@@ -67,6 +74,7 @@ pub(super) fn extract_authored_layers(
 
         let mut layer_attr_specs_by_prim: BTreeMap<String, Vec<(TechnicalSpecKey, String)>> =
             BTreeMap::new();
+        let mut layer_prim_paths: Vec<SdfPath> = Vec::new();
 
         for path in &spec_paths {
             let Some(raw_spec_type) = data.spec_type(path) else {
@@ -134,10 +142,20 @@ pub(super) fn extract_authored_layers(
                 }
             };
 
-            if matches!(
-                spec_kind,
-                TechnicalSpecKind::Prim | TechnicalSpecKind::Variant
-            ) {
+            if spec_kind == TechnicalSpecKind::Prim {
+                if active_profile.is_some() {
+                    layer_prim_paths.push(path.clone());
+                } else {
+                    inspect_nemeton_custom_data(
+                        &layer.logical_id,
+                        path,
+                        data,
+                        input,
+                        &mut identity_tracker,
+                        &mut diagnostics,
+                    )?;
+                }
+            } else if spec_kind == TechnicalSpecKind::Variant {
                 inspect_nemeton_custom_data(
                     &layer.logical_id,
                     path,
@@ -173,6 +191,19 @@ pub(super) fn extract_authored_layers(
             );
         }
 
+        if let Some(latest_profile) = active_profile {
+            let (explicit_upgrade, layer_entries) = reconcile_layer_prims_with_profile(
+                &layer.logical_id,
+                &layer_prim_paths,
+                data,
+                input,
+                latest_profile,
+                &mut identity_tracker,
+                &mut diagnostics,
+            )?;
+            candidate_layer_migrations.push((explicit_upgrade, layer_entries));
+        }
+
         if !config.nvidia_revit.measurement_mappings.is_empty() {
             attach_authored_measurements(&layer_attr_specs_by_prim, config, &mut technical_specs);
         }
@@ -185,6 +216,30 @@ pub(super) fn extract_authored_layers(
         .filter(|(key, _)| !colliding_keys.contains_key(key))
         .collect();
 
+    let mut migration_entries = Vec::new();
+    for (explicit_upgrade, mut layer_entries) in candidate_layer_migrations {
+        for entry in &mut layer_entries {
+            if entry.status != ProfileMigrationMappingStatus::Unresolved
+                && entry
+                    .current_key
+                    .as_ref()
+                    .is_some_and(|key| colliding_keys.contains_key(key))
+            {
+                entry.status = ProfileMigrationMappingStatus::Unresolved;
+                entry.reason =
+                    "duplicate engineering identity collision under active profile".to_owned();
+            }
+        }
+        let has_non_preserved = layer_entries
+            .iter()
+            .any(|entry| entry.status != ProfileMigrationMappingStatus::Preserved);
+        if explicit_upgrade || has_non_preserved {
+            migration_entries.extend(layer_entries);
+        }
+    }
+    migration_entries.sort();
+    migration_entries.dedup();
+
     Ok(AuthoredExtraction {
         technical_specs,
         authored_identities_by_origin: identity_tracker.authored_by_origin,
@@ -192,6 +247,7 @@ pub(super) fn extract_authored_layers(
         colliding_keys,
         dependencies,
         diagnostics,
+        migration_entries,
     })
 }
 
@@ -528,44 +584,18 @@ fn is_structural_or_top_level_container_field(name: &str) -> bool {
         || name == ChildrenKey::VariantSetChildren.as_str()
 }
 
-fn inspect_nemeton_custom_data(
+pub(super) fn register_identity(
     layer_id: &str,
-    path: &SdfPath,
-    data: &dyn AbstractData,
-    input: &DerivedExtractionInput<'_>,
+    prim_path: &str,
+    eng_key: EngineeringEntityKey,
+    display_name: Option<String>,
+    type_id: Option<String>,
     tracker: &mut IdentityTracker,
     diagnostics: &mut Vec<ExtractionDiagnostic>,
-) -> Result<()> {
-    let prim_path = path.as_str().to_owned();
-    let Some(custom_data) = data
-        .try_field(path, FieldKey::CustomData.as_str())
-        .with_context(|| format!("reading customData at '{prim_path}'"))?
-    else {
-        return Ok(());
-    };
-    let Value::Dictionary(dict) = custom_data.as_ref() else {
-        return Ok(());
-    };
-    let Some(nemeton_raw) = dict.get(NEMETON_CUSTOM_DATA_KEY) else {
-        return Ok(());
-    };
-
-    let layer_scope = input.scope_for_layer(layer_id);
-    let (eng_key, display_name, type_id) = match parse_nemeton_identity(nemeton_raw, layer_scope) {
-        Ok(parsed) => parsed,
-        Err(reason) => {
-            diagnostics.push(ExtractionDiagnostic::InvalidNemetonCustomData {
-                layer_id: layer_id.to_owned(),
-                prim_path,
-                reason,
-            });
-            return Ok(());
-        }
-    };
-
+) {
     tracker
         .authored_by_origin
-        .insert((layer_id.to_owned(), prim_path.clone()), eng_key.clone());
+        .insert((layer_id.to_owned(), prim_path.to_owned()), eng_key.clone());
 
     if let Some(first) = tracker.first_origins.get(&eng_key) {
         if first.layer_id != layer_id || first.prim_path != prim_path {
@@ -574,7 +604,7 @@ fn inspect_nemeton_custom_data(
                 first_layer: first.layer_id.clone(),
                 first_prim_path: first.prim_path.clone(),
                 duplicate_layer: layer_id.to_owned(),
-                duplicate_prim_path: prim_path.clone(),
+                duplicate_prim_path: prim_path.to_owned(),
             });
             tracker.colliding_keys.entry(eng_key).or_insert_with(|| {
                 format!(
@@ -588,60 +618,36 @@ fn inspect_nemeton_custom_data(
             eng_key,
             AuthoredIdentityOrigin {
                 layer_id: layer_id.to_owned(),
-                prim_path,
+                prim_path: prim_path.to_owned(),
                 display_name,
                 type_id,
             },
         );
     }
+}
 
+fn inspect_nemeton_custom_data(
+    layer_id: &str,
+    path: &SdfPath,
+    data: &dyn AbstractData,
+    input: &DerivedExtractionInput<'_>,
+    tracker: &mut IdentityTracker,
+    diagnostics: &mut Vec<ExtractionDiagnostic>,
+) -> Result<()> {
+    let Some(authored) = read_authored_nemeton_for_prim(layer_id, path, data, input, diagnostics)?
+    else {
+        return Ok(());
+    };
+    register_identity(
+        layer_id,
+        path.as_str(),
+        authored.key,
+        authored.display_name,
+        authored.type_id,
+        tracker,
+        diagnostics,
+    );
     Ok(())
-}
-
-fn parse_nemeton_identity(
-    raw: &Value,
-    source_scope: &SourceDocumentScope,
-) -> std::result::Result<(EngineeringEntityKey, Option<String>, Option<String>), String> {
-    let Value::Dictionary(nemeton) = raw else {
-        return Err("customData.nemeton must be a dictionary".to_owned());
-    };
-    let id = read_required_nemeton_text(nemeton, "id")
-        .ok_or_else(|| "customData.nemeton.id must be a non-empty string or token".to_owned())?;
-    let source = read_required_nemeton_text(nemeton, "source").ok_or_else(|| {
-        "customData.nemeton.source must be a non-empty string or token".to_owned()
-    })?;
-    let role_text = read_required_nemeton_text(nemeton, "role")
-        .ok_or_else(|| "customData.nemeton.role must be \"instance\" or \"type\"".to_owned())?;
-    let role = EngineeringRole::from_str(&role_text).map_err(|err| err.to_string())?;
-    let display_name = match nemeton.get("name") {
-        None => None,
-        Some(value) => Some(read_nemeton_string_or_token(value).ok_or_else(|| {
-            "customData.nemeton.name must be a non-empty string or token".to_owned()
-        })?),
-    };
-    let type_id = match nemeton.get("type_id") {
-        None => None,
-        Some(value) => Some(read_nemeton_string_or_token(value).ok_or_else(|| {
-            "customData.nemeton.type_id must be a non-empty string or token".to_owned()
-        })?),
-    };
-    let eng_key = EngineeringEntityKey::try_new(source_scope.clone(), source, role, id)
-        .map_err(|err| err.to_string())?;
-    Ok((eng_key, display_name, type_id))
-}
-
-fn read_required_nemeton_text(dict: &HashMap<String, Value>, key: &str) -> Option<String> {
-    dict.get(key).and_then(read_nemeton_string_or_token)
-}
-
-fn read_nemeton_string_or_token(value: &Value) -> Option<String> {
-    let raw = match value {
-        Value::String(text) => text.as_str(),
-        Value::Token(token) => token.as_str(),
-        _ => return None,
-    };
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn attach_authored_measurements(

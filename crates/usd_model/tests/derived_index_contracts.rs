@@ -783,6 +783,8 @@ fn derived_semantic_index_round_trips_and_enforces_lookups_provenance_and_collis
             prim_path: "/World/Site1/PumpB".to_owned(),
             reason: "type metadata omitted on secondary export".to_owned(),
         }],
+        migration_entries: Vec::new(),
+        prior_profile_hash: None,
     };
 
     // JSON round-trip preserves all maps with struct keys deterministically.
@@ -974,6 +976,8 @@ fn derived_semantic_index_deserialization_rejects_duplicate_map_keys() {
         physical_occurrences: BTreeMap::new(),
         dependencies: Vec::new(),
         diagnostics: Vec::new(),
+        migration_entries: Vec::new(),
+        prior_profile_hash: None,
     };
 
     let mut value = serde_json::to_value(&index).expect("serialize DerivedSemanticIndex");

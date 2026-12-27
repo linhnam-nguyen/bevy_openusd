@@ -246,6 +246,7 @@ fn extract_from_usda_file(
         revision_id: revision_id.to_owned(),
         is_dirty_working,
         profile: None,
+        prior_profile_hash: None,
         logical_root_dir: path.parent().map(Path::to_path_buf),
         layer_source_scopes: BTreeMap::new(),
         placement_prefix: Vec::new(),
