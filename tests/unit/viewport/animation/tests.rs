@@ -252,3 +252,242 @@ fn cached_handoff_preserves_paused_nonzero_playhead() {
         viewport_protocol::TimelinePlaybackReadiness::CanonicalReady
     );
 }
+
+fn bridge_playback_app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::input::InputPlugin,
+        bevy::asset::AssetPlugin::default(),
+        bevy::transform::TransformPlugin,
+    ));
+    app.init_resource::<Assets<Shader>>();
+    app.init_resource::<Assets<Mesh>>();
+    app.init_resource::<Assets<Image>>();
+    app.init_resource::<Assets<StandardMaterial>>();
+    app.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
+    app.init_resource::<Assets<crate::viewport::rendering::scene::SectionClipMaterial>>();
+    let config = crate::app::composition::GenericViewportConfig {
+        asset_path: String::new(),
+        asset_root: std::path::PathBuf::from("assets"),
+        fps: 60,
+        benchmark_mesh_profile: false,
+        skip_initial_stage_load: true,
+    };
+    crate::app::composition::configure_generic_viewport_core(&mut app, &config);
+    app.add_plugins(crate::api::ViewportBridgePlugin);
+    app.insert_resource(ProjectionBudget::unlimited());
+    app
+}
+
+fn joint_world_poses(app: &mut App) -> Vec<(String, Transform, GlobalTransform)> {
+    let world = app.world_mut();
+    let mut query = world.query::<(&usd_bevy::route::skel::UsdJoint, &Transform, &GlobalTransform)>();
+    let mut poses: Vec<_> = query
+        .iter(world)
+        .map(|(joint, transform, global)| (joint.path.clone(), *transform, *global))
+        .collect();
+    poses.sort_by(|a, b| a.0.cmp(&b.0));
+    poses
+}
+
+fn drain_outbox(app: &mut App) -> Vec<viewport_protocol::ViewportEventEnvelope> {
+    std::iter::from_fn(|| {
+        app.world_mut()
+            .resource_mut::<crate::api::ViewportEventOutbox>()
+            .pop()
+    })
+    .collect()
+}
+
+#[test]
+fn paused_viewport_seek_updates_hummingbird_joints_same_frame_and_rejects_invalid_seeks() {
+    use viewport_protocol::{TimelinePlaybackReadiness, ViewportCommand, ViewportEvent};
+
+    let mut app = bridge_playback_app();
+    app.world_mut()
+        .insert_non_send(LiveStage::new(open_stage(&asset_path("hummingbird.usdz"))));
+    settle(&mut app);
+    app.update();
+    let _ = drain_outbox(&mut app);
+
+    let (start, end, fps, duration) = {
+        let clock = app.world().resource::<UsdStageTime>();
+        assert_eq!(
+            clock.playback_readiness,
+            TimelinePlaybackReadiness::CanonicalReady
+        );
+        (
+            clock.start_time_code,
+            clock.end_time_code,
+            clock.time_codes_per_second,
+            clock.duration_seconds(),
+        )
+    };
+    assert!(duration > 0.0, "hummingbird must expose positive duration");
+
+    let pause_id = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::SetPlayback { playing: false });
+    app.update();
+    assert!(!app.world().resource::<UsdStageTime>().playing);
+    let pause_events = drain_outbox(&mut app);
+    assert!(pause_events.iter().any(|env| {
+        env.request_id.as_deref() == Some(pause_id.as_str())
+            && matches!(
+                env.event,
+                ViewportEvent::TimelineChanged { ref timeline } if !timeline.playing
+            )
+    }));
+
+    let seek_start_id = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek { seconds: 0.0 });
+    app.update();
+    assert_eq!(app.world().resource::<UsdStageTime>().seconds, 0.0);
+    assert!(
+        (app.world().resource::<usd_bevy::StageTime>().current - start).abs() < 1e-6,
+        "paused seek to start must update StageTime on the same frame"
+    );
+    let start_events = drain_outbox(&mut app);
+    assert!(start_events.iter().any(|env| {
+        env.request_id.as_deref() == Some(seek_start_id.as_str())
+            && matches!(
+                env.event,
+                ViewportEvent::TimelineChanged { ref timeline }
+                    if (timeline.seconds - 0.0).abs() < 1e-6 && !timeline.playing
+            )
+    }));
+    let poses_at_start = joint_world_poses(&mut app);
+    assert!(
+        !poses_at_start.is_empty(),
+        "hummingbird must spawn usd_bevy::route::skel::UsdJoint entities"
+    );
+
+    let mid_seconds = duration * 0.5;
+    let expected_mid_tc = start + mid_seconds * fps;
+    let seek_mid_id = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek {
+            seconds: mid_seconds,
+        });
+    app.update();
+    assert!(!app.world().resource::<UsdStageTime>().playing);
+    assert!((app.world().resource::<UsdStageTime>().seconds - mid_seconds).abs() < 1e-6);
+    assert!(
+        (app.world().resource::<usd_bevy::StageTime>().current - expected_mid_tc).abs() < 1e-6,
+        "paused forward seek must update StageTime on the exact same frame"
+    );
+    let mid_events = drain_outbox(&mut app);
+    assert!(mid_events.iter().any(|env| {
+        env.request_id.as_deref() == Some(seek_mid_id.as_str())
+            && matches!(
+                env.event,
+                ViewportEvent::TimelineChanged { ref timeline }
+                    if (timeline.seconds - mid_seconds).abs() < 1e-6
+            )
+    }));
+    let poses_at_mid = joint_world_poses(&mut app);
+    let any_local_changed = poses_at_start.iter().zip(poses_at_mid.iter()).any(
+        |((_, start_t, _), (_, mid_t, _))| start_t != mid_t,
+    );
+    let any_global_changed = poses_at_start.iter().zip(poses_at_mid.iter()).any(
+        |((_, _, start_g), (_, _, mid_g))| start_g.translation().distance(mid_g.translation()) > 1e-4,
+    );
+    assert!(
+        any_local_changed && any_global_changed,
+        "paused forward seek must resample joint local and propagated global transforms on the same frame"
+    );
+
+    let _ = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek { seconds: 0.0 });
+    app.update();
+    assert!(
+        (app.world().resource::<usd_bevy::StageTime>().current - start).abs() < 1e-6,
+        "paused backward seek must return StageTime to start on the same frame"
+    );
+    let poses_returned = joint_world_poses(&mut app);
+    let max_drift = poses_at_start
+        .iter()
+        .zip(poses_returned.iter())
+        .map(|((_, _, start_g), (_, _, back_g))| {
+            start_g.translation().distance(back_g.translation())
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_drift < 1e-4,
+        "paused backward seek to 0.0 must restore start pose (max_drift={max_drift})"
+    );
+    let _ = drain_outbox(&mut app);
+
+    let _ = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek {
+            seconds: duration + 25.0,
+        });
+    app.update();
+    assert!((app.world().resource::<UsdStageTime>().seconds - duration).abs() < 1e-6);
+    assert!((app.world().resource::<usd_bevy::StageTime>().current - end).abs() < 1e-6);
+    let _ = drain_outbox(&mut app);
+
+    let _ = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek { seconds: -4.0 });
+    app.update();
+    assert_eq!(app.world().resource::<UsdStageTime>().seconds, 0.0);
+    let _ = drain_outbox(&mut app);
+
+    let nan_id = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek { seconds: f64::NAN });
+    let inf_id = app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek {
+            seconds: f64::INFINITY,
+        });
+    app.update();
+    let invalid_events = drain_outbox(&mut app);
+    assert!(invalid_events.iter().any(|env| {
+        env.request_id.as_deref() == Some(nan_id.as_str())
+            && matches!(env.event, ViewportEvent::CommandRejected { .. })
+    }));
+    assert!(invalid_events.iter().any(|env| {
+        env.request_id.as_deref() == Some(inf_id.as_str())
+            && matches!(env.event, ViewportEvent::CommandRejected { .. })
+    }));
+    assert_eq!(app.world().resource::<UsdStageTime>().seconds, 0.0);
+
+    let mut static_app = bridge_playback_app();
+    static_app
+        .world_mut()
+        .insert_non_send(LiveStage::new(open_stage(&stage_path("hierarchy.usda"))));
+    settle(&mut static_app);
+    static_app.update();
+    let _ = drain_outbox(&mut static_app);
+    assert_eq!(
+        static_app
+            .world()
+            .resource::<UsdStageTime>()
+            .playback_readiness,
+        TimelinePlaybackReadiness::NoPlayableAnimation
+    );
+    let static_seek_id = static_app
+        .world_mut()
+        .resource_mut::<crate::api::ViewportCommandInbox>()
+        .send(ViewportCommand::Seek { seconds: 0.5 });
+    static_app.update();
+    let static_events = drain_outbox(&mut static_app);
+    assert!(static_events.iter().any(|env| {
+        env.request_id.as_deref() == Some(static_seek_id.as_str())
+            && matches!(env.event, ViewportEvent::CommandRejected { .. })
+    }));
+}

@@ -61,7 +61,8 @@ use bevy::prelude::*;
 
 use crate::prim_ref::SemanticEntityIndex;
 use crate::route::{SchemaRegistry, StageTime};
-use animation::{SampledTime, resample_animation_system};
+use animation::SampledTime;
+pub use animation::resample_animation_system;
 use progressive::project_on_load_system;
 use system::{
     AppliedPurposes, apply_display_purposes_system, drain_stage_changes_system,

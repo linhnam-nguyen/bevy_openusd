@@ -37,7 +37,7 @@ pub(super) fn prim_is_animated(stage: &Stage, path: &openusd::sdf::Path) -> bool
 }
 
 /// Sample the pre-bound consumers when time or visual composition changes.
-pub(super) fn resample_animation_system(world: &mut World) {
+pub fn resample_animation_system(world: &mut World) {
     let Some(context) = world
         .get_non_send::<LiveStage>()
         .map(LiveStage::visual_context_id)

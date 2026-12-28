@@ -143,6 +143,51 @@ pub(crate) fn tick_stage_time(
     stage_time.current = clock.current_time_code();
 }
 
+/// Synchronizes `StageTime` and resamples live animation on the same frame when
+/// `ViewportBridgeSet::ApplyCommands` updates `UsdStageTime` (for example via a
+/// paused or playing `ViewportCommand::Seek`) after `LiveStageSet::Animation`.
+pub(crate) fn sync_stage_time_after_commands(world: &mut World) {
+    if world
+        .contains_resource::<crate::viewport::rendering::residency::activation_preview::WarmScenePreview>()
+    {
+        return;
+    }
+    let Some((stage_identity, session_id)) = world
+        .get_non_send::<LiveStage>()
+        .map(|stage| (stage.stage_identity(), stage.session_id()))
+    else {
+        return;
+    };
+    if world
+        .get_resource::<ProgressiveProjectionState>()
+        .is_some_and(|state| {
+            state.session_id() != Some(session_id)
+                || state.readiness() != ProjectionReadiness::Ready
+        })
+    {
+        return;
+    }
+    let Some(desired_time_code) = world.get_resource::<UsdStageTime>().and_then(|clock| {
+        (clock.initialized
+            && clock.stage_identity() == Some(stage_identity)
+            && clock.playback_readiness == TimelinePlaybackReadiness::CanonicalReady)
+            .then(|| clock.current_time_code())
+            .filter(|time_code| time_code.is_finite())
+    }) else {
+        return;
+    };
+    let needs_resample = world
+        .get_resource::<StageTime>()
+        .is_some_and(|stage_time| stage_time.current != desired_time_code);
+    if !needs_resample {
+        return;
+    }
+    if let Some(mut stage_time) = world.get_resource_mut::<StageTime>() {
+        stage_time.current = desired_time_code;
+    }
+    usd_bevy::live::resample_animation_system(world);
+}
+
 pub(crate) fn advance_looping_playback(clock: &mut UsdStageTime, delta_seconds: f64) {
     if !clock.playing || !delta_seconds.is_finite() || delta_seconds < 0.0 {
         return;

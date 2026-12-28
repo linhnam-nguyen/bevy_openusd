@@ -20,6 +20,9 @@ pub(crate) fn configure(app: &mut App) {
                 .after(LiveStageSet::Reconcile)
                 .before(LiveStageSet::Animation)
                 .before(ViewportBridgeSet::PublishStageLoadState),
+            systems::sync_stage_time_after_commands
+                .after(ViewportBridgeSet::ApplyCommands)
+                .before(ViewportBridgeSet::PublishStageLoadState),
             crate::viewport::rendering::residency::activation_preview::WarmScenePreview::update_cached_playback
                 .after(ViewportBridgeSet::ApplyCommands)
                 .before(ViewportBridgeSet::PublishStageLoadState),

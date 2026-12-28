@@ -39,8 +39,9 @@ use crate::viewport::rendering::sampling::{DlssProviderPlugin, SamplingCoordinat
 use crate::viewport::rendering::scene::{
     HideMeshesFlag, SceneAnchorIndex, SectionClipMaterial, SelectedPrim, SelectedTargets,
     SelectionOutlinePlugin, SelectionOutlineState, ShowJointGizmosFlag, SkeletonGizmos,
-    SolariCapabilityPlugin, hide_meshes_on_startup, setup_skeleton_gizmos_on_top,
-    sync_selected_instance_identity, sync_selected_renderable_projection, sync_selection_outlines,
+    SolariCapabilityPlugin, draw_joint_gizmos, hide_meshes_on_startup,
+    setup_skeleton_gizmos_on_top, sync_selected_instance_identity,
+    sync_selected_renderable_projection, sync_selection_outlines,
 };
 use crate::viewport::stage::{
     LoadRequest, LoaderTuning, ReloadRequest, RequestedAsset, Spawned, StageInfo,
@@ -297,7 +298,15 @@ pub(crate) fn configure_generic_viewport_render(app: &mut App) {
                 .after(sync_selected_renderable_projection),
         )
         .init_gizmo_group::<SkeletonGizmos>()
-        .add_systems(Startup, setup_skeleton_gizmos_on_top);
+        .add_systems(Startup, setup_skeleton_gizmos_on_top)
+        .add_systems(
+            PostUpdate,
+            draw_joint_gizmos
+                .after(bevy::transform::TransformSystems::Propagate)
+                .after(
+                    usd_bevy::route::xform::propagation::propagate_usd_affine_transforms_system,
+                ),
+        );
 }
 
 /// Installs the full generic USD viewport (render + core) without Project,

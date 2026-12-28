@@ -19,23 +19,20 @@ pub(crate) fn setup_skeleton_gizmos_on_top(mut store: ResMut<GizmoConfigStore>) 
     cfg.depth_bias = -1.0;
 }
 
-/// Draw bone gizmos for every UsdSkel skeleton in the scene: a line
-/// from each `UsdJoint` to each of its `UsdJoint` children. Drives
-/// off `DisplayToggles.show_skeleton` (UI toggle + B hotkey) — and
-/// also stays on whenever the legacy `BEVY_OPENUSD_JOINT_GIZMOS`
-/// env var is set, in which case we additionally drop a green
-/// sphere at every joint origin (the env-var path is the engine
-/// debug view; the toggle path is what users actually want).
-/// Draws the skeleton hierarchy when the skeleton overlay is enabled.
+/// Draws bone gizmos for every UsdSkel skeleton in the scene: a line from each
+/// [`usd_bevy::route::skel::UsdJoint`] to each of its joint children. Drives
+/// off `DisplayToggles.show_skeleton` (UI toggle + `B` hotkey) and also stays
+/// active whenever `BEVY_OPENUSD_JOINT_GIZMOS` is set, in which case a sphere
+/// is drawn at every joint origin.
 pub(crate) fn draw_joint_gizmos(
     mut gizmos: Gizmos<SkeletonGizmos>,
-    joints: Query<(&GlobalTransform, Option<&Children>), With<usd_bevy::prim_ref::UsdJoint>>,
-    children_q: Query<&GlobalTransform, With<usd_bevy::prim_ref::UsdJoint>>,
-    flag: Res<ShowJointGizmosFlag>,
+    joints: Query<(&GlobalTransform, Option<&Children>), With<usd_bevy::route::skel::UsdJoint>>,
+    children_q: Query<&GlobalTransform, With<usd_bevy::route::skel::UsdJoint>>,
+    flag: Option<Res<ShowJointGizmosFlag>>,
     toggles: Res<DisplayToggles>,
 ) {
-    let want_bones = toggles.show_skeleton || flag.0;
-    let want_spheres = flag.0;
+    let want_spheres = flag.as_deref().is_some_and(|flag| flag.0);
+    let want_bones = toggles.show_skeleton || want_spheres;
     if !want_bones {
         return;
     }

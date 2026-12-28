@@ -394,3 +394,260 @@ fn product_visual_compatibility_blocks_packed_instancing_and_solari_during_compa
         "exiting comparison must restore Solari ray-traced eligibility"
     );
 }
+
+fn generic_viewport_with_gizmos_app(config: &GenericViewportConfig) -> App {
+    let mut app = minimal_host_app();
+    app.add_plugins((bevy::transform::TransformPlugin, bevy::gizmos::GizmoPlugin));
+    app.add_message::<bevy::picking::backend::PointerHits>();
+    app.init_resource::<bevy::picking::hover::HoverMap>();
+    app.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
+    configure_generic_viewport(&mut app, config);
+    app
+}
+
+#[test]
+fn skeleton_overlay_draws_hummingbird_bones_and_handles_toggle_and_static_scenes() {
+    use std::any::TypeId;
+
+    use bevy::gizmos::{GizmoAsset, GizmoHandles};
+    use openusd::usd::Stage;
+    use usd_bevy::{LiveStage, ProjectionBudget, ProjectionReadiness};
+    use viewport_protocol::{OverlayKind, ViewportCommand};
+
+    fn skeleton_bone_positions(app: &App) -> Option<Vec<Vec3>> {
+        let handles = app.world().resource::<GizmoHandles>();
+        let handle = handles.handles().get(&TypeId::of::<SkeletonGizmos>())?.as_ref()?;
+        let assets = app.world().resource::<Assets<GizmoAsset>>();
+        Some(assets.get(handle)?.buffer().list_positions.clone())
+    }
+
+    fn settle_projection(app: &mut App) {
+        for _ in 0..512 {
+            app.update();
+            if app
+                .world()
+                .resource::<usd_bevy::ProgressiveProjectionState>()
+                .readiness()
+                == ProjectionReadiness::Ready
+            {
+                app.update();
+                return;
+            }
+        }
+        panic!("projection did not settle");
+    }
+
+    let config = GenericViewportConfig {
+        asset_path: String::new(),
+        asset_root: PathBuf::from("assets"),
+        fps: 60,
+        benchmark_mesh_profile: false,
+        skip_initial_stage_load: true,
+    };
+    let mut app = generic_viewport_with_gizmos_app(&config);
+    app.add_plugins(ViewportBridgePlugin);
+    app.insert_resource(ProjectionBudget::unlimited());
+
+    let hummingbird_path = usd_support::resolve_asset_path("external/hummingbird.usdz");
+    let hummingbird_stage = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .open(hummingbird_path.to_str().expect("valid asset path"))
+        .expect("hummingbird opens");
+    app.world_mut()
+        .insert_non_send(LiveStage::new(hummingbird_stage));
+    settle_projection(&mut app);
+
+    let (depth_bias, _) = app
+        .world()
+        .resource::<bevy::gizmos::config::GizmoConfigStore>()
+        .config::<SkeletonGizmos>();
+    assert_eq!(
+        depth_bias.depth_bias, -1.0,
+        "SkeletonGizmos must render on top of skinned meshes"
+    );
+    assert!(
+        skeleton_bone_positions(&app).is_none(),
+        "skeleton gizmos must be empty while show_skeleton is disabled"
+    );
+
+    let _ = app
+        .world_mut()
+        .resource_mut::<ViewportCommandInbox>()
+        .send(ViewportCommand::SetOverlay {
+            overlay: OverlayKind::Skeleton,
+            enabled: true,
+        });
+    app.update();
+    assert!(app.world().resource::<DisplayToggles>().show_skeleton);
+    let enabled_positions = skeleton_bone_positions(&app)
+        .expect("enabled skeleton overlay must emit bone segments for hummingbird");
+    assert!(
+        enabled_positions.len() >= 2 && enabled_positions.len() % 2 == 0,
+        "bone gizmo buffer must contain non-empty line-list endpoint pairs (len={})",
+        enabled_positions.len()
+    );
+    assert!(
+        enabled_positions.iter().all(|p| p.is_finite()),
+        "all bone gizmo endpoints must be finite"
+    );
+
+    let duration = app.world().resource::<UsdStageTime>().duration_seconds();
+    let _ = app
+        .world_mut()
+        .resource_mut::<ViewportCommandInbox>()
+        .send(ViewportCommand::SetPlayback { playing: false });
+    let _ = app
+        .world_mut()
+        .resource_mut::<ViewportCommandInbox>()
+        .send(ViewportCommand::Seek { seconds: 0.0 });
+    app.update();
+    let bones_at_start =
+        skeleton_bone_positions(&app).expect("skeleton bones drawn at paused start");
+
+    let _ = app
+        .world_mut()
+        .resource_mut::<ViewportCommandInbox>()
+        .send(ViewportCommand::Seek {
+            seconds: duration * 0.5,
+        });
+    app.update();
+    let bones_at_mid =
+        skeleton_bone_positions(&app).expect("skeleton bones drawn at paused midpoint");
+    assert_eq!(bones_at_start.len(), bones_at_mid.len());
+    let max_bone_delta = bones_at_start
+        .iter()
+        .zip(bones_at_mid.iter())
+        .map(|(a, b)| a.distance(*b))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_bone_delta > 1e-4,
+        "skeleton bone gizmos must reflect paused seek pose on the exact same frame (delta={max_bone_delta})"
+    );
+
+    let _ = app
+        .world_mut()
+        .resource_mut::<ViewportCommandInbox>()
+        .send(ViewportCommand::SetOverlay {
+            overlay: OverlayKind::Skeleton,
+            enabled: false,
+        });
+    app.update();
+    assert!(!app.world().resource::<DisplayToggles>().show_skeleton);
+    assert!(
+        skeleton_bone_positions(&app).is_none(),
+        "disabling skeleton overlay must clear bone gizmos"
+    );
+
+    let mut static_app = generic_viewport_with_gizmos_app(&config);
+    static_app.add_plugins(ViewportBridgePlugin);
+    static_app.insert_resource(ProjectionBudget::unlimited());
+
+    let static_path = usd_support::resolve_fixture_path("hierarchy.usda");
+    let static_stage = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .open(static_path.to_str().expect("valid fixture path"))
+        .expect("hierarchy opens");
+    static_app
+        .world_mut()
+        .insert_non_send(LiveStage::new(static_stage));
+    settle_projection(&mut static_app);
+    let _ = static_app
+        .world_mut()
+        .resource_mut::<ViewportCommandInbox>()
+        .send(ViewportCommand::SetOverlay {
+            overlay: OverlayKind::Skeleton,
+            enabled: true,
+        });
+    static_app.update();
+    assert!(
+        skeleton_bone_positions(&static_app).is_none(),
+        "0-joint static scene must emit zero bone segments without panicking"
+    );
+}
+
+#[test]
+fn configure_generic_viewport_render_schedules_skeleton_gizmos_in_post_update() {
+    use std::any::TypeId;
+
+    use bevy::ecs::hierarchy::ChildOf;
+    use bevy::gizmos::{GizmoAsset, GizmoHandles};
+    use usd_bevy::route::skel::UsdJoint;
+
+    let config = GenericViewportConfig {
+        asset_path: String::new(),
+        asset_root: PathBuf::from("assets"),
+        fps: 60,
+        benchmark_mesh_profile: false,
+        skip_initial_stage_load: true,
+    };
+    let mut app = generic_viewport_with_gizmos_app(&config);
+
+    let parent = app
+        .world_mut()
+        .spawn((
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            UsdJoint {
+                skeleton_path: "/Skel".to_owned(),
+                path: "root".to_owned(),
+                index: 0,
+            },
+        ))
+        .id();
+    let child = app
+        .world_mut()
+        .spawn((
+            Transform::from_xyz(0.0, 2.0, 0.0),
+            UsdJoint {
+                skeleton_path: "/Skel".to_owned(),
+                path: "root/tip".to_owned(),
+                index: 1,
+            },
+            ChildOf(parent),
+        ))
+        .id();
+
+    app.world_mut().resource_mut::<DisplayToggles>().show_skeleton = true;
+    app.update();
+
+    let (cfg, _) = app
+        .world()
+        .resource::<bevy::gizmos::config::GizmoConfigStore>()
+        .config::<SkeletonGizmos>();
+    assert_eq!(cfg.depth_bias, -1.0);
+
+    let read_positions = |app: &App| -> Option<Vec<Vec3>> {
+        let handles = app.world().resource::<GizmoHandles>();
+        let handle = handles.handles().get(&TypeId::of::<SkeletonGizmos>())?.as_ref()?;
+        Some(
+            app.world()
+                .resource::<Assets<GizmoAsset>>()
+                .get(handle)?
+                .buffer()
+                .list_positions
+                .clone(),
+        )
+    };
+    assert_eq!(
+        read_positions(&app),
+        Some(vec![Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0)]),
+        "configure_generic_viewport_render must draw UsdJoint bones in PostUpdate"
+    );
+
+    app.world_mut()
+        .get_mut::<Transform>(child)
+        .expect("child transform")
+        .translation = Vec3::new(3.0, 4.0, 5.0);
+    app.update();
+    assert_eq!(
+        read_positions(&app),
+        Some(vec![Vec3::ZERO, Vec3::new(3.0, 4.0, 5.0)]),
+        "PostUpdate draw_joint_gizmos must reflect current-frame Transform updates without 1-frame lag"
+    );
+
+    app.world_mut().resource_mut::<DisplayToggles>().show_skeleton = false;
+    app.update();
+    assert!(
+        read_positions(&app).is_none(),
+        "disabling show_skeleton must stop drawing bone segments"
+    );
+}
