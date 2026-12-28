@@ -597,11 +597,11 @@ fn command_applies_python_isolation_env_only_when_prefix_present() {
 
     let python = command(
         Path::new("python"),
-        &["-I", "-m", "usd_convert_cad"],
+        &["-I", "-X", "utf8", "-m", "usd_convert_cad"],
         temp.path(),
     );
     let args: Vec<_> = python.get_args().collect();
-    assert_eq!(args, vec!["-I", "-m", "usd_convert_cad"]);
+    assert_eq!(args, vec!["-I", "-X", "utf8", "-m", "usd_convert_cad"]);
     let python_envs: Vec<_> = python.get_envs().collect();
     assert!(
         python_envs

@@ -12,7 +12,10 @@ use super::process::{Cancellation, ProbeError, fingerprint, probe};
 
 const CONFIG_ENV: &str = "USDHUB_IMPORTERS_CONFIG";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
-const PYTHON_MODULE_PREFIX: &[&str] = &["-I", "-m", "usd_convert_cad"];
+/// Isolated CPython invocation prefix for the managed `usd_convert_cad` module.
+/// `-X utf8` must be passed explicitly on the command line because `-I` ignores
+/// `PYTHON*` environment variables including `PYTHONUTF8=1`.
+const PYTHON_MODULE_PREFIX: &[&str] = &["-I", "-X", "utf8", "-m", "usd_convert_cad"];
 
 static MANAGED_CONFIG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
