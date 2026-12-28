@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use bevy::ecs::hierarchy::Children;
+use bevy::math::{Affine3A, DMat4, DVec3};
 use bevy::prelude::*;
+use usd_bevy::UsdPrimRef;
+use usd_bevy::route::xform::{UsdFullLocalAffine, UsdResetXformStack, UsdResidualAffine};
 use viewport_protocol::{CameraSource, SelectionReadModel, ViewportEvent, ViewportEventEnvelope};
 
 use super::commands::VIEWER_BINDING_PENDING;
@@ -20,6 +23,18 @@ use crate::viewport::rendering::scene::{
 };
 use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets};
 use crate::viewport::stage::StageInfo;
+
+type TreeTransformQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Transform,
+        Option<&'static UsdResidualAffine>,
+        Option<&'static UsdFullLocalAffine>,
+        Option<&'static UsdResetXformStack>,
+        Option<&'static UsdPrimRef>,
+    ),
+>;
 
 /// Applies focus and visibility actions after scene anchors have been mapped
 /// to their private Bevy entities. Focus is latest-value work tagged with the
@@ -42,7 +57,7 @@ pub(super) fn apply_tree_commands(
         (&ArcballCamera, Option<&Projection>, Option<&Camera>),
         Without<usd_bevy::UsdCamera>,
     >,
-    transforms: Query<&Transform>,
+    transforms: TreeTransformQuery,
     child_of: Query<Option<&ChildOf>>,
     extents: Query<&usd_bevy::UsdLocalExtent>,
     aabbs: Query<Option<&bevy::camera::primitives::Aabb>>,
@@ -251,37 +266,110 @@ pub(super) fn apply_tree_commands(
                 } else {
                     None
                 };
-                let canonical = if group_bounds.is_some() {
-                    Ok(group_bounds)
+                let preserve_multi_selection = group.is_none()
+                    && selection.0.targets.len() > 1
+                    && selection.0.primary.as_ref() == Some(&target);
+
+                let focus_bounds = if let Some((min, max)) = group_bounds {
+                    EntityFocusBounds::Bounds(min, max)
+                } else if preserve_multi_selection {
+                    let mut union_min = DVec3::splat(f64::INFINITY);
+                    let mut union_max = DVec3::splat(f64::NEG_INFINITY);
+                    let mut found_any = false;
+                    let mut pending_any = false;
+                    let mut canonical_err: Option<&'static str> = None;
+                    for member in &selection.0.targets {
+                        let Some(member_entity) = scene_index.resolve(member) else {
+                            continue;
+                        };
+                        let canonical = live_stage.as_deref().map_or(Ok(None), |stage| {
+                            let unique_prim = member.instance_context.is_none()
+                                && matches!(
+                                    scene_index.resolve_all_by_prim_path(&member.prim_path),
+                                    [only] if *only == member_entity
+                                );
+                            focus_bounds_for_payload(stage, &member.prim_path, unique_prim)
+                        });
+                        match canonical {
+                            Ok(Some((lo, hi))) => {
+                                union_min = union_min.min(lo.as_dvec3());
+                                union_max = union_max.max(hi.as_dvec3());
+                                found_any = true;
+                            }
+                            Ok(None) => match entity_bounds_for_focus(
+                                member_entity,
+                                &transforms,
+                                &child_of,
+                                &extents,
+                                &aabbs,
+                                &meshes,
+                                &children,
+                            ) {
+                                EntityFocusBounds::Bounds(lo, hi) => {
+                                    union_min = union_min.min(lo.as_dvec3());
+                                    union_max = union_max.max(hi.as_dvec3());
+                                    found_any = true;
+                                }
+                                EntityFocusBounds::Point(origin) => {
+                                    union_min = union_min.min(origin.as_dvec3());
+                                    union_max = union_max.max(origin.as_dvec3());
+                                    found_any = true;
+                                }
+                                EntityFocusBounds::Pending => {
+                                    pending_any = true;
+                                }
+                                EntityFocusBounds::Missing => {}
+                            },
+                            Err(reason) => {
+                                canonical_err = Some(reason);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(reason) = canonical_err {
+                        reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                        continue;
+                    }
+                    if pending_any {
+                        EntityFocusBounds::Pending
+                    } else if found_any
+                        && union_min.is_finite()
+                        && union_max.is_finite()
+                        && union_min.cmple(union_max).all()
+                    {
+                        EntityFocusBounds::Bounds(union_min.as_vec3(), union_max.as_vec3())
+                    } else {
+                        EntityFocusBounds::Missing
+                    }
                 } else {
-                    live_stage.as_deref().map_or(Ok(None), |stage| {
+                    let canonical = live_stage.as_deref().map_or(Ok(None), |stage| {
                         let unique_prim = target.instance_context.is_none()
                             && matches!(
                                 scene_index.resolve_all_by_prim_path(&target.prim_path),
                                 [only] if *only == entity
                             );
                         focus_bounds_for_payload(stage, &target.prim_path, unique_prim)
-                    })
-                };
-                let canonical = match canonical {
-                    Ok(bounds) => bounds,
-                    Err(reason) => {
-                        reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
-                        continue;
+                    });
+                    let canonical = match canonical {
+                        Ok(bounds) => bounds,
+                        Err(reason) => {
+                            reject_for_origin(&mut outbox, &origin, request_id, reason.to_owned());
+                            continue;
+                        }
+                    };
+                    if let Some((min, max)) = canonical {
+                        EntityFocusBounds::Bounds(min, max)
+                    } else {
+                        entity_bounds_for_focus(
+                            entity,
+                            &transforms,
+                            &child_of,
+                            &extents,
+                            &aabbs,
+                            &meshes,
+                            &children,
+                        )
                     }
-                };
-                let focus_bounds = if let Some((min, max)) = canonical {
-                    EntityFocusBounds::Bounds(min, max)
-                } else {
-                    entity_bounds_for_focus(
-                        entity,
-                        &transforms,
-                        &child_of,
-                        &extents,
-                        &aabbs,
-                        &meshes,
-                        &children,
-                    )
                 };
                 let Some(active_projection) = projection else {
                     reject_for_origin(
@@ -300,7 +388,7 @@ pub(super) fn apply_tree_commands(
                 let intent = match focus_bounds {
                     EntityFocusBounds::Bounds(min, max) => FramingIntent::Bounds { min, max },
                     EntityFocusBounds::Point(origin) => FramingIntent::Point(origin),
-                    EntityFocusBounds::Pending | EntityFocusBounds::Missing => {
+                    EntityFocusBounds::Pending => {
                         // A Mesh3d can exist for a frame before Bevy has produced
                         // its Aabb. Preserve the command and retry next frame so
                         // the camera never commits to the prim origin as a fake
@@ -318,6 +406,18 @@ pub(super) fn apply_tree_commands(
                             stage_generation,
                         });
                         break;
+                    }
+                    EntityFocusBounds::Missing => {
+                        reject_for_origin(
+                            &mut outbox,
+                            &origin,
+                            request_id,
+                            format!(
+                                "target {} has no frameable geometry or transform",
+                                target.prim_path
+                            ),
+                        );
+                        continue;
                     }
                 };
                 let fit = match frame_intent_for_camera(
@@ -375,7 +475,7 @@ pub(super) fn apply_tree_commands(
                 if let Some(mount) = camera_mount.as_deref_mut() {
                     *mount = CameraMount::Arcball;
                 }
-                if group.is_none() {
+                if group.is_none() && !preserve_multi_selection {
                     selected.0 = Some(entity);
                     selection
                         .replace(SelectionReadModel::from_legacy_target(Some(target.clone())))
@@ -408,7 +508,7 @@ pub(super) fn apply_tree_commands(
                         },
                     ));
                 }
-                if group.is_none() {
+                if group.is_none() && !preserve_multi_selection {
                     emit_selection_delta(request_id.clone(), &selection, &mut outbox);
                 }
                 outbox.push(ViewportEventEnvelope::new(
@@ -703,7 +803,7 @@ fn set_subtree_visibility_for_roots(
 #[allow(clippy::too_many_arguments)]
 fn strict_group_bounds(
     root: Entity,
-    transforms: &Query<&Transform>,
+    transforms: &TreeTransformQuery,
     child_of: &Query<Option<&ChildOf>>,
     extents: &Query<&usd_bevy::UsdLocalExtent>,
     aabbs: &Query<Option<&bevy::camera::primitives::Aabb>>,
@@ -712,8 +812,8 @@ fn strict_group_bounds(
     seen: &mut HashSet<Entity>,
     budget: &mut usize,
 ) -> Result<(Vec3, Vec3), &'static str> {
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = DVec3::splat(f64::NEG_INFINITY);
     let mut stack = vec![root];
     seen.clear();
     while let Some(entity) = stack.pop() {
@@ -756,13 +856,13 @@ fn strict_group_bounds(
             if !matrix.is_finite() {
                 return Err("Hierarchy focus transform invalid");
             }
-            let mut local_min = Vec3::splat(f32::INFINITY);
-            let mut local_max = Vec3::splat(f32::NEG_INFINITY);
+            let mut local_min = DVec3::splat(f64::INFINITY);
+            let mut local_max = DVec3::splat(f64::NEG_INFINITY);
             for i in 0..8 {
-                let p = matrix.transform_point3(Vec3::new(
-                    if i & 1 == 0 { lo.x } else { hi.x },
-                    if i & 2 == 0 { lo.y } else { hi.y },
-                    if i & 4 == 0 { lo.z } else { hi.z },
+                let p = matrix.transform_point3(DVec3::new(
+                    f64::from(if i & 1 == 0 { lo.x } else { hi.x }),
+                    f64::from(if i & 2 == 0 { lo.y } else { hi.y }),
+                    f64::from(if i & 4 == 0 { lo.z } else { hi.z }),
                 ));
                 if !p.is_finite() {
                     return Err("Hierarchy focus transformed bounds invalid");
@@ -782,10 +882,12 @@ fn strict_group_bounds(
             stack.extend(descendants.iter());
         }
     }
-    if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+    let min_f32 = min.as_vec3();
+    let max_f32 = max.as_vec3();
+    if !min_f32.is_finite() || !max_f32.is_finite() || !min_f32.cmple(max_f32).all() {
         return Err("Hierarchy focus member has no qualified bounds");
     }
-    Ok((min, max))
+    Ok((min_f32, max_f32))
 }
 
 enum EntityFocusBounds {
@@ -799,15 +901,15 @@ enum EntityFocusBounds {
 /// delegating framing to the shared viewport camera policy.
 fn entity_bounds_for_focus(
     root: Entity,
-    transforms: &Query<&Transform>,
+    transforms: &TreeTransformQuery,
     child_of: &Query<Option<&ChildOf>>,
     extents: &Query<&usd_bevy::UsdLocalExtent>,
     aabbs: &Query<Option<&bevy::camera::primitives::Aabb>>,
     meshes: &Query<Option<&Mesh3d>>,
     children: &Query<&Children>,
 ) -> EntityFocusBounds {
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = DVec3::splat(f64::NEG_INFINITY);
     let mut found = false;
     let mut mesh_bounds_pending = false;
     let mut stack = vec![root];
@@ -845,15 +947,26 @@ fn entity_bounds_for_focus(
     }
 
     if found && min.is_finite() && max.is_finite() && min.cmple(max).all() {
-        EntityFocusBounds::Bounds(min, max)
-    } else if mesh_bounds_pending {
-        EntityFocusBounds::Pending
-    } else if transforms.get(root).is_ok() {
+        let min_f32 = min.as_vec3();
+        let max_f32 = max.as_vec3();
+        if min_f32.is_finite() && max_f32.is_finite() && min_f32.cmple(max_f32).all() {
+            return EntityFocusBounds::Bounds(min_f32, max_f32);
+        }
+        return EntityFocusBounds::Missing;
+    }
+    if mesh_bounds_pending {
+        return EntityFocusBounds::Pending;
+    }
+    if let Ok((root_tr, residual, full_local, _, _)) = transforms.get(root) {
         let Some(matrix) = world_matrix(root, transforms, child_of) else {
             return EntityFocusBounds::Missing;
         };
-        let origin = matrix.transform_point3(Vec3::ZERO);
-        if origin.is_finite() {
+        let origin = matrix.transform_point3(DVec3::ZERO).as_vec3();
+        let is_empty_origin_container = origin == Vec3::ZERO
+            && *root_tr == Transform::IDENTITY
+            && residual.is_none()
+            && full_local.is_none();
+        if origin.is_finite() && !is_empty_origin_container {
             EntityFocusBounds::Point(origin)
         } else {
             EntityFocusBounds::Missing
@@ -863,54 +976,97 @@ fn entity_bounds_for_focus(
     }
 }
 
-/// Computes the current world matrix from local transforms instead of relying
-/// on `GlobalTransform`, which is propagated later in the frame. This keeps a
-/// selection command correct even when it arrives in the same frame as an
-/// authored transform update.
+fn dmat4_from_affine3a(affine: Affine3A) -> DMat4 {
+    DMat4::from_cols(
+        affine.matrix3.x_axis.as_dvec3().extend(0.0),
+        affine.matrix3.y_axis.as_dvec3().extend(0.0),
+        affine.matrix3.z_axis.as_dvec3().extend(0.0),
+        affine.translation.as_dvec3().extend(1.0),
+    )
+}
+
+fn dmat4_from_transform(transform: &Transform) -> DMat4 {
+    DMat4::from_scale_rotation_translation(
+        transform.scale.as_dvec3(),
+        transform.rotation.as_dquat(),
+        transform.translation.as_dvec3(),
+    )
+}
+
+/// Computes the current world matrix in `f64` from local transforms, honoring
+/// `UsdFullLocalAffine`, `UsdResidualAffine`, and `UsdResetXformStack` to match
+/// `propagate_usd_affine_transforms_system` even when a focus arrives before
+/// `GlobalTransform` propagation completes.
 fn world_matrix(
     entity: Entity,
-    transforms: &Query<&Transform>,
+    transforms: &TreeTransformQuery,
     child_of: &Query<Option<&ChildOf>>,
-) -> Option<Mat4> {
+) -> Option<DMat4> {
     let mut chain = Vec::new();
     let mut current = Some(entity);
     let mut guard = 0usize;
-    while let Some(entity) = current {
-        let transform = transforms.get(entity).ok()?;
-        chain.push(transform.to_matrix());
-        current = child_of.get(entity).ok().flatten().map(ChildOf::parent);
+    while let Some(node) = current {
+        let (transform, residual, full_local, reset_stack, prim_ref) = transforms.get(node).ok()?;
+        let local = if let Some(full) = full_local {
+            dmat4_from_affine3a(full.0)
+        } else {
+            let mut trs = dmat4_from_transform(transform);
+            if let Some(residual) = residual {
+                trs *= dmat4_from_affine3a(residual.0);
+            }
+            trs
+        };
+        let is_stage_root = prim_ref.is_some_and(|prim| prim.path == "/");
+        chain.push((local, reset_stack.is_some(), is_stage_root));
+        current = child_of.get(node).ok().flatten().map(ChildOf::parent);
         guard += 1;
         if guard > 10_000 {
             return None;
         }
     }
 
-    Some(
-        chain
-            .into_iter()
-            .rev()
-            .fold(Mat4::IDENTITY, |parent, local| parent * local),
-    )
+    let stage_root_mat = chain
+        .last()
+        .filter(|(_, _, is_stage_root)| *is_stage_root)
+        .map_or(DMat4::IDENTITY, |(local, _, _)| *local);
+
+    let world = chain
+        .into_iter()
+        .rev()
+        .fold(DMat4::IDENTITY, |parent, (local, reset_stack, _)| {
+            if reset_stack {
+                stage_root_mat * local
+            } else {
+                parent * local
+            }
+        });
+    world.is_finite().then_some(world)
 }
 
-fn include_bounds(min: &mut Vec3, max: &mut Vec3, matrix: Mat4, local_min: Vec3, local_max: Vec3) {
+fn include_bounds(
+    min: &mut DVec3,
+    max: &mut DVec3,
+    matrix: DMat4,
+    local_min: Vec3,
+    local_max: Vec3,
+) {
     for index in 0..8 {
-        let corner = Vec3::new(
-            if index & 1 == 0 {
+        let corner = DVec3::new(
+            f64::from(if index & 1 == 0 {
                 local_min.x
             } else {
                 local_max.x
-            },
-            if index & 2 == 0 {
+            }),
+            f64::from(if index & 2 == 0 {
                 local_min.y
             } else {
                 local_max.y
-            },
-            if index & 4 == 0 {
+            }),
+            f64::from(if index & 4 == 0 {
                 local_min.z
             } else {
                 local_max.z
-            },
+            }),
         );
         let world_corner = matrix.transform_point3(corner);
         if world_corner.is_finite() {

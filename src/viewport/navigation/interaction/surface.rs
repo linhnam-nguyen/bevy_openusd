@@ -70,7 +70,7 @@ pub(crate) fn aligned_rig(
         return None;
     }
     let mut rig = current.clone();
-    rig.focus = point;
+    rig.set_focus_dvec3(point.as_dvec3());
     rig.distance = distance;
     rig.zoom_target = f64::from(distance);
     let horizontal = direction.x.hypot(direction.z);

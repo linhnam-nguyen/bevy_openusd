@@ -49,7 +49,7 @@ pub use progressive_state::{
 pub use project_readiness::{ProjectOpenReadiness, ProjectOpenReadinessState};
 pub use projection::{
     ProjectionStats, TargetedRenderPayload, collect_stage_subtree_paths,
-    extract_render_payloads_for_paths, project_paths, project_stage,
+    extract_render_payloads_for_paths, project_paths, project_stage, stage_root_transform,
 };
 pub use projection_plan::{ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry};
 pub use reconcile::{apply_change_batch, apply_changes};

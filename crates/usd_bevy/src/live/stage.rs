@@ -766,8 +766,8 @@ impl LiveStage {
         )
     }
 
-    pub fn stage_orientation(&self) -> bevy::prelude::Quat {
-        super::projection::stage_up_axis(&self.stage)
+    pub fn stage_root_transform(&self) -> bevy::prelude::Transform {
+        super::projection::stage_root_transform(&self.stage)
     }
 
     /// Read the currently composed visual load set, not the authoring layer.

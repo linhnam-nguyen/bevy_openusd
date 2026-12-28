@@ -14,6 +14,10 @@ import bevy_pbr::render::{
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 };
+@if(MATERIAL_OIT_ENABLED)
+import bevy_core_pipeline::oit::draw::oit_draw;
+@if(MATERIAL_OIT_ENABLED)
+import bevy_pbr::render::pbr_types;
 
 struct SectionClipExtension {
     world_to_box: mat4x4<f32>,
@@ -36,11 +40,6 @@ struct SurfacePresentation {
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(101)
 var<uniform> surface: SurfacePresentation;
-
-@if(MATERIAL_OIT_ENABLED)
-import bevy_core_pipeline::oit::draw::oit_draw;
-@if(MATERIAL_OIT_ENABLED)
-import bevy_pbr::render::pbr_types;
 
 @fragment
 fn fragment(

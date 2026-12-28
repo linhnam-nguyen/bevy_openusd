@@ -135,6 +135,9 @@ fn sub_millimetre_object_frames_and_zooms_without_lockup() {
         geometry_min: Vec3::splat(-5.0e-5),
         geometry_max: Vec3::splat(5.0e-5),
         geometry_count: 1,
+        visible_geometry_min: Vec3::splat(-5.0e-5),
+        visible_geometry_max: Vec3::splat(5.0e-5),
+        visible_geometry_count: 1,
     };
 
     // Two ticks allow `fit_camera_once` to stabilize and frame the 0.1 mm part.
@@ -196,6 +199,9 @@ fn millimetre_bolt_in_ten_kilometre_scene_keeps_local_near_and_macro_far() {
         geometry_min: Vec3::splat(-5_000.0),
         geometry_max: Vec3::splat(5_000.0),
         geometry_count: 42,
+        visible_geometry_min: Vec3::splat(-5_000.0),
+        visible_geometry_max: Vec3::splat(5_000.0),
+        visible_geometry_count: 42,
     };
 
     // Inspect a 1 mm bolt located 4 km from the global scene center.
@@ -264,6 +270,9 @@ fn distant_macro_building_zooms_monotonically_with_ordered_clipping() {
         geometry_min: Vec3::new(-250_000.0, 0.0, -250_000.0),
         geometry_max: Vec3::new(250_000.0, 50_000.0, 250_000.0),
         geometry_count: 10,
+        visible_geometry_min: Vec3::new(-250_000.0, 0.0, -250_000.0),
+        visible_geometry_max: Vec3::new(250_000.0, 50_000.0, 250_000.0),
+        visible_geometry_count: 10,
     };
     let cam_entity = spawn_test_camera(
         &mut app,
@@ -596,6 +605,9 @@ fn mounted_authored_usd_camera_preserves_explicit_clipping_and_transform() {
         geometry_min: Vec3::splat(-5_000.0),
         geometry_max: Vec3::splat(5_000.0),
         geometry_count: 10,
+        visible_geometry_min: Vec3::splat(-5_000.0),
+        visible_geometry_max: Vec3::splat(5_000.0),
+        visible_geometry_count: 10,
     };
 
     // Attempt free-camera scroll and orbit while mounted; authored projection
@@ -1097,6 +1109,9 @@ fn deep_narrow_orthographic_fit_survives_repeated_plugin_ticks_and_navigation() 
         geometry_min: min,
         geometry_max: max,
         geometry_count: 1,
+        visible_geometry_min: min,
+        visible_geometry_max: max,
+        visible_geometry_count: 1,
     };
 
     // Stabilize initial fit and verify containment across 1, 2, and 10 plugin ticks.

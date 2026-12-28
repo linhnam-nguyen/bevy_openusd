@@ -41,4 +41,4 @@ pub(crate) use index::refresh_scene_anchor_index;
 pub(crate) use index::register_scene_index_observers;
 pub(crate) mod extent;
 pub(crate) use crate::viewport::presentation as visualization;
-pub use extent::SceneExtent;
+pub use extent::{SceneExtent, SceneFramingGeometry};

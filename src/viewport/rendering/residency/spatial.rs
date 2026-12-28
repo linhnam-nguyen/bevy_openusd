@@ -319,6 +319,69 @@ fn intersects_clip_planes(min: [f64; 3], max: [f64; 3], planes: [[f64; 4]; 6]) -
         signed_center + radius >= 0.0
     })
 }
+/// World-unit screen-space projection metrics for a stage-space AABB.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProjectedBoundsMetric {
+    pub(super) pixels: f64,
+    pub(super) distance_world: f64,
+    pub(super) in_front: bool,
+}
+
+/// Camera pose expressed in USD stage coordinates alongside the stage root's
+/// uniform linear unit scale (`metersPerUnit`) so both Perspective and
+/// Orthographic pixel projections stay unit-consistent in Bevy world metres.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StageCameraSpace {
+    position_stage: DVec3,
+    forward_stage: DVec3,
+    root_scale: f64,
+}
+
+impl StageCameraSpace {
+    pub(super) fn from_camera(
+        stage_root: bevy::prelude::Transform,
+        cam_position: Vec3,
+        cam_forward: Vec3,
+    ) -> Self {
+        let raw_scale = f64::from(stage_root.scale.x);
+        let root_scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+            raw_scale
+        } else {
+            1.0
+        };
+        let to_stage_pos = stage_root.compute_affine().inverse();
+        let to_stage_rot = stage_root.rotation.inverse();
+        Self {
+            position_stage: to_stage_pos.transform_point3(cam_position).as_dvec3(),
+            forward_stage: (to_stage_rot * cam_forward).as_dvec3(),
+            root_scale,
+        }
+    }
+
+    pub(super) fn project_bounds(
+        &self,
+        bounds: Bounds3,
+        y_scale: f64,
+        viewport_height: f64,
+        orthographic: bool,
+    ) -> ProjectedBoundsMetric {
+        let min = DVec3::from_array(bounds.min);
+        let max = DVec3::from_array(bounds.max);
+        let radius_stage = (max - min).length() * 0.5;
+        let delta_stage = (min + max) * 0.5 - self.position_stage;
+        let in_front = delta_stage.dot(self.forward_stage) >= -radius_stage;
+        let radius_world = radius_stage * self.root_scale;
+        let distance_world = ((delta_stage.length() - radius_stage) * self.root_scale).max(0.001);
+        let pixels = radius_world * y_scale * viewport_height
+            / if orthographic { 1.0 } else { distance_world };
+        ProjectedBoundsMetric {
+            pixels,
+            distance_world,
+            in_front,
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../../tests/unit/viewport/residency/spatial_inline_tests.rs"]
 mod tests;

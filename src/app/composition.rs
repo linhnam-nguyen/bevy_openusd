@@ -163,6 +163,7 @@ pub(crate) fn configure_generic_viewport_core(app: &mut App, config: &GenericVie
         .init_resource::<SelectedTargets>()
         .init_resource::<SelectionOutlineState>()
         .init_resource::<crate::viewport::rendering::scene::visualization::SceneExtent>()
+        .init_resource::<crate::viewport::rendering::scene::SceneFramingGeometry>()
         .init_resource::<FlyTo>()
         .init_resource::<CameraMount>()
         .init_resource::<LoaderTuning>()
@@ -201,10 +202,14 @@ pub(crate) fn configure_generic_viewport_core(app: &mut App, config: &GenericVie
                 .after(LiveStageSet::Presentation)
                 .before(ViewportBridgeSet::ApplyCommands),
             publish_standalone_cache_when_ready.after(spawn_when_ready),
-            fit_camera_once.before(sync_adaptive_camera_clipping),
+            fit_camera_once
+                .after(ViewportBridgeSet::ApplyCommands)
+                .after(crate::viewport::rendering::scene::extent::compute_extent)
+                .before(sync_adaptive_camera_clipping),
             handle_usd_hot_reload,
             apply_load_request,
             apply_fly_to
+                .after(ViewportBridgeSet::ApplyCommands)
                 .before(crate::viewport::navigation::camera::ArcballCameraSet::ApplyInput)
                 .before(sync_adaptive_camera_clipping),
             sync_selected_instance_identity.before(LiveStageSet::Reconcile),
@@ -303,9 +308,7 @@ pub(crate) fn configure_generic_viewport_render(app: &mut App) {
             PostUpdate,
             draw_joint_gizmos
                 .after(bevy::transform::TransformSystems::Propagate)
-                .after(
-                    usd_bevy::route::xform::propagation::propagate_usd_affine_transforms_system,
-                ),
+                .after(usd_bevy::route::xform::propagation::propagate_usd_affine_transforms_system),
         );
 }
 

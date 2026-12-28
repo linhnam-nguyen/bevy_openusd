@@ -1,7 +1,7 @@
 //! Xform reader — compose `xformOpOrder` into a single 4×4 and decompose to
 //! TRS, read from the composed stage via openusd (`XformQuery` + fallback).
 
-use bevy::math::{Affine3A, Mat3A, Mat4, Quat, Vec3, Vec3A};
+use bevy::math::{Affine3A, DMat3, DQuat, DVec3, Mat3A, Mat4, Quat, Vec3, Vec3A};
 use openusd::sdf::Path;
 use openusd::usd::{Stage, TimeCode};
 use openusd::vt::Value;
@@ -253,14 +253,52 @@ fn affine_matches(expected: Affine3A, actual: Affine3A) -> bool {
         })
 }
 
+/// Checks scale-invariant invertibility of the 3×3 linear part of `full`.
+///
+/// Valid millimeter/small-scale transforms (such as `scale(0.001) * RotX(-90°)`)
+/// have determinant `1e-9` despite perfectly orthogonal unit axes; gating on the
+/// normalized basis determinant keeps decomposition valid across arbitrary scales
+/// while still rejecting genuinely singular or degenerate linear parts.
+fn linear_columns_invertible(full: Mat4) -> Option<(DVec3, DMat3)> {
+    let x = full.x_axis.truncate().as_dvec3();
+    let y = full.y_axis.truncate().as_dvec3();
+    let z = full.z_axis.truncate().as_dvec3();
+    let sx = x.length();
+    let sy = y.length();
+    let sz = z.length();
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || !sz.is_finite()
+        || sx <= 1.0e-12
+        || sy <= 1.0e-12
+        || sz <= 1.0e-12
+    {
+        return None;
+    }
+    let ux = x / sx;
+    let uy = y / sy;
+    let uz = z / sz;
+    let norm_det = ux.dot(uy.cross(uz));
+    if !norm_det.is_finite() || norm_det.abs() <= 1.0e-5 {
+        return None;
+    }
+    let (sz_signed, uz_signed) = if norm_det < 0.0 { (-sz, -uz) } else { (sz, uz) };
+    Some((
+        DVec3::new(sx, sy, sz_signed),
+        DMat3::from_cols(ux, uy, uz_signed),
+    ))
+}
+
 fn safe_fallback_trs(full: Mat4) -> Transform3 {
     let cols = full.to_cols_array();
     let t = [cols[12], cols[13], cols[14]];
     let sx = Vec3::new(cols[0], cols[1], cols[2]).length();
     let sy = Vec3::new(cols[4], cols[5], cols[6]).length();
     let sz = Vec3::new(cols[8], cols[9], cols[10]).length();
-    if full.determinant().abs() > 1e-6 {
-        let (s, r, tr) = full.to_scale_rotation_translation();
+    if let Some((scale_d, rot_mat)) = linear_columns_invertible(full) {
+        let s = scale_d.as_vec3();
+        let r = DQuat::from_mat3(&rot_mat).normalize().as_quat();
+        let tr = Vec3::from_array(t);
         if s.is_finite() && r.is_finite() && tr.is_finite() {
             return Transform3 {
                 translate: [tr.x, tr.y, tr.z],
@@ -284,12 +322,11 @@ fn decompose_local_affine(
     let full_affine = mat4_to_affine3a(full);
     let full = Mat4::from(full_affine);
 
-    // `Mat4::to_scale_rotation_translation` divides by scale components and
-    // panics or produces NaNs when determinant is zero/near-zero. Guard with
-    // determinant magnitude first.
-    let full_det = full.determinant();
-    if full_det.abs() > 1e-6 {
-        let (s, r, t) = full.to_scale_rotation_translation();
+    if let Some((scale_d, rot_mat)) = linear_columns_invertible(full) {
+        let rot_d = DQuat::from_mat3(&rot_mat).normalize();
+        let s = scale_d.as_vec3();
+        let r = rot_d.as_quat();
+        let t = full.w_axis.truncate();
         if s.is_finite() && r.is_finite() && t.is_finite() {
             let trs = Transform3 {
                 translate: [t.x, t.y, t.z],
@@ -300,19 +337,29 @@ fn decompose_local_affine(
             if affine_matches(full_affine, trs_affine) {
                 return Ok((trs, None, None));
             }
-            if trs_affine.matrix3.determinant().abs() > 1e-6 {
-                // Both transforms already share the authored translation.
-                // Solve only for the linear residual to avoid cancellation
-                // from inverting and recomposing large world coordinates.
-                let residual = Affine3A {
-                    matrix3: trs_affine.matrix3.inverse() * full_affine.matrix3,
-                    translation: Vec3A::ZERO,
-                };
-                if residual.matrix3.is_finite()
-                    && affine_matches(full_affine, trs_affine * residual)
-                {
-                    return Ok((trs, Some(residual), None));
-                }
+            // Solve only for the linear residual in f64 to avoid both
+            // translation cancellation and small-scale f32 determinant underflow.
+            let trs_linear = DMat3::from_cols(
+                trs_affine.matrix3.x_axis.as_dvec3(),
+                trs_affine.matrix3.y_axis.as_dvec3(),
+                trs_affine.matrix3.z_axis.as_dvec3(),
+            );
+            let full_linear = DMat3::from_cols(
+                full_affine.matrix3.x_axis.as_dvec3(),
+                full_affine.matrix3.y_axis.as_dvec3(),
+                full_affine.matrix3.z_axis.as_dvec3(),
+            );
+            let residual_linear = trs_linear.inverse() * full_linear;
+            let residual = Affine3A {
+                matrix3: Mat3A::from_cols(
+                    residual_linear.x_axis.as_vec3().into(),
+                    residual_linear.y_axis.as_vec3().into(),
+                    residual_linear.z_axis.as_vec3().into(),
+                ),
+                translation: Vec3A::ZERO,
+            };
+            if residual.matrix3.is_finite() && affine_matches(full_affine, trs_affine * residual) {
+                return Ok((trs, Some(residual), None));
             }
             return Ok((trs, None, Some(full_affine)));
         }

@@ -128,9 +128,7 @@ fn scene_payloads_compose_ancestor_transform_for_camera_space() {
     let projected = scene_payloads(&[cache_entry(
         SceneCacheAddress {
             scene_id,
-            occurrence: crate::cache::contract::SceneCacheOccurrence::PrimPath(
-                "/Large".into(),
-            ),
+            occurrence: crate::cache::contract::SceneCacheOccurrence::PrimPath("/Large".into()),
         },
         None,
         CachedTransform::Placement(ScenePlacementTransform::from_translation([
@@ -205,4 +203,83 @@ fn admission(position: [f64; 3]) -> CameraAdmission {
         }),
         section_box: None,
     }
+}
+
+#[test]
+fn stage_camera_space_matches_orthographic_and_perspective_pixels_across_meters_per_unit() {
+    use bevy::prelude::{Quat, Transform};
+
+    let meter_bounds = Bounds3 {
+        min: [-5.0, -5.0, -5.0],
+        max: [5.0, 5.0, 5.0],
+    };
+    let millimeter_bounds = Bounds3 {
+        min: [-5000.0, -5000.0, -5000.0],
+        max: [5000.0, 5000.0, 5000.0],
+    };
+    let meter_root = Transform::IDENTITY;
+    let mm_zup_root =
+        Transform::from_rotation(Quat::from_rotation_x(-core::f32::consts::FRAC_PI_2))
+            .with_scale(Vec3::splat(0.001));
+
+    let cam_pos = Vec3::new(0.0, 0.0, 50.0);
+    let cam_forward = Vec3::NEG_Z;
+    let meter_space = StageCameraSpace::from_camera(meter_root, cam_pos, cam_forward);
+    let mm_space = StageCameraSpace::from_camera(mm_zup_root, cam_pos, cam_forward);
+
+    // Orthographic: y_scale = 2 / 100 m = 0.02, viewport height = 1000 px.
+    // A ±5 m cube has bounding radius 5*sqrt(3) ≈ 8.660254 m -> ~173.205 px,
+    // NEVER inflated 1,000x (~173,205 px) on a metersPerUnit = 0.001 stage.
+    let ortho_m = meter_space.project_bounds(meter_bounds, 0.02, 1000.0, true);
+    let ortho_mm = mm_space.project_bounds(millimeter_bounds, 0.02, 1000.0, true);
+    assert!(ortho_m.in_front && ortho_mm.in_front);
+    assert!(
+        (ortho_m.pixels - ortho_mm.pixels).abs() < 1.0e-3,
+        "orthographic pixels must match across metersPerUnit=1.0 ({}) and 0.001 ({})",
+        ortho_m.pixels,
+        ortho_mm.pixels
+    );
+    assert!(
+        ortho_mm.pixels < 200.0,
+        "millimetre orthographic pixels must not be inflated 1000x, got {}",
+        ortho_mm.pixels
+    );
+
+    // Perspective: identical pixels and world-metre distance across both scales.
+    let persp_m = meter_space.project_bounds(meter_bounds, 2.0, 1000.0, false);
+    let persp_mm = mm_space.project_bounds(millimeter_bounds, 2.0, 1000.0, false);
+    assert!(persp_m.in_front && persp_mm.in_front);
+    assert!(
+        (persp_m.pixels - persp_mm.pixels).abs() < 1.0e-3,
+        "perspective pixels must match across scales: {} vs {}",
+        persp_m.pixels,
+        persp_mm.pixels
+    );
+    assert!(
+        (persp_m.distance_world - persp_mm.distance_world).abs() < 1.0e-3,
+        "world distance must match in metres across scales: {} vs {}",
+        persp_m.distance_world,
+        persp_mm.distance_world
+    );
+
+    // Behind-camera bounds must report in_front == false across both scales.
+    let behind_m = StageCameraSpace::from_camera(meter_root, cam_pos, Vec3::Z).project_bounds(
+        meter_bounds,
+        0.02,
+        1000.0,
+        true,
+    );
+    let behind_mm = StageCameraSpace::from_camera(mm_zup_root, cam_pos, Vec3::Z).project_bounds(
+        millimeter_bounds,
+        0.02,
+        1000.0,
+        true,
+    );
+    assert!(!behind_m.in_front && !behind_mm.in_front);
+
+    // Camera inside bounds clamps distance_world safely to 0.001 m (never 0.001 mm).
+    let inside_mm = StageCameraSpace::from_camera(mm_zup_root, Vec3::ZERO, cam_forward)
+        .project_bounds(millimeter_bounds, 2.0, 1000.0, false);
+    assert!((inside_mm.distance_world - 0.001).abs() < 1.0e-9);
+    assert!(inside_mm.pixels.is_finite());
 }

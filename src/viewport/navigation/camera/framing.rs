@@ -15,12 +15,13 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 
 use super::navigation::{MIN_NEAR_PLANE, adaptive_far, adaptive_near};
+use super::usable_framing::frame_points_for_usable_viewport;
 use super::{
     ArcballCamera, CameraNavigationConfig, FramingIntent, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
     apply_rig, distance_as_f32, finite_positive_distance, sanitize_camera_distance,
     sync_pan_orbit_from_arcball,
 };
-use crate::viewport::rendering::scene::visualization::SceneExtent;
+use crate::viewport::rendering::scene::visualization::{SceneExtent, SceneFramingGeometry};
 
 /// Dimensionless framing margin (`>= 1.0`) leaving 10% breathing room around
 /// fitted bounding corners inside the active viewing frustum.
@@ -48,6 +49,7 @@ pub(crate) struct OrthographicFit {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FramingFit {
     pub focus: Vec3,
+    pub focus_f64: DVec3,
     pub distance: f32,
     pub orthographic: Option<OrthographicFit>,
 }
@@ -69,13 +71,13 @@ pub(crate) enum FramingOutcome {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CameraBasis {
-    right: DVec3,
-    up: DVec3,
-    forward: DVec3,
+pub(super) struct CameraBasis {
+    pub(super) right: DVec3,
+    pub(super) up: DVec3,
+    pub(super) forward: DVec3,
 }
 
-fn camera_basis_from_arcball(cam: &ArcballCamera) -> Option<CameraBasis> {
+pub(super) fn camera_basis_from_arcball(cam: &ArcballCamera) -> Option<CameraBasis> {
     let yaw = if cam.yaw.is_finite() {
         f64::from(cam.yaw)
     } else {
@@ -124,7 +126,9 @@ pub(crate) fn effective_viewport_size(camera: Option<&Camera>) -> Option<Vec2> {
     })
 }
 
-fn validated_viewport_dims(viewport_size: Option<Vec2>) -> Result<Option<(f64, f64)>, ()> {
+pub(super) fn validated_viewport_dims(
+    viewport_size: Option<Vec2>,
+) -> Result<Option<(f64, f64)>, ()> {
     match viewport_size {
         None => Ok(None),
         Some(size) if size.is_finite() && size.x > 0.0 && size.y > 0.0 => {
@@ -134,7 +138,7 @@ fn validated_viewport_dims(viewport_size: Option<Vec2>) -> Result<Option<(f64, f
     }
 }
 
-fn ortho_base_dimensions(
+pub(super) fn ortho_base_dimensions(
     ortho: &OrthographicProjection,
     viewport_dims: Option<(f64, f64)>,
 ) -> Option<(f64, f64)> {
@@ -215,20 +219,27 @@ fn ortho_base_dimensions(
     }
 }
 
-/// Validates a temporary `f32` perspective rig candidate against all 8 AABB
-/// corners using the actual represented `f32` translation, rotation, and
+/// Validates a temporary `f32` perspective rig candidate against every target
+/// world point using the actual represented `f32` translation, rotation, and
 /// effective local near/far planes.
-fn validate_actual_perspective_candidate(
-    corners: &[DVec3; 8],
+// Projection validation parameters kept explicit to avoid an intermediate struct.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_actual_perspective_candidate(
+    points: &[DVec3],
     max_radius: f64,
     cam: &ArcballCamera,
-    focus: Vec3,
+    focus_f64: DVec3,
     distance: f64,
     tx: f64,
     ty: f64,
     config: &CameraNavigationConfig,
 ) -> Option<FramingFit> {
-    if !focus.is_finite() || !distance.is_finite() || distance > MAX_CAMERA_DISTANCE {
+    let focus = focus_f64.as_vec3();
+    if !focus_f64.is_finite()
+        || !focus.is_finite()
+        || !distance.is_finite()
+        || distance > MAX_CAMERA_DISTANCE
+    {
         return None;
     }
     let distance_f32 = distance_as_f32(distance);
@@ -237,7 +248,7 @@ fn validate_actual_perspective_candidate(
     }
 
     let mut candidate_cam = cam.clone();
-    candidate_cam.focus = focus;
+    candidate_cam.set_focus_dvec3(focus_f64);
     candidate_cam.distance = distance_f32;
     let mut candidate_tr = Transform::default();
     apply_rig(&candidate_cam, &mut candidate_tr);
@@ -264,8 +275,8 @@ fn validate_actual_perspective_candidate(
     let near_f64 = f64::from(near);
     let far_f64 = f64::from(far);
 
-    for corner in corners {
-        let rel = *corner - actual_pos;
+    for point in points {
+        let rel = *point - actual_pos;
         let x = rel.dot(actual_right);
         let y = rel.dot(actual_up);
         let depth = rel.dot(actual_forward);
@@ -283,6 +294,7 @@ fn validate_actual_perspective_candidate(
 
     Some(FramingFit {
         focus,
+        focus_f64,
         distance: distance_f32,
         orthographic: None,
     })
@@ -464,20 +476,23 @@ pub(crate) fn exponential_orthographic_scale(
 }
 
 /// Validates a temporary `f32` orthographic rig candidate and effective
-/// `OrthographicProjection` area/matrix/clipping against all 8 AABB corners.
+/// `OrthographicProjection` area/matrix/clipping against every target point.
+// Projection validation parameters kept explicit to avoid an intermediate struct.
 #[allow(clippy::too_many_arguments)]
-fn validate_actual_orthographic_candidate(
-    corners: &[DVec3; 8],
+pub(super) fn validate_actual_orthographic_candidate(
+    points: &[DVec3],
     max_radius: f64,
     cam: &ArcballCamera,
-    focus: Vec3,
+    focus_f64: DVec3,
     distance: f64,
     scale: f64,
     ortho: &OrthographicProjection,
     viewport_size: Option<Vec2>,
     config: &CameraNavigationConfig,
 ) -> Option<FramingFit> {
-    if !focus.is_finite()
+    let focus = focus_f64.as_vec3();
+    if !focus_f64.is_finite()
+        || !focus.is_finite()
         || !distance.is_finite()
         || distance <= 0.0
         || distance > MAX_CAMERA_DISTANCE
@@ -507,7 +522,7 @@ fn validate_actual_orthographic_candidate(
     let candidate_ortho = validated_orthographic_projection(scale, &prospective, viewport_size)?;
 
     let mut candidate_cam = cam.clone();
-    candidate_cam.focus = focus;
+    candidate_cam.set_focus_dvec3(focus_f64);
     candidate_cam.distance = distance_f32;
     let mut candidate_tr = Transform::default();
     apply_rig(&candidate_cam, &mut candidate_tr);
@@ -523,8 +538,8 @@ fn validate_actual_orthographic_candidate(
     let actual_up = (candidate_tr.rotation * Vec3::Y).as_dvec3();
     let actual_forward = (candidate_tr.rotation * Vec3::NEG_Z).as_dvec3();
 
-    for corner in corners {
-        let rel = *corner - actual_pos;
+    for point in points {
+        let rel = *point - actual_pos;
         let x = rel.dot(actual_right);
         let y = rel.dot(actual_up);
         let depth = rel.dot(actual_forward);
@@ -544,6 +559,7 @@ fn validate_actual_orthographic_candidate(
 
     Some(FramingFit {
         focus,
+        focus_f64,
         distance: distance_f32,
         orthographic: Some(OrthographicFit {
             scale: candidate_ortho.scale,
@@ -554,7 +570,7 @@ fn validate_actual_orthographic_candidate(
     })
 }
 
-fn f32_ulp_separation_hint(focus: Vec3) -> f64 {
+pub(super) fn f32_ulp_separation_hint(focus: Vec3) -> f64 {
     let max_coord = f64::from(focus.abs().max_element());
     if max_coord.is_finite() && max_coord > 0.0 {
         max_coord * f64::from(f32::EPSILON) * 4.0
@@ -637,7 +653,7 @@ fn fit_perspective_corners(
         corners,
         max_radius,
         cam,
-        focus,
+        center,
         candidate_distance,
         tx,
         ty,
@@ -656,7 +672,7 @@ fn fit_perspective_corners(
             corners,
             max_radius,
             cam,
-            focus,
+            center,
             quantized_retry,
             tx,
             ty,
@@ -744,7 +760,7 @@ fn fit_orthographic_corners(
         corners,
         max_radius,
         cam,
-        focus,
+        center,
         required_distance,
         required_scale,
         ortho,
@@ -761,7 +777,7 @@ fn fit_orthographic_corners(
             corners,
             max_radius,
             cam,
-            focus,
+            center,
             quantized_retry,
             required_scale,
             ortho,
@@ -775,16 +791,12 @@ fn fit_orthographic_corners(
     FramingOutcome::Unrepresentable
 }
 
-/// Single viewport-owned frustum-aware framing policy shared by startup
-/// framing, panel actions, and selected-prim focus commands.
+/// Single viewport-owned frustum-aware framing policy for AABB bounds.
 ///
-/// Fits all 8 corners of `bounds` against the active camera basis and
-/// `Projection` using stable `f64` arithmetic and validates the resulting
-/// actual `f32` `Transform` and effective clipping/area planes before
-/// returning [`FramingOutcome::Fit`]. Empty, degenerate zero-extent, or
-/// non-finite bounds fall back safely to the configured empty-scene extent;
-/// zero-sized viewports or unsupported projections return
-/// [`FramingOutcome::Deferred`].
+/// Non-degenerate finite bounds center their projected visible silhouette
+/// inside the chrome-aware usable viewport; degenerate zero-extent and empty
+/// fallbacks remain centered on their exact anchor or origin using
+/// `empty_scene_radius`.
 pub(crate) fn frame_bounds_for_camera(
     bounds: Option<(Vec3, Vec3)>,
     cam: &ArcballCamera,
@@ -799,7 +811,7 @@ pub(crate) fn frame_bounds_for_camera(
         return FramingOutcome::Deferred;
     };
     let fallback_radius = finite_positive_distance(config.empty_scene_radius, 1.0);
-    let (center, min_f64, max_f64) = match bounds {
+    let (center, min_f64, max_f64, is_degenerate_or_fallback) = match bounds {
         Some((min, max)) if min.is_finite() && max.is_finite() && min.cmple(max).all() => {
             let min_d = min.as_dvec3();
             let max_d = max.as_dvec3();
@@ -808,20 +820,21 @@ pub(crate) fn frame_bounds_for_camera(
                 return FramingOutcome::Unrepresentable;
             }
             if (max_d - min_d).length_squared() <= 0.0 {
-                // Degenerate zero-extent point: keep its exact center and frame
-                // a fallback region around it.
                 let half = DVec3::splat(fallback_radius);
-                (center_d, center_d - half, center_d + half)
+                (center_d, center_d - half, center_d + half, true)
             } else {
-                (center_d, min_d, max_d)
+                (center_d, min_d, max_d, false)
             }
         }
         _ => {
             let half = DVec3::splat(fallback_radius);
-            (DVec3::ZERO, -half, half)
+            (DVec3::ZERO, -half, half, true)
         }
     };
     let corners = eight_aabb_corners(min_f64, max_f64);
+    if !is_degenerate_or_fallback {
+        return frame_points_for_usable_viewport(&corners, cam, projection, viewport_size, config);
+    }
     match projection {
         Projection::Perspective(perspective) => fit_perspective_corners(
             &corners,
@@ -898,7 +911,7 @@ pub(crate) fn frame_point_for_camera(
                 &point_corners,
                 0.0,
                 cam,
-                origin,
+                origin.as_dvec3(),
                 current_distance,
                 tx,
                 ty,
@@ -913,7 +926,7 @@ pub(crate) fn frame_point_for_camera(
                     &point_corners,
                     0.0,
                     cam,
-                    origin,
+                    origin.as_dvec3(),
                     quantized_retry,
                     tx,
                     ty,
@@ -933,7 +946,7 @@ pub(crate) fn frame_point_for_camera(
                 &point_corners,
                 0.0,
                 cam,
-                origin,
+                origin.as_dvec3(),
                 current_distance,
                 current_scale,
                 ortho,
@@ -949,7 +962,7 @@ pub(crate) fn frame_point_for_camera(
                     &point_corners,
                     0.0,
                     cam,
-                    origin,
+                    origin.as_dvec3(),
                     quantized_retry,
                     current_scale,
                     ortho,
@@ -996,7 +1009,7 @@ pub(crate) fn apply_framing_fit(
     projection: Option<&mut Projection>,
     _viewport_size: Option<Vec2>,
 ) {
-    cam.focus = fit.focus;
+    cam.set_focus_dvec3(fit.focus_f64);
     cam.distance = fit.distance;
     cam.zoom_target = f64::from(fit.distance);
     if let (Some(ortho_fit), Some(Projection::Orthographic(ortho))) = (fit.orthographic, projection)
@@ -1012,20 +1025,45 @@ pub(crate) fn apply_framing_fit(
     }
 }
 
-/// Computes frustum-aware framing for a [`SceneExtent`] using the single
-/// shared camera framing policy.
+/// Computes chrome-aware usable-viewport framing for a scene using per-mesh
+/// visible geometry corners from `framing_geometry` when available, falling
+/// back to the 8 corners of `extent.framing_bounds()` otherwise.
 pub(crate) fn framing_for_scene_extent(
     extent: &SceneExtent,
+    framing_geometry: Option<&SceneFramingGeometry>,
     cam: &ArcballCamera,
     projection: &Projection,
     viewport_size: Option<Vec2>,
     config: &CameraNavigationConfig,
 ) -> FramingOutcome {
-    frame_bounds_for_camera(
-        extent.valid_bounds(),
-        cam,
-        projection,
-        viewport_size,
-        config,
-    )
+    let bounds = extent.framing_bounds();
+    let non_degenerate = bounds.is_some_and(|(min, max)| {
+        min.is_finite()
+            && max.is_finite()
+            && min.cmple(max).all()
+            && (max.as_dvec3() - min.as_dvec3()).length_squared() > 0.0
+    });
+    if non_degenerate
+        && extent.visible_geometry_bounds().is_some()
+        && let Some(geometry) = framing_geometry
+        && !geometry.is_empty()
+        && geometry.mesh_count() == extent.visible_geometry_count
+    {
+        let points: Vec<DVec3> = geometry
+            .points()
+            .iter()
+            .filter(|point| point.is_finite())
+            .map(|point| point.as_dvec3())
+            .collect();
+        if !points.is_empty() {
+            return frame_points_for_usable_viewport(
+                &points,
+                cam,
+                projection,
+                viewport_size,
+                config,
+            );
+        }
+    }
+    frame_bounds_for_camera(bounds, cam, projection, viewport_size, config)
 }

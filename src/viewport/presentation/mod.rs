@@ -95,6 +95,7 @@ impl Plugin for OverlaysPlugin {
         app.init_resource::<DisplayToggles>()
             .init_resource::<PresentationVisualCompatibility>()
             .init_resource::<SceneExtent>()
+            .init_resource::<SceneFramingGeometry>()
             .init_resource::<EdgeOverlayCache>()
             .init_resource::<EdgeOverlayStats>()
             .init_resource::<SelectionColorOverrideState>()
@@ -221,7 +222,8 @@ impl Plugin for OverlaysPlugin {
                     .after(bevy::asset::AssetEventSystems)
                     .after(bevy::transform::TransformSystems::Propagate)
                     .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
-                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+                    .before(bevy::pbr::MaterialSpecializationCheckSystems),
             )
             // Picking and published crop status must observe the committed
             // classification, not the preceding frame's render layers.
@@ -418,7 +420,7 @@ impl Default for DisplayToggles {
     }
 }
 
-pub use crate::viewport::rendering::scene::extent::SceneExtent;
+pub use crate::viewport::rendering::scene::extent::{SceneExtent, SceneFramingGeometry};
 use crate::viewport::rendering::scene::extent::compute_extent;
 
 #[allow(clippy::too_many_arguments)]
@@ -474,13 +476,7 @@ fn sync_shadow_cascade_distance(
 
     let scene_far = cameras.single().ok().and_then(|camera| {
         let extent = extent.as_deref()?;
-        let (min, max) = if extent.geometry_count > 0 {
-            (extent.geometry_min, extent.geometry_max)
-        } else if extent.count > 0 {
-            (extent.min, extent.max)
-        } else {
-            return None;
-        };
+        let (min, max) = extent.framing_bounds()?;
         if min.cmpgt(max).any() {
             return None;
         }

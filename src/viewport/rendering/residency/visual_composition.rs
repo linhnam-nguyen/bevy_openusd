@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::camera::Projection;
-use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::{LiveStage, ProgressiveProjectionState};
 use usd_model::Bounds3;
@@ -12,6 +11,7 @@ use crate::viewport::rendering::governor::ViewQualityGovernor;
 use crate::viewport::rendering::scene::{SceneAnchorIndex, SelectedTargets};
 use crate::viewport::stage::{SceneCachePresentation, VerifiedSceneVisualInputs};
 
+use super::spatial::StageCameraSpace;
 use super::visual_policy::{VisualCandidate, VisualPolicy, VisualPolicyConfig, is_ancestor_of};
 use viewport_protocol::{RuntimeMutation, ViewportCommand};
 
@@ -505,34 +505,28 @@ pub(super) fn synchronize_visual_composition(
     let Some(viewport) = camera.physical_viewport_size() else {
         return;
     };
-    let to_stage = stage.stage_orientation().inverse();
-    let position = (to_stage * transform.translation()).as_dvec3();
-    let forward = (to_stage * transform.forward().as_vec3()).as_dvec3();
+    let camera_space = StageCameraSpace::from_camera(
+        stage.stage_root_transform(),
+        transform.translation(),
+        transform.forward().as_vec3(),
+    );
     let y_scale = f64::from(projection.get_clip_from_view().y_axis.y.abs());
+    let orthographic = matches!(projection, Projection::Orthographic(_));
     let paths: Vec<_> = state.owners.keys().cloned().collect();
     let candidates: Vec<_> = state.owners.iter().map(|(path, (bounds, bytes))| {
         let metric = bounds.as_ref().filter(|_| y_scale.is_finite() && y_scale > 0.0).map(|bounds| {
-            let min = DVec3::from_array(bounds.min);
-            let max = DVec3::from_array(bounds.max);
-            let radius = (max - min).length() * 0.5;
-            let delta = (min + max) * 0.5 - position;
-            let distance = (delta.length() - radius).max(0.001);
-            let scale = match projection {
-                Projection::Orthographic(_) => y_scale,
-                _ => y_scale / distance,
-            };
-            (radius * scale * f64::from(viewport.y), distance, delta.dot(forward) >= -radius)
+            camera_space.project_bounds(*bounds, y_scale, f64::from(viewport.y), orthographic)
         });
         let contains = |target: &str| path == target || is_ancestor_of(path, target);
         VisualCandidate {
             path: path.clone(),
             bound_known: metric.is_some(),
-            visible: metric.is_none_or(|(_, _, visible)| visible),
+            visible: metric.is_none_or(|metric| metric.in_front),
             selected: selected.as_ref().is_some_and(|selection| selection.0.targets.iter().any(|anchor| contains(&anchor.prim_path))),
             camera_mount: mount.as_deref().is_some_and(|mount| matches!(mount, CameraMount::Mounted { prim_path } if contains(prim_path))),
             editing: edit_pins.editing(path, state.loaded.contains(path)),
-            projected_pixels: metric.map(|(pixels, _, _)| pixels),
-            distance: metric.map_or(f64::INFINITY, |(_, distance, _)| distance),
+            projected_pixels: metric.map(|metric| metric.pixels),
+            distance: metric.map_or(f64::INFINITY, |metric| metric.distance_world),
             estimated_bytes: *bytes,
         }
     }).collect();

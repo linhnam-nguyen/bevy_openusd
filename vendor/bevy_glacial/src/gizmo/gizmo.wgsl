@@ -27,10 +27,11 @@ struct FragmentOutput {
 
 @fragment
 fn fragment(in: FragmentInput) -> FragmentOutput {
-#ifdef GIZMO_OCCLUDED
+    return FragmentOutput(in.color);
+}
+
+@fragment
+fn fragment_occluded(in: FragmentInput) -> FragmentOutput {
     // Premultiplied RGBA: scale RGB and alpha together.
     return FragmentOutput(in.color * 0.35);
-#else
-    return FragmentOutput(in.color);
-#endif
 }

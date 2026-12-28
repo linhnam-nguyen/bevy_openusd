@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use bevy::camera::Projection;
-use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::LiveStage;
 use usd_model::Bounds3;
@@ -18,6 +17,7 @@ use crate::viewport::stage::{
 };
 
 use super::ResidencyAuthority;
+use super::spatial::StageCameraSpace;
 use super::visual_policy::is_ancestor_of;
 
 /// Retained full-resolution geometry for exact hit testing.
@@ -102,11 +102,11 @@ pub(super) fn synchronize_generated_lod(world: &mut World) {
                     presentation.generation,
                 ),
                 ownership.project_root.clone(),
-                stage.stage_orientation().inverse(),
+                stage.stage_root_transform(),
             )
         })
     })();
-    let Some((identity, project_root, orientation)) = current else {
+    let Some((identity, project_root, stage_root)) = current else {
         clear_generated_lods(world);
         return;
     };
@@ -137,7 +137,7 @@ pub(super) fn synchronize_generated_lod(world: &mut World) {
             }
         }
     }
-    update_candidates(world, &mut state, &project_root, identity.2, orientation);
+    update_candidates(world, &mut state, &project_root, identity.2, stage_root);
     world.resource_mut::<ResidencyAuthority>().generated_lods = state;
 }
 
@@ -155,7 +155,7 @@ fn update_candidates(
     state: &mut GeneratedLodState,
     project_root: &std::path::Path,
     scene: SceneId,
-    orientation: Quat,
+    stage_root: Transform,
 ) {
     if state.candidates.is_empty() {
         return;
@@ -166,10 +166,13 @@ fn update_candidates(
         .ok()
         .and_then(|(camera, transform, projection)| {
             Some((
-                camera.physical_viewport_size()?.y,
-                transform.translation(),
-                transform.forward().as_vec3(),
-                projection.get_clip_from_view().y_axis.y.abs(),
+                f64::from(camera.physical_viewport_size()?.y),
+                StageCameraSpace::from_camera(
+                    stage_root,
+                    transform.translation(),
+                    transform.forward().as_vec3(),
+                ),
+                f64::from(projection.get_clip_from_view().y_axis.y.abs()),
                 matches!(projection, Projection::Orthographic(_)),
             ))
         });
@@ -198,16 +201,10 @@ fn update_candidates(
             && world
                 .resource::<ResidencyAuthority>()
                 .can_admit_generated((0, 0))
-            && camera.is_some_and(|(height, position, forward, scale, orthographic)| {
-                let min = DVec3::from_array(bounds.min);
-                let max = DVec3::from_array(bounds.max);
-                let radius = (max - min).length() * 0.5;
-                let delta = (min + max) * 0.5 - (orientation * position).as_dvec3();
-                let distance = (delta.length() - radius).max(0.001);
-                let diameter = radius * f64::from(scale) * f64::from(height)
-                    / if orthographic { 1.0 } else { distance };
-                delta.dot((orientation * forward).as_dvec3()) >= -radius
-                    && diameter
+            && camera.is_some_and(|(height, camera_space, y_scale, orthographic)| {
+                let metric = camera_space.project_bounds(*bounds, y_scale, height, orthographic);
+                metric.in_front
+                    && metric.pixels
                         <= if active.is_some() {
                             exit_pixels
                         } else {

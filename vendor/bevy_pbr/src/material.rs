@@ -425,6 +425,14 @@ impl Plugin for MaterialsPlugin {
     }
 }
 
+/// System set in [`PostUpdate`] covering per-material mesh change propagation
+/// and [`EntitiesNeedingSpecialization`] updates. Systems that swap
+/// [`MeshMaterial3d`] components during [`PostUpdate`] must run before this set
+/// so [`ExtractSchedule`] observes both the new material binding and the
+/// matching pipeline specialization invalidation in the same frame.
+#[derive(SystemSet, Clone, PartialEq, Eq, Debug, Hash)]
+pub struct MaterialSpecializationCheckSystems;
+
 /// Adds the necessary ECS resources and render logic to enable rendering entities using the given [`Material`]
 /// asset type.
 pub struct MaterialPlugin<M: Material> {
@@ -465,7 +473,8 @@ where
                     mark_meshes_as_changed_if_their_materials_changed::<M>.ambiguous_with_all(),
                     check_entities_needing_specialization::<M>.after(AssetEventSystems),
                 )
-                    .after(mark_3d_meshes_as_changed_if_their_assets_changed),
+                    .after(mark_3d_meshes_as_changed_if_their_assets_changed)
+                    .in_set(MaterialSpecializationCheckSystems),
             );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {

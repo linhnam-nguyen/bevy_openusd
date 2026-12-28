@@ -4059,3 +4059,228 @@ fn idle_overlay_retirement_retries_until_external_handle_is_released() {
             .contains(&key)
     );
 }
+
+#[test]
+fn gizmo_wgsl_parses_as_pure_wgsl_with_both_fragment_entry_points() {
+    let source = include_str!("../../../../vendor/bevy_glacial/src/gizmo/gizmo.wgsl");
+    assert!(
+        !source.contains("#ifdef") && !source.contains("#endif"),
+        "gizmo.wgsl must be pure standard WGSL without preprocessor directives"
+    );
+    let module = wgpu::naga::front::wgsl::parse_str(source)
+        .expect("gizmo.wgsl must parse cleanly with naga's WGSL frontend");
+    let entry_points: Vec<&str> = module
+        .entry_points
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert!(
+        entry_points.contains(&"vertex"),
+        "gizmo.wgsl must define `vertex` entry point, got {entry_points:?}"
+    );
+    assert!(
+        entry_points.contains(&"fragment"),
+        "gizmo.wgsl must define `fragment` entry point, got {entry_points:?}"
+    );
+    assert!(
+        entry_points.contains(&"fragment_occluded"),
+        "gizmo.wgsl must define `fragment_occluded` entry point, got {entry_points:?}"
+    );
+}
+
+fn assert_wesl_imports_precede_declarations(path: &str, source: &str) {
+    let mut seen_declaration = false;
+    let mut brace_depth = 0usize;
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if brace_depth == 0 {
+            if line.starts_with("import ") || line == "import" {
+                assert!(
+                    !seen_declaration,
+                    "{path}:{} places `import` after top-level declarations",
+                    idx + 1
+                );
+            } else if line.starts_with("struct ")
+                || line.starts_with("var<")
+                || line.starts_with("var ")
+                || line.starts_with("fn ")
+                || line.starts_with("alias ")
+                || line.starts_with("const ")
+                || line.starts_with("override ")
+            {
+                seen_declaration = true;
+            }
+        }
+        brace_depth = brace_depth
+            .saturating_add(line.chars().filter(|&ch| ch == '{').count())
+            .saturating_sub(line.chars().filter(|&ch| ch == '}').count());
+    }
+}
+
+#[test]
+fn section_box_clipping_wesl_keeps_all_imports_before_declarations() {
+    assert_wesl_imports_precede_declarations(
+        "assets/shaders/section_box_clipping.wesl",
+        include_str!("../../../../assets/shaders/section_box_clipping.wesl"),
+    );
+    assert_wesl_imports_precede_declarations(
+        "assets/shaders/section_box_clipping_prepass.wesl",
+        include_str!("../../../../assets/shaders/section_box_clipping_prepass.wesl"),
+    );
+}
+
+#[test]
+fn overlays_plugin_section_box_clipping_updates_material_specialization_same_frame() {
+    use crate::viewport::navigation::camera::CameraMount;
+    use crate::viewport::navigation::input::ViewportNavigationInput;
+    use crate::viewport::navigation::selection::SelectedTargets;
+    use crate::viewport::presentation::{OverlaysPlugin, ViewportEventOutbox};
+    use crate::viewport::rendering::governor::ViewQualityGovernor;
+    use crate::viewport::stage::StageInfo;
+    use bevy::camera::CameraProjectionPlugin;
+    use bevy::camera::primitives::Aabb;
+    use bevy::camera::visibility::VisibilityPlugin;
+    use bevy::gizmos::GizmoPlugin;
+    use bevy::pbr::wireframe::WireframeConfig;
+    use bevy::pbr::{EntitiesNeedingSpecialization, MaterialPlugin};
+    use bevy::prelude::{ClearColor, Cuboid, GlobalTransform, Transform};
+    use bevy::transform::TransformPlugin;
+    use bevy_glacial::prelude::{GizmoOptions, GroundGrid};
+    use usd_bevy::{FallbackMaterialColor, UsdPrimRef};
+    use viewport_protocol::{SceneAnchor, SelectionReadModel};
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        TransformPlugin,
+        VisibilityPlugin,
+        CameraProjectionPlugin,
+        GizmoPlugin,
+        MaterialPlugin::<StandardMaterial>::default(),
+        MaterialPlugin::<SectionClipMaterial>::default(),
+        OverlaysPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<Image>()
+    .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+    .init_resource::<ViewportNavigationInput>()
+    .init_resource::<ViewerSettingsState>()
+    .init_resource::<CameraMount>()
+    .init_resource::<StageInfo>()
+    .init_resource::<SceneAnchorIndex>()
+    .init_resource::<SelectedTargets>()
+    .init_resource::<ViewportEventOutbox>()
+    .init_resource::<ClearColor>()
+    .init_resource::<FallbackMaterialColor>()
+    .init_resource::<GizmoOptions>()
+    .init_resource::<GroundGrid>()
+    .init_resource::<WireframeConfig>()
+    .init_resource::<ViewQualityGovernor>();
+
+    let mesh_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::from(Cuboid::from_size(Vec3::splat(2.0))));
+    let standard_handle = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            UsdPrimRef::new("/World/Box"),
+            Mesh3d(mesh_handle),
+            MeshMaterial3d(standard_handle.clone()),
+            ProjectedSourceMaterial(standard_handle),
+            Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)),
+            Transform::IDENTITY,
+            GlobalTransform::IDENTITY,
+        ))
+        .id();
+    let anchor = SceneAnchor::active_session("/World/Box");
+    app.world_mut()
+        .insert_resource(SceneAnchorIndex::from_test_entity(anchor.clone(), entity));
+    app.world_mut()
+        .resource_mut::<SelectedTargets>()
+        .replace(SelectionReadModel {
+            primary: Some(anchor.clone()),
+            targets: vec![anchor],
+        })
+        .expect("select box");
+
+    // Frame 1: section box disabled -> entity stays on StandardMaterial.
+    app.update();
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .is_none()
+    );
+
+    // Frame 2: enable section box -> sync_section_box_clipping swaps to SectionClipMaterial
+    // and MaterialPlugin specialization checks MUST observe the swap in the same frame.
+    app.world_mut()
+        .resource_mut::<ViewerSettingsState>()
+        .0
+        .section_box
+        .enabled = true;
+    app.update();
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .is_some(),
+        "section box enable must bind SectionClipMaterial"
+    );
+    assert!(
+        app.world()
+            .resource::<EntitiesNeedingSpecialization<SectionClipMaterial>>()
+            .changed
+            .contains(&entity),
+        "SectionClipMaterial specialization must observe newly bound entity in the same frame"
+    );
+    assert!(
+        app.world()
+            .resource::<EntitiesNeedingSpecialization<StandardMaterial>>()
+            .removed
+            .contains(&entity),
+        "StandardMaterial specialization must observe removed component in the same frame"
+    );
+
+    // Frame 3: disable section box -> sync_section_box_clipping releases back to StandardMaterial
+    // and MaterialPlugin specialization checks MUST observe the release in the same frame so
+    // pbr_prepass_pipeline never pairs a StandardMaterial bind group with SectionClipExtension.
+    app.world_mut()
+        .resource_mut::<ViewerSettingsState>()
+        .0
+        .section_box
+        .enabled = false;
+    app.update();
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .is_some(),
+        "section box disable must restore StandardMaterial"
+    );
+    assert!(
+        app.world()
+            .resource::<EntitiesNeedingSpecialization<StandardMaterial>>()
+            .changed
+            .contains(&entity),
+        "StandardMaterial specialization must observe restored entity in the same frame"
+    );
+    assert!(
+        app.world()
+            .resource::<EntitiesNeedingSpecialization<SectionClipMaterial>>()
+            .removed
+            .contains(&entity),
+        "SectionClipMaterial specialization must observe removed wrapper in the same frame"
+    );
+}

@@ -83,6 +83,16 @@ pub(super) fn reset_derived_state(world: &mut World, activation_generation: u64)
     {
         derivatives.reset_for_stage_boundary();
     }
+    if let Some(mut extent) =
+        world.get_resource_mut::<crate::viewport::rendering::scene::SceneExtent>()
+    {
+        *extent = crate::viewport::rendering::scene::SceneExtent::default();
+    }
+    if let Some(mut framing_geometry) =
+        world.get_resource_mut::<crate::viewport::rendering::scene::SceneFramingGeometry>()
+    {
+        *framing_geometry = crate::viewport::rendering::scene::SceneFramingGeometry::default();
+    }
 }
 
 /// Resets only source/semantic state while a validated Scene-cache

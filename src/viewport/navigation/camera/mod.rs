@@ -13,6 +13,7 @@ mod navigation;
 mod projection;
 mod projection_lifecycle;
 mod state;
+mod usable_framing;
 #[cfg(test)]
 #[path = "../../../../tests/unit/viewport/camera/zoom_tests.rs"]
 mod zoom_tests;
@@ -42,10 +43,9 @@ use crate::viewport::presentation::ViewportEventOutbox;
 use crate::viewport::presentation::queues::CommandOrigin;
 
 pub(crate) use framing::{
-    FramingFit, FramingOutcome, apply_framing_fit, effective_viewport_size,
-    exponential_orthographic_scale, frame_bounds_for_camera, frame_intent_for_camera,
-    frame_point_for_camera, framing_for_scene_extent, orthographic_scale_bounds,
-    validated_orthographic_scale_area,
+    FramingOutcome, apply_framing_fit, effective_viewport_size, exponential_orthographic_scale,
+    frame_bounds_for_camera, frame_intent_for_camera, framing_for_scene_extent,
+    orthographic_scale_bounds, validated_orthographic_scale_area,
 };
 pub(crate) use glacial::sync_chase_camera;
 pub(crate) use navigation::{
@@ -164,6 +164,7 @@ fn arcball_is_active(mount: Res<CameraMount>) -> bool {
 #[derive(Component, Clone)]
 pub struct ArcballCamera {
     pub focus: Vec3,
+    pub(crate) focus_f64: DVec3,
     pub yaw: f32,
     pub elevation: f32,
     pub distance: f32,
@@ -173,10 +174,36 @@ pub struct ArcballCamera {
     pub zoom_smoothing: f64,
 }
 
+impl ArcballCamera {
+    /// Returns the highest-precision finite focus point, honoring direct
+    /// external mutations to `self.focus` when they diverge from `focus_f64`.
+    pub(crate) fn focus_dvec3(&self) -> DVec3 {
+        if self.focus_f64.is_finite() && self.focus_f64.as_vec3() == self.focus {
+            self.focus_f64
+        } else if self.focus.is_finite() {
+            self.focus.as_dvec3()
+        } else {
+            DVec3::ZERO
+        }
+    }
+
+    /// Commits a double-precision focus point and synchronizes the `f32` field.
+    pub(crate) fn set_focus_dvec3(&mut self, focus: DVec3) {
+        let safe = if focus.is_finite() {
+            focus
+        } else {
+            DVec3::ZERO
+        };
+        self.focus_f64 = safe;
+        self.focus = safe.as_vec3();
+    }
+}
+
 impl Default for ArcballCamera {
     fn default() -> Self {
         Self {
             focus: Vec3::ZERO,
+            focus_f64: DVec3::ZERO,
             yaw: 0.0,
             elevation: 25f32.to_radians(),
             distance: 4.0,
@@ -381,9 +408,8 @@ fn drive_pan_orbit_camera(
     }
 
     for (mut transform, mut cam, mut pan_orbit, mut projection, camera) in cameras.iter_mut() {
-        if !cam.focus.is_finite() {
-            cam.focus = Vec3::ZERO;
-        }
+        let current_focus = cam.focus_dvec3();
+        cam.set_focus_dvec3(current_focus);
         let current_distance =
             sanitize_camera_distance(f64::from(cam.distance), config.empty_scene_distance);
         cam.distance = distance_as_f32(current_distance);
@@ -468,7 +494,11 @@ fn drive_pan_orbit_camera(
                 pan_orbit.send_screenspace_input(final_orbit);
             }
         } else if prepared.mode != ActiveMotion::None {
+            let was_orbit = prepared.mode == ActiveMotion::Orbit;
             pan_orbit.end_move();
+            if was_orbit {
+                apply_rig(&cam, &mut transform);
+            }
             prepared.mode = ActiveMotion::None;
             prepared.gesture = None;
         }
@@ -508,11 +538,15 @@ fn validated_orbit_delta(raw_delta: Vec2) -> Option<Vec2> {
 /// so bookmarks, `FlyTo`, `ChaseCamera`, and local clipping read live state.
 fn sync_arcball_from_pan_orbit(
     mount: Res<CameraMount>,
+    prepared: Option<Res<PreparedCameraMotion>>,
     mut cameras: Query<(&Transform, &PanOrbitCamera, &mut ArcballCamera)>,
 ) {
     if !matches!(*mount, CameraMount::Arcball) {
         return;
     }
+    let orbiting = prepared
+        .as_deref()
+        .is_some_and(|p| p.mode == ActiveMotion::Orbit);
     for (transform, pan_orbit, mut cam) in cameras.iter_mut() {
         if matches!(pan_orbit.current_motion, CurrentMotion::Stationary) {
             continue;
@@ -527,9 +561,11 @@ fn sync_arcball_from_pan_orbit(
         if !forward.is_finite() {
             continue;
         }
-        let focus = transform.translation + forward * distance;
-        if focus.is_finite() {
-            cam.focus = focus;
+        if !orbiting {
+            let focus = transform.translation.as_dvec3() + forward.as_dvec3() * safe_distance;
+            if focus.is_finite() {
+                cam.set_focus_dvec3(focus);
+            }
         }
         cam.distance = distance;
         cam.zoom_target = safe_distance;
@@ -631,22 +667,22 @@ pub(crate) fn exponential_dolly_distance(current: f64, scroll_delta: f64, zoom_s
 
 /// Rebuilds the camera transform from its focus, yaw, elevation, and distance.
 pub(crate) fn apply_rig(cam: &ArcballCamera, tr: &mut Transform) {
-    let focus = if cam.focus.is_finite() {
-        cam.focus
+    let focus = cam.focus_dvec3();
+    let distance = sanitize_camera_distance(f64::from(cam.distance), 1.0);
+    let yaw = if cam.yaw.is_finite() {
+        f64::from(cam.yaw)
     } else {
-        Vec3::ZERO
+        0.0
     };
-    let distance = distance_as_f32(f64::from(cam.distance));
-    let yaw = if cam.yaw.is_finite() { cam.yaw } else { 0.0 };
     let elevation = if cam.elevation.is_finite() {
-        cam.elevation
+        f64::from(cam.elevation)
     } else {
         0.0
     };
     let cos_e = elevation.cos();
     let sin_e = elevation.sin();
-    let dir_from_focus = Vec3::new(cos_e * yaw.sin(), sin_e, cos_e * yaw.cos());
-    let cam_world = focus + dir_from_focus * distance;
+    let dir_from_focus = DVec3::new(cos_e * yaw.sin(), sin_e, cos_e * yaw.cos());
+    let cam_world = (focus + dir_from_focus * distance).as_vec3();
     let up = if cos_e.abs() <= 1e-5 {
         // At the poles the world-Y up vector is parallel to the view
         // direction. Preserve the canonical CAD roll instead of sharing one
@@ -655,7 +691,7 @@ pub(crate) fn apply_rig(cam: &ArcballCamera, tr: &mut Transform) {
     } else {
         Vec3::Y
     };
-    *tr = Transform::from_translation(cam_world).looking_to(-dir_from_focus, up);
+    *tr = Transform::from_translation(cam_world).looking_to((-dir_from_focus).as_vec3(), up);
 }
 
 fn publish_camera_orientation(

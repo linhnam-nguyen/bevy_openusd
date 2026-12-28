@@ -839,6 +839,29 @@ impl ViewportNavigationInput {
         self.reset_frame_motion();
     }
 
+    pub(crate) fn has_pending_ordered_input(&self) -> bool {
+        let gesture_unretired = if self.buttons == PointerButtons::default() {
+            self.gesture.owner() != GestureOwner::Idle
+        } else {
+            self.gesture.owner() != GestureOwner::Retired
+        };
+        gesture_unretired
+            || self.travel_start.is_some()
+            || self.travel_dragged
+            || !self.hierarchy_steps.is_empty()
+            || self.tool_context.is_some()
+            || self.tool_context_release.is_some()
+            || self.selection_owner.is_some()
+            || self.tool_gesture_id.is_some()
+            || self.camera_authorized
+            || self.ordered_pointer_anchor.is_some()
+            || !self.primary_edges.is_empty()
+            || self.primary_edges_overflowed
+            || self.reliable_pointer.is_some()
+            || self.pointer_delta != Vec2::ZERO
+            || self.wheel_delta != Vec2::ZERO
+    }
+
     pub(crate) fn retire_ordered_input(&mut self) {
         self.retire_unordered_buttons(self.buttons);
     }

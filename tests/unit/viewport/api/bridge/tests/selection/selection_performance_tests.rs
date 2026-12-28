@@ -62,9 +62,12 @@ def Xform "Nested" {
     let mut app = focus_test_app(&target, Vec3::ZERO);
     app.world_mut().insert_non_send(live);
     let focus = request_focus(&mut app, target.clone());
-    assert!((focus.0 - Vec3::Y * 6.0).length() < 0.001, "{focus:?}");
     assert!(
-        focus.1 > 15.0 && focus.1 < 25.0,
+        focus.0.x.abs() < 1.0e-4 && (focus.0 - Vec3::Y * 6.0).length() < 1.0,
+        "canonical nested bounds must center near (0, 6, 0), got {focus:?}"
+    );
+    assert!(
+        focus.1 > 15.0 && focus.1 < 35.0,
         "canonical nested bounds must frame the unloaded tall assembly, got {focus:?}"
     );
     assert_eq!(std::fs::read(root)?, source);
@@ -122,13 +125,23 @@ fn focus_uses_resident_geometry_for_occurrences_and_disconnected_targets() {
     );
     app.world_mut().insert_non_send(live);
     let (occ_focus, occ_dist) = request_focus(&mut app, occurrence);
-    assert_eq!(occ_focus, Vec3::X * 20.0);
+    assert!(
+        (occ_focus - Vec3::X * 20.0).length() < 0.5,
+        "occurrence focus must center near (20, 0, 0), got {occ_focus:?}"
+    );
     assert!(occ_dist.is_finite() && occ_dist > 3.5);
 
     let target = anchor("/Unconnected");
     let mut app = focus_test_app(&target, Vec3::Z * 5.0);
     let (target_focus, target_dist) = request_focus(&mut app, target);
-    assert_eq!(target_focus, Vec3::Z * 5.0);
+    assert!(
+        (target_focus - Vec3::Z * 5.0).length() < 0.5,
+        "disconnected target focus must center near (0, 0, 5), got {target_focus:?}"
+    );
+    assert!(
+        ((occ_focus - Vec3::X * 20.0) - (target_focus - Vec3::Z * 5.0)).length() < 1.0e-5,
+        "relative usable-viewport focus offset must match across world translations"
+    );
     assert!((target_dist - occ_dist).abs() < 1.0e-5);
 }
 
@@ -187,7 +200,10 @@ fn api_focus_frames_vertical_box_at_narrow_fov_and_fly_to_contains_all_corners()
         SceneAnchorIndex::from_test_entity(target.clone(), entity);
 
     let (focus, distance) = request_focus(&mut app, target);
-    assert_eq!(focus, Vec3::new(0.0, 2.0, 0.0));
+    assert!(
+        focus.x.abs() < 1.0e-5 && focus.z.abs() < 1.0e-5 && (focus.y - 2.0).abs() < 0.05,
+        "vertical box usable-viewport focus must stay centered horizontally and near y=2.0, got {focus:?}"
+    );
     // Legacy `max_dim * 1.6 = 3.2` clipped a ±1 vertical box at FOV 30°;
     // frustum-aware framing must pull back beyond 1.1 / tan(15°) ≈ 4.105.
     assert!(
@@ -195,7 +211,8 @@ fn api_focus_frames_vertical_box_at_narrow_fov_and_fly_to_contains_all_corners()
         "API focus must respect 30-deg FOV, got distance {distance}"
     );
 
-    // Complete the fly-to tween and verify all 8 corners project inside NDC [-1, 1].
+    // Complete the fly-to tween and verify all 8 corners project inside NDC [-1, 1]
+    // with balanced chrome clearances on 1600x900.
     app.world_mut().resource_mut::<FlyTo>().duration = 0.0;
     app.update();
     let tr = *app
@@ -206,6 +223,7 @@ fn api_focus_frames_vertical_box_at_narrow_fov_and_fly_to_contains_all_corners()
     let clip_from_view = perspective.get_clip_from_view();
     let min = Vec3::new(-0.05, 1.0, -0.05);
     let max = Vec3::new(0.05, 3.0, 0.05);
+    let (mut min_ny, mut max_ny) = (f64::INFINITY, f64::NEG_INFINITY);
     for i in 0..8 {
         let corner = Vec3::new(
             if i & 1 == 0 { min.x } else { max.x },
@@ -220,7 +238,15 @@ fn api_focus_frames_vertical_box_at_narrow_fov_and_fly_to_contains_all_corners()
             ndc.x.abs() <= 1.0 + 1.0e-4 && ndc.y.abs() <= 1.0 + 1.0e-4,
             "focused corner {corner:?} outside NDC [-1, 1]: {ndc:?}"
         );
+        min_ny = min_ny.min(f64::from(ndc.y));
+        max_ny = max_ny.max(f64::from(ndc.y));
     }
+    let sy_top = (1.0 - max_ny) * 0.5 * 900.0;
+    let sy_bot = (1.0 - min_ny) * 0.5 * 900.0;
+    assert!(
+        sy_top - 56.0 > 20.0 && (900.0 - 48.0) - sy_bot > 25.0,
+        "vertical box must clear top toolbar and bottom footer: sy=({sy_top:.1}..{sy_bot:.1})"
+    );
 }
 
 #[test]

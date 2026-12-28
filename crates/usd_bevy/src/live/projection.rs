@@ -27,7 +27,7 @@ pub(super) fn to_bevy_transform(t: crate::read::xform::Transform3) -> Transform 
 /// defaults to Y-up; Z-up content (common for robotics / CAD assets) is rotated
 /// -90° about X so +Z becomes +Y. Applied once on the stage-root entity so the
 /// whole composed scene stands upright on the ground grid.
-pub(super) fn stage_up_axis(stage: &Stage) -> Quat {
+fn stage_up_axis(stage: &Stage) -> Quat {
     let is_z = matches!(
         stage.stage_metadata("upAxis").ok().flatten(),
         Some(openusd::vt::Value::Token(t)) if t.as_str() == "Z"
@@ -37,6 +37,46 @@ pub(super) fn stage_up_axis(stage: &Stage) -> Quat {
     } else {
         Quat::IDENTITY
     }
+}
+
+/// Linear unit scale mapping authored stage units onto Bevy metres without
+/// mutating authored USD layers. Unauthored stages stay at `1.0` metres/unit
+/// so unit-less fixtures keep their authored coordinates directly.
+fn stage_meters_per_unit(stage: &Stage) -> f32 {
+    let authored = stage.layer_stack().into_iter().any(|identifier| {
+        stage
+            .layer(&identifier)
+            .ok()
+            .flatten()
+            .is_some_and(|layer| {
+                layer
+                    .borrow()
+                    .pseudo_root()
+                    .is_some_and(|root| root.has_field("metersPerUnit"))
+            })
+    });
+    if !authored {
+        return 1.0;
+    }
+    let raw = match stage.stage_metadata("metersPerUnit").ok().flatten() {
+        Some(openusd::vt::Value::Double(value)) => value,
+        Some(openusd::vt::Value::Float(value)) => f64::from(value),
+        _ => return 1.0,
+    };
+    if raw.is_finite() && raw > 0.0 {
+        let scale = raw as f32;
+        if scale.is_finite() && scale > 0.0 {
+            return scale;
+        }
+    }
+    1.0
+}
+
+/// Combined stage-root basis transform (`upAxis` rotation and `metersPerUnit`
+/// uniform scale) applied once on the synthetic `/` entity.
+pub fn stage_root_transform(stage: &Stage) -> Transform {
+    Transform::from_rotation(stage_up_axis(stage))
+        .with_scale(Vec3::splat(stage_meters_per_unit(stage)))
 }
 
 /// The traversal predicate for projection: active + defined + non-abstract,
@@ -172,8 +212,10 @@ pub fn project_paths(
             live.load_payload(path)?;
         }
     }
-    let plan =
-        ProjectionPlan::from_paths(&live.projection_stage(), &requested.iter().copied().collect::<Vec<_>>())?;
+    let plan = ProjectionPlan::from_paths(
+        &live.projection_stage(),
+        &requested.iter().copied().collect::<Vec<_>>(),
+    )?;
     let registry = registry_of(world);
     world.init_resource::<PathStore>();
     let mut materialized = 0;
@@ -197,7 +239,14 @@ pub fn project_paths(
                 .and_then(|_| map.entity(&paths, parent_path(entry.path())))
                 .or_else(|| map.entity(&paths, "/"))
         };
-        project_plan_entry(world, &live.projection_stage(), &registry, map, entry, parent);
+        project_plan_entry(
+            world,
+            &live.projection_stage(),
+            &registry,
+            map,
+            entry,
+            parent,
+        );
         materialized += 1;
     }
     if let Some(mut counters) = world.get_resource_mut::<PerformanceCounters>() {
@@ -313,7 +362,7 @@ pub(super) fn project_plan_entry(
                 UsdPrimRef {
                     path: "/".to_string(),
                 },
-                Transform::from_rotation(stage_up_axis(stage)),
+                stage_root_transform(stage),
                 Visibility::default(),
             ))
             .id()

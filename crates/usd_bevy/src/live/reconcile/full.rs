@@ -8,7 +8,7 @@ use super::super::native_animation;
 use super::super::native_instance_dependency::NativeInstanceDependencyIndex;
 use super::super::path::{PathStore, parent_path};
 use super::super::performance::PerformanceCounters;
-use super::super::projection::{registry_of, stage_up_axis, traverse_predicate};
+use super::super::projection::{registry_of, stage_root_transform, traverse_predicate};
 use super::super::stage::LiveStage;
 use super::{FullWork, ReconcileExecutor};
 use crate::prim_ref::{SemanticEntityIndex, UsdPrimRef};
@@ -120,7 +120,7 @@ pub(super) fn execute_full_work(
                 UsdPrimRef {
                     path: "/".to_string(),
                 },
-                Transform::from_rotation(stage_up_axis(stage)),
+                stage_root_transform(stage),
                 Visibility::default(),
             ))
             .id();

@@ -5,6 +5,7 @@ use bevy::camera::{
     ScalingMode,
 };
 use bevy::camera_controller::pan_orbit_camera::controller::component::PanOrbitCamera;
+use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::UsdCamera;
 use viewport_protocol::{CameraProjectionMode, SessionId};
@@ -75,11 +76,36 @@ fn half_fov_tangent(fov: f32) -> Option<f64> {
     (tangent.is_finite() && tangent > 0.0).then_some(tangent)
 }
 
+/// Computes a ULP-aware precision tolerance for `f32` `Transform::translation`
+/// quantization at large world offsets. Rejects poses whose `f32` ULP floor
+/// exceeds 5% of pivot depth so collapsed or unrepresentable poses still fail.
+fn ulp_aware_tolerance(focus: DVec3, translation: Vec3, distance: f64) -> Option<f64> {
+    if !distance.is_finite() || distance <= 0.0 {
+        return None;
+    }
+    let world_scale = focus
+        .abs()
+        .max_element()
+        .max(f64::from(translation.abs().max_element()))
+        .max(1.0);
+    let scale_f32 = world_scale as f32;
+    if !scale_f32.is_finite() {
+        return None;
+    }
+    let f32_ulp = f64::from(scale_f32.next_up() - scale_f32).max(f64::from(f32::EPSILON));
+    let ulp_floor = f32_ulp * 8.0;
+    if ulp_floor > distance * 0.05 {
+        return None;
+    }
+    Some((distance * 1.0e-4).max(ulp_floor))
+}
+
 /// Use represented pose and positive forward depth, not the length of an
 /// arbitrary camera-to-object vector. Reject an unrepresentable pivot instead
 /// of silently switching to a different framing.
 fn pivot_depth(rig: &ArcballCamera, transform: &Transform) -> Option<f64> {
-    if !rig.focus.is_finite()
+    let focus = rig.focus_dvec3();
+    if !focus.is_finite()
         || !transform.translation.is_finite()
         || !transform.rotation.is_finite()
         || !transform.rotation.is_normalized()
@@ -87,11 +113,14 @@ fn pivot_depth(rig: &ArcballCamera, transform: &Transform) -> Option<f64> {
         return None;
     }
     let forward = (transform.rotation * Vec3::NEG_Z).as_dvec3();
-    let offset = rig.focus.as_dvec3() - transform.translation.as_dvec3();
+    let offset = focus - transform.translation.as_dvec3();
     let depth = offset.dot(forward);
+    if !(MIN_CAMERA_DISTANCE..=MAX_CAMERA_DISTANCE).contains(&depth) {
+        return None;
+    }
+    let tolerance = ulp_aware_tolerance(focus, transform.translation, depth)?;
     let lateral = (offset - forward * depth).length();
-    let in_range = (MIN_CAMERA_DISTANCE..=MAX_CAMERA_DISTANCE).contains(&depth);
-    (in_range && lateral <= depth * 1.0e-4).then_some(depth)
+    (lateral <= tolerance).then_some(depth)
 }
 
 fn orthographic_height(ortho: &OrthographicProjection, viewport: Vec2) -> Option<f64> {
@@ -163,10 +192,13 @@ fn switch_candidate(
                 return Err("Perspective framing exceeds navigation bounds");
             }
             let forward = (transform.rotation * Vec3::NEG_Z).as_dvec3();
-            next_transform.translation = (rig.focus.as_dvec3() - forward * distance).as_vec3();
+            let focus = rig.focus_dvec3();
+            next_transform.translation = (focus - forward * distance).as_vec3();
             let represented_depth =
                 pivot_depth(rig, &next_transform).ok_or("Perspective pose is not representable")?;
-            if (represented_depth - distance).abs() > distance * 1.0e-4 {
+            let depth_tol = ulp_aware_tolerance(focus, next_transform.translation, distance)
+                .ok_or("Perspective framing loses precision at this world offset")?;
+            if (represented_depth - distance).abs() > depth_tol {
                 return Err("Perspective framing loses precision at this world offset");
             }
             lens.near = adaptive_near(represented_depth, config);

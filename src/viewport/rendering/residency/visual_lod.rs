@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::camera::Projection;
-use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::{LiveStage, ProgressiveProjectionState};
 use usd_model::Bounds3;
@@ -11,6 +10,7 @@ use crate::viewport::rendering::governor::ViewQualityGovernor;
 use crate::viewport::rendering::scene::{SectionBoxState, SelectedTargets};
 use crate::viewport::stage::{SceneCachePresentation, VerifiedSceneVisualInputs};
 
+use super::spatial::StageCameraSpace;
 use super::visual_policy::{LodChoice, LodThresholds, choose_authored_lod, is_ancestor_of};
 
 #[derive(Debug, Default)]
@@ -257,20 +257,22 @@ pub(super) fn synchronize_authored_lod(
         .as_deref()
         .map_or(1.0, |governor| governor.directives().lod_threshold_scale);
     let thresholds = scaled_lod_thresholds(LodThresholds::default(), lod_threshold_scale);
-    let source_position =
-        (stage.stage_orientation().inverse() * transform.translation()).as_dvec3();
-    let scale = f64::from(projection.get_clip_from_view().y_axis.y.abs());
+    let camera_space = StageCameraSpace::from_camera(
+        stage.stage_root_transform(),
+        transform.translation(),
+        transform.forward().as_vec3(),
+    );
+    let y_scale = f64::from(projection.get_clip_from_view().y_axis.y.abs());
+    let orthographic = matches!(projection, Projection::Orthographic(_));
     for (path, candidate) in &mut state.candidates {
-        let min = DVec3::from_array(candidate.bounds.min);
-        let max = DVec3::from_array(candidate.bounds.max);
-        let radius = (max - min).length() * 0.5;
-        let distance = ((min + max) * 0.5 - source_position).length() - radius;
-        let pixels = radius * scale * f64::from(viewport.y)
-            / if matches!(projection, Projection::Orthographic(_)) {
-                1.0
-            } else {
-                distance.max(0.001)
-            };
+        let pixels = camera_space
+            .project_bounds(
+                candidate.bounds,
+                y_scale,
+                f64::from(viewport.y),
+                orthographic,
+            )
+            .pixels;
         let exact = section.as_deref().is_some_and(|section| section.enabled)
             || selection.as_ref().is_some_and(|selection| {
                 selection.0.targets.iter().any(|target| {

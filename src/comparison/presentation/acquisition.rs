@@ -12,7 +12,6 @@ use bevy::mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use openusd::sdf::Path as SdfPath;
 use openusd::usd::{PrimPredicate, PrimStatus, Stage};
-use openusd::vt::Value;
 use usd_git::{GitRepository, Repository, RevisionId};
 use usd_project::ProjectRoot;
 use usd_semantic::{SemanticConfig, SemanticExtractor};
@@ -431,7 +430,7 @@ fn acquire_before_occurrences(
         }
     };
 
-    let stage_root_mat = Mat4::from_quat(stage_up_axis(&stage));
+    let stage_root_mat = usd_bevy::stage_root_transform(&stage).to_matrix();
     let extractor = SemanticExtractor::new(SemanticConfig::for_nvidia_revit_connector());
     let mut occurrences = Vec::with_capacity(request.requests.len());
 
@@ -602,18 +601,6 @@ fn resolve_baseline_stage_path(
     fallback_relative
         .map(|relative| materialized_root.join(relative))
         .filter(|path| path.is_file())
-}
-
-fn stage_up_axis(stage: &Stage) -> Quat {
-    let is_z = matches!(
-        stage.stage_metadata("upAxis").ok().flatten(),
-        Some(Value::Token(token)) if token.as_str() == "Z"
-    );
-    if is_z {
-        Quat::from_rotation_x(-core::f32::consts::FRAC_PI_2)
-    } else {
-        Quat::IDENTITY
-    }
 }
 
 fn collect_descendant_mesh_paths(stage: &Stage, root_path: &SdfPath) -> Vec<SdfPath> {

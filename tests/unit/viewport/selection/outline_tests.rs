@@ -313,3 +313,169 @@ fn forced_skin_highlight_preserves_extended_material_route_and_restores_handle()
             .is_none()
     );
 }
+
+#[test]
+fn selection_display_modes_remain_strictly_independent_from_section_box() {
+    use crate::viewport::navigation::section_box::{
+        SectionBoxGizmoTarget, SectionBoxState, SectionClipDiagnostics, SectionClipMaterial,
+        SectionClipProjectionState, sync_section_box_clipping, sync_section_box_gizmo_target,
+        sync_section_box_state,
+    };
+    use crate::viewport::navigation::selection::color::{
+        SelectionColorOverrideState, init_selection_color_material, sync_selection_color_overrides,
+    };
+    use crate::viewport::navigation::selection::{
+        HoveredTarget, SelectedRenderableProjection, sync_selected_renderable_projection,
+    };
+    use crate::viewport::presentation::DisplayToggles;
+    use bevy::camera::primitives::Aabb;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<SectionClipMaterial>()
+        .init_resource::<ViewerSettingsState>()
+        .init_resource::<DisplayToggles>()
+        .init_resource::<HoveredTarget>()
+        .init_resource::<SelectedTargets>()
+        .init_resource::<SceneAnchorIndex>()
+        .init_resource::<SelectedRenderableProjection>()
+        .init_resource::<SelectionBoundaryFallback>()
+        .init_resource::<SelectionColorOverrideState>()
+        .init_resource::<SectionBoxState>()
+        .init_resource::<SectionClipProjectionState>()
+        .init_resource::<SectionClipDiagnostics>()
+        .add_systems(Startup, init_selection_color_material)
+        .add_systems(
+            Update,
+            (
+                sync_selected_renderable_projection,
+                sync_section_box_state,
+                sync_section_box_gizmo_target,
+                sync_selection_boundary_fallback,
+                sync_selection_color_overrides,
+                sync_section_box_clipping,
+            )
+                .chain(),
+        );
+
+    let mesh_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::from(Cuboid::from_size(Vec3::splat(2.0))));
+    let authored = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let group_root = app.world_mut().spawn_empty().id();
+    let mesh = app
+        .world_mut()
+        .spawn((
+            Mesh3d(mesh_handle),
+            MeshMaterial3d(authored.clone()),
+            ProjectedSourceMaterial(authored.clone()),
+            Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)),
+            Transform::IDENTITY,
+            GlobalTransform::IDENTITY,
+            ChildOf(group_root),
+        ))
+        .id();
+    let group_anchor = SceneAnchor::active_session("/World/Group");
+    app.world_mut()
+        .insert_resource(SceneAnchorIndex::from_test_entity(
+            group_anchor.clone(),
+            group_root,
+        ));
+
+    // Select the group with Boundary border enabled, Color change disabled, Section box disabled.
+    {
+        let mut settings = app.world_mut().resource_mut::<ViewerSettingsState>();
+        settings.0.selection.boundary_enabled = true;
+        settings.0.selection.color_change_enabled = false;
+        settings.0.section_box.enabled = false;
+    }
+    app.world_mut()
+        .resource_mut::<SelectedTargets>()
+        .replace(SelectionReadModel {
+            primary: Some(group_anchor.clone()),
+            targets: vec![group_anchor],
+        })
+        .expect("select group");
+    app.update();
+
+    let section = app.world().resource::<SectionBoxState>();
+    assert!(
+        !section.enabled && !section.visible && section.bounds.is_none(),
+        "disabled Section box must not draw a cyan box on selection"
+    );
+    assert!(
+        app.world_mut()
+            .query::<&SectionBoxGizmoTarget>()
+            .iter(app.world())
+            .next()
+            .is_none(),
+        "disabled Section box must never spawn a gizmo target"
+    );
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(mesh)
+            .is_none(),
+        "disabled Section box must never bind SectionClipMaterial"
+    );
+
+    // Disable both Boundary border and Selection color change: fallback must clear and mesh
+    // must keep its authored StandardMaterial with zero tint and zero section box.
+    {
+        let mut settings = app.world_mut().resource_mut::<ViewerSettingsState>();
+        settings.0.selection.boundary_enabled = false;
+        settings.0.selection.color_change_enabled = false;
+    }
+    app.update();
+
+    assert!(
+        !app.world()
+            .resource::<SelectionBoundaryFallback>()
+            .contains_mesh(app.world().resource::<SelectedRenderableProjection>(), mesh),
+        "SelectionBoundaryFallback must be inactive when boundary_enabled is false"
+    );
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(mesh)
+            .expect("authored standard material")
+            .0,
+        authored,
+        "mesh must remain untinted when both boundary and color change are disabled"
+    );
+
+    // Enable Selection color change while Boundary border and Section box stay disabled.
+    app.world_mut()
+        .resource_mut::<ViewerSettingsState>()
+        .0
+        .selection
+        .color_change_enabled = true;
+    app.update();
+
+    assert!(
+        !app.world()
+            .resource::<SelectionBoundaryFallback>()
+            .contains_mesh(app.world().resource::<SelectedRenderableProjection>(), mesh),
+        "SelectionBoundaryFallback must stay inactive when boundary_enabled is false"
+    );
+    assert_ne!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(mesh)
+            .expect("tinted standard material")
+            .0,
+        authored,
+        "Selection color change must tint selected mesh independently of Boundary border"
+    );
+    let section = app.world().resource::<SectionBoxState>();
+    assert!(!section.enabled && !section.visible && section.bounds.is_none());
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(mesh)
+            .is_none()
+    );
+}

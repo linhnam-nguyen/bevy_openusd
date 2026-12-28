@@ -635,6 +635,9 @@ fn frame_visible_scene_is_transactional_on_failure_and_cancels_active_tween_on_s
         geometry_min: Vec3::NEG_ONE,
         geometry_max: Vec3::ONE,
         geometry_count: 1,
+        visible_geometry_min: Vec3::NEG_ONE,
+        visible_geometry_max: Vec3::ONE,
+        visible_geometry_count: 1,
     });
 
     // Zero-sized viewport causes FramingOutcome::Deferred.
@@ -698,12 +701,9 @@ fn frame_visible_scene_is_transactional_on_failure_and_cancels_active_tween_on_s
         CameraMount::Arcball
     ));
     assert_eq!(world.resource::<FlyTo>().remaining, 0.0);
+    let framed_focus = world.get::<ArcballCamera>(cam_entity).expect("cam").focus;
     assert!(
-        world
-            .get::<ArcballCamera>(cam_entity)
-            .expect("cam")
-            .focus
-            .length()
-            < 1.0e-5
+        framed_focus.x.abs() < 1.0e-5 && framed_focus.abs().max_element() < 1.0,
+        "FrameVisibleScene must move focus from (9, 8, 7) inside [-1, 1]^3 usable-centered bounds, got {framed_focus:?}"
     );
 }

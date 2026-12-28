@@ -246,15 +246,17 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
     type Key = TransformGizmoPipelineKey;
 
     fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
-        let mut shader_defs = vec![
+        let shader_defs = vec![
             // TODO: When is this flag actually used?
             // #[cfg(feature = "webgl")]
             // "SIXTEEN_BYTE_ALIGNMENT".into(),
         ];
 
-        if key.occluded {
-            shader_defs.push("GIZMO_OCCLUDED".into());
-        }
+        let fragment_entry_point = if key.occluded {
+            "fragment_occluded"
+        } else {
+            "fragment"
+        };
 
         let format = key.view_key.target_format();
 
@@ -296,7 +298,7 @@ impl SpecializedRenderPipeline for TransformGizmoPipeline {
             fragment: Some(FragmentState {
                 shader: GIZMO_SHADER_HANDLE,
                 shader_defs,
-                entry_point: Some("fragment".into()),
+                entry_point: Some(fragment_entry_point.into()),
                 constants: Default::default(),
                 targets: vec![Some(ColorTargetState {
                     format,

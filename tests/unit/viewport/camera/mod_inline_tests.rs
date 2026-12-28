@@ -290,3 +290,95 @@ fn retired_controller_cannot_apply_queued_pan_or_synchronous_wheel() {
     assert_ne!(*world.get::<Transform>(entity).unwrap(), original);
     assert_eq!(world.resource::<FlyTo>().remaining, 0.0);
 }
+
+#[test]
+fn arcball_camera_preserves_dvec3_orbit_pivot_at_500m_offset() {
+    use crate::viewport::navigation::input::ViewportNavigationInput;
+    use bevy::camera::RenderTargetInfo;
+
+    let mut app = App::new();
+    app.add_message::<bevy::window::RequestRedraw>()
+        .add_plugins(MinimalPlugins)
+        .init_resource::<CameraMount>()
+        .init_resource::<CameraNavigationConfig>()
+        .init_resource::<ViewportNavigationInput>()
+        .init_resource::<PreparedCameraMotion>()
+        .add_systems(
+            PreUpdate,
+            (
+                integrate_pan_orbit_camera
+                    .run_if(arcball_is_active)
+                    .in_set(SyncCameraPosition),
+                sync_arcball_from_pan_orbit
+                    .run_if(arcball_is_active)
+                    .after(SyncCameraPosition),
+            ),
+        )
+        .add_systems(Update, drive_pan_orbit_camera.run_if(arcball_is_active));
+
+    let exact_pivot = DVec3::new(495.312500123456, 10.123456789, -180.987654321);
+    let mut initial_arcball = ArcballCamera {
+        distance: 80.0,
+        zoom_target: 80.0,
+        ..Default::default()
+    };
+    initial_arcball.set_focus_dvec3(exact_pivot);
+    let mut initial_transform = Transform::default();
+    apply_rig(&initial_arcball, &mut initial_transform);
+
+    let projection = Projection::Perspective(PerspectiveProjection {
+        aspect_ratio: 1600.0 / 900.0,
+        ..default()
+    });
+    let mut camera = Camera::default();
+    camera.computed.target_info = Some(RenderTargetInfo {
+        physical_size: UVec2::new(1600, 900),
+        scale_factor: 1.0,
+    });
+    camera.computed.clip_from_view = projection.get_clip_from_view();
+    let cam_entity = app
+        .world_mut()
+        .spawn((
+            Camera3d::default(),
+            camera,
+            projection,
+            initial_transform,
+            default_pan_orbit_camera(initial_arcball.distance),
+            initial_arcball,
+        ))
+        .id();
+
+    app.update();
+
+    // Perform a multi-frame ~180-degree orbit around the 500 m offset pivot.
+    {
+        let mut input = app.world_mut().resource_mut::<ViewportNavigationInput>();
+        input.focused = true;
+        input.viewport_size = Vec2::new(1600.0, 900.0);
+        input.record_button_state(viewport_protocol::PointerButtons {
+            primary: true,
+            secondary: true,
+            ..Default::default()
+        });
+    }
+    for _ in 0..45 {
+        app.world_mut()
+            .resource_mut::<ViewportNavigationInput>()
+            .pointer_delta = Vec2::new(12.0, 2.0);
+        app.update();
+    }
+    // End orbit cleanly.
+    {
+        let mut input = app.world_mut().resource_mut::<ViewportNavigationInput>();
+        input.pointer_delta = Vec2::ZERO;
+        input.record_button_state(viewport_protocol::PointerButtons::default());
+    }
+    app.update();
+
+    let after = app.world().get::<ArcballCamera>(cam_entity).unwrap();
+    assert!(
+        (after.focus_dvec3() - exact_pivot).length() < 1.0e-12,
+        "180-degree orbit at ~500 m offset must preserve exact DVec3 pivot with zero drift: before={exact_pivot:?}, after={:?}",
+        after.focus_dvec3()
+    );
+}

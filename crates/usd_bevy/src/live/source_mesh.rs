@@ -210,7 +210,7 @@ impl CanonicalStaticMeshInput {
         } else {
             None
         };
-        let basis = Mat4::from_quat(live.stage_orientation());
+        let basis = live.stage_root_transform().to_matrix();
         let mut world_from_local = basis;
         let mut remaining = max_work.checked_sub(inspection.ancestry.len().checked_mul(16)?)?;
         for path in inspection.ancestry.iter().rev() {

@@ -364,7 +364,9 @@ pub(crate) fn prepare_interaction(
     }
     let Ok(_permit) = controller.acquire(&origin) else {
         authority.retire_tool_from(&origin, &mut section, &input);
-        input.retire_ordered_input();
+        if input.has_pending_ordered_input() || clicks.has_ordered_work(input.primary_epoch()) {
+            input.retire_ordered_input();
+        }
         input.set_tool_ownership(authority.owns_pointer());
         return;
     };
@@ -474,7 +476,9 @@ pub(crate) fn prepare_interaction(
     }
     let ui_captured = capture.is_some_and(|capture| capture.wants_pointer);
     if ui_captured || !input.can_resolve_pick() {
-        input.retire_ordered_input();
+        if input.has_pending_ordered_input() || clicks.has_ordered_work(input.primary_epoch()) {
+            input.retire_ordered_input();
+        }
         return;
     }
     let camera_free = mount.as_deref().is_none_or(|mount| {

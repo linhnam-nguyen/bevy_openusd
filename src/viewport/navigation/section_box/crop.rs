@@ -1,6 +1,6 @@
 //! Independent viewer-local crop. Reuses the existing oriented-box manipulation pose.
 use super::{SectionBoxClipPlanes, SectionBoxPoseAuthority, SectionBoxState};
-use crate::viewport::rendering::scene::{SceneAnchorIndex, SceneExtent};
+use crate::viewport::rendering::scene::{SceneAnchorIndex, SceneExtent, SceneFramingGeometry};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use viewport_protocol::SceneAnchor;
@@ -112,6 +112,7 @@ pub(crate) fn valid_transform(transform: Transform) -> bool {
 #[derive(SystemParam)]
 pub(crate) struct CropFitSources<'w, 's> {
     extent: Option<Res<'w, SceneExtent>>,
+    framing_geometry: Option<Res<'w, SceneFramingGeometry>>,
     cameras: Query<'w, 's, &'static Camera, With<Camera3d>>,
     projected:
         Option<Res<'w, crate::viewport::navigation::selection::SelectedRenderableProjection>>,
@@ -155,6 +156,23 @@ impl CropFitSources<'_, '_> {
                 })
     }
 
+    pub(crate) fn scene_framing_sources(
+        &self,
+    ) -> Option<(&SceneExtent, Option<&SceneFramingGeometry>)> {
+        if self
+            .cameras
+            .iter()
+            .filter(|camera| camera.is_active)
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let extent = self.extent.as_deref()?;
+        extent.visible_geometry_bounds()?;
+        Some((extent, self.framing_geometry.as_deref()))
+    }
+
     pub(crate) fn bounds(
         &self,
         selection: Option<&[SceneAnchor]>,
@@ -183,8 +201,7 @@ impl CropFitSources<'_, '_> {
             None => self
                 .extent
                 .as_ref()
-                .filter(|extent| extent.geometry_count > 0)
-                .map(|extent| (extent.geometry_min, extent.geometry_max)),
+                .and_then(|extent| extent.visible_geometry_bounds()),
         }
     }
 }

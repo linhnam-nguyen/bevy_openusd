@@ -2,6 +2,8 @@
 // Split by concern to stay within the 400-line per-file budget.
 
 mod controller_authority_tests;
+mod interaction_readiness_tests;
+mod large_coord_framing_tests;
 
 pub(crate) use super::query::refresh_active_hierarchy_projection;
 pub(crate) use support::cached_playback_command_schedule;

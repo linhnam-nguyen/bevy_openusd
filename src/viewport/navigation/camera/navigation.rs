@@ -1,21 +1,23 @@
 //! Scene framing lifecycle, focus transitions, authored-camera mounting, and
 //! single-authority adaptive camera clipping.
 
-use bevy::camera::{Camera, CameraProjection, Projection};
+use bevy::camera::{Camera, Projection};
 use bevy::camera_controller::pan_orbit_camera::controller::component::PanOrbitCamera;
+use bevy::math::DVec3;
 use bevy::prelude::*;
 use usd_bevy::{Projection as UsdProjection, UsdCamera, UsdPrimRef};
 
 use super::framing::{
     FramingOutcome, apply_framing_fit, effective_viewport_size, frame_intent_for_camera,
-    framing_for_scene_extent, validated_orthographic_scale_area,
+    validated_orthographic_scale_area,
 };
+use super::usable_framing::framing_for_initial_scene_fit;
 use super::{
     ArcballCamera, CameraMount, CameraNavigationConfig, FlyTo, MAX_CAMERA_DISTANCE,
     MIN_CAMERA_DISTANCE, apply_rig, distance_as_f32, finite_positive_distance,
     sanitize_camera_distance, sync_pan_orbit_from_arcball,
 };
-use crate::viewport::rendering::scene::visualization::SceneExtent;
+use crate::viewport::rendering::scene::visualization::{SceneExtent, SceneFramingGeometry};
 
 /// Minimum near clipping plane kept strictly positive for perspective depth
 /// projection.
@@ -25,13 +27,25 @@ pub(super) const MIN_NEAR_PLANE: f64 = 1.0e-8;
 /// the focus target remains visible even in an empty scene.
 const FAR_LOCAL_DEPTH_MULTIPLIER: f64 = 100.0;
 
-/// Recenter the arcball on whatever the USD projection spawned the moment
-/// enough prims show up to have a valid bounding box. Runs exactly once so
-/// the user can still orbit / pan afterwards.
-/// Frames the arcball camera around the scene after its first materialization.
+#[derive(Default)]
+pub(crate) struct InitialCameraFitState {
+    active_stage: Option<(u64, u64)>,
+    framed_stage: Option<(u64, u64)>,
+    observed_pose: Option<(Vec3, f32, f32, f32)>,
+    wait_ticks: u32,
+    last_diag: f32,
+}
+
+/// Frames the arcball camera around the active stage's visible geometry once
+/// per `(stage_activation_generation, stage_session)` when no explicit authored
+/// USD camera is mounted and no saved view/bookmark or manual camera motion has
+/// already positioned the camera.
+// Bevy ECS system parameter list.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_camera_once(
     mount: Res<CameraMount>,
     extent: Res<SceneExtent>,
+    framing_geometry: Option<Res<SceneFramingGeometry>>,
     config: Res<CameraNavigationConfig>,
     mut cameras: Query<
         (
@@ -43,49 +57,100 @@ pub(crate) fn fit_camera_once(
         ),
         Without<UsdCamera>,
     >,
-    mut done: Local<bool>,
-    mut wait_ticks: Local<u32>,
-    mut last_diag: Local<f32>,
+    mut state: Local<InitialCameraFitState>,
     prims: Query<(), With<UsdPrimRef>>,
+    stage_info: Option<Res<crate::viewport::stage::StageInfo>>,
     progressive: Option<Res<usd_bevy::ProgressiveProjectionState>>,
+    fly_to: Option<Res<FlyTo>>,
 ) {
-    if *done
-        || !matches!(*mount, CameraMount::Arcball)
-        || extent.count == 0
-        || prims.iter().count() == 0
+    let stage_key = (
+        stage_info
+            .as_ref()
+            .map_or(0, |info| info.activation_generation),
+        progressive
+            .as_ref()
+            .and_then(|proj| proj.session_id())
+            .unwrap_or(0),
+    );
+    if state.active_stage != Some(stage_key) {
+        state.active_stage = Some(stage_key);
+        state.observed_pose = None;
+        state.wait_ticks = 0;
+        state.last_diag = 0.0;
+    }
+    if state.framed_stage == Some(stage_key) {
+        return;
+    }
+    // Never override an explicit mounted USD camera or an active saved view /
+    // bookmark / focus transition for this stage activation.
+    if !matches!(*mount, CameraMount::Arcball)
+        || fly_to
+            .as_deref()
+            .is_some_and(|fly| fly.remaining > 0.0 || fly.framing_intent.is_some())
     {
+        state.framed_stage = Some(stage_key);
         return;
     }
-    // Wait for the extent to stabilize. Bevy populates `Aabb` components
-    // for skinned meshes only after the mesh asset is uploaded, which
-    // happens a few frames after the prim entities first spawn. Only wait
-    // during active projection when the current extent is still degenerate
-    // (zero diagonal) so genuine sub-millimetre scenes frame immediately.
-    let raw_diag = extent.raw_diag().unwrap_or(0.0);
-    if raw_diag <= 0.0
-        && progressive.as_ref().is_some_and(|state| {
-            matches!(
-                state.readiness(),
-                usd_bevy::ProjectionReadiness::Planning | usd_bevy::ProjectionReadiness::Projecting
-            )
-        })
-    {
-        return;
-    }
-    *wait_ticks += 1;
-    if *wait_ticks < 60 && raw_diag > *last_diag * 1.05 {
-        // Extent is still growing — keep waiting.
-        *last_diag = raw_diag;
-        return;
-    }
+
     let Ok((mut transform, mut cam, pan_orbit, mut projection, camera)) = cameras.single_mut()
     else {
         return;
     };
+    let current_pose = (cam.focus, cam.distance, cam.yaw, cam.elevation);
+    if let Some(previous_pose) = state.observed_pose {
+        if previous_pose != current_pose {
+            // The user or a restored viewpoint moved the camera before initial
+            // auto-fit settled; keep that pose untouched.
+            state.framed_stage = Some(stage_key);
+            return;
+        }
+    } else {
+        state.observed_pose = Some(current_pose);
+    }
+
+    // Wait for initial progressive projection to settle rather than firing
+    // early on a partial prim subset.
+    if progressive.as_ref().is_some_and(|proj| {
+        matches!(
+            proj.readiness(),
+            usd_bevy::ProjectionReadiness::Planning | usd_bevy::ProjectionReadiness::Projecting
+        )
+    }) {
+        return;
+    }
+
+    if prims.is_empty() {
+        return;
+    }
+    let Some((bounds_min, bounds_max)) = extent.framing_bounds() else {
+        return;
+    };
+    let raw_diag = (bounds_max - bounds_min).length();
+    if !raw_diag.is_finite() {
+        return;
+    }
+
+    state.wait_ticks += 1;
+    let awaiting_post_update_propagation =
+        (extent.geometry_count > 0 && extent.visible_geometry_count == 0) || raw_diag <= 0.0;
+    if awaiting_post_update_propagation && state.wait_ticks < 3 {
+        return;
+    }
+    if state.wait_ticks < 60 && raw_diag > state.last_diag * 1.05 {
+        // Extent is still growing — keep waiting.
+        state.last_diag = raw_diag;
+        return;
+    }
+
     let viewport_size = effective_viewport_size(camera);
-    let FramingOutcome::Fit(fit) =
-        framing_for_scene_extent(&extent, &cam, &projection, viewport_size, &config)
-    else {
+    let FramingOutcome::Fit(fit) = framing_for_initial_scene_fit(
+        &extent,
+        framing_geometry.as_deref(),
+        &cam,
+        &projection,
+        viewport_size,
+        &config,
+    ) else {
         return;
     };
     apply_framing_fit(
@@ -96,14 +161,20 @@ pub(crate) fn fit_camera_once(
         Some(projection.as_mut()),
         viewport_size,
     );
-    *done = true;
+    state.framed_stage = Some(stage_key);
+    state.observed_pose = Some((cam.focus, cam.distance, cam.yaw, cam.elevation));
     info!(
-        "camera framed on scene: focus={:?}, raw_diag={:.6} m, distance={:.6} m, {} prims (waited {} ticks)",
-        cam.focus, raw_diag, cam.distance, extent.count, *wait_ticks
+        "camera framed on scene: focus={:?}, raw_diag={:.6} m, distance={:.6} m, {} visible meshes / {} prims (waited {} ticks)",
+        cam.focus,
+        raw_diag,
+        cam.distance,
+        extent.visible_geometry_count,
+        extent.count,
+        state.wait_ticks
     );
     debug!(
-        min = ?extent.min,
-        max = ?extent.max,
+        min = ?bounds_min,
+        max = ?bounds_max,
         "world bounds used for initial camera framing"
     );
 }
@@ -232,12 +303,19 @@ pub(crate) fn apply_fly_to(
     }
 
     let start_focus = if fly.start_focus.is_finite() {
-        fly.start_focus
+        if fly.start_focus == cam.focus {
+            cam.focus_dvec3()
+        } else {
+            fly.start_focus.as_dvec3()
+        }
     } else if cam.focus.is_finite() {
-        cam.focus
+        cam.focus_dvec3()
     } else {
-        Vec3::ZERO
+        DVec3::ZERO
     };
+    let target_focus = reevaluated_fit
+        .map(|fit| fit.focus_f64)
+        .unwrap_or_else(|| fly.target_focus.as_dvec3());
     let start_distance = distance_as_f32(sanitize_camera_distance(
         f64::from(fly.start_distance),
         f64::from(cam.distance),
@@ -250,10 +328,10 @@ pub(crate) fn apply_fly_to(
     // Cosine ease-out.
     let eased = (progress * core::f32::consts::FRAC_PI_2).sin();
 
-    let next_focus = start_focus.lerp(fly.target_focus, eased);
+    let next_focus = start_focus.lerp(target_focus, f64::from(eased));
     let next_distance = start_distance.lerp(target_distance, eased);
     if next_focus.is_finite() {
-        cam.focus = next_focus;
+        cam.set_focus_dvec3(next_focus);
     }
     let safe_distance = sanitize_camera_distance(f64::from(next_distance), f64::from(cam.distance));
     cam.distance = distance_as_f32(safe_distance);
@@ -370,7 +448,7 @@ pub(crate) fn sync_adaptive_camera_clipping(
         return;
     }
 
-    let scene_bounds = extent.valid_bounds().and_then(|(min, max)| {
+    let scene_bounds = extent.framing_bounds().and_then(|(min, max)| {
         let center = (min + max) * 0.5;
         let radius = f64::from((max - min).length()) * 0.5;
         (center.is_finite() && radius.is_finite()).then_some((center, radius))

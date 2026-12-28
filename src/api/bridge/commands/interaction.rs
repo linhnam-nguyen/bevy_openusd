@@ -126,10 +126,17 @@ pub(super) fn resolve_request(
             Ok(None)
         }
         ActionResolution::Frame { targets } => {
-            let bounds = match targets.as_deref() {
-                None => state
-                    .crop_fit
-                    .bounds(None, &state.scene_index, stamp.selection_revision),
+            let scene_sources = match targets.as_deref() {
+                None => Some(
+                    state
+                        .crop_fit
+                        .scene_framing_sources()
+                        .ok_or("Complete framing bounds unavailable")?,
+                ),
+                Some(_) => None,
+            };
+            let selection_bounds = match targets.as_deref() {
+                None => None,
                 Some(targets) if targets == state.selected_targets.0.targets.as_slice() => state
                     .crop_fit
                     .bounds(Some(targets), &state.scene_index, stamp.selection_revision),
@@ -137,8 +144,10 @@ pub(super) fn resolve_request(
                     .crop_fit
                     .contextual_bounds(targets, &state.scene_index),
                 _ => None,
+            };
+            if targets.is_some() && selection_bounds.is_none() {
+                return Err("Complete framing bounds unavailable");
             }
-            .ok_or("Complete framing bounds unavailable")?;
             if !matches!(
                 *state.camera_mount,
                 crate::viewport::navigation::camera::CameraMount::Arcball
@@ -158,12 +167,25 @@ pub(super) fn resolve_request(
                 return Err("Free camera unavailable");
             }
             use crate::viewport::navigation::camera::{
-                FramingOutcome, apply_framing_fit, effective_viewport_size, frame_bounds_for_camera,
+                FramingOutcome, apply_framing_fit, effective_viewport_size,
+                frame_bounds_for_camera, framing_for_scene_extent,
             };
             let size = effective_viewport_size(Some(camera));
-            let FramingOutcome::Fit(fit) =
-                frame_bounds_for_camera(Some(bounds), &rig, &projection, size, &config)
-            else {
+            let outcome = match (scene_sources, selection_bounds) {
+                (Some((extent, framing_geometry)), _) => framing_for_scene_extent(
+                    extent,
+                    framing_geometry,
+                    &rig,
+                    &projection,
+                    size,
+                    &config,
+                ),
+                (None, Some(bounds)) => {
+                    frame_bounds_for_camera(Some(bounds), &rig, &projection, size, &config)
+                }
+                (None, None) => return Err("Complete framing bounds unavailable"),
+            };
+            let FramingOutcome::Fit(fit) = outcome else {
                 return Err("Cannot frame scope in the current camera");
             };
             apply_framing_fit(

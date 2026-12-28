@@ -173,7 +173,7 @@ impl CameraPose {
         let (mut camera, mut transform, mut projection, pan_orbit) = query
             .single_mut(world)
             .map_err(|_| blocked("Target camera unavailable"))?;
-        camera.focus = Vec3::from_array(self.focus);
+        camera.set_focus_dvec3(Vec3::from_array(self.focus).as_dvec3());
         camera.yaw = self.yaw;
         camera.elevation = self.elevation;
         camera.distance = self.distance;

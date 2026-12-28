@@ -219,7 +219,8 @@ fn projects_three_prim_hierarchy() {
         .add_plugins(crate::LiveStagePlugin)
         .init_resource::<Assets<bevy::mesh::Mesh>>()
         .init_resource::<Assets<StandardMaterial>>();
-    app.world_mut().insert_non_send(crate::LiveStage::new(stage));
+    app.world_mut()
+        .insert_non_send(crate::LiveStage::new(stage));
     app.update();
 
     let world = app.world_mut();
@@ -264,9 +265,7 @@ def Xform "World" {
     }
 }
 "#;
-    let xform_stage = crate::UsdSnippet::new(xform_usda)
-        .open_stage()
-        .unwrap();
+    let xform_stage = crate::UsdSnippet::new(xform_usda).open_stage().unwrap();
     let mut xform_app = App::new();
     xform_app
         .add_plugins((crate::UsdPlugin, bevy::transform::TransformPlugin))
@@ -661,7 +660,8 @@ fn attaches_display_name_component_and_omits_plain() {
         .add_plugins(crate::LiveStagePlugin)
         .init_resource::<Assets<bevy::mesh::Mesh>>()
         .init_resource::<Assets<StandardMaterial>>();
-    app.world_mut().insert_non_send(crate::LiveStage::new(stage));
+    app.world_mut()
+        .insert_non_send(crate::LiveStage::new(stage));
     app.update();
 
     let world = app.world_mut();
@@ -711,12 +711,16 @@ fn applies_visibility_and_reads_kind() {
         .add_plugins(crate::LiveStagePlugin)
         .init_resource::<Assets<bevy::mesh::Mesh>>()
         .init_resource::<Assets<StandardMaterial>>();
-    app.world_mut().insert_non_send(crate::LiveStage::new(stage));
+    app.world_mut()
+        .insert_non_send(crate::LiveStage::new(stage));
     app.update();
 
     let world = app.world_mut();
     let mut by_path = std::collections::HashMap::new();
-    for (prim, vis) in world.query::<(&crate::UsdPrimRef, &Visibility)>().iter(world) {
+    for (prim, vis) in world
+        .query::<(&crate::UsdPrimRef, &Visibility)>()
+        .iter(world)
+    {
         by_path.insert(prim.path.clone(), *vis);
     }
     assert_eq!(by_path["/World/Visible"], Visibility::Inherited);
@@ -726,4 +730,162 @@ fn applies_visibility_and_reads_kind() {
         by_path["/World/HiddenParent/InheritsHidden"],
         Visibility::Inherited
     );
+}
+
+#[test]
+fn small_scale_rotation_xform_decomposes_to_trs_without_dropping_rotation() {
+    let usda = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+)
+
+def Xform "World" {
+    def Xform "MillimeterZUp" {
+        float xformOp:rotateX = -90
+        float3 xformOp:scale = (0.001, 0.001, 0.001)
+        uniform token[] xformOpOrder = ["xformOp:scale", "xformOp:rotateX"]
+    }
+
+    def Xform "MillimeterSheared" {
+        matrix4d xformOp:transform = (
+            (0.001, 0, 0, 0),
+            (0.0005, 0.001, 0, 0),
+            (0, 0, 0.001, 0),
+            (0, 0, 0, 1)
+        )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+}
+"#;
+    let stage = crate::UsdSnippet::new(usda).open_stage().unwrap();
+    let eval = crate::read::xform::read_local_xform_at(
+        &stage,
+        &openusd::sdf::path("/World/MillimeterZUp").unwrap(),
+        None,
+    )
+    .unwrap()
+    .expect("xform evaluation");
+
+    assert!(
+        eval.full_local_affine.is_none(),
+        "scale(0.001) * RotX(-90deg) must decompose cleanly to TRS without UsdFullLocalAffine"
+    );
+    assert!(
+        eval.residual_affine.is_none(),
+        "orthogonal scale(0.001) * RotX(-90deg) must not emit residual shear"
+    );
+    let tr = Transform {
+        translation: Vec3::from_array(eval.trs.translate),
+        rotation: Quat::from_array(eval.trs.rotate),
+        scale: Vec3::from_array(eval.trs.scale),
+    };
+    let mapped = tr.transform_point(Vec3::new(0.0, 0.0, 1000.0));
+    assert!(
+        (mapped - Vec3::new(0.0, 1.0, 0.0)).length() < 1.0e-4,
+        "TRS must preserve -90deg X rotation at 0.001 scale, got {mapped:?}"
+    );
+
+    let sheared = crate::read::xform::read_local_xform_at(
+        &stage,
+        &openusd::sdf::path("/World/MillimeterSheared").unwrap(),
+        None,
+    )
+    .unwrap()
+    .expect("sheared xform evaluation");
+    let expected = sheared.matrix.transform_point3(Vec3::new(0.0, 2000.0, 0.0));
+    let reconstructed = if let Some(full) = sheared.full_local_affine {
+        full.transform_point3(Vec3::new(0.0, 2000.0, 0.0))
+    } else {
+        let base = Transform {
+            translation: Vec3::from_array(sheared.trs.translate),
+            rotation: Quat::from_array(sheared.trs.rotate),
+            scale: Vec3::from_array(sheared.trs.scale),
+        }
+        .compute_affine();
+        let combined = match sheared.residual_affine {
+            Some(res) => base * res,
+            None => base,
+        };
+        combined.transform_point3(Vec3::new(0.0, 2000.0, 0.0))
+    };
+    assert!(
+        (reconstructed - expected).length() < 1.0e-4,
+        "sheared millimeter transform must reconstruct losslessly: got {reconstructed:?}, expected {expected:?}"
+    );
+}
+
+#[test]
+fn direct_stage_projection_xform_applies_meters_per_unit_without_mutating_authored_stage() {
+    let usda = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Z"
+    metersPerUnit = 0.001
+)
+
+def Xform "World" {
+    double3 xformOp:translate = (495300, 0, 10000)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+"#;
+    let stage = crate::UsdSnippet::new(usda).open_stage().unwrap();
+    let mut app = App::new();
+    app.add_plugins((crate::UsdPlugin, bevy::transform::TransformPlugin))
+        .add_plugins(crate::LiveStagePlugin)
+        .init_resource::<Assets<bevy::mesh::Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>();
+    app.world_mut()
+        .insert_non_send(crate::LiveStage::new(stage));
+    app.update();
+
+    let world = app.world_mut();
+    let mut globals = std::collections::HashMap::new();
+    let mut root_scale = None;
+    for (prim, tr, gt) in world
+        .query::<(&crate::UsdPrimRef, &Transform, &GlobalTransform)>()
+        .iter(world)
+    {
+        if prim.path == "/" {
+            root_scale = Some(tr.scale);
+        }
+        globals.insert(prim.path.clone(), gt.translation());
+    }
+    assert!(
+        root_scale.is_some_and(|scale| (scale - Vec3::splat(0.001)).length() < 1.0e-6),
+        "stage root must carry metersPerUnit=0.001 scale, got {root_scale:?}"
+    );
+    let pos = globals["/World"];
+    assert!(
+        (pos - Vec3::new(495.3, 10.0, 0.0)).length() < 1.0e-2,
+        "millimeter Z-up prim must land at (495.3, 10.0, 0.0) m in Bevy world space, got {pos:?}"
+    );
+
+    // Canonical public stage_root_transform helper must agree with projected "/" entity.
+    let live = app.world().get_non_send::<crate::LiveStage>().unwrap();
+    let canonical_root = crate::stage_root_transform(&live.stage);
+    assert!(
+        (canonical_root.scale - Vec3::splat(0.001)).length() < 1.0e-6,
+        "usd_bevy::stage_root_transform must return metersPerUnit=0.001 scale, got {:?}",
+        canonical_root.scale
+    );
+    let unauthored_stage = crate::UsdSnippet::new("#usda 1.0\ndef Xform \"Root\" {}\n")
+        .open_stage()
+        .unwrap();
+    assert_eq!(
+        crate::stage_root_transform(&unauthored_stage),
+        Transform::IDENTITY,
+        "unauthored stage must keep identity root transform (1.0 scale)"
+    );
+
+    // Authored USD metadata and prim coordinates must stay untouched.
+    assert_eq!(
+        live.stage.stage_metadata("metersPerUnit").unwrap(),
+        Some(openusd::vt::Value::Double(0.001))
+    );
+    let authored_tr =
+        crate::read::xform::read_transform(&live.stage, &openusd::sdf::path("/World").unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(authored_tr.translate, [495300.0, 0.0, 10000.0]);
 }

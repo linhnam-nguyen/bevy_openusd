@@ -562,6 +562,9 @@ pub(super) fn apply_panel_action(
             let extent = world
                 .get_resource::<crate::viewport::rendering::scene::visualization::SceneExtent>()
                 .cloned();
+            let framing_geometry = world
+                .get_resource::<crate::viewport::rendering::scene::SceneFramingGeometry>()
+                .cloned();
             let config = world
                 .get_resource::<crate::viewport::navigation::camera::CameraNavigationConfig>()
                 .copied()
@@ -584,6 +587,7 @@ pub(super) fn apply_panel_action(
                     if let crate::viewport::navigation::camera::FramingOutcome::Fit(fit) =
                         crate::viewport::navigation::camera::framing_for_scene_extent(
                             &extent,
+                            framing_geometry.as_ref(),
                             &cam,
                             &projection,
                             viewport_size,
