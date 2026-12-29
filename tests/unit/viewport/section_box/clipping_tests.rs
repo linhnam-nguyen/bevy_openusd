@@ -4225,19 +4225,47 @@ fn overlays_plugin_section_box_clipping_updates_material_specialization_same_fra
             .is_none()
     );
 
-    // Frame 2: enable section box -> sync_section_box_clipping swaps to SectionClipMaterial
-    // and MaterialPlugin specialization checks MUST observe the swap in the same frame.
+    // Frame 2: enable section box -> coplanar-safe auto-fit strictly encloses
+    // the selected cuboid, so it remains on StandardMaterial without clipping.
     app.world_mut()
         .resource_mut::<ViewerSettingsState>()
         .0
         .section_box
         .enabled = true;
     app.update();
+    assert!(app.world().resource::<SectionBoxState>().visible);
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .is_some(),
+        "strictly enclosed auto-fit box must keep StandardMaterial"
+    );
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .is_none()
+    );
+
+    // Frame 3: drag a face inward to intersect the cuboid -> sync_section_box_clipping
+    // swaps to SectionClipMaterial and MaterialPlugin specialization checks MUST
+    // observe the swap in the same frame.
+    {
+        use crate::viewport::navigation::section_box::{
+            SectionBoxClipPlanes, SectionBoxFace, SectionBoxPoseAuthority, resize_section_box_face,
+        };
+        let mut section = app.world_mut().resource_mut::<SectionBoxState>();
+        let cut = resize_section_box_face(section.transform, SectionBoxFace::PositiveX, -0.5);
+        section.transform = cut;
+        section.clip_planes = SectionBoxClipPlanes::from_transform(cut);
+        section.pose_authority = SectionBoxPoseAuthority::UserAdjusted;
+        section.revision = section.revision.saturating_add(1);
+    }
+    app.update();
     assert!(
         app.world()
             .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
             .is_some(),
-        "section box enable must bind SectionClipMaterial"
+        "intersecting section box cut must bind SectionClipMaterial"
     );
     assert!(
         app.world()
@@ -4254,7 +4282,7 @@ fn overlays_plugin_section_box_clipping_updates_material_specialization_same_fra
         "StandardMaterial specialization must observe removed component in the same frame"
     );
 
-    // Frame 3: disable section box -> sync_section_box_clipping releases back to StandardMaterial
+    // Frame 4: disable section box -> sync_section_box_clipping releases back to StandardMaterial
     // and MaterialPlugin specialization checks MUST observe the release in the same frame so
     // pbr_prepass_pipeline never pairs a StandardMaterial bind group with SectionClipExtension.
     app.world_mut()
@@ -4282,5 +4310,191 @@ fn overlays_plugin_section_box_clipping_updates_material_specialization_same_fra
             .removed
             .contains(&entity),
         "SectionClipMaterial specialization must observe removed wrapper in the same frame"
+    );
+}
+
+fn shift_ulp(mut value: f32, steps: i32) -> f32 {
+    for _ in 0..steps.abs() {
+        value = if steps > 0 {
+            value.next_up()
+        } else {
+            value.next_down()
+        };
+    }
+    value
+}
+
+#[test]
+fn fitted_crop_manual_face_cut_preserves_untouched_top_face_and_uncrop_restores_material() {
+    use crate::viewport::navigation::section_box::crop::ViewportCrop;
+    use crate::viewport::navigation::section_box::{
+        SectionBoxClipPlanes, SectionBoxFace, SectionBoxPoseAuthority, resize_section_box_face,
+    };
+    use bevy::asset::RenderAssetUsages;
+    use bevy::mesh::PrimitiveTopology;
+    use usd_bevy::UsdPrimRef;
+    use usd_bevy::route::material::ProjectedSourceMaterial;
+
+    let min = Vec3::new(21.241_692, 2.311_925, -10.649_555);
+    let max = Vec3::new(21.438_322, 2.42, -10.428_367);
+
+    let mut app = clipping_test_app();
+    {
+        let mut section = app.world_mut().resource_mut::<SectionBoxState>();
+        section.enabled = false;
+        section.visible = false;
+    }
+
+    let mut crop = ViewportCrop::default();
+    crop.fit(1, min, max).expect("valid mounting plate bounds");
+    let fitted_transform = crop.box_pose.transform;
+    let fitted_positive_x = fitted_transform.translation.x + fitted_transform.scale.x * 0.5;
+    app.insert_resource(crop);
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD,
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [min.x, max.y, min.z],
+            [max.x, max.y, min.z],
+            [max.x, max.y, max.z],
+            [min.x, max.y, min.z],
+            [max.x, max.y, max.z],
+            [min.x, max.y, max.z],
+            [min.x, min.y, min.z],
+            [max.x, min.y, max.z],
+            [max.x, min.y, min.z],
+        ],
+    );
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    let source = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            Mesh3d(mesh),
+            GlobalTransform::IDENTITY,
+            MeshMaterial3d(source.clone()),
+            ProjectedSourceMaterial(source.clone()),
+            UsdPrimRef {
+                path: "/World/MountingPlate".to_owned(),
+            },
+        ))
+        .id();
+
+    for _ in 0..4 {
+        app.update();
+    }
+    {
+        let projection = app.world().resource::<SectionClipProjectionState>();
+        assert!(!projection.is_excluded(entity));
+        assert!(
+            projection.keeps_occurrence_point(entity, Vec3::new(21.340_008, max.y, -10.538_961))
+        );
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+                .is_none(),
+            "auto-fitted crop enclosing plate must not wrap entity in SectionClipMaterial"
+        );
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                .is_some(),
+            "auto-fitted crop enclosing plate must keep StandardMaterial cleanly"
+        );
+    }
+
+    // Drag the +X face inward by 5 cm so the plate intersects the crop box.
+    let inward_displacement = -0.05;
+    let cut_transform = resize_section_box_face(
+        fitted_transform,
+        SectionBoxFace::PositiveX,
+        inward_displacement,
+    );
+    let cut_x = cut_transform.translation.x + cut_transform.scale.x * 0.5;
+    assert!(
+        (cut_x - (fitted_positive_x + inward_displacement)).abs() < 1.0e-5,
+        "manual face drag must move +X plane exactly without extra clearance"
+    );
+    {
+        let mut crop = app.world_mut().resource_mut::<ViewportCrop>();
+        crop.box_pose.transform = cut_transform;
+        crop.box_pose.clip_planes = SectionBoxClipPlanes::from_transform(cut_transform);
+        crop.box_pose.pose_authority = SectionBoxPoseAuthority::UserAdjusted;
+        crop.box_pose.revision = crop.box_pose.revision.saturating_add(1);
+    }
+    for _ in 0..4 {
+        app.update();
+    }
+
+    {
+        let world = app.world();
+        let projection = world.resource::<SectionClipProjectionState>();
+        assert!(projection.clipped_entities.contains(&entity));
+        assert!(projection.crop_candidates.contains(&entity));
+        let handle = &world
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .expect("manually cut plate must bind SectionClipMaterial")
+            .0;
+        let clip = world
+            .resource::<Assets<SectionClipMaterial>>()
+            .get(handle)
+            .expect("SectionClipMaterial asset must exist");
+
+        let center_y = min.y * 0.5 + max.y * 0.5;
+        let center_z = min.z * 0.5 + max.z * 0.5;
+        let inside_cut = Vec3::new(cut_x - 1.0e-3, center_y, center_z);
+        let outside_cut = Vec3::new(cut_x + 1.0e-3, center_y, center_z);
+        assert!(clip.extension.keeps_world_point(inside_cut));
+        assert!(projection.keeps_occurrence_point(entity, inside_cut));
+        assert!(!clip.extension.keeps_world_point(outside_cut));
+        assert!(!projection.keeps_occurrence_point(entity, outside_cut));
+
+        // The untouched +Y top face retains its coplanar-safe auto-fit clearance
+        // across exact and +/-8 ULP perturbations while the manual cut is active.
+        let untouched_top = Vec3::new(min.x + 0.05, max.y, center_z);
+        assert!(clip.extension.keeps_world_point(untouched_top));
+        assert!(projection.keeps_occurrence_point(entity, untouched_top));
+        for axis in 0..3 {
+            for steps in [-8, 8] {
+                let mut perturbed = untouched_top;
+                perturbed[axis] = shift_ulp(perturbed[axis], steps);
+                assert!(
+                    clip.extension.keeps_world_point(perturbed),
+                    "untouched top face rejected {steps:+} ULP axis-{axis} perturbation {perturbed:?}"
+                );
+                assert!(
+                    projection.keeps_occurrence_point(entity, perturbed),
+                    "occurrence pick rejected {steps:+} ULP axis-{axis} perturbation {perturbed:?}"
+                );
+            }
+        }
+    }
+
+    // Uncrop must cleanly restore StandardMaterial and remove SectionClipMaterial.
+    app.world_mut().resource_mut::<ViewportCrop>().clear();
+    for _ in 0..4 {
+        app.update();
+    }
+    let projection = app.world().resource::<SectionClipProjectionState>();
+    assert!(!projection.clipped_entities.contains(&entity));
+    assert!(!projection.crop_candidates.contains(&entity));
+    assert!(
+        app.world()
+            .get::<MeshMaterial3d<SectionClipMaterial>>(entity)
+            .is_none()
+    );
+    assert_eq!(
+        app.world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .expect("StandardMaterial must be restored on Uncrop")
+            .0,
+        source
     );
 }

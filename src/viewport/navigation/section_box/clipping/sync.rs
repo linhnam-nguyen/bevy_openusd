@@ -53,6 +53,14 @@ pub(crate) type ClipSyncParams = (
     SectionClipSystemParam<'static, 'static>,
 );
 
+fn resolve_world_to_clip(cached: Option<Mat4>, active_transform: Option<Mat4>) -> Mat4 {
+    cached.unwrap_or_else(|| {
+        active_transform
+            .and_then(super::candidates::qualified_inverse)
+            .unwrap_or(Mat4::IDENTITY)
+    })
+}
+
 /// The existing chained overlay slot is exclusive so preparation, material
 /// writes, binding commits and geometric revision publication cannot be split
 /// across a renderer extraction or another presentation system.
@@ -165,18 +173,12 @@ pub(crate) fn sync_section_box_clipping(
             } else {
                 projection.last_clip_transform
             };
-            let world_to_box = projection.section_world_to_box.unwrap_or_else(|| {
-                if intent.clipping {
-                    intent.transform.inverse()
-                } else {
-                    Mat4::IDENTITY
-                }
-            });
-            let world_to_crop = projection.crop_world_to_box.unwrap_or_else(|| {
-                intent
-                    .crop_transform
-                    .map_or(Mat4::IDENTITY, |matrix| matrix.inverse())
-            });
+            let world_to_box = resolve_world_to_clip(
+                projection.section_world_to_box,
+                intent.clipping.then_some(intent.transform),
+            );
+            let world_to_crop =
+                resolve_world_to_clip(projection.crop_world_to_box, intent.crop_transform);
             let mut writes = 0;
             if same_stage
                 && (intent.crop_changed
@@ -931,16 +933,11 @@ fn reconcile_surfaces(
             .zip(selected_projection.as_deref())
             .is_some_and(|(fallback, projection)| fallback.contains_mesh(projection, entity))
     };
-    let world_to_box = projection.section_world_to_box.unwrap_or_else(|| {
-        if clipping {
-            transform.inverse()
-        } else {
-            bevy::math::Mat4::IDENTITY
-        }
-    });
-    let world_to_crop = projection.crop_world_to_box.unwrap_or_else(|| {
-        crop_transform.map_or(bevy::math::Mat4::IDENTITY, |matrix| matrix.inverse())
-    });
+    let world_to_box = resolve_world_to_clip(
+        projection.section_world_to_box,
+        clipping.then_some(transform),
+    );
+    let world_to_crop = resolve_world_to_clip(projection.crop_world_to_box, crop_transform);
     let selection_handle = selection_material.as_ref().map(|material| &material.0);
     let hover_handle = hover_material.as_ref().map(|material| &material.0);
     let uniform_handle = uniform_material.as_ref().map(|material| &material.0);

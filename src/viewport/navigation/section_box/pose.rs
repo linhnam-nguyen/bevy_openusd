@@ -2,7 +2,27 @@
 
 use bevy::prelude::{Transform, Vec3};
 
+use super::face::MIN_SECTION_BOX_THICKNESS;
 use super::{SectionBoxBounds, SectionBoxClipPlanes};
+
+/// Coordinate-magnitude clearance factor in units of `f32::EPSILON`.
+///
+/// Clears worst-case `f32` vertex-transform, matrix-inverse cancellation, and
+/// raster barycentric interpolation drift on coplanar outer faces across small
+/// and large world coordinates.
+const FIT_COORD_EPSILON_FACTOR: f32 = 32.0;
+
+/// Relative half-extent outward margin applied when auto-fitting a clip box.
+///
+/// Keeps axis-aligned bounding faces strictly inside the unit clip cube
+/// `[-0.5, 0.5]` without distorting box framing or pulling in neighboring slabs.
+const FIT_RELATIVE_EXTENT_MARGIN: f32 = 5.0e-4;
+
+/// Absolute minimum outward clearance (in world meters) for auto-fitted boxes.
+///
+/// Protects small components near the origin where coordinate-scale epsilon and
+/// relative extent margins alone would fall below sub-millimeter raster jitter.
+const FIT_MIN_CLEARANCE: f32 = 1.0e-4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SectionBoxPoseAuthority {
@@ -74,10 +94,30 @@ pub(super) fn next_section_box_pose(
     }
 }
 
+/// Computes an auto-fitted clip box center and half-extents with scale-aware
+/// outward clearance so outer geometry faces coplanar with the AABB stay
+/// strictly inside the `[-0.5, 0.5]` unit clip cube under `f32` evaluation.
+pub(super) fn fitted_box_center_and_half_extents(
+    min: Vec3,
+    max: Vec3,
+    min_half_extent: f32,
+) -> (Vec3, Vec3) {
+    let center = min * 0.5 + max * 0.5;
+    let raw_half = (max * 0.5 - min * 0.5).max(Vec3::ZERO);
+    let coord_scale = min.abs().max(max.abs());
+    let clearance = (coord_scale * (FIT_COORD_EPSILON_FACTOR * f32::EPSILON))
+        .max(raw_half * FIT_RELATIVE_EXTENT_MARGIN)
+        .max(Vec3::splat(FIT_MIN_CLEARANCE));
+    let half_extents = (raw_half + clearance).max(Vec3::splat(min_half_extent));
+    (center, half_extents)
+}
+
 pub(super) fn fit_transform(bounds: SectionBoxBounds) -> Transform {
+    let (center, half_extents) =
+        fitted_box_center_and_half_extents(bounds.min, bounds.max, MIN_SECTION_BOX_THICKNESS * 0.5);
     Transform {
-        translation: (bounds.min + bounds.max) * 0.5,
-        scale: (bounds.max - bounds.min).max(Vec3::splat(0.0001)),
+        translation: center,
+        scale: half_extents * 2.0,
         ..Transform::IDENTITY
     }
 }

@@ -839,6 +839,16 @@ impl ViewportNavigationInput {
         self.reset_frame_motion();
     }
 
+    /// Reports whether unresolved ordered input requires destructive retirement.
+    ///
+    /// A validated idle `reliable_pointer` snapshot waiting to qualify a future
+    /// `ButtonState` press is intentionally excluded: retiring on bare hover
+    /// motion while unfocused would spuriously advance `primary_epoch` and
+    /// cancel active manipulation tools. All invalidation boundaries
+    /// (`apply_presentation_extent`, `transfer_focus`, `release_input`,
+    /// `clear_remote_state`, `cancel_primary_input`, invalid/obsolete
+    /// `PointerMotion`, and `ButtonState` all-up rejection while not armed)
+    /// still drop or reject stale snapshots.
     pub(crate) fn has_pending_ordered_input(&self) -> bool {
         let gesture_unretired = if self.buttons == PointerButtons::default() {
             self.gesture.owner() != GestureOwner::Idle
@@ -857,9 +867,14 @@ impl ViewportNavigationInput {
             || self.ordered_pointer_anchor.is_some()
             || !self.primary_edges.is_empty()
             || self.primary_edges_overflowed
-            || self.reliable_pointer.is_some()
             || self.pointer_delta != Vec2::ZERO
             || self.wheel_delta != Vec2::ZERO
+    }
+
+    /// Drops any retained pre-press position snapshot so unauthorized origins
+    /// or host UI pointer capture cannot qualify a subsequent button press.
+    pub(crate) fn clear_reliable_pointer(&mut self) {
+        self.reliable_pointer = None;
     }
 
     pub(crate) fn retire_ordered_input(&mut self) {

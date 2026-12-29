@@ -367,6 +367,7 @@ pub(crate) fn prepare_interaction(
         if input.has_pending_ordered_input() || clicks.has_ordered_work(input.primary_epoch()) {
             input.retire_ordered_input();
         }
+        input.clear_reliable_pointer();
         input.set_tool_ownership(authority.owns_pointer());
         return;
     };
@@ -478,6 +479,9 @@ pub(crate) fn prepare_interaction(
     if ui_captured || !input.can_resolve_pick() {
         if input.has_pending_ordered_input() || clicks.has_ordered_work(input.primary_epoch()) {
             input.retire_ordered_input();
+        }
+        if ui_captured {
+            input.clear_reliable_pointer();
         }
         return;
     }

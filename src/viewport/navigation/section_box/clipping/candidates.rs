@@ -104,7 +104,15 @@ pub(super) struct CropGeometry<'w, 's> {
 }
 
 pub(super) fn qualified_inverse(matrix: Mat4) -> Option<Mat4> {
-    let inverse = matrix.inverse();
+    let dmat = matrix.as_dmat4();
+    if !dmat.is_finite() {
+        return None;
+    }
+    let det = dmat.determinant();
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let inverse = dmat.inverse().as_mat4();
     inverse.is_finite().then_some(inverse)
 }
 

@@ -346,3 +346,74 @@ fn parent_motion_reclassifies_before_visibility() {
         Some(&RenderLayers::none())
     );
 }
+
+#[test]
+fn qualified_inverse_preserves_rotated_large_offset_precision_and_rejects_invalid_matrices() {
+    use bevy::math::DVec3;
+
+    let rotated_y = Transform {
+        translation: Vec3::new(5_000.0, 2.42, -3_000.0),
+        rotation: Quat::from_rotation_y(0.7),
+        scale: Vec3::new(0.2, 0.02, 0.2),
+    };
+    let matrix = rotated_y.to_matrix();
+    let world_to_box = qualified_inverse(matrix).expect("rotated thin box must be invertible");
+    let reference = matrix.as_dmat4().inverse();
+    assert_eq!(
+        world_to_box.to_cols_array().map(f32::to_bits),
+        reference.as_mat4().to_cols_array().map(f32::to_bits),
+        "qualified_inverse must match f64 inversion without f32 cofactor drift"
+    );
+
+    let top_face_center = rotated_y.transform_point(Vec3::new(0.0, 0.5, 0.0));
+    let local_top = world_to_box.transform_point3(top_face_center);
+    assert!(
+        (local_top.y - 0.5).abs() < 1.0e-4,
+        "rotated large-offset +Y face center drifted from 0.5: {local_top:?}"
+    );
+    assert!(
+        local_top.x.abs() < 5.0e-3 && local_top.z.abs() < 5.0e-3,
+        "rotated large-offset +Y face center lateral coords drifted from 0.0: {local_top:?}"
+    );
+
+    // Also verify a 3D tilt that couples the thin 0.02 m axis with the 5000 m offset.
+    let tilted = Transform {
+        translation: Vec3::new(5_000.0, 2.42, -3_000.0),
+        rotation: Quat::from_rotation_z(0.7) * Quat::from_rotation_x(0.35),
+        scale: Vec3::new(0.2, 0.02, 0.2),
+    };
+    let tilted_matrix = tilted.to_matrix();
+    let tilted_inverse =
+        qualified_inverse(tilted_matrix).expect("tilted large-offset box must be invertible");
+    let tilted_reference = tilted_matrix.as_dmat4().inverse();
+    assert_eq!(
+        tilted_inverse.to_cols_array().map(f32::to_bits),
+        tilted_reference.as_mat4().to_cols_array().map(f32::to_bits),
+        "tilted large-offset inverse must match f64 inversion bit-for-bit"
+    );
+    let tilted_top_world = tilted_matrix
+        .as_dmat4()
+        .transform_point3(DVec3::new(0.0, 0.5, 0.0));
+    let tilted_top_local = tilted_inverse.as_dmat4().transform_point3(tilted_top_world);
+    assert!(
+        (tilted_top_local.y - 0.5).abs() < 2.0e-2,
+        "tilted large-offset +Y face center drifted excessively: {tilted_top_local:?}"
+    );
+
+    // Singular, zero-scale, NaN, infinite, and overflow-to-infinite matrices must return None.
+    assert!(qualified_inverse(Mat4::ZERO).is_none());
+    assert!(qualified_inverse(Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0))).is_none());
+    assert!(qualified_inverse(Mat4::from_scale(Vec3::new(1.0e-40, 1.0, 1.0))).is_none());
+    assert!(qualified_inverse(Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0))).is_none());
+    assert!(
+        qualified_inverse(Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0))).is_none()
+    );
+    assert!(
+        qualified_inverse(Mat4::from_translation(Vec3::new(
+            0.0,
+            f32::NEG_INFINITY,
+            0.0
+        )))
+        .is_none()
+    );
+}

@@ -2,26 +2,34 @@
 
 use bevy::camera::RenderTargetInfo;
 use bevy::camera::primitives::Aabb;
+use bevy::picking::backend::PointerHits;
+use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
-use bevy_glacial::gizmo::GizmoCamera;
+use bevy::shader::Shader;
+use bevy::window::PrimaryWindow;
+use bevy_glacial::gizmo::{GizmoCamera, GizmoOptions, ScreenGizmoSize, TransformGizmoPlugin};
 use viewport_protocol::viewport::interaction::{
     InteractionActionId, InteractionReadModel, InteractionRequest, InteractionStamp,
+    InteractionToolKind,
 };
 use viewport_protocol::{
-    PointerButtons, SceneAnchor, SessionId, ViewportCommand, ViewportCommandEnvelope, ViewportEvent,
+    ButtonState, InputCommand, InputModifiers, PointerButtons, PointerMotion, SceneAnchor,
+    SessionId, ViewportCommand, ViewportCommandEnvelope, ViewportEvent,
 };
 
 use super::support::command_test_app;
-use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
+use crate::api::{CommandOrigin, ViewportCommandInbox, ViewportEventOutbox};
 use crate::viewport::navigation::camera::{
     ArcballCamera, CameraNavigationConfig, default_pan_orbit_camera,
 };
-use crate::viewport::navigation::input::ViewportNavigationInput;
+use crate::viewport::navigation::input::{HostUiInputCapture, ViewportNavigationInput};
 use crate::viewport::navigation::interaction::{
     InteractionState, prepare_interaction, publish_interaction,
 };
 use crate::viewport::navigation::section_box::crop::ViewportCrop;
-use crate::viewport::navigation::section_box::{SectionBoxState, sync_section_box_state};
+use crate::viewport::navigation::section_box::{
+    SectionBoxState, sync_section_box_gizmo_target, sync_section_box_state,
+};
 use crate::viewport::navigation::selection::{
     HoverPickStats, HoveredTarget, PointClick, SelectedRenderableProjection, SelectedTargets,
     sync_selected_renderable_projection, update_hover_target,
@@ -890,29 +898,35 @@ fn initial_fit_excludes_backface_culled_planar_outlier_while_fit_view_and_frame_
     let outlier_max = Vec3::new(-15.49, 4.40, 13.41);
 
     // Single-sided +Y floor quad in XZ plane.
-    let floor_mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(
-            Mesh::ATTRIBUTE_POSITION,
-            vec![
-                [floor_min.x, floor_min.y, floor_min.z],
-                [floor_min.x, floor_min.y, floor_max.z],
-                [floor_max.x, floor_min.y, floor_max.z],
-                [floor_max.x, floor_min.y, floor_min.z],
-            ],
-        )
-        .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+    let floor_mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [floor_min.x, floor_min.y, floor_min.z],
+            [floor_min.x, floor_min.y, floor_max.z],
+            [floor_max.x, floor_min.y, floor_max.z],
+            [floor_max.x, floor_min.y, floor_min.z],
+        ],
+    )
+    .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
     // Single-sided -X planar sheet in YZ plane (normal = (-1, 0, 0), facing away from default camera).
-    let outlier_mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(
-            Mesh::ATTRIBUTE_POSITION,
-            vec![
-                [outlier_min.x, outlier_min.y, outlier_min.z],
-                [outlier_min.x, outlier_max.y, outlier_min.z],
-                [outlier_min.x, outlier_max.y, outlier_max.z],
-                [outlier_min.x, outlier_min.y, outlier_max.z],
-            ],
-        )
-        .with_inserted_indices(Indices::U32(vec![0, 2, 1, 0, 3, 2]));
+    let outlier_mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [outlier_min.x, outlier_min.y, outlier_min.z],
+            [outlier_min.x, outlier_max.y, outlier_min.z],
+            [outlier_min.x, outlier_max.y, outlier_max.z],
+            [outlier_min.x, outlier_min.y, outlier_max.z],
+        ],
+    )
+    .with_inserted_indices(Indices::U32(vec![0, 2, 1, 0, 3, 2]));
 
     let house_mesh_handle = app
         .world_mut()
@@ -1086,7 +1100,12 @@ fn initial_fit_excludes_backface_culled_planar_outlier_while_fit_view_and_frame_
         let sy_top = (1.0 - max_ny) * 0.5 * f64::from(viewport.y);
         let sy_bot = (1.0 - min_ny) * 0.5 * f64::from(viewport.y);
         let cy_frac = 0.5 * (sy_top + sy_bot) / f64::from(viewport.y);
-        (cx_frac, cy_frac, sy_top - 56.0, (f64::from(viewport.y) - 48.0) - sy_bot)
+        (
+            cx_frac,
+            cy_frac,
+            sy_top - 56.0,
+            (f64::from(viewport.y) - 48.0) - sy_bot,
+        )
     };
 
     // Initial fit must center the house + front-facing +Y floor while excluding the
@@ -1189,4 +1208,536 @@ fn initial_fit_excludes_backface_culled_planar_outlier_while_fit_view_and_frame_
         outlier_cam.focus
     );
     let _ = project_box(app.world(), outlier_min, outlier_max);
+}
+
+fn native_ordered_gizmo_test_app() -> (App, SceneAnchor) {
+    use bevy::camera::CameraProjection;
+
+    let (mut app, anchor) = readiness_test_app();
+    app.init_asset::<Shader>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<HoverMap>()
+        .add_message::<PointerHits>()
+        .add_plugins(TransformGizmoPlugin);
+    // Match OverlaysPlugin::sync_gizmo_size so screen-space face handles sit cleanly
+    // outside the center gizmo radius.
+    app.world_mut().resource_mut::<GizmoOptions>().screen_size = Some(ScreenGizmoSize {
+        target_css_pixels: 32.0,
+        content_css_height: 720.0,
+    });
+    app.world_mut().spawn((Window::default(), PrimaryWindow));
+
+    let mut cam_query = app
+        .world_mut()
+        .query_filtered::<(&mut Camera, &mut Projection), With<GizmoCamera>>();
+    let (mut camera, mut projection) = cam_query
+        .single_mut(app.world_mut())
+        .expect("readiness_test_app spawns one GizmoCamera");
+    let mut persp = PerspectiveProjection::default();
+    persp.update(1280.0, 720.0);
+    camera.computed.clip_from_view = persp.get_clip_from_view();
+    *projection = Projection::Perspective(persp);
+
+    {
+        let mut input = app.world_mut().resource_mut::<ViewportNavigationInput>();
+        input.enable_ordered_camera();
+    }
+
+    app.add_systems(
+        Update,
+        sync_section_box_gizmo_target.after(sync_section_box_state),
+    );
+
+    (app, anchor)
+}
+
+fn native_motion(sequence: u64, x: f32, y: f32, dx: f32, dy: f32) -> PointerMotion {
+    PointerMotion {
+        sequence,
+        geometry_revision: 0,
+        stream_generation: 1,
+        x_css_pixels: x,
+        y_css_pixels: y,
+        dx_css_pixels: dx,
+        dy_css_pixels: dy,
+        wheel_x: 0.0,
+        wheel_y: 0.0,
+        viewport_css_width: 1280.0,
+        viewport_css_height: 720.0,
+    }
+}
+
+fn project_world_to_viewport(world: &mut World, point: Vec3) -> Vec2 {
+    let mut query = world.query_filtered::<(&Camera, &GlobalTransform), With<GizmoCamera>>();
+    let (camera, global) = query.single(world).expect("active GizmoCamera");
+    camera
+        .world_to_viewport(global, point)
+        .expect("world point projects into viewport")
+}
+
+#[test]
+fn native_ordered_hover_preserves_crop_tool_and_split_frame_drag_rearms_cleanly() {
+    let (mut app, _anchor) = native_ordered_gizmo_test_app();
+
+    push_local(
+        &mut app,
+        "sub-crop-hover",
+        ViewportCommand::Interaction {
+            request: InteractionRequest::Subscribe,
+        },
+    );
+    app.update();
+    let events = drain_events(&mut app);
+    assert_no_rejections(&events, "subscribe");
+    let model = latest_interaction(&events).expect("initial interaction state");
+
+    // FitCrop and BeginCrop while post-release_input() leaves input unfocused/cancelled.
+    invoke_action(&mut app, "fit-crop", &model, InteractionActionId::CropView);
+    app.update();
+    let events = drain_events(&mut app);
+    assert_no_rejections(&events, "CropView");
+    let model = latest_interaction(&events).expect("post-CropView interaction state");
+
+    invoke_action(
+        &mut app,
+        "begin-crop",
+        &model,
+        InteractionActionId::ManipulateCrop,
+    );
+    app.update();
+    let events = drain_events(&mut app);
+    assert_no_rejections(&events, "ManipulateCrop");
+    let model = latest_interaction(&events).expect("post-ManipulateCrop interaction state");
+    assert_eq!(
+        model.active_tool.map(|tool| tool.kind),
+        Some(InteractionToolKind::CropManipulation),
+        "Edit crop tool must enter CropManipulation before any viewport click"
+    );
+
+    let initial_epoch = app
+        .world()
+        .resource::<ViewportNavigationInput>()
+        .primary_epoch();
+    let initial_gesture_revision = app
+        .world()
+        .resource::<ViewportNavigationInput>()
+        .gesture_revision();
+    let initial_crop_scale_y = app
+        .world()
+        .resource::<ViewportCrop>()
+        .box_pose
+        .transform
+        .scale
+        .y;
+
+    // Deliver Native-ordered hover PointerMotion packets across multiple frames
+    // while focus_admission is Cancelled. Active tool and input epoch must remain intact.
+    for step in 1..=3_u64 {
+        app.world_mut()
+            .resource_mut::<ViewportNavigationInput>()
+            .apply_remote_command(InputCommand::PointerMotion(native_motion(
+                step,
+                320.0 + step as f32 * 15.0,
+                240.0 + step as f32 * 10.0,
+                15.0,
+                10.0,
+            )));
+        app.update();
+        let events = drain_events(&mut app);
+        assert_no_rejections(&events, "native hover over crop tool");
+        let input = app.world().resource::<ViewportNavigationInput>();
+        assert_eq!(
+            input.primary_epoch(),
+            initial_epoch,
+            "native ordered hover frame {step} must not advance primary_epoch"
+        );
+        assert_eq!(
+            input.gesture_revision(),
+            initial_gesture_revision,
+            "native ordered hover frame {step} must not churn gesture_revision"
+        );
+        assert!(
+            !input.focused && !input.can_resolve_pick(),
+            "hover alone must not focus or rearm cancelled input"
+        );
+        assert!(
+            app.world()
+                .resource::<InteractionState>()
+                .crop_tool_active(),
+            "native ordered hover frame {step} must not cancel CropManipulation"
+        );
+        if let Some(published) = latest_interaction(&events) {
+            assert_eq!(
+                published.active_tool.map(|tool| tool.kind),
+                Some(InteractionToolKind::CropManipulation),
+                "published active_tool must stay CropManipulation after hover frame {step}"
+            );
+        }
+    }
+
+    // One additional tick ensures reconcile_tool observes no delayed cancellation.
+    app.update();
+    assert!(
+        app.world()
+            .resource::<InteractionState>()
+            .crop_tool_active(),
+        "CropManipulation must stay active on the frame following native ordered hover"
+    );
+
+    // Compute exact screen coordinates for the +Y crop face handle and an inward drag target.
+    let crop_transform = app.world().resource::<ViewportCrop>().box_pose.transform;
+    let top_face_world = crop_transform.translation + Vec3::Y * (crop_transform.scale.y * 0.5);
+    let handle_px = project_world_to_viewport(app.world_mut(), top_face_world);
+    let drag_target_px =
+        project_world_to_viewport(app.world_mut(), top_face_world - Vec3::Y * 0.45);
+
+    // Split-frame Native IPC press: frame 1 delivers PointerMotion at the face handle...
+    app.world_mut()
+        .resource_mut::<ViewportNavigationInput>()
+        .apply_remote_command(InputCommand::PointerMotion(native_motion(
+            4,
+            handle_px.x,
+            handle_px.y,
+            0.0,
+            0.0,
+        )));
+    app.update();
+    let _ = drain_events(&mut app);
+    assert!(
+        app.world()
+            .resource::<InteractionState>()
+            .crop_tool_active(),
+        "pre-press PointerMotion frame must keep CropManipulation active"
+    );
+
+    // ...frame 2 delivers ButtonState(primary=true), rearming focus_admission and starting drag.
+    app.world_mut()
+        .resource_mut::<ViewportNavigationInput>()
+        .apply_remote_command(InputCommand::ButtonState(ButtonState {
+            sequence: 1,
+            stream_generation: 1,
+            buttons: PointerButtons {
+                primary: true,
+                secondary: false,
+                auxiliary: false,
+            },
+            modifiers: InputModifiers::default(),
+        }));
+    app.update();
+    let _ = drain_events(&mut app);
+    {
+        let input = app.world().resource::<ViewportNavigationInput>();
+        assert!(
+            input.focused && input.can_resolve_pick(),
+            "split-frame ButtonState(primary=true) must rearm cancelled input"
+        );
+        let authority = app.world().resource::<InteractionState>();
+        assert!(
+            authority.crop_tool_active(),
+            "Edit crop must remain active on first-click face handle press"
+        );
+        assert!(
+            authority.dragging(),
+            "first click on +Y crop face handle after hover must start gizmo drag"
+        );
+    }
+
+    // Frame 3: drag the +Y face inward.
+    app.world_mut()
+        .resource_mut::<ViewportNavigationInput>()
+        .apply_remote_command(InputCommand::PointerMotion(native_motion(
+            5,
+            drag_target_px.x,
+            drag_target_px.y,
+            drag_target_px.x - handle_px.x,
+            drag_target_px.y - handle_px.y,
+        )));
+    app.update();
+    let _ = drain_events(&mut app);
+    assert!(
+        app.world().resource::<InteractionState>().dragging(),
+        "crop face drag must remain active during drag motion"
+    );
+    let dragged_scale_y = app
+        .world()
+        .resource::<ViewportCrop>()
+        .box_pose
+        .transform
+        .scale
+        .y;
+    assert!(
+        dragged_scale_y < initial_crop_scale_y - 0.1,
+        "dragging +Y crop handle inward must reduce crop height (before={initial_crop_scale_y}, after={dragged_scale_y})"
+    );
+
+    // Frame 4: release at the dragged coordinate; explicit Edit crop stays active.
+    {
+        let mut input = app.world_mut().resource_mut::<ViewportNavigationInput>();
+        input.apply_remote_command(InputCommand::PointerMotion(native_motion(
+            6,
+            drag_target_px.x,
+            drag_target_px.y,
+            0.0,
+            0.0,
+        )));
+        input.apply_remote_command(InputCommand::ButtonState(ButtonState {
+            sequence: 2,
+            stream_generation: 1,
+            buttons: PointerButtons::default(),
+            modifiers: InputModifiers::default(),
+        }));
+    }
+    app.update();
+    let events = drain_events(&mut app);
+    assert_no_rejections(&events, "release crop drag");
+    let authority = app.world().resource::<InteractionState>();
+    assert!(!authority.dragging(), "release must complete the face drag");
+    assert!(
+        authority.crop_tool_active(),
+        "explicit Edit crop tool must remain active after completing a face drag"
+    );
+    assert!(
+        app.world()
+            .resource::<ViewportCrop>()
+            .box_pose
+            .transform
+            .scale
+            .y
+            < initial_crop_scale_y - 0.1,
+        "completed face drag must keep the updated crop height"
+    );
+}
+
+#[test]
+fn native_ordered_hover_preserves_explicit_section_tool() {
+    let (mut app, anchor) = native_ordered_gizmo_test_app();
+
+    push_local(
+        &mut app,
+        "sub-section-hover",
+        ViewportCommand::Interaction {
+            request: InteractionRequest::Subscribe,
+        },
+    );
+    app.update();
+    let _ = drain_events(&mut app);
+
+    push_local(
+        &mut app,
+        "select-box",
+        ViewportCommand::ReplaceSelection {
+            targets: vec![anchor.clone()],
+            primary: Some(anchor),
+        },
+    );
+    app.update();
+    app.update();
+    let events = drain_events(&mut app);
+    assert_no_rejections(&events, "ReplaceSelection");
+    let model = latest_interaction(&events).expect("post-selection interaction state");
+
+    invoke_action(
+        &mut app,
+        "enable-section",
+        &model,
+        InteractionActionId::EnableSection,
+    );
+    app.update();
+    let events = drain_events(&mut app);
+    assert_no_rejections(&events, "EnableSection");
+    let model = latest_interaction(&events).expect("post-EnableSection interaction state");
+
+    invoke_action(
+        &mut app,
+        "begin-section",
+        &model,
+        InteractionActionId::ManipulateSection,
+    );
+    app.update();
+    let events = drain_events(&mut app);
+    assert_no_rejections(&events, "ManipulateSection");
+    let model = latest_interaction(&events).expect("post-ManipulateSection interaction state");
+    assert_eq!(
+        model.active_tool.map(|tool| tool.kind),
+        Some(InteractionToolKind::SectionManipulation),
+        "ManipulateSection must enter explicit SectionBox tool"
+    );
+
+    let initial_epoch = app
+        .world()
+        .resource::<ViewportNavigationInput>()
+        .primary_epoch();
+    let initial_gesture_revision = app
+        .world()
+        .resource::<ViewportNavigationInput>()
+        .gesture_revision();
+
+    for step in 1..=3_u64 {
+        app.world_mut()
+            .resource_mut::<ViewportNavigationInput>()
+            .apply_remote_command(InputCommand::PointerMotion(native_motion(
+                step,
+                400.0 + step as f32 * 12.0,
+                300.0 - step as f32 * 8.0,
+                12.0,
+                -8.0,
+            )));
+        app.update();
+        let events = drain_events(&mut app);
+        assert_no_rejections(&events, "native hover over section box");
+        let input = app.world().resource::<ViewportNavigationInput>();
+        assert_eq!(
+            input.primary_epoch(),
+            initial_epoch,
+            "native ordered hover must not advance primary_epoch during SectionBox tool"
+        );
+        assert_eq!(
+            input.gesture_revision(),
+            initial_gesture_revision,
+            "native ordered hover must not advance gesture_revision during SectionBox tool"
+        );
+        assert!(
+            app.world().resource::<InteractionState>().active(),
+            "explicit SectionBox tool must stay active during native ordered hover"
+        );
+        if let Some(published) = latest_interaction(&events) {
+            assert_eq!(
+                published.active_tool.map(|tool| tool.kind),
+                Some(InteractionToolKind::SectionManipulation),
+                "published active_tool must stay SectionBox after hover frame {step}"
+            );
+        }
+    }
+
+    app.update();
+    assert!(
+        app.world().resource::<InteractionState>().active(),
+        "explicit SectionBox tool must remain active after native ordered hover"
+    );
+    assert!(app.world().resource::<SectionBoxState>().enabled);
+}
+
+#[test]
+fn host_ui_pointer_capture_and_unauthorized_origin_clear_reliable_pointer_while_pending_input_retires()
+ {
+    let (mut app, _anchor) = readiness_test_app();
+    app.insert_resource(HostUiInputCapture {
+        wants_pointer: true,
+        wants_keyboard: false,
+    });
+
+    // 1. HostUiInputCapture { wants_pointer: true } drops reliable_pointer so a later
+    // bare ButtonState(primary=true) cannot rearm from a snapshot captured over host UI.
+    app.world_mut()
+        .resource_mut::<ViewportNavigationInput>()
+        .apply_remote_command(InputCommand::PointerMotion(native_motion(
+            1, 200.0, 180.0, 5.0, 2.0,
+        )));
+    app.update();
+
+    app.world_mut()
+        .resource_mut::<HostUiInputCapture>()
+        .wants_pointer = false;
+    app.world_mut()
+        .resource_mut::<ViewportNavigationInput>()
+        .apply_remote_command(InputCommand::ButtonState(ButtonState {
+            sequence: 1,
+            stream_generation: 1,
+            buttons: PointerButtons {
+                primary: true,
+                secondary: false,
+                auxiliary: false,
+            },
+            modifiers: InputModifiers::default(),
+        }));
+    app.update();
+    {
+        let input = app.world().resource::<ViewportNavigationInput>();
+        assert!(
+            !input.focused && !input.can_resolve_pick(),
+            "stale snapshot captured while host UI owned the pointer must not rearm"
+        );
+        assert!(input.held_gesture_id().is_none());
+    }
+
+    // 2. Unauthorized controller origin rejection also clears reliable_pointer.
+    {
+        let mut input = app.world_mut().resource_mut::<ViewportNavigationInput>();
+        input.bind_command_origin(CommandOrigin::Controller(SessionId::new("foreign")));
+        input.begin_stream_generation(2);
+        input.release_input();
+        input.apply_remote_command(InputCommand::PointerMotion(PointerMotion {
+            sequence: 1,
+            geometry_revision: 0,
+            stream_generation: 2,
+            x_css_pixels: 210.0,
+            y_css_pixels: 190.0,
+            dx_css_pixels: 2.0,
+            dy_css_pixels: 0.0,
+            wheel_x: 0.0,
+            wheel_y: 0.0,
+            viewport_css_width: 1280.0,
+            viewport_css_height: 720.0,
+        }));
+    }
+    app.update();
+    {
+        let mut input = app.world_mut().resource_mut::<ViewportNavigationInput>();
+        input.apply_remote_command(InputCommand::ButtonState(ButtonState {
+            sequence: 1,
+            stream_generation: 2,
+            buttons: PointerButtons {
+                primary: true,
+                secondary: false,
+                auxiliary: false,
+            },
+            modifiers: InputModifiers::default(),
+        }));
+        assert!(
+            !input.focused && !input.can_resolve_pick(),
+            "unauthorized controller rejection must clear reliable_pointer"
+        );
+    }
+
+    // 3. Genuine pending ordered input while !can_resolve_pick() still retires
+    // and increments primary_epoch (held button / queued edge and non-zero delta).
+    let (mut app, _anchor) = readiness_test_app();
+    let epoch_before_edge = app
+        .world()
+        .resource::<ViewportNavigationInput>()
+        .primary_epoch();
+    app.world_mut()
+        .resource_mut::<ViewportNavigationInput>()
+        .record_button_state(PointerButtons {
+            primary: true,
+            secondary: false,
+            auxiliary: false,
+        });
+    app.update();
+    {
+        let input = app.world().resource::<ViewportNavigationInput>();
+        assert!(
+            input.primary_epoch() > epoch_before_edge,
+            "genuine queued button press while unfocused must still retire and advance primary_epoch"
+        );
+        assert!(!input.has_pending_ordered_input());
+    }
+
+    let epoch_before_delta = app
+        .world()
+        .resource::<ViewportNavigationInput>()
+        .primary_epoch();
+    app.world_mut()
+        .resource_mut::<ViewportNavigationInput>()
+        .pointer_delta = Vec2::new(6.0, 0.0);
+    app.update();
+    {
+        let input = app.world().resource::<ViewportNavigationInput>();
+        assert!(
+            input.primary_epoch() > epoch_before_delta,
+            "non-zero pointer_delta while unfocused must still retire and advance primary_epoch"
+        );
+        assert!(!input.has_pending_ordered_input());
+    }
 }

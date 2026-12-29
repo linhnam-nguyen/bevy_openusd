@@ -6,6 +6,103 @@ fn bounds(min: Vec3, max: Vec3) -> SectionBoxBounds {
     SectionBoxBounds { min, max }
 }
 
+fn shift_ulp(mut value: f32, steps: i32) -> f32 {
+    for _ in 0..steps.abs() {
+        value = if steps > 0 {
+            value.next_up()
+        } else {
+            value.next_down()
+        };
+    }
+    value
+}
+
+fn assert_planes_keep_bounds_with_ulp_margin(
+    fitted: SectionBoxBounds,
+    planes: &SectionBoxClipPlanes,
+) {
+    let center = fitted.min * 0.5 + fitted.max * 0.5;
+    let mut sample_points = Vec::with_capacity(14);
+    for corner in 0..8 {
+        sample_points.push(Vec3::new(
+            if corner & 1 == 0 {
+                fitted.min.x
+            } else {
+                fitted.max.x
+            },
+            if corner & 2 == 0 {
+                fitted.min.y
+            } else {
+                fitted.max.y
+            },
+            if corner & 4 == 0 {
+                fitted.min.z
+            } else {
+                fitted.max.z
+            },
+        ));
+    }
+    sample_points.extend([
+        Vec3::new(fitted.min.x, center.y, center.z),
+        Vec3::new(fitted.max.x, center.y, center.z),
+        Vec3::new(center.x, fitted.min.y, center.z),
+        Vec3::new(center.x, fitted.max.y, center.z),
+        Vec3::new(center.x, center.y, fitted.min.z),
+        Vec3::new(center.x, center.y, fitted.max.z),
+    ]);
+
+    for point in sample_points {
+        for (index, plane) in planes.planes.iter().enumerate() {
+            let signed_distance = plane.truncate().dot(point) + plane.w;
+            assert!(
+                signed_distance > 0.0,
+                "plane {index} must strictly enclose {point:?} (signed distance {signed_distance})"
+            );
+        }
+        for axis in 0..3 {
+            for steps in [-8, 8] {
+                let mut perturbed = point;
+                perturbed[axis] = shift_ulp(perturbed[axis], steps);
+                for (index, plane) in planes.planes.iter().enumerate() {
+                    let signed_distance = plane.truncate().dot(perturbed) + plane.w;
+                    assert!(
+                        signed_distance >= 0.0,
+                        "plane {index} rejected {steps:+} ULP axis-{axis} perturbation {perturbed:?} (signed distance {signed_distance})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_fitted_encloses_with_bounded_clearance(
+    fitted: SectionBoxBounds,
+    transform: Transform,
+    planes: &SectionBoxClipPlanes,
+    max_total_clearance: Vec3,
+) {
+    let expected_center = fitted.min * 0.5 + fitted.max * 0.5;
+    let raw_size = (fitted.max - fitted.min).max(Vec3::ZERO);
+    let total_clearance = transform.scale - raw_size;
+    assert_eq!(transform.translation, expected_center);
+    assert!(
+        total_clearance.cmpgt(Vec3::ZERO).all(),
+        "fitted scale {scale:?} must strictly enclose raw size {raw_size:?}",
+        scale = transform.scale
+    );
+    assert!(
+        total_clearance.cmple(max_total_clearance).all(),
+        "total clearance {total_clearance:?} exceeded bound {max_total_clearance:?}"
+    );
+    assert!(
+        transform
+            .scale
+            .cmpge(Vec3::splat(face::MIN_SECTION_BOX_THICKNESS))
+            .all()
+    );
+    assert_planes_keep_bounds_with_ulp_margin(fitted, planes);
+}
+
 #[test]
 fn aggregate_bounds_contain_every_selected_renderable() {
     let mut aggregate = bounds(Vec3::splat(1.0), Vec3::splat(2.0));
@@ -25,9 +122,14 @@ fn fit_produces_one_box_transform_and_six_planes() {
     let transform = fit_transform(fitted);
     let planes = SectionBoxClipPlanes::from_bounds(fitted);
 
-    assert_eq!(transform.translation, Vec3::new(-1.0, -0.5, 4.5));
-    assert_eq!(transform.scale, Vec3::new(2.0, 1.0, 3.0));
     assert_eq!(planes.planes.len(), 6);
+    assert_eq!(transform.translation, Vec3::new(-1.0, -0.5, 4.5));
+    assert_fitted_encloses_with_bounded_clearance(
+        fitted,
+        transform,
+        &planes,
+        Vec3::new(0.002, 0.001, 0.003),
+    );
 }
 
 #[test]
@@ -53,18 +155,24 @@ fn user_adjusted_pose_survives_reference_bounds_update() {
 #[test]
 fn selection_change_refits_user_adjusted_pose() {
     let adjusted_transform = Transform::from_xyz(8.0, 9.0, 10.0).with_scale(Vec3::splat(2.0));
+    let refitted_bounds = bounds(Vec3::ZERO, Vec3::splat(4.0));
     let next = next_section_box_pose(
         adjusted_transform,
         SectionBoxClipPlanes::from_transform(adjusted_transform),
         SectionBoxPoseAuthority::UserAdjusted,
         true,
-        Some(bounds(Vec3::ZERO, Vec3::splat(4.0))),
+        Some(refitted_bounds),
         true,
     );
 
     assert_eq!(next.authority, SectionBoxPoseAuthority::AutoFit);
     assert_eq!(next.transform.translation, Vec3::splat(2.0));
-    assert_eq!(next.transform.scale, Vec3::splat(4.0));
+    assert_fitted_encloses_with_bounded_clearance(
+        refitted_bounds,
+        next.transform,
+        &next.clip_planes,
+        Vec3::splat(0.003),
+    );
 }
 
 #[test]
@@ -177,17 +285,23 @@ fn disabling_resets_user_adjustment_and_reenable_refits() {
     assert_eq!(disabled.transform, Transform::IDENTITY);
     assert_eq!(disabled.clip_planes, SectionBoxClipPlanes::default());
 
+    let refitted_bounds = bounds(Vec3::ZERO, Vec3::splat(4.0));
     let reenabled = next_section_box_pose(
         disabled.transform,
         disabled.clip_planes,
         disabled.authority,
         true,
-        Some(bounds(Vec3::ZERO, Vec3::splat(4.0))),
+        Some(refitted_bounds),
         true,
     );
     assert_eq!(reenabled.authority, SectionBoxPoseAuthority::AutoFit);
     assert_eq!(reenabled.transform.translation, Vec3::splat(2.0));
-    assert_eq!(reenabled.transform.scale, Vec3::splat(4.0));
+    assert_fitted_encloses_with_bounded_clearance(
+        refitted_bounds,
+        reenabled.transform,
+        &reenabled.clip_planes,
+        Vec3::splat(0.003),
+    );
 }
 
 #[test]
@@ -694,5 +808,110 @@ fn active_contextual_section_clears_on_unsupported_marker_insertion() {
             Vec3::new(0.0, -2.0, -3.0),
             Vec3::new(12.0, 3.0, 5.0),
         ))
+    );
+}
+
+#[test]
+fn fit_transform_keeps_coplanar_faces_across_scales_and_planar_quads() {
+    let cases = [
+        (
+            bounds(Vec3::new(-4.8, 0.0, -3.6), Vec3::new(4.8, 4.8, 3.6)),
+            Vec3::new(0.01, 0.004, 0.01),
+        ),
+        (
+            bounds(
+                Vec3::new(21.241_692, 2.401, -10.649_555),
+                Vec3::new(21.438_322, 2.42, -10.428_367),
+            ),
+            Vec3::splat(0.001),
+        ),
+        (
+            bounds(
+                Vec3::new(500.0, 2.31, -500.0),
+                Vec3::new(500.1, 2.41, -499.9),
+            ),
+            Vec3::new(0.006, 0.001, 0.006),
+        ),
+        (
+            bounds(
+                Vec3::new(5_000.0, 2.31, -3_000.0),
+                Vec3::new(5_000.2, 2.42, -2_999.8),
+            ),
+            Vec3::new(0.05, 0.001, 0.03),
+        ),
+        (
+            bounds(
+                Vec3::new(21.241_692, 2.42, -10.649_555),
+                Vec3::new(21.438_322, 2.42, -10.428_367),
+            ),
+            Vec3::splat(face::MIN_SECTION_BOX_THICKNESS + 1.0e-5),
+        ),
+        (
+            bounds(
+                Vec3::new(500.0, 500.0, -500.0),
+                Vec3::new(500.2, 500.0, -499.8),
+            ),
+            Vec3::splat(0.006),
+        ),
+    ];
+
+    for (fitted, max_total_clearance) in cases {
+        let transform = fit_transform(fitted);
+        let planes = SectionBoxClipPlanes::from_bounds(fitted);
+        assert_fitted_encloses_with_bounded_clearance(
+            fitted,
+            transform,
+            &planes,
+            max_total_clearance,
+        );
+    }
+}
+
+#[test]
+fn sync_section_box_state_preserves_exact_bounds_while_padding_fit_transform() {
+    use viewport_protocol::SelectionReadModel;
+
+    let exact_min = Vec3::new(21.241_692, 2.311_925, -10.649_555);
+    let exact_max = Vec3::new(21.438_322, 2.42, -10.428_367);
+    let expected_bounds = bounds(exact_min, exact_max);
+
+    let mut app = App::new();
+    let entity = app
+        .world_mut()
+        .spawn((
+            Mesh3d::default(),
+            GlobalTransform::IDENTITY,
+            UsdLocalExtent {
+                min: exact_min.to_array(),
+                max: exact_max.to_array(),
+            },
+        ))
+        .id();
+    let anchor = SceneAnchor::active_session("/World/MountingPlate");
+    let mut settings = ViewerSettingsState::default();
+    settings.set_section_box_enabled(true);
+    let mut selection = SelectedTargets::default();
+    selection
+        .replace(SelectionReadModel {
+            primary: Some(anchor.clone()),
+            targets: vec![anchor.clone()],
+        })
+        .expect("valid selection");
+
+    app.insert_resource(settings)
+        .insert_resource(selection)
+        .insert_resource(SceneAnchorIndex::from_test_entity(anchor, entity))
+        .init_resource::<SectionBoxState>()
+        .add_systems(Update, sync_section_box_state);
+    app.update();
+
+    let state = app.world().resource::<SectionBoxState>();
+    assert!(state.visible);
+    assert_eq!(state.bounds, Some(expected_bounds));
+    assert_fitted_encloses_with_bounded_clearance(
+        expected_bounds,
+        state.transform,
+        &state.clip_planes,
+        Vec3::splat(0.001),
     );
 }

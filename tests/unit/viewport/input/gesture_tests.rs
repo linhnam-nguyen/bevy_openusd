@@ -397,3 +397,73 @@ fn ordered_navigation_requires_dispatch_and_retires_on_stream_replacement() {
     assert!(!input.authorize_navigation_head(true));
     assert!(input.take_selection_edges().0.is_empty());
 }
+
+#[test]
+fn bare_reliable_pointer_is_not_pending_ordered_input_and_clear_blocks_rearm() {
+    use bevy::prelude::Vec2;
+    use viewport_protocol::{ButtonState, InputCommand, InputModifiers, PointerMotion};
+
+    let mut input = ViewportNavigationInput::default();
+    input.begin_stream_generation(5);
+    input.release_input();
+    assert!(!input.has_pending_ordered_input());
+
+    let motion = |sequence| PointerMotion {
+        sequence,
+        geometry_revision: 0,
+        stream_generation: 5,
+        x_css_pixels: 42.0,
+        y_css_pixels: 84.0,
+        dx_css_pixels: 3.0,
+        dy_css_pixels: -2.0,
+        wheel_x: 0.0,
+        wheel_y: 0.0,
+        viewport_css_width: 800.0,
+        viewport_css_height: 600.0,
+    };
+
+    input.apply_remote_command(InputCommand::PointerMotion(motion(1)));
+    assert!(!input.focused);
+    assert!(!input.can_resolve_pick());
+    assert!(
+        !input.has_pending_ordered_input(),
+        "validated idle reliable_pointer snapshot must not count as pending ordered input"
+    );
+
+    // Genuine ordered input (non-zero delta, queued button edge) still reports pending work.
+    input.pointer_delta = Vec2::new(1.0, 0.0);
+    assert!(input.has_pending_ordered_input());
+    input.reset_frame_motion();
+    assert!(!input.has_pending_ordered_input());
+
+    input.record_button_state(buttons(true, false, false));
+    assert!(input.has_pending_ordered_input());
+
+    // Clearing reliable_pointer prevents a subsequent bare ButtonState(primary=true) from rearming.
+    input.release_input();
+    input.apply_remote_command(InputCommand::PointerMotion(motion(2)));
+    assert!(!input.has_pending_ordered_input());
+    input.clear_reliable_pointer();
+    input.apply_remote_command(InputCommand::ButtonState(ButtonState {
+        sequence: 1,
+        stream_generation: 5,
+        buttons: buttons(true, false, false),
+        modifiers: InputModifiers::default(),
+    }));
+    assert!(
+        !input.focused && !input.can_resolve_pick(),
+        "cleared reliable_pointer must not allow bare ButtonState(primary=true) to rearm"
+    );
+
+    // A fresh reliable PointerMotion followed by ButtonState(primary=true) still rearms cleanly.
+    input.apply_remote_command(InputCommand::PointerMotion(motion(3)));
+    input.apply_remote_command(InputCommand::ButtonState(ButtonState {
+        sequence: 2,
+        stream_generation: 5,
+        buttons: buttons(true, false, false),
+        modifiers: InputModifiers::default(),
+    }));
+    assert!(input.focused);
+    assert!(input.can_resolve_pick());
+    assert!(input.has_pending_ordered_input());
+}

@@ -85,8 +85,8 @@ impl ViewportCrop {
         if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
             return Err("No finite crop bounds");
         }
-        let center = min * 0.5 + max * 0.5;
-        let half = (max * 0.5 - min * 0.5).max(Vec3::splat(MIN_CROP_HALF_EXTENT));
+        let (center, half) =
+            super::pose::fitted_box_center_and_half_extents(min, max, MIN_CROP_HALF_EXTENT);
         self.restore(
             generation,
             CropBoxPose {
