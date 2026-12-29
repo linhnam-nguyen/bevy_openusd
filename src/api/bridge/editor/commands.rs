@@ -11,10 +11,8 @@ use super::super::state::{EditorHistories, EditorHistoryDomain, RuntimeMutationC
 use super::boundary::validate_command;
 use super::mutations::apply_runtime_mutations;
 use super::save;
-use crate::cache::{
-    hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue,
-};
 use crate::api::ViewportEventOutbox;
+use crate::cache::{hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue};
 use crate::viewport::rendering::scene::SelectedTargets;
 use crate::viewport::stage::SceneCacheOwnershipContext;
 pub(in crate::api::bridge) fn apply_editor_command(
@@ -98,6 +96,7 @@ pub(in crate::api::bridge) fn apply_editor_command(
             };
             if removed {
                 suppression.commit();
+                histories.mark_dirty();
             }
             emit_editor_completed(
                 outbox,
@@ -151,6 +150,7 @@ pub(in crate::api::bridge) fn apply_editor_command(
                 reject(outbox, request_id, e.to_string());
                 return true;
             }
+            histories.mark_dirty();
             emit_editor_completed(
                 outbox,
                 request_id,
@@ -175,9 +175,10 @@ pub(in crate::api::bridge) fn apply_editor_command(
             };
             // This command edits USD only. The live projection must consume
             // its notice to update geometry, masks, and dependent prototypes.
-            if let Err(e) = histories
-                .authoring
-                .set_attr(&stage.stage, &prim_path, &name, &type_name, value)
+            if let Err(e) =
+                histories
+                    .authoring
+                    .set_attr(&stage.stage, &prim_path, &name, &type_name, value)
             {
                 reject(outbox, request_id, e.to_string());
                 return true;
@@ -199,6 +200,7 @@ pub(in crate::api::bridge) fn apply_editor_command(
                 reject(outbox, request_id, e.to_string());
                 return true;
             }
+            histories.mark_dirty();
             emit_editor_completed(
                 outbox,
                 request_id,
@@ -300,8 +302,7 @@ pub(in crate::api::bridge) fn apply_editor_command(
             };
             match result {
                 Ok(true) => {
-                    histories.redo_domains.push(domain);
-                    histories.mark_dirty();
+                    histories.record_undo(domain);
                     emit_editor_completed(
                         outbox,
                         request_id,
@@ -333,8 +334,7 @@ pub(in crate::api::bridge) fn apply_editor_command(
             };
             match result {
                 Ok(true) => {
-                    histories.undo_domains.push(domain);
-                    histories.mark_dirty();
+                    histories.record_redo(domain);
                     emit_editor_completed(
                         outbox,
                         request_id,

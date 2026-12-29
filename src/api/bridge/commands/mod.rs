@@ -297,6 +297,7 @@ pub(super) fn apply_viewport_commands(
                         &state.toggles,
                         &state.tuning,
                         false,
+                        &viewport_protocol::EditorStateReadModel::default(),
                         None,
                     );
                 }
@@ -577,6 +578,7 @@ pub(super) fn apply_viewport_commands(
                     &state.toggles,
                     &state.tuning,
                     state.physics.0,
+                    &state.histories.state(),
                     state
                         .comparison_presentation
                         .as_deref()
@@ -632,6 +634,7 @@ pub(super) fn apply_viewport_commands(
                     &state.toggles,
                     &state.tuning,
                     state.physics.0,
+                    &state.histories.state(),
                     state
                         .comparison_presentation
                         .as_deref()
@@ -750,6 +753,7 @@ pub(super) fn apply_viewport_commands(
                     &state.toggles,
                     &state.tuning,
                     state.physics.0,
+                    &state.histories.state(),
                     state
                         .comparison_presentation
                         .as_deref()

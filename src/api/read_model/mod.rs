@@ -590,6 +590,7 @@ impl ViewportReadModelState {
 
     fn apply_snapshot(&mut self, snapshot: ViewportReadModel) {
         self.pending_selection.clear();
+        self.editor = snapshot.editor_state.clone();
         if !snapshot.stage.loaded {
             let should_invalidate = self.snapshot.as_ref().is_some_and(|prev| {
                 prev.stage.loaded

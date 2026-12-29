@@ -3,25 +3,23 @@ mod tests {
     use bevy::prelude::*;
     use viewport_protocol::*;
 
-    use crate::document::stages::recovery::RecoveryStore;
     use crate::animation::UsdStageTime;
     use crate::api::bridge::ViewerSettingsState;
     use crate::api::bridge::commands::apply_viewport_commands;
     use crate::api::bridge::state::{EditorHistories, RuntimeMutationCoordinator};
-    use crate::api::{
-        ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox,
+    use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox};
+    use crate::document::stages::recovery::RecoveryStore;
+    use crate::physics::PhysicsActive;
+    use crate::semantic::viewport::{
+        SemanticFilter, SemanticQuery, SemanticResponse, SemanticWorkingStore,
     };
     use crate::viewport::navigation::camera::{CameraMount, CameraOrientationState, FlyTo};
-    use crate::physics::PhysicsActive;
     use crate::viewport::rendering::sampling::{
         DlssCameraActivation, DlssCapability, SamplingCoordinatorState,
     };
     use crate::viewport::rendering::scene::SceneAnchorIndex;
     use crate::viewport::rendering::scene::visualization::DisplayToggles;
     use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets};
-    use crate::semantic::viewport::{
-        SemanticFilter, SemanticQuery, SemanticResponse, SemanticWorkingStore,
-    };
     use crate::viewport::stage::{LoaderTuning, ReloadRequest, Spawned, StageInfo};
 
     fn command_test_app() -> App {
@@ -330,5 +328,287 @@ mod tests {
             "/World/Box"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn untracked_editor_mutations_mark_dirty_invalidate_saved_depth_and_recover_on_save() {
+        use crate::viewport::stage::StageHandle;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir creates");
+        let save_path = temp_dir.path().join("untracked-mutations.usda");
+        let mut app = command_test_app();
+        let stage = openusd::usd::Stage::builder()
+            .in_memory("untracked_editor_mutations.usda")
+            .unwrap();
+        stage
+            .define_prim("/World")
+            .unwrap()
+            .set_type_name("Xform")
+            .unwrap();
+        stage
+            .define_prim("/World/A")
+            .unwrap()
+            .set_type_name("Cube")
+            .unwrap();
+        stage
+            .define_prim("/World/B")
+            .unwrap()
+            .set_type_name("Cube")
+            .unwrap();
+        stage
+            .define_prim("/World/C")
+            .unwrap()
+            .set_type_name("Cube")
+            .unwrap();
+        app.world_mut()
+            .insert_non_send(usd_bevy::LiveStage::new(stage));
+        app.world_mut().insert_resource(StageHandle {
+            path: save_path,
+            error: None,
+        });
+
+        let send_and_expect_editor =
+            |app: &mut App, command: ViewportCommand| -> EditorStateReadModel {
+                let request_id = app
+                    .world_mut()
+                    .resource_mut::<ViewportCommandInbox>()
+                    .send(command);
+                app.update();
+                let mut matched = None;
+                while let Some(ev) = app.world_mut().resource_mut::<ViewportEventOutbox>().pop() {
+                    if ev.request_id.as_deref() == Some(request_id.as_str()) {
+                        matched = Some(ev.event);
+                    }
+                }
+                match matched.expect("editor command emits a response") {
+                    ViewportEvent::EditorCommandCompleted { state, .. } => state,
+                    other => panic!("expected EditorCommandCompleted, got {other:?}"),
+                }
+            };
+
+        let after_edit = send_and_expect_editor(
+            &mut app,
+            ViewportCommand::SetAttribute {
+                prim_path: "/World/A".to_owned(),
+                name: "Width".to_owned(),
+                type_name: "double".to_owned(),
+                value: serde_json::json!(10.0),
+            },
+        );
+        assert!(after_edit.is_dirty);
+        assert!(after_edit.can_undo);
+
+        let after_save = send_and_expect_editor(&mut app, ViewportCommand::SaveStage);
+        assert!(!after_save.is_dirty);
+        assert!(after_save.can_undo);
+
+        // Untracked ClearAttribute must mark dirty and discard saved_depth.
+        let after_clear = send_and_expect_editor(
+            &mut app,
+            ViewportCommand::ClearAttribute {
+                prim_path: "/World/A".to_owned(),
+                name: "Width".to_owned(),
+            },
+        );
+        assert!(after_clear.is_dirty);
+        assert!(after_clear.can_undo);
+
+        let after_undo = send_and_expect_editor(&mut app, ViewportCommand::UndoEditor);
+        assert!(
+            after_undo.is_dirty,
+            "undo after an untracked mutation must stay dirty"
+        );
+        let after_redo = send_and_expect_editor(&mut app, ViewportCommand::RedoEditor);
+        assert!(
+            after_redo.is_dirty,
+            "redo after an untracked mutation must stay dirty until saved again"
+        );
+
+        let after_resave = send_and_expect_editor(&mut app, ViewportCommand::SaveStage);
+        assert!(!after_resave.is_dirty);
+
+        // No-op RemovePrim on a missing prim must keep a clean stage clean.
+        let after_noop_remove = send_and_expect_editor(
+            &mut app,
+            ViewportCommand::RemovePrim {
+                path: "/World/DoesNotExist".to_owned(),
+            },
+        );
+        assert!(!after_noop_remove.is_dirty);
+
+        // Removing an existing prim marks dirty; saving recovers clean state.
+        let after_remove = send_and_expect_editor(
+            &mut app,
+            ViewportCommand::RemovePrim {
+                path: "/World/B".to_owned(),
+            },
+        );
+        assert!(after_remove.is_dirty);
+        let after_remove_save = send_and_expect_editor(&mut app, ViewportCommand::SaveStage);
+        assert!(!after_remove_save.is_dirty);
+
+        // Moving an existing prim marks dirty.
+        let after_move = send_and_expect_editor(
+            &mut app,
+            ViewportCommand::MovePrim {
+                old_path: "/World/C".to_owned(),
+                new_path: "/World/CMoved".to_owned(),
+            },
+        );
+        assert!(after_move.is_dirty);
+    }
+
+    #[test]
+    fn untracked_runtime_mutations_mark_dirty_except_noop_remove() {
+        use crate::viewport::stage::StageHandle;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir creates");
+        let save_path = temp_dir.path().join("untracked-runtime.usda");
+        let mut app = command_test_app();
+        let stage = openusd::usd::Stage::builder()
+            .in_memory("untracked_runtime_mutations.usda")
+            .unwrap();
+        stage
+            .define_prim("/World")
+            .unwrap()
+            .set_type_name("Xform")
+            .unwrap();
+        stage
+            .define_prim("/World/A")
+            .unwrap()
+            .set_type_name("Cube")
+            .unwrap();
+        stage
+            .define_prim("/World/B")
+            .unwrap()
+            .set_type_name("Cube")
+            .unwrap();
+        stage
+            .define_prim("/World/C")
+            .unwrap()
+            .set_type_name("Cube")
+            .unwrap();
+        usd_bevy::authoring::set_attribute(
+            &stage,
+            "/World/A",
+            "Width",
+            "double",
+            openusd::vt::Value::Double(5.0),
+        )
+        .unwrap();
+        app.world_mut()
+            .insert_non_send(usd_bevy::LiveStage::new(stage));
+        app.world_mut().insert_resource(StageHandle {
+            path: save_path,
+            error: None,
+        });
+
+        let apply_batch = |app: &mut App,
+                           sequence: u64,
+                           operations: Vec<RuntimeMutation>|
+         -> EditorStateReadModel {
+            let live_rev = app
+                .world_mut()
+                .get_non_send_mut::<usd_bevy::LiveStage>()
+                .expect("live stage")
+                .drain_change_batch()
+                .map_or_else(
+                    || {
+                        app.world()
+                            .get_non_send::<usd_bevy::LiveStage>()
+                            .unwrap()
+                            .current_revision()
+                            .0
+                    },
+                    |b| b.revision.0,
+                );
+            let request_id = app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+                ViewportCommand::ApplyRuntimeMutationBatch {
+                    batch: RuntimeMutationBatch {
+                        source_id: "connector-untracked".to_owned(),
+                        sequence,
+                        base_revision: live_rev,
+                        operations,
+                    },
+                },
+            );
+            app.update();
+            let mut matched = None;
+            while let Some(ev) = app.world_mut().resource_mut::<ViewportEventOutbox>().pop() {
+                if ev.request_id.as_deref() == Some(request_id.as_str()) {
+                    matched = Some(ev.event);
+                }
+            }
+            match matched.expect("runtime batch emits response") {
+                ViewportEvent::RuntimeMutationBatchAccepted { state, .. } => state,
+                other => panic!("expected RuntimeMutationBatchAccepted, got {other:?}"),
+            }
+        };
+
+        let save_clean = |app: &mut App| {
+            let req = app
+                .world_mut()
+                .resource_mut::<ViewportCommandInbox>()
+                .send(ViewportCommand::SaveStage);
+            app.update();
+            while let Some(ev) = app.world_mut().resource_mut::<ViewportEventOutbox>().pop() {
+                if ev.request_id.as_deref() == Some(req.as_str()) {
+                    assert!(matches!(
+                        ev.event,
+                        ViewportEvent::EditorCommandCompleted {
+                            state: EditorStateReadModel {
+                                is_dirty: false,
+                                ..
+                            },
+                            ..
+                        }
+                    ));
+                }
+            }
+        };
+
+        // No-op RemovePrim keeps clean state.
+        let noop = apply_batch(
+            &mut app,
+            1,
+            vec![RuntimeMutation::RemovePrim {
+                path: "/World/Missing".to_owned(),
+            }],
+        );
+        assert!(!noop.is_dirty);
+
+        // Existing RemovePrim marks dirty.
+        let removed = apply_batch(
+            &mut app,
+            2,
+            vec![RuntimeMutation::RemovePrim {
+                path: "/World/B".to_owned(),
+            }],
+        );
+        assert!(removed.is_dirty);
+        save_clean(&mut app);
+
+        // MovePrim marks dirty.
+        let moved = apply_batch(
+            &mut app,
+            3,
+            vec![RuntimeMutation::MovePrim {
+                old_path: "/World/C".to_owned(),
+                new_path: "/World/CMoved".to_owned(),
+            }],
+        );
+        assert!(moved.is_dirty);
+        save_clean(&mut app);
+
+        // ClearAttribute marks dirty.
+        let cleared = apply_batch(
+            &mut app,
+            4,
+            vec![RuntimeMutation::ClearAttribute {
+                prim_path: "/World/A".to_owned(),
+                name: "Width".to_owned(),
+            }],
+        );
+        assert!(cleared.is_dirty);
     }
 }

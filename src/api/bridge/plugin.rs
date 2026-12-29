@@ -107,6 +107,7 @@ impl Plugin for ViewportBridgePlugin {
                 (
                     drain_runtime_delivery_results,
                     synchronize_live_stage,
+                    replay_pending_bim_properties,
                     refresh_active_hierarchy_projection
                         .before(crate::viewport::navigation::selection::select_point_click),
                     flush_pending_runtime_delivery,

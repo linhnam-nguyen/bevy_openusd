@@ -85,6 +85,10 @@ impl SemanticSyncState {
         self.activation_generation
     }
 
+    pub(crate) fn revision(&self) -> Option<LiveRevision> {
+        self.revision
+    }
+
     /// Publishes a generation-, configuration-, and active-profile-fenced derived
     /// semantic index for the active canonical stage. Returns `false` and rejects
     /// stale work when `activation_generation`, `config_hash`, or the resolved

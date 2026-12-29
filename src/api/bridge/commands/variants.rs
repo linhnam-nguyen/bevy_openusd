@@ -61,6 +61,7 @@ pub(super) fn set_variant_selection(
         &state.toggles,
         &state.tuning,
         state.physics.0,
+        &state.histories.state(),
         state
             .comparison_presentation
             .as_deref()

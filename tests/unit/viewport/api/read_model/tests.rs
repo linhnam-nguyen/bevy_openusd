@@ -1065,3 +1065,38 @@ fn bim_catalogue_anonymous_events_never_install_directly_and_coalesce_refresh() 
         Some((state.stage_epoch(), 0))
     );
 }
+
+#[test]
+fn snapshot_syncs_authoritative_editor_state_across_dirty_saved_and_unloaded_transitions() {
+    let mut state = ViewportReadModelState::default();
+    let mut dirty_snapshot = loaded_snapshot("stage_a.usda", 1, Vec::new(), 0);
+    dirty_snapshot.editor_state = EditorStateReadModel {
+        can_undo: true,
+        can_redo: true,
+        is_dirty: true,
+    };
+
+    state.apply(&ViewportEventEnvelope::new(
+        None,
+        ViewportEvent::Snapshot {
+            state: Box::new(dirty_snapshot),
+        },
+    ));
+    assert_eq!(
+        *state.editor_state(),
+        EditorStateReadModel {
+            can_undo: true,
+            can_redo: true,
+            is_dirty: true,
+        }
+    );
+
+    let unloaded = ViewportReadModel::unloaded("stage_b.usda");
+    state.apply(&ViewportEventEnvelope::new(
+        None,
+        ViewportEvent::Snapshot {
+            state: Box::new(unloaded),
+        },
+    ));
+    assert_eq!(*state.editor_state(), EditorStateReadModel::default());
+}

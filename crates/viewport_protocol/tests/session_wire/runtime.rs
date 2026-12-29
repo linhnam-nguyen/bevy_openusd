@@ -57,6 +57,7 @@ impl ViewportProtocolViewportSnapshot {
                     },
                 },
                 physics_running: false,
+                editor_state: viewport_protocol::EditorStateReadModel::default(),
                 comparison_presentation: None,
             }),
         }
@@ -419,4 +420,34 @@ fn semantic_sync_status_wire_event_with_approved_reason_codes_never_contains_cre
     assert!(!ready_json.contains("http"));
     assert!(!ready_json.contains("database"));
     assert!(!ready_json.contains("jwt"));
+}
+
+#[test]
+fn viewport_read_model_editor_state_round_trips_and_decodes_legacy_snapshots() {
+    let mut snapshot = ViewportReadModel::unloaded("fixture.usda");
+    assert_eq!(
+        snapshot.editor_state,
+        viewport_protocol::EditorStateReadModel::default()
+    );
+
+    snapshot.editor_state = viewport_protocol::EditorStateReadModel {
+        can_undo: true,
+        can_redo: true,
+        is_dirty: true,
+    };
+    let mut encoded = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ViewportReadModel>(encoded.clone()).unwrap(),
+        snapshot
+    );
+
+    encoded
+        .as_object_mut()
+        .expect("snapshot encodes as JSON object")
+        .remove("editor_state");
+    let legacy_decoded: ViewportReadModel = serde_json::from_value(encoded).unwrap();
+    assert_eq!(
+        legacy_decoded.editor_state,
+        viewport_protocol::EditorStateReadModel::default()
+    );
 }

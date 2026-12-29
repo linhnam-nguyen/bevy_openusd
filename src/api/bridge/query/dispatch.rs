@@ -6,7 +6,7 @@ use viewport_protocol::{
     HierarchySource, PROTOCOL_VERSION, ViewportCommand, ViewportEvent, ViewportEventEnvelope,
 };
 
-use super::super::bim::properties_lifecycle::PendingBimProperties;
+use super::super::bim::properties_lifecycle::{PendingBimProperties, semantic_snapshot_is_stale};
 use super::super::bim::{properties as bim_properties, search as bim_search};
 use super::super::helpers::reject_for_origin;
 use super::super::state::{SceneSearchRequest, SceneSearchRequests};
@@ -27,6 +27,8 @@ use bevy::ecs::system::SystemParam;
 pub(crate) struct SceneQuerySemanticParams<'w> {
     semantic: Option<Res<'w, crate::semantic::viewport::SemanticSyncState>>,
     semantic_diff: Option<Res<'w, crate::semantic::viewport::SemanticDiffState>>,
+    stage: Option<NonSend<'w, usd_bevy::LiveStage>>,
+    pending_changes: Option<Res<'w, usd_bevy::PendingStageChanges>>,
     stage_handle: Option<Res<'w, StageHandle>>,
     stage_info: Option<Res<'w, StageInfo>>,
     pending_activation: Option<ResMut<'w, crate::viewport::stage::PendingActivationPresentation>>,
@@ -255,6 +257,8 @@ pub(crate) fn dispatch_scene_query_commands(
         .map_or(0, |info| info.activation_generation);
     let semantic = semantic_params.semantic;
     let semantic_diff = semantic_params.semantic_diff;
+    let stage = semantic_params.stage;
+    let pending_changes = semantic_params.pending_changes;
     let stage_handle = semantic_params.stage_handle;
     let mut pending_activation = semantic_params.pending_activation;
     for crate::api::ViewportCommandWork {
@@ -516,6 +520,11 @@ pub(crate) fn dispatch_scene_query_commands(
                     || semantic.as_ref().is_none_or(|semantic| {
                         semantic.snapshot().is_none() || semantic.shared_bim_index().is_none()
                     })
+                    || semantic_snapshot_is_stale(
+                        stage.as_deref(),
+                        pending_changes.as_deref(),
+                        semantic.as_deref(),
+                    )
                 {
                     if let Some(pending) = pending_bim_properties.as_deref_mut() {
                         pending.replace(request_id, origin, activation_generation);

@@ -6,14 +6,29 @@ use usd_bevy::LiveStage;
 use viewport_protocol::{EditorStateReadModel, RuntimeMutationBatch};
 
 /// Tracks undo/redo stacks for authoring and transform operations.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub(super) struct EditorHistories {
     pub authoring: usd_bevy::authoring::EditHistory,
     pub transforms: usd_bevy::TransformHistory,
     pub undo_domains: Vec<EditorHistoryDomain>,
     pub redo_domains: Vec<EditorHistoryDomain>,
+    saved_depth: Option<usize>,
     pub is_dirty: bool,
     pub(super) decision_revision: u64,
+}
+
+impl Default for EditorHistories {
+    fn default() -> Self {
+        Self {
+            authoring: usd_bevy::authoring::EditHistory::default(),
+            transforms: usd_bevy::TransformHistory::default(),
+            undo_domains: Vec::new(),
+            redo_domains: Vec::new(),
+            saved_depth: Some(0),
+            is_dirty: false,
+            decision_revision: 0,
+        }
+    }
 }
 
 /// Main-thread admission control for connector-originated writes.
@@ -99,17 +114,38 @@ impl RuntimeMutationCoordinator {
 
 impl EditorHistories {
     pub fn record(&mut self, domain: EditorHistoryDomain) {
+        if self
+            .saved_depth
+            .is_some_and(|depth| depth > self.undo_domains.len())
+        {
+            self.saved_depth = None;
+        }
         self.undo_domains.push(domain);
         self.redo_domains.clear();
-        self.mark_dirty();
+        self.decision_revision = self.decision_revision.saturating_add(1);
+        self.is_dirty = self.saved_depth != Some(self.undo_domains.len());
+    }
+
+    pub fn record_undo(&mut self, domain: EditorHistoryDomain) {
+        self.redo_domains.push(domain);
+        self.decision_revision = self.decision_revision.saturating_add(1);
+        self.is_dirty = self.saved_depth != Some(self.undo_domains.len());
+    }
+
+    pub fn record_redo(&mut self, domain: EditorHistoryDomain) {
+        self.undo_domains.push(domain);
+        self.decision_revision = self.decision_revision.saturating_add(1);
+        self.is_dirty = self.saved_depth != Some(self.undo_domains.len());
     }
 
     pub fn mark_dirty(&mut self) {
+        self.saved_depth = None;
         self.decision_revision = self.decision_revision.saturating_add(1);
         self.is_dirty = true;
     }
 
     pub fn mark_saved(&mut self) {
+        self.saved_depth = Some(self.undo_domains.len());
         self.decision_revision = self.decision_revision.saturating_add(1);
         self.is_dirty = false;
     }

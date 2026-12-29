@@ -43,12 +43,38 @@ impl PendingBimProperties {
     }
 }
 
+/// Returns `true` when live USD authoring, undo, or redo changes have not yet
+/// been absorbed into `SemanticSyncState`.
+pub(in crate::api::bridge) fn semantic_snapshot_is_stale(
+    stage: Option<&usd_bevy::LiveStage>,
+    pending_changes: Option<&usd_bevy::PendingStageChanges>,
+    semantic: Option<&SemanticSyncState>,
+) -> bool {
+    let semantic_revision = semantic.and_then(SemanticSyncState::revision);
+    if stage.is_some_and(usd_bevy::LiveStage::has_changes) {
+        return true;
+    }
+    if pending_changes
+        .and_then(usd_bevy::PendingStageChanges::batch)
+        .is_some_and(|batch| semantic_revision.is_none_or(|rev| batch.revision > rev))
+    {
+        return true;
+    }
+    stage.is_some_and(|live| {
+        let current = live.current_revision();
+        current.0 > 0 && semantic_revision.is_none_or(|rev| current > rev)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(in crate::api::bridge) fn replay_pending_bim_properties(
     mut pending: ResMut<PendingBimProperties>,
     stage_info: Res<crate::viewport::stage::StageInfo>,
     selection: Option<Res<SelectedTargets>>,
     semantic: Option<Res<SemanticSyncState>>,
     semantic_diff: Option<Res<SemanticDiffState>>,
+    stage: Option<NonSend<usd_bevy::LiveStage>>,
+    pending_changes: Option<Res<usd_bevy::PendingStageChanges>>,
     scene_index: Option<Res<SceneAnchorIndex>>,
     candidate: Option<Res<crate::viewport::stage::CandidateReadModel>>,
     mut outbox: ResMut<ViewportEventOutbox>,
@@ -66,6 +92,11 @@ pub(in crate::api::bridge) fn replay_pending_bim_properties(
     if selection.0.targets.is_empty()
         || semantic.snapshot().is_none()
         || semantic.shared_bim_index().is_none()
+        || semantic_snapshot_is_stale(
+            stage.as_deref(),
+            pending_changes.as_deref(),
+            Some(semantic.as_ref()),
+        )
     {
         return;
     }

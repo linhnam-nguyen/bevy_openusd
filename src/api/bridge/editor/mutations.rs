@@ -37,6 +37,7 @@ pub(super) fn apply_runtime_mutations(
                     .map_err(|error| error.to_string())?
                 {
                     suppression.commit();
+                    histories.mark_dirty();
                     changed_paths.push(path.clone());
                 }
             }
@@ -65,6 +66,7 @@ pub(super) fn apply_runtime_mutations(
                 usd_bevy::authoring::move_prim(&stage.stage, old_path, new_path)
                     .map_err(|error| error.to_string())?;
                 suppression.commit();
+                histories.mark_dirty();
                 changed_paths.extend([old_path.clone(), new_path.clone()]);
             }
             RuntimeMutation::SetAttribute {
@@ -88,6 +90,7 @@ pub(super) fn apply_runtime_mutations(
                 usd_bevy::authoring::clear_attribute(&stage.stage, prim_path, name)
                     .map_err(|error| error.to_string())?;
                 suppression.commit();
+                histories.mark_dirty();
                 changed_paths.push(format!("{prim_path}.{name}"));
             }
             RuntimeMutation::SetTransform {

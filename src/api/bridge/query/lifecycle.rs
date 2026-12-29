@@ -1,8 +1,11 @@
 use bevy::prelude::*;
-use viewport_protocol::{HierarchySource, ViewportEvent, ViewportEventEnvelope};
+use viewport_protocol::{
+    EditorStateReadModel, HierarchySource, ViewportEvent, ViewportEventEnvelope,
+};
 
 use super::super::ViewerSettingsState;
 use super::super::helpers::build_read_model;
+use super::super::state::EditorHistories;
 use crate::animation::UsdStageTime;
 use crate::api::ViewportEventOutbox;
 use crate::bim::ClassificationColorPlan;
@@ -121,11 +124,12 @@ pub(crate) fn publish_stage_load_state(
     stage_info: Res<StageInfo>,
     selection: Res<SelectedTargets>,
     viewer_settings: Res<ViewerSettingsState>,
-    (scene_index, current_projection, candidate, comparison_presentation): (
+    (scene_index, current_projection, candidate, comparison_presentation, histories): (
         Res<SceneAnchorIndex>,
         Option<Res<CurrentHierarchyProjection>>,
         Option<Res<crate::viewport::stage::CandidateReadModel>>,
         Option<Res<crate::comparison::presentation::ComparisonPresentationState>>,
+        Option<Res<EditorHistories>>,
     ),
     camera_mount: Res<CameraMount>,
     camera_orientation: Res<CameraOrientationState>,
@@ -245,6 +249,13 @@ pub(crate) fn publish_stage_load_state(
                 },
             ));
         }
+        let editor_state = if candidate.is_some() {
+            EditorStateReadModel::default()
+        } else {
+            histories
+                .as_deref()
+                .map_or_else(EditorStateReadModel::default, EditorHistories::state)
+        };
         let snapshot = build_read_model(
             &stage_info,
             spawned.0 && matches!(state, StageLoadState::Ready),
@@ -259,6 +270,7 @@ pub(crate) fn publish_stage_load_state(
             &toggles,
             &tuning,
             physics.0,
+            &editor_state,
             comparison_presentation
                 .as_deref()
                 .filter(|comparison| comparison.is_active())

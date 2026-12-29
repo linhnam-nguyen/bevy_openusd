@@ -5,8 +5,9 @@ use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorI
 use crate::viewport::stage::{LoaderTuning, StageInfo};
 use viewport_protocol::{
     CameraOrientationReadModel, CameraSource, ComparisonPresentationReadModel,
-    CurveTuning as ProtocolCurveTuning, HierarchySource, PROTOCOL_VERSION, PresentationReadModel,
-    RenderMode, SelectionReadModel, StageReadModel, ViewerSettingsReadModel, ViewportReadModel,
+    CurveTuning as ProtocolCurveTuning, EditorStateReadModel, HierarchySource, PROTOCOL_VERSION,
+    PresentationReadModel, RenderMode, SelectionReadModel, StageReadModel, ViewerSettingsReadModel,
+    ViewportReadModel,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -24,6 +25,7 @@ pub(in crate::api::bridge) fn build_read_model(
     toggles: &DisplayToggles,
     tuning: &LoaderTuning,
     physics_running: bool,
+    editor_state: &EditorStateReadModel,
     comparison_presentation: Option<ComparisonPresentationReadModel>,
 ) -> ViewportReadModel {
     let scene = current_projection
@@ -60,6 +62,7 @@ pub(in crate::api::bridge) fn build_read_model(
         timeline: clock.read_model(),
         presentation: presentation_read_model(toggles, tuning),
         physics_running,
+        editor_state: editor_state.clone(),
         comparison_presentation,
     }
 }
