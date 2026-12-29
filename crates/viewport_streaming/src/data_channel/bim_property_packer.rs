@@ -21,6 +21,7 @@ pub(super) struct PageContext<'a> {
     pub(super) total_properties: u32,
     pub(super) targets: &'a [viewport_protocol::SceneAnchor],
     pub(super) diff: Option<&'a viewport_protocol::BimPropertyDiffReadModel>,
+    pub(super) parent_bim_entity: Option<&'a viewport_protocol::BimParentEntityHint>,
     pub(super) request_id: Option<&'a str>,
 }
 
@@ -29,7 +30,7 @@ pub(super) struct PageContext<'a> {
 /// it is built, but candidate prefixes are never cloned or serialized.
 pub(super) struct PageSizeEstimator {
     encoded_bytes: usize,
-    last_group_id: Option<BimPropertyGroupId>,
+    last_group: Option<(BimPropertyGroupId, String)>,
 }
 
 impl PageSizeEstimator {
@@ -46,6 +47,9 @@ impl PageSizeEstimator {
             include_metadata.then_some(context.targets),
             &[],
             include_metadata.then_some(context.diff).flatten(),
+            include_metadata
+                .then_some(context.parent_bim_entity)
+                .flatten(),
         );
         let envelope = next_server_envelope(
             state,
@@ -58,7 +62,7 @@ impl PageSizeEstimator {
         state.server_sequence = state.server_sequence.saturating_sub(1);
         Self {
             encoded_bytes,
-            last_group_id: None,
+            last_group: None,
         }
     }
 
@@ -72,12 +76,16 @@ impl PageSizeEstimator {
         self.encoded_bytes = self
             .encoded_bytes
             .saturating_add(self.additional_bytes(item));
-        self.last_group_id = Some(item.group_id);
+        self.last_group = Some((item.group_id, item.group_name.clone()));
     }
 
     fn additional_bytes(&self, item: &PropertyItem) -> usize {
-        let separator = usize::from(self.last_group_id.is_some());
-        let group_prefix = if self.last_group_id == Some(item.group_id) {
+        let separator = usize::from(self.last_group.is_some());
+        let same_group = self
+            .last_group
+            .as_ref()
+            .is_some_and(|(id, name)| *id == item.group_id && name == &item.group_name);
+        let group_prefix = if same_group {
             1
         } else {
             item.encoded_empty_group_size.saturating_add(separator)

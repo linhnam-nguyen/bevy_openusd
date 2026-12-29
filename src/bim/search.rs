@@ -46,9 +46,19 @@ fn property_names(
     regex: &Regex,
     page: viewport_protocol::BimPageRequest,
 ) -> Result<BimSearchResult, BimQueryError> {
-    let mut grouped: BTreeMap<String, (Option<MeasurementMetadata>, bool, u32)> = BTreeMap::new();
-    for name in service.index.property_names() {
-        if !regex.is_match(name) {
+    let mut grouped: BTreeMap<
+        String,
+        (
+            Option<String>,
+            Option<String>,
+            Option<MeasurementMetadata>,
+            bool,
+            u32,
+        ),
+    > = BTreeMap::new();
+    for (property_id, name) in service.index.property_names().iter().enumerate() {
+        let descriptor = service.index.property_descriptor(property_id);
+        if !property_name_matches_regex(regex, name, descriptor) {
             continue;
         }
         if grouped.len() >= MAX_BIM_SEARCH_GROUPS {
@@ -57,21 +67,23 @@ fn property_names(
                 limit: MAX_BIM_SEARCH_GROUPS,
             });
         }
-        let Some(property_id) = service.index.property_id(name) else {
-            continue;
-        };
+        let label = descriptor.map(|item| item.label.clone());
+        let group = descriptor.and_then(|item| item.group.clone());
         for posting in service.index.property_postings(property_id) {
             let Some(property) = service.property_for_posting(*posting) else {
                 continue;
             };
-            let entry =
-                grouped
-                    .entry(name.clone())
-                    .or_insert((property.measurement.clone(), true, 0));
-            if entry.1 && entry.0 != property.measurement {
-                entry.1 = false;
+            let entry = grouped.entry(name.clone()).or_insert((
+                label.clone(),
+                group.clone(),
+                property.measurement.clone(),
+                true,
+                0,
+            ));
+            if entry.3 && entry.2 != property.measurement {
+                entry.3 = false;
             }
-            entry.2 = entry.2.saturating_add(1);
+            entry.4 = entry.4.saturating_add(1);
         }
     }
     let total = grouped.len() as u32;
@@ -80,8 +92,10 @@ fn property_names(
         .skip(page.offset as usize)
         .take(page.limit as usize)
         .map(
-            |(name, (measurement, consistent, object_count))| BimPropertyNameMatch {
+            |(name, (label, group, measurement, consistent, object_count))| BimPropertyNameMatch {
                 name,
+                label,
+                group,
                 measurement: consistent.then_some(measurement).flatten(),
                 object_count,
             },
@@ -94,6 +108,26 @@ fn property_names(
         matches,
         has_more,
     })
+}
+
+fn property_name_matches_regex(
+    regex: &Regex,
+    raw_name: &str,
+    descriptor: Option<&usd_model::BimPropertyDescriptor>,
+) -> bool {
+    if regex.is_match(raw_name) {
+        return true;
+    }
+    let Some(descriptor) = descriptor else {
+        return false;
+    };
+    if regex.is_match(&descriptor.label) {
+        return true;
+    }
+    descriptor
+        .group
+        .as_deref()
+        .is_some_and(|group| regex.is_match(&format!("{group}: {}", descriptor.label)))
 }
 
 fn property_values(
@@ -139,8 +173,11 @@ fn property_values(
         .take(page.limit as usize)
         .map(
             |((name, display_value), (value, measurement, consistent, object_count))| {
+                let descriptor = service.index.property_descriptor_by_name(&name);
                 BimPropertyValueMatch {
                     name,
+                    label: descriptor.map(|item| item.label.clone()),
+                    group: descriptor.and_then(|item| item.group.clone()),
                     value,
                     display_value,
                     measurement: consistent.then_some(measurement).flatten(),
@@ -173,6 +210,9 @@ fn object_matches(
             has_more: false,
         });
     };
+    let descriptor = service.index.property_descriptor(property_id);
+    let property_label = descriptor.map(|item| item.label.clone());
+    let property_group = descriptor.and_then(|item| item.group.clone());
     for posting in service.index.property_postings(property_id) {
         let Some((entity, property)) = service.entity_property_for_posting(*posting) else {
             continue;
@@ -187,6 +227,8 @@ fn object_matches(
                     anchor: BimReadService::anchor_for_entity(entity),
                     label: entity_label(entity),
                     property: property.name.clone(),
+                    property_label: property_label.clone(),
+                    property_group: property_group.clone(),
                     value: property.value.clone(),
                     display_value: display_value.into_owned(),
                 },
@@ -218,6 +260,9 @@ fn replacement_preview(
             has_more: false,
         });
     };
+    let descriptor = service.index.property_descriptor(property_id);
+    let property_label = descriptor.map(|item| item.label.clone());
+    let property_group = descriptor.and_then(|item| item.group.clone());
     for posting in service.index.property_postings(property_id) {
         let Some((entity, property)) = service.entity_property_for_posting(*posting) else {
             continue;
@@ -233,6 +278,8 @@ fn replacement_preview(
                     anchor: BimReadService::anchor_for_entity(entity),
                     label: entity_label(entity),
                     property: property.name.clone(),
+                    property_label: property_label.clone(),
+                    property_group: property_group.clone(),
                     proposed_value: proposed_value.clone(),
                     expected_old_value: property.value.clone(),
                     proposed_canonical_value: replacement_canonical_value(

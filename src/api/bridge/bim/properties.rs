@@ -111,7 +111,7 @@ fn dispatch_with_policy(
     let diff = semantic_diff.and_then(|state| state.bim_property_diff(&selection_model.targets));
     let properties = match read_properties(
         snapshot,
-        index,
+        Arc::clone(&index),
         selection_model,
         selection.revision(),
         allow_value_edit,
@@ -126,6 +126,7 @@ fn dispatch_with_policy(
                 targets: selection_model.targets.clone(),
                 selection_revision: selection.revision(),
                 groups: Vec::new(),
+                parent_bim_entity: None,
             }
         }
         Err(BimQueryError::TargetNotFound(_))
@@ -137,10 +138,17 @@ fn dispatch_with_policy(
                         .all(|target| scene_index.contains_logical_anchor(target))
             }) =>
         {
+            let parent_bim_entity = (selection_model.targets.len() == 1)
+                .then(|| {
+                    crate::bim::BimReadService::with_index(snapshot, index)
+                        .parent_bim_entity_hint(&selection_model.targets[0])
+                })
+                .flatten();
             BimPropertiesReadModel {
                 targets: selection_model.targets.clone(),
                 selection_revision: selection.revision(),
                 groups: Vec::new(),
+                parent_bim_entity,
             }
         }
         Err(error) => {

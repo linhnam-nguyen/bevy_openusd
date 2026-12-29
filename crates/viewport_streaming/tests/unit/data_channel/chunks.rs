@@ -253,6 +253,7 @@ fn oversized_hierarchy_child_pages_are_split_without_changing_page_identity() {
             source: viewport_protocol::HierarchySource::Prim,
             page: viewport_protocol::HierarchyChildrenPage {
                 source: viewport_protocol::HierarchySource::Prim,
+                revision: 7,
                 parent_id: Some(parent_id.clone()),
                 page: 0,
                 page_size: viewport_protocol::DEFAULT_SCENE_PAGE_SIZE,
@@ -942,7 +943,9 @@ fn large_selection_957_1101_clear_and_snapshot_deliver_completely_within_limit()
     snapshot.scene.root_page_size = 64;
     snapshot.scene.prims = (0..16)
         .map(|index| viewport_protocol::PrimNodeReadModel {
-            anchor: viewport_protocol::SceneAnchor::active_session(format!("/SceneRoot/Root_{index}")),
+            anchor: viewport_protocol::SceneAnchor::active_session(format!(
+                "/SceneRoot/Root_{index}"
+            )),
             parent: None,
             label: format!("Root_{index}"),
             display_name: None,

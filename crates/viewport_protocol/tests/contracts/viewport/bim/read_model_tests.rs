@@ -5,6 +5,8 @@ fn row(value: CanonicalValue) -> BimReplacementPreviewRow {
         anchor: SceneAnchor::active_session("/World/Door"),
         label: "Door".to_owned(),
         property: "Mark".to_owned(),
+        property_label: None,
+        property_group: None,
         old_value: "A".to_owned(),
         proposed_value: "B".to_owned(),
         expected_old_value: CanonicalValue::Text("A".to_owned()),

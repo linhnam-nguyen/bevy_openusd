@@ -16,8 +16,8 @@ use crate::bim::BimProvenanceService;
 use crate::diagnostics::performance::RendererCounters;
 use crate::viewport::rendering::scene::SelectedTargets;
 use crate::viewport::rendering::scene::{
-    ActiveHierarchyProvider, CurrentHierarchyProjection, SceneAnchorIndex,
-    refresh_projection_visibility,
+    ActiveHierarchyProvider, ClassificationProjectionKey, CurrentHierarchyProjection,
+    SceneAnchorIndex, refresh_projection_visibility,
 };
 use crate::viewport::stage::{StageHandle, StageInfo};
 
@@ -238,7 +238,7 @@ pub(crate) fn dispatch_scene_query_commands(
     mut bim_classification: Option<
         ResMut<crate::viewport::rendering::scene::BimClassificationRecipeState>,
     >,
-    mut semantic_params: SceneQuerySemanticParams,
+    semantic_params: SceneQuerySemanticParams,
     selection: Option<Res<SelectedTargets>>,
     scene_query: Res<SceneQueryService>,
     bim_provenance: Option<Res<BimProvenanceService>>,
@@ -598,15 +598,29 @@ pub(crate) fn dispatch_scene_query_commands(
                     continue;
                 };
                 let projection = match source {
-                    HierarchySource::Prim => Ok(scene_index.prim_projection()),
+                    HierarchySource::Prim => Ok((scene_index.prim_projection(), None)),
                     HierarchySource::BimClassification => match (
                         classification_recipe.as_ref(),
                         semantic.as_ref().and_then(|state| state.snapshot()),
                         semantic.as_ref().and_then(|state| state.shared_bim_index()),
                     ) {
                         (Some(recipe), Some(snapshot), Some(index)) => {
+                            let revision = provider.peek_next_classification_revision();
                             crate::bim::BimReadService::with_index(snapshot, index)
-                                .classification_projection(recipe)
+                                .classification_projection_with_revision(recipe, revision)
+                                .map(|projection| {
+                                    (
+                                        projection,
+                                        Some((
+                                            ClassificationProjectionKey {
+                                                snapshot_id: snapshot.snapshot_id.clone(),
+                                                recipe: recipe.clone(),
+                                                scene_revision: scene_index.revision(),
+                                            },
+                                            revision,
+                                        )),
+                                    )
+                                })
                                 .map_err(|error| error.to_string())
                         }
                         _ => Err(
@@ -616,11 +630,15 @@ pub(crate) fn dispatch_scene_query_commands(
                     },
                 };
                 match projection {
-                    Ok(projection) => {
-                        let mut projection = projection;
+                    Ok((mut projection, installed_classification)) => {
                         refresh_projection_visibility(&mut projection, &scene_index);
                         *current_projection = projection;
                         provider.set(source, classification_recipe.clone());
+                        if let Some((key, revision)) = installed_classification {
+                            let allocated = provider.next_classification_revision();
+                            debug_assert_eq!(allocated, revision);
+                            provider.set_installed_classification(key, allocated);
+                        }
                         if let Some(pending) = pending_activation.as_deref_mut() {
                             pending.desired_provider = source;
                             if classification_recipe.is_some() {

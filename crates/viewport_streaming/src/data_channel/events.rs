@@ -341,6 +341,7 @@ pub(super) fn queue_hierarchy_children_page(
         let split = page.nodes.len() / 2;
         let viewport_protocol::HierarchyChildrenPage {
             source: page_source,
+            revision,
             parent_id,
             page,
             page_size,
@@ -352,6 +353,7 @@ pub(super) fn queue_hierarchy_children_page(
         let head = tail.split_off(split);
         let first = viewport_protocol::HierarchyChildrenPage {
             source: page_source,
+            revision,
             parent_id: parent_id.clone(),
             page,
             page_size,
@@ -361,6 +363,7 @@ pub(super) fn queue_hierarchy_children_page(
         };
         let second = viewport_protocol::HierarchyChildrenPage {
             source: page_source,
+            revision,
             parent_id,
             page,
             page_size,

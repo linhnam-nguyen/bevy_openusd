@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use usd_model::{EntityKey, EntitySnapshot, SemanticSnapshot, SnapshotId};
+use usd_model::{BimPropertyDescriptor, EntityKey, EntitySnapshot, SemanticSnapshot, SnapshotId};
 use viewport_protocol::{
     BimClassificationFieldCatalogue, BimClassificationFieldDescriptor, BimFieldKey,
     BimPropertyScope, ClassificationRecipe, MAX_BIM_CLASSIFICATION_FIELDS,
@@ -30,6 +30,7 @@ pub(crate) struct BimReadIndex {
     by_path: HashMap<String, EntityKey>,
     property_ids: HashMap<String, usize>,
     property_names: Box<[String]>,
+    property_descriptors: Box<[BimPropertyDescriptor]>,
     property_postings: Box<[Box<[PropertyPosting]>]>,
     field_catalogue: BimClassificationFieldCatalogue,
     classification_cache: Mutex<Vec<(ClassificationRecipe, Arc<ClassificationIndex>)>>,
@@ -55,8 +56,9 @@ impl BimReadIndex {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        let mut property_ids = HashMap::new();
+        let mut property_ids: HashMap<String, usize> = HashMap::new();
         let mut property_names = Vec::new();
+        let mut property_descriptors: Vec<(bool, BimPropertyDescriptor)> = Vec::new();
         let mut postings = Vec::<Vec<PropertyPosting>>::new();
         for (entity_index, key) in entity_order.iter().enumerate() {
             let entity = snapshot
@@ -64,12 +66,34 @@ impl BimReadIndex {
                 .get(key)
                 .expect("BIM entity order must belong to its snapshot");
             for (property_index, property) in entity.properties.iter().enumerate() {
+                let has_display_name = property
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty());
                 let property_id = match property_ids.get(&property.name).copied() {
-                    Some(property_id) => property_id,
+                    Some(property_id) => {
+                        if has_display_name && !property_descriptors[property_id].0 {
+                            property_descriptors[property_id] = (
+                                true,
+                                usd_semantic::nvidia_revit_property_descriptor_with_display_name(
+                                    &property.name,
+                                    property.display_name.as_deref(),
+                                ),
+                            );
+                        }
+                        property_id
+                    }
                     None => {
                         let property_id = property_names.len();
                         property_ids.insert(property.name.clone(), property_id);
                         property_names.push(property.name.clone());
+                        property_descriptors.push((
+                            has_display_name,
+                            usd_semantic::nvidia_revit_property_descriptor_with_display_name(
+                                &property.name,
+                                property.display_name.as_deref(),
+                            ),
+                        ));
                         postings.push(Vec::new());
                         property_id
                     }
@@ -87,6 +111,11 @@ impl BimReadIndex {
             by_path,
             property_ids,
             property_names: property_names.into_boxed_slice(),
+            property_descriptors: property_descriptors
+                .into_iter()
+                .map(|(_, descriptor)| descriptor)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             property_postings: postings
                 .into_iter()
                 .map(Vec::into_boxed_slice)
@@ -111,6 +140,15 @@ impl BimReadIndex {
 
     pub(super) fn property_names(&self) -> &[String] {
         &self.property_names
+    }
+
+    pub(super) fn property_descriptor(&self, property_id: usize) -> Option<&BimPropertyDescriptor> {
+        self.property_descriptors.get(property_id)
+    }
+
+    pub(super) fn property_descriptor_by_name(&self, name: &str) -> Option<&BimPropertyDescriptor> {
+        self.property_id(name)
+            .and_then(|property_id| self.property_descriptor(property_id))
     }
 
     pub(super) fn property_postings(&self, property_id: usize) -> &[PropertyPosting] {
@@ -208,9 +246,19 @@ fn build_field_catalogue(snapshot: &SemanticSnapshot) -> BimClassificationFieldC
             {
                 continue;
             }
-            property_metadata
+            let entry = property_metadata
                 .entry(name.to_owned())
                 .or_insert_with(|| property.display_name.clone());
+            if entry
+                .as_deref()
+                .is_none_or(|existing| existing.trim().is_empty())
+                && property
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|candidate| !candidate.trim().is_empty())
+            {
+                *entry = property.display_name.clone();
+            }
         }
     }
     for (name, display_name) in property_metadata {
@@ -225,10 +273,15 @@ fn build_field_catalogue(snapshot: &SemanticSnapshot) -> BimClassificationFieldC
             &name,
             display_name.as_deref(),
         );
-        fields.insert(
+        let mut field_descriptor = BimClassificationFieldDescriptor::new(
             field.clone(),
-            BimClassificationFieldDescriptor::new(field, descriptor.label, descriptor.scope),
+            descriptor.label,
+            descriptor.scope,
         );
+        if let Some(group) = descriptor.group {
+            field_descriptor = field_descriptor.with_group(group);
+        }
+        fields.insert(field, field_descriptor);
     }
 
     BimClassificationFieldCatalogue {

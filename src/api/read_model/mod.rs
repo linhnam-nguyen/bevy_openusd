@@ -959,7 +959,7 @@ impl ViewportReadModelState {
         }
 
         let mut merged_groups: Vec<BimPropertyGroupReadModel> = Vec::new();
-        let mut group_indices: HashMap<BimPropertyGroupId, usize> = HashMap::new();
+        let mut group_indices: HashMap<(BimPropertyGroupId, String), usize> = HashMap::new();
         let mut assembled_count: usize = 0;
 
         for idx in 0..assembly.page_count {
@@ -983,12 +983,13 @@ impl ViewportReadModelState {
                     return;
                 }
                 assembled_count = next_total;
-                if let Some(&existing_idx) = group_indices.get(&group.id) {
+                let group_key = (group.id, group.name.clone());
+                if let Some(&existing_idx) = group_indices.get(&group_key) {
                     merged_groups[existing_idx]
                         .properties
                         .extend(group.properties.iter().cloned());
                 } else {
-                    group_indices.insert(group.id, merged_groups.len());
+                    group_indices.insert(group_key, merged_groups.len());
                     merged_groups.push(group.clone());
                 }
             }
@@ -1008,6 +1009,7 @@ impl ViewportReadModelState {
             targets: snapshot.selection.targets.clone(),
             selection_revision,
             groups: merged_groups,
+            parent_bim_entity: page0.parent_bim_entity.clone(),
         });
         self.pending_bim = None;
         self.bim_properties_assembly = None;

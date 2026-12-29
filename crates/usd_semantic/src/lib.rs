@@ -34,9 +34,9 @@ pub use geometry::extract_geometry;
 pub use identity::resolve_identity;
 pub use metadata::{canonical_value, extract_metadata};
 pub use nvidia::{
-    NvidiaRevitClassificationConfig, NvidiaRevitConfig, NvidiaRevitIdentityConfig,
-    NvidiaRevitMeasurementMapping, nvidia_revit_property_descriptor,
-    nvidia_revit_property_descriptor_with_display_name,
+    NvidiaRevitClassificationConfig, NvidiaRevitConfig, NvidiaRevitFallbackAdapter,
+    NvidiaRevitIdentityConfig, NvidiaRevitMeasurementMapping, NvidiaRevitPropertyMatcher,
+    nvidia_revit_property_descriptor, nvidia_revit_property_descriptor_with_display_name,
 };
 pub use profile::{
     DerivedTypeRecord, EngineeringProfile, EnrichedPrimRecord, EnrichmentDiagnostic,

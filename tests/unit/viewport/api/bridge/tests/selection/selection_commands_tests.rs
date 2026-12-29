@@ -450,3 +450,358 @@ fn snapshot_reduces_complete_selection_for_reconnect() {
         state.selection
     );
 }
+
+#[test]
+fn classified_hierarchy_group_selection_round_trip_uses_monotonic_authoritative_revision() {
+    use crate::api::bridge::query::{
+        dispatch_scene_query_commands, publish_stage_load_state,
+        refresh_active_hierarchy_projection,
+    };
+    use crate::api::bridge::state::SceneSearchRequests;
+    use crate::api::query::SceneQueryService;
+    use crate::cache::contract::HierarchyChildCount;
+    use crate::cache::scene::hierarchy::{
+        LogicalHierarchyCandidate, LogicalOccurrence, LogicalOccurrenceForest, LogicalPrimRecord,
+    };
+    use crate::semantic::viewport::SemanticSyncState;
+    use crate::viewport::rendering::scene::{ActiveHierarchyProvider, CurrentHierarchyProjection};
+    use crate::viewport::stage::StageInfo;
+
+    let mut app = command_test_app();
+    app.init_resource::<ActiveHierarchyProvider>()
+        .init_resource::<SceneQueryService>()
+        .init_resource::<SceneSearchRequests>()
+        .insert_resource(crate::viewport::stage::StageHandle {
+            path: std::path::PathBuf::from("classified.usda"),
+            error: None,
+        })
+        .insert_resource(SemanticSyncState::from_test_snapshot(
+            crate::bim::test_fixtures::snapshot(),
+        ))
+        .add_systems(
+            Update,
+            (refresh_scene_anchor_index, dispatch_scene_query_commands)
+                .chain()
+                .before(apply_viewport_commands),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                refresh_active_hierarchy_projection,
+                publish_stage_load_state,
+            )
+                .chain(),
+        );
+
+    let root = anchor("/World");
+    let prim_rows = [
+        ("/World", true, 3u32),
+        ("/World/WallA", true, 0),
+        ("/World/WallB", false, 0),
+        ("/World/EquipmentA", true, 0),
+    ];
+    let records = prim_rows
+        .iter()
+        .map(|(path, visible, child_count)| {
+            let row_anchor = anchor(path);
+            LogicalPrimRecord {
+                parent: (row_anchor != root).then(|| root.clone()),
+                anchor: row_anchor,
+                prim_path: (*path).to_owned(),
+                label: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                display_name: None,
+                type_name: None,
+                child_count: HierarchyChildCount::Known(*child_count),
+                authored_visible: *visible,
+                geometry_ref: None,
+            }
+        })
+        .collect();
+    let forest = LogicalOccurrenceForest {
+        canonical: true,
+        occurrences: prim_rows
+            .iter()
+            .map(|(path, visible, _)| {
+                let row_anchor = anchor(path);
+                (
+                    row_anchor.clone(),
+                    LogicalOccurrence {
+                        parent: (row_anchor != root).then(|| root.clone()),
+                        children_unknown: false,
+                        authored_visible: *visible,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let generation = app.world().resource::<StageInfo>().activation_generation;
+    let initial_projection = {
+        let mut index = app.world_mut().resource_mut::<SceneAnchorIndex>();
+        index.install_logical_hierarchy(LogicalHierarchyCandidate { records, forest }, generation)
+    };
+    app.insert_resource(initial_projection);
+    app.world_mut().resource_mut::<Spawned>().0 = true;
+    app.update();
+    while app
+        .world_mut()
+        .resource_mut::<ViewportEventOutbox>()
+        .pop()
+        .is_some()
+    {}
+
+    let drain_events = |app: &mut App| {
+        let mut out = Vec::new();
+        while let Some(event) = app.world_mut().resource_mut::<ViewportEventOutbox>().pop() {
+            out.push(event);
+        }
+        out
+    };
+
+    // 1. Activate BIM classification [Category, Level] and request root page in the same frame.
+    let recipe = ClassificationRecipe::new(vec![
+        ClassificationLevel::new("category", BimFieldKey::Category),
+        ClassificationLevel::new("level", BimFieldKey::property("Level")),
+    ]);
+    {
+        let mut inbox = app.world_mut().resource_mut::<ViewportCommandInbox>();
+        inbox.send(ViewportCommand::SetHierarchySource {
+            source: HierarchySource::BimClassification,
+            classification_recipe: Some(recipe.clone()),
+        });
+        inbox.send(ViewportCommand::RequestHierarchyChildren {
+            source: HierarchySource::BimClassification,
+            parent_id: None,
+            page: 0,
+            page_size: 64,
+        });
+    }
+    app.update();
+
+    let events = drain_events(&mut app);
+    let root_page = events
+        .iter()
+        .find_map(|envelope| match &envelope.event {
+            ViewportEvent::HierarchyChildren {
+                source: HierarchySource::BimClassification,
+                page,
+            } => Some(page.clone()),
+            _ => None,
+        })
+        .expect("root classification page must arrive");
+    let current_rev = app
+        .world()
+        .resource::<CurrentHierarchyProjection>()
+        .revision();
+    assert!(current_rev >= 1);
+    assert_eq!(
+        root_page.revision, current_rev,
+        "HierarchyChildrenPage revision must match CurrentHierarchyProjection after PostUpdate"
+    );
+    let snapshot_rev = events
+        .iter()
+        .rev()
+        .find_map(|envelope| match &envelope.event {
+            ViewportEvent::Snapshot { state }
+                if state.hierarchy_source == HierarchySource::BimClassification =>
+            {
+                Some(state.hierarchy_revision)
+            }
+            _ => None,
+        })
+        .expect("snapshot must advertise BimClassification hierarchy revision");
+    assert_eq!(snapshot_rev, current_rev);
+
+    let walls_group = root_page
+        .nodes
+        .iter()
+        .find(|node| node.name == "Walls")
+        .expect("Walls category group");
+    let equipment_group = root_page
+        .nodes
+        .iter()
+        .find(|node| node.name == "Equipment")
+        .expect("Equipment category group");
+
+    // 2. Request nested Level children under Walls and verify revision remains unchanged.
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::RequestHierarchyChildren {
+            source: HierarchySource::BimClassification,
+            parent_id: Some(walls_group.id.clone()),
+            page: 0,
+            page_size: 64,
+        },
+    );
+    app.update();
+    let nested_events = drain_events(&mut app);
+    let nested_page = nested_events
+        .iter()
+        .find_map(|envelope| match &envelope.event {
+            ViewportEvent::HierarchyChildren { page, .. } => Some(page.clone()),
+            _ => None,
+        })
+        .expect("nested Level page");
+    assert_eq!(nested_page.revision, current_rev);
+    let level_group = nested_page
+        .nodes
+        .iter()
+        .find(|node| node.name == "02")
+        .expect("nested Level 02 group");
+
+    // 3. Select Walls (All) -> both WallA and WallB selected, plus BIM properties readable.
+    let sel_rev = app.world().resource::<SelectedTargets>().revision();
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SelectHierarchyGroup {
+            intent: HierarchyGroupSelectionIntent {
+                source: HierarchySource::BimClassification,
+                node_id: walls_group.id.clone(),
+                hierarchy_revision: root_page.revision,
+                selection_revision: sel_rev,
+                mode: HierarchyGroupSelectionMode::All,
+                additive: false,
+                frame: false,
+            },
+        },
+    );
+    app.update();
+    let _ = drain_events(&mut app);
+    let selected_all = app.world().resource::<SelectedTargets>().0.targets.clone();
+    assert_eq!(
+        selected_all,
+        vec![anchor("/World/WallA"), anchor("/World/WallB")]
+    );
+    {
+        let semantic = app.world().resource::<SemanticSyncState>();
+        let snapshot = semantic.snapshot().expect("semantic snapshot present");
+        let index = semantic.shared_bim_index().expect("shared BIM index");
+        let selection = app.world().resource::<SelectedTargets>();
+        let properties = crate::bim::BimReadService::with_index(snapshot, index)
+            .read_properties(
+                &selection.0,
+                selection.revision(),
+                crate::bim::BimReadPolicy::default(),
+            )
+            .expect("BIM properties readable for selected classified group");
+        assert_eq!(properties.targets, selected_all);
+        let flat = properties
+            .groups
+            .iter()
+            .flat_map(|group| group.properties.iter())
+            .map(|prop| (prop.key.as_str(), &prop.value))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            flat.get("Width"),
+            Some(&&CommonValue::Same(CanonicalValue::Real(0.2)))
+        );
+        assert_eq!(flat.get("Mark"), Some(&&CommonValue::Multiple));
+        assert_eq!(flat.get("Level"), Some(&&CommonValue::Multiple));
+    }
+
+    // 4. Select Walls (Visible) -> excludes hidden WallB and selects only WallA.
+    let sel_rev = app.world().resource::<SelectedTargets>().revision();
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SelectHierarchyGroup {
+            intent: HierarchyGroupSelectionIntent {
+                source: HierarchySource::BimClassification,
+                node_id: walls_group.id.clone(),
+                hierarchy_revision: root_page.revision,
+                selection_revision: sel_rev,
+                mode: HierarchyGroupSelectionMode::Visible,
+                additive: false,
+                frame: false,
+            },
+        },
+    );
+    app.update();
+    let _ = drain_events(&mut app);
+    assert_eq!(
+        app.world().resource::<SelectedTargets>().0.targets,
+        vec![anchor("/World/WallA")]
+    );
+
+    // 5. Select nested Level 02 group, then switch to unrelated Equipment group.
+    let sel_rev = app.world().resource::<SelectedTargets>().revision();
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SelectHierarchyGroup {
+            intent: HierarchyGroupSelectionIntent {
+                source: HierarchySource::BimClassification,
+                node_id: level_group.id.clone(),
+                hierarchy_revision: nested_page.revision,
+                selection_revision: sel_rev,
+                mode: HierarchyGroupSelectionMode::All,
+                additive: false,
+                frame: false,
+            },
+        },
+    );
+    app.update();
+    let _ = drain_events(&mut app);
+    assert_eq!(
+        app.world().resource::<SelectedTargets>().0.targets,
+        vec![anchor("/World/WallA")]
+    );
+
+    let sel_rev = app.world().resource::<SelectedTargets>().revision();
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SelectHierarchyGroup {
+            intent: HierarchyGroupSelectionIntent {
+                source: HierarchySource::BimClassification,
+                node_id: equipment_group.id.clone(),
+                hierarchy_revision: root_page.revision,
+                selection_revision: sel_rev,
+                mode: HierarchyGroupSelectionMode::All,
+                additive: false,
+                frame: false,
+            },
+        },
+    );
+    app.update();
+    let _ = drain_events(&mut app);
+    assert_eq!(
+        app.world().resource::<SelectedTargets>().0.targets,
+        vec![anchor("/World/EquipmentA")]
+    );
+
+    // 6. Changing classification recipe advances revision monotonically and rejects stale revision.
+    let updated_recipe = ClassificationRecipe::new(vec![ClassificationLevel::new(
+        "category",
+        BimFieldKey::Category,
+    )]);
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SetHierarchySource {
+            source: HierarchySource::BimClassification,
+            classification_recipe: Some(updated_recipe),
+        },
+    );
+    app.update();
+    let _ = drain_events(&mut app);
+    let next_rev = app
+        .world()
+        .resource::<CurrentHierarchyProjection>()
+        .revision();
+    assert!(
+        next_rev > current_rev,
+        "classification revision must advance strictly monotonically: before={current_rev}, after={next_rev}"
+    );
+
+    let sel_rev = app.world().resource::<SelectedTargets>().revision();
+    let stale_id = app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SelectHierarchyGroup {
+            intent: HierarchyGroupSelectionIntent {
+                source: HierarchySource::BimClassification,
+                node_id: walls_group.id.clone(),
+                hierarchy_revision: current_rev,
+                selection_revision: sel_rev,
+                mode: HierarchyGroupSelectionMode::All,
+                additive: false,
+                frame: false,
+            },
+        },
+    );
+    app.update();
+    let stale_events = drain_events(&mut app);
+    assert!(stale_events.iter().any(|envelope| matches!(
+        &envelope.event,
+        ViewportEvent::CommandRejected { request_id, reason }
+            if request_id == &stale_id && reason.contains("superseded")
+    )));
+}

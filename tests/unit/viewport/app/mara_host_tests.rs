@@ -241,6 +241,7 @@ fn mara_ui_pagination_actions_update_only_ui_state_and_reset_on_context_change()
     apply_panel_action(
         PanelAction::SetPropertyPage {
             group_id: BimPropertyGroupId::Instance,
+            group_name: "Instance".to_owned(),
             page: 3,
         },
         &mut world,
@@ -255,14 +256,14 @@ fn mara_ui_pagination_actions_update_only_ui_state_and_reset_on_context_change()
         ui_state
             .pages
             .property_pages
-            .get(&BimPropertyGroupId::Instance),
+            .get(&(BimPropertyGroupId::Instance, "Instance".to_owned())),
         Some(&3)
     );
     assert_eq!(
         ui_state
             .pages
             .property_pages
-            .get(&BimPropertyGroupId::Semantic),
+            .get(&(BimPropertyGroupId::Semantic, "Semantic".to_owned())),
         None
     );
     assert_eq!(ui_state.pages.material_page, 4);
@@ -408,6 +409,7 @@ fn mara_bim_request_dispatch_binds_request_id_and_reflects_correlated_states() {
                         properties: vec![make_prop("P1")],
                     }],
                     diff: None,
+                    parent_bim_entity: None,
                 },
             },
         ));
@@ -437,6 +439,7 @@ fn mara_bim_request_dispatch_binds_request_id_and_reflects_correlated_states() {
                         properties: vec![make_prop("P2")],
                     }],
                     diff: None,
+                    parent_bim_entity: None,
                 },
             },
         ));
@@ -564,6 +567,7 @@ fn mara_host_flushes_coalesced_catalogue_refresh_once_with_correlated_request_id
                     targets: vec![a],
                     selection_revision: 99,
                     groups: Vec::new(),
+                    parent_bim_entity: None,
                 },
                 diff: None,
             },

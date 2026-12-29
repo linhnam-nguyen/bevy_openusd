@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bevy::prelude::Resource;
+use usd_model::SnapshotId;
 use viewport_protocol::{
     ClassificationRecipe, DEFAULT_SCENE_PAGE_SIZE, HierarchyChildrenPage, HierarchyNodeId,
     HierarchyNodeReadModel, HierarchyReadModel, HierarchySource, MAX_SCENE_PAGE_SIZE,
@@ -19,12 +20,22 @@ use viewport_protocol::{
 pub(crate) mod selection;
 pub(super) mod visibility;
 
+/// Inputs identifying one materialized BIM classification projection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClassificationProjectionKey {
+    pub(crate) snapshot_id: SnapshotId,
+    pub(crate) recipe: ClassificationRecipe,
+    pub(crate) scene_revision: u64,
+}
+
 /// Session-local provider selection. The recipe is retained with the
 /// selection so a semantic snapshot refresh can rebuild the same projection.
 #[derive(Resource, Clone, Debug, Default)]
 pub(crate) struct ActiveHierarchyProvider {
     source: HierarchySource,
     classification_recipe: Option<ClassificationRecipe>,
+    classification_revision: u64,
+    installed_classification: Option<(ClassificationProjectionKey, u64)>,
 }
 
 /// BIM classification recipe owned independently from the contextual
@@ -61,6 +72,46 @@ impl ActiveHierarchyProvider {
     pub(crate) fn set(&mut self, source: HierarchySource, recipe: Option<ClassificationRecipe>) {
         self.source = source;
         self.classification_recipe = recipe;
+        self.installed_classification = None;
+    }
+
+    /// Returns the next monotonic revision that will be assigned to a newly
+    /// built BIM classification projection without advancing the counter.
+    pub(crate) fn peek_next_classification_revision(&self) -> u64 {
+        self.classification_revision.saturating_add(1).max(1)
+    }
+
+    /// Allocates a strictly increasing revision for a BIM classification
+    /// projection. The counter never resets when switching providers or stages.
+    pub(crate) fn next_classification_revision(&mut self) -> u64 {
+        let next = self.peek_next_classification_revision();
+        self.classification_revision = next;
+        next
+    }
+
+    /// Records the exact classification inputs and revision currently installed
+    /// in [`CurrentHierarchyProjection`].
+    pub(crate) fn set_installed_classification(
+        &mut self,
+        key: ClassificationProjectionKey,
+        revision: u64,
+    ) {
+        self.installed_classification = Some((key, revision));
+    }
+
+    /// Returns whether the installed classification projection already matches
+    /// the current semantic snapshot, recipe, scene revision, and projection
+    /// revision.
+    pub(crate) fn installed_classification_matches(
+        &self,
+        key: &ClassificationProjectionKey,
+        revision: u64,
+    ) -> bool {
+        self.installed_classification
+            .as_ref()
+            .is_some_and(|(installed_key, installed_revision)| {
+                installed_key == key && *installed_revision == revision
+            })
     }
 }
 
@@ -448,6 +499,7 @@ impl HierarchyPageIndex {
 
         Ok(HierarchyChildrenPage {
             source: read_model.source,
+            revision: read_model.revision,
             parent_id: parent_id.cloned(),
             page,
             page_size,

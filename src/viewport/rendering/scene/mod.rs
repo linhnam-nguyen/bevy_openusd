@@ -34,8 +34,9 @@ pub(crate) use hierarchy::visibility::{
     refresh_projection_visibility, refresh_projection_visibility_events,
 };
 pub(crate) use hierarchy::{
-    ActiveHierarchyProvider, BimClassificationRecipeState, CurrentHierarchyProjection,
-    HierarchyPageIndex, HierarchyVisibilityIndex, HierarchyVisibilityTarget,
+    ActiveHierarchyProvider, BimClassificationRecipeState, ClassificationProjectionKey,
+    CurrentHierarchyProjection, HierarchyPageIndex, HierarchyVisibilityIndex,
+    HierarchyVisibilityTarget,
 };
 pub(crate) use index::SceneAnchorIndex;
 pub(crate) use index::prim_name;

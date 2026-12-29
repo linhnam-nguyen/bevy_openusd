@@ -65,6 +65,7 @@ fn property_group_identity_and_selection_revision_round_trip() {
                 editable: false,
             }],
         }],
+        parent_bim_entity: None,
     };
     let encoded = serde_json::to_string(&model).expect("BIM properties serialize");
     let decoded: BimPropertiesReadModel =

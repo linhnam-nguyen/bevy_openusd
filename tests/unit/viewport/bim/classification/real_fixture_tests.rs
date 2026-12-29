@@ -88,3 +88,100 @@ fn real_nvidia_fixture_projects_element_only_leaf_when_family_is_unvalidated() -
     assert!(!wall_leaf.name.contains("Murs"));
     Ok(())
 }
+
+#[test]
+fn real_testspaces_noria_catalogue_and_projet1_verbatim_values_if_present() -> anyhow::Result<()> {
+    let noria_path = std::path::Path::new(r"D:\Nemeton\TestSpaces\TestUSDs\NORIA_900.usdz");
+    if noria_path.exists() {
+        let stage = Stage::open(noria_path.to_str().expect("valid UTF-8 path"))?;
+        let snapshot = SemanticExtractor::new(SemanticConfig::for_nvidia_revit_connector())
+            .extract(
+                &stage,
+                SnapshotSource::Working {
+                    session: "real-noria-catalogue".to_owned(),
+                    live_revision: 1,
+                },
+            )?;
+        let index = super::BimReadIndex::build(&snapshot);
+        assert!(
+            !index.entity_order().is_empty(),
+            "NORIA_900 must yield BIM entities in BimReadIndex"
+        );
+        let catalogue = index.field_catalogue(1);
+        assert!(
+            catalogue
+                .fields
+                .iter()
+                .any(|field| field.key == BimFieldKey::Category),
+            "NORIA_900 field catalogue must expose Category"
+        );
+        assert!(
+            catalogue
+                .fields
+                .iter()
+                .any(|field| field.key == BimFieldKey::Family),
+            "NORIA_900 field catalogue must expose Family"
+        );
+        assert!(
+            catalogue
+                .fields
+                .iter()
+                .any(|field| field.key == BimFieldKey::Type),
+            "NORIA_900 field catalogue must expose Type"
+        );
+        let level_field = catalogue
+            .fields
+            .iter()
+            .find(|field| {
+                matches!(
+                    &field.key,
+                    BimFieldKey::Property(name) if name == "omni:hoops:metadata:Constraints:Level"
+                )
+            })
+            .expect("NORIA_900 field catalogue must expose Constraints:Level");
+        assert_eq!(level_field.label, "Level");
+        assert_eq!(level_field.group.as_deref(), Some("Constraints"));
+        assert!(
+            !catalogue.fields.iter().any(|field| matches!(
+                &field.key,
+                BimFieldKey::Property(name) if name == "omni:hoops:metadata:Other:Category"
+            )),
+            "normalized Category property should be deduplicated from raw catalogue fields"
+        );
+    }
+
+    let projet1_path = std::path::Path::new(r"D:\Nemeton\TestSpaces\TestUSDs\Projet1\Projet1.usdc");
+    if projet1_path.exists() {
+        let stage = Stage::open(projet1_path.to_str().expect("valid UTF-8 path"))?;
+        let snapshot = SemanticExtractor::new(SemanticConfig::for_nvidia_revit_connector())
+            .extract(
+                &stage,
+                SnapshotSource::Working {
+                    session: "real-projet1-verbatim".to_owned(),
+                    live_revision: 1,
+                },
+            )?;
+        let windows = snapshot
+            .entities
+            .values()
+            .filter(|entity| {
+                entity.semantic.bim_classification.category.as_deref() == Some("Fenêtres")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !windows.is_empty(),
+            "Projet1 must contain Fenêtres entities"
+        );
+        let has_verbatim_niveau = windows.iter().any(|entity| {
+            entity.properties.iter().any(|property| {
+                property.name == "BIM:Instance:Niveau"
+                    && property.value == CanonicalValue::Text("0406 x 0610mm".to_owned())
+            })
+        });
+        assert!(
+            has_verbatim_niveau,
+            "Projet1 window authored BIM:Instance:Niveau value must be preserved verbatim"
+        );
+    }
+    Ok(())
+}

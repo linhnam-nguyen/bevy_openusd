@@ -889,3 +889,70 @@ def Xform "World" {
             .unwrap();
     assert_eq!(authored_tr.translate, [495300.0, 0.0, 10000.0]);
 }
+
+#[test]
+fn prim_display_name_resolution_follows_standard_openusd_and_ui_hints_precedence()
+-> anyhow::Result<()> {
+    let usda = r#"#usda 1.0
+def Xform "Root" {
+    def Xform "tn__AttrWins_01" (
+        displayName = "Standard Name"
+        uiHints = {
+            string displayName = "Hints Name"
+        }
+    ) {
+        token ui:displayName = "Attribute Name"
+    }
+    def Xform "tn__LegacyWins_02" (
+        ui:displayName = "Legacy Meta Name"
+        displayName = "Standard Name"
+        uiHints = {
+            string displayName = "Hints Name"
+        }
+    ) {}
+    def Xform "tn__StandardWins_03" (
+        displayName = "XFS0_BW1_MEC_détaché"
+        uiHints = {
+            string displayName = "Hints Fallback"
+        }
+    ) {}
+    def Xform "tn__UiHintsOnly_04" (
+        uiHints = {
+            string displayName = "Niveau étage 1"
+        }
+    ) {}
+    def Xform "RawNameFallback_05" {}
+}
+"#;
+    let stage = crate::UsdSnippet::new(usda).open_stage()?;
+    let mut world = World::new();
+    super::prepare_hierarchy_metadata(&stage, &mut world);
+
+    let cases = [
+        ("/Root/tn__AttrWins_01", Some("Attribute Name")),
+        ("/Root/tn__LegacyWins_02", Some("Legacy Meta Name")),
+        ("/Root/tn__StandardWins_03", Some("XFS0_BW1_MEC_détaché")),
+        ("/Root/tn__UiHintsOnly_04", Some("Niveau étage 1")),
+        ("/Root/RawNameFallback_05", None),
+    ];
+    for (prim_path, expected) in cases {
+        let path = openusd::sdf::path(prim_path)?;
+        let ctx = RouteCtx::new(&stage, &path);
+        let entity = world.spawn_empty().id();
+        VisibilityRoute.project(&ctx, &mut world, entity);
+        let projected = world
+            .get::<UsdDisplayName>(entity)
+            .map(|name| name.0.as_str());
+        assert_eq!(
+            projected, expected,
+            "projected UsdDisplayName mismatch for {prim_path}"
+        );
+        let authored = super::read_authored_hierarchy_metadata(&stage, prim_path)?;
+        assert_eq!(
+            authored.display_name.as_deref(),
+            expected,
+            "read_authored_hierarchy_metadata mismatch for {prim_path}"
+        );
+    }
+    Ok(())
+}

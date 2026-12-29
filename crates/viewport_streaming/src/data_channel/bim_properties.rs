@@ -73,6 +73,7 @@ pub(super) fn queue_bim_properties(
         total_properties: total_properties as u32,
         targets: &properties.targets,
         diff: diff.as_ref(),
+        parent_bim_entity: properties.parent_bim_entity.as_ref(),
         request_id: request_id.as_deref(),
     };
 
@@ -98,6 +99,7 @@ pub(super) fn queue_bim_properties(
                     Some(properties.targets.as_slice()),
                     std::slice::from_ref(&item),
                     diff.as_ref(),
+                    properties.parent_bim_entity.as_ref(),
                 ),
             );
             let fits_without_metadata = page_fits(
@@ -110,6 +112,7 @@ pub(super) fn queue_bim_properties(
                     total_properties as u32,
                     None,
                     std::slice::from_ref(&item),
+                    None,
                     None,
                 ),
             );
@@ -158,6 +161,7 @@ pub(super) fn queue_bim_properties(
                     total_properties as u32,
                     None,
                     std::slice::from_ref(&item),
+                    None,
                     None,
                 ),
             );
@@ -240,6 +244,7 @@ fn push_page(
         first_page.then_some(context.targets),
         items,
         first_page.then_some(context.diff).flatten(),
+        first_page.then_some(context.parent_bim_entity).flatten(),
     );
     if !page_fits(state, context.request_id, &page) {
         return false;
@@ -248,6 +253,8 @@ fn push_page(
     true
 }
 
+// Internal page constructor mirrors wire BimPropertiesPage fields directly.
+#[allow(clippy::too_many_arguments)]
 fn make_page(
     selection_revision: u64,
     page_index: u32,
@@ -256,11 +263,13 @@ fn make_page(
     targets: Option<&[viewport_protocol::SceneAnchor]>,
     items: &[PropertyItem],
     diff: Option<&viewport_protocol::BimPropertyDiffReadModel>,
+    parent_bim_entity: Option<&viewport_protocol::BimParentEntityHint>,
 ) -> BimPropertiesPage {
     let mut groups = Vec::<BimPropertyGroupReadModel>::new();
     for item in items {
         if let Some(group) = groups.last_mut()
             && group.id == item.group_id
+            && group.name == item.group_name
         {
             group.properties.push(item.property.clone());
         } else {
@@ -280,6 +289,7 @@ fn make_page(
         targets: targets.map_or_else(Vec::new, ToOwned::to_owned),
         groups,
         diff: diff.cloned(),
+        parent_bim_entity: parent_bim_entity.cloned(),
     }
 }
 

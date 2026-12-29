@@ -196,6 +196,7 @@ fn make_bim_properties_model(
                 .map(|(k, v)| make_bim_property(k, v))
                 .collect(),
         }],
+        parent_bim_entity: None,
     }
 }
 
@@ -226,7 +227,10 @@ fn bim_properties_ready_selection_accepts_matching_request_and_clears_on_selecti
             state: Box::new(loaded_snapshot("s.usda", 1, vec![a.clone()], 1)),
         },
     ));
-    assert_eq!(state.bim_properties_state(), BimPropertiesLoadState::NotRequested);
+    assert_eq!(
+        state.bim_properties_state(),
+        BimPropertiesLoadState::NotRequested
+    );
 
     state
         .begin_bim_properties_request("local-10".to_owned())
@@ -269,7 +273,10 @@ fn bim_properties_ready_selection_accepts_matching_request_and_clears_on_selecti
         },
     ));
     assert!(state.bim_properties().is_none());
-    assert_eq!(state.bim_properties_state(), BimPropertiesLoadState::NotRequested);
+    assert_eq!(
+        state.bim_properties_state(),
+        BimPropertiesLoadState::NotRequested
+    );
 }
 
 #[test]
@@ -462,9 +469,7 @@ fn bim_stage_reload_same_path_and_stage_switch_invalidate_properties_and_catalog
     ));
     state.apply(&ViewportEventEnvelope::new(
         Some("local-21".to_owned()),
-        ViewportEvent::BimClassificationFieldCatalogueChanged {
-            catalogue: cat_old,
-        },
+        ViewportEvent::BimClassificationFieldCatalogueChanged { catalogue: cat_old },
     ));
     assert!(state.bim_properties().is_none());
     assert!(state.bim_classification_catalogue().is_none());
@@ -562,7 +567,10 @@ fn bim_repeated_identical_snapshot_and_selection_delta_noop_preserve_pending_and
         },
     ));
     assert!(state.bim_properties().is_none());
-    assert_eq!(state.bim_properties_state(), BimPropertiesLoadState::NotRequested);
+    assert_eq!(
+        state.bim_properties_state(),
+        BimPropertiesLoadState::NotRequested
+    );
 }
 
 #[test]
@@ -594,6 +602,7 @@ fn bim_transport_pages_assemble_out_of_order_idempotently_and_reject_corrupt_pag
             properties: vec![make_bim_property("Prop2", "V2")],
         }],
         diff: None,
+        parent_bim_entity: None,
     };
     let page0 = viewport_protocol::BimPropertiesPage {
         selection_revision: 1,
@@ -608,6 +617,7 @@ fn bim_transport_pages_assemble_out_of_order_idempotently_and_reject_corrupt_pag
             properties: vec![make_bim_property("Prop1", "V1")],
         }],
         diff: None,
+        parent_bim_entity: None,
     };
 
     // Page 1 arrives before Page 0, then duplicate Page 1 -> incomplete Loading(1/2), not partial Ready.
@@ -667,6 +677,7 @@ fn bim_transport_pages_assemble_out_of_order_idempotently_and_reject_corrupt_pag
             properties: vec![make_bim_property("PropA", "1")],
         }],
         diff: None,
+        parent_bim_entity: None,
     };
     let mut conflicting_p0 = bad_p0.clone();
     conflicting_p0.groups[0].properties[0] = make_bim_property("PropA", "2");
@@ -784,9 +795,7 @@ fn bim_properties_current_id_mismatched_metadata_transitions_to_error_and_recove
     ));
 
     // 1. Current-ID BimPropertiesRead with wrong selection_revision -> Error (NOT Loading).
-    state
-        .begin_bim_properties_request("r7".to_owned())
-        .unwrap();
+    state.begin_bim_properties_request("r7".to_owned()).unwrap();
     let wrong_rev = make_bim_properties_model(
         vec![a.clone()],
         8,
@@ -808,9 +817,7 @@ fn bim_properties_current_id_mismatched_metadata_transitions_to_error_and_recove
     ));
 
     // 2. Recoverable via a new request ID with matching metadata -> Ready.
-    state
-        .begin_bim_properties_request("r8".to_owned())
-        .unwrap();
+    state.begin_bim_properties_request("r8".to_owned()).unwrap();
     let valid_a = make_bim_properties_model(
         vec![a.clone()],
         7,
@@ -831,9 +838,7 @@ fn bim_properties_current_id_mismatched_metadata_transitions_to_error_and_recove
     );
 
     // 3. Current-ID BimPropertiesRead with wrong targets -> Error (NOT Loading).
-    state
-        .begin_bim_properties_request("r9".to_owned())
-        .unwrap();
+    state.begin_bim_properties_request("r9".to_owned()).unwrap();
     let wrong_targets = make_bim_properties_model(
         vec![b],
         7,
@@ -927,9 +932,7 @@ fn bim_catalogue_anonymous_events_never_install_directly_and_coalesce_refresh() 
         },
     ));
     let epoch_a = state.stage_epoch();
-    state
-        .begin_bim_catalogue_request("Q1".to_owned())
-        .unwrap();
+    state.begin_bim_catalogue_request("Q1".to_owned()).unwrap();
     let cat_a12 = make_catalogue(12, 3);
     state.apply(&ViewportEventEnvelope::new(
         Some("Q1".to_owned()),
@@ -950,7 +953,10 @@ fn bim_catalogue_anonymous_events_never_install_directly_and_coalesce_refresh() 
         },
     ));
     assert!(state.bim_classification_catalogue().is_none());
-    assert_eq!(state.bim_catalogue_state(), BimCatalogueLoadState::NotRequested);
+    assert_eq!(
+        state.bim_catalogue_state(),
+        BimCatalogueLoadState::NotRequested
+    );
     assert_eq!(state.pending_catalogue_refresh(), Some((epoch_a, 1)));
 
     // Burst of anonymous Changed & Page events coalesces to a single marker without installing data.
@@ -992,23 +998,17 @@ fn bim_catalogue_anonymous_events_never_install_directly_and_coalesce_refresh() 
 
     state.apply(&ViewportEventEnvelope::new(
         None,
-        ViewportEvent::BimClassificationFieldCatalogueChanged {
-            catalogue: cat_a12,
-        },
+        ViewportEvent::BimClassificationFieldCatalogueChanged { catalogue: cat_a12 },
     ));
     assert!(state.bim_classification_catalogue().is_none());
     assert_eq!(state.pending_catalogue_refresh(), Some((epoch_b, 2)));
 
     // While correlated Q2 is pending, anonymous signals are ignored cleanly without clobbering Q2.
-    state
-        .begin_bim_catalogue_request("Q2".to_owned())
-        .unwrap();
+    state.begin_bim_catalogue_request("Q2".to_owned()).unwrap();
     assert_eq!(state.pending_catalogue_refresh(), None);
     state.apply(&ViewportEventEnvelope::new(
         None,
-        ViewportEvent::BimClassificationFieldCatalogueChanged {
-            catalogue: cat_a11,
-        },
+        ViewportEvent::BimClassificationFieldCatalogueChanged { catalogue: cat_a11 },
     ));
     assert_eq!(
         state.bim_catalogue_state(),

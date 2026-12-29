@@ -28,8 +28,8 @@ use crate::api::ViewportReadModelState;
 use crate::app::composition;
 use crate::app::launch_options::LaunchOptions;
 use crate::app::scene::spawn_camera_and_ground;
-use crate::viewport::navigation::camera::{CameraMount, FlyTo};
 use crate::diagnostics::log_capture::LoaderLog;
+use crate::viewport::navigation::camera::{CameraMount, FlyTo};
 use crate::viewport::navigation::input::HostUiInputCapture;
 use crate::viewport::rendering::gpu_limits::{self, GpuLimitNegotiation};
 use crate::viewport::stage::LoadRequest;
@@ -130,7 +130,7 @@ struct MaterialsPageContext {
 #[derive(Default)]
 pub(in crate::app::hosts::mara) struct MaraPageState {
     pub(super) catalogue_page: usize,
-    pub(super) property_pages: HashMap<BimPropertyGroupId, usize>,
+    pub(super) property_pages: HashMap<(BimPropertyGroupId, String), usize>,
     pub(super) material_page: usize,
     catalogue_ctx: CataloguePageContext,
     properties_ctx: BimPropertiesPageContext,
@@ -381,8 +381,7 @@ impl WindowApp for UsdMaraApp {
                     .get_resource::<CameraMount>()
                     .is_some_and(|m| matches!(m, CameraMount::Mounted { .. }));
                 let benchmarking = world
-                    .contains_resource::<crate::diagnostics::performance::BenchmarkLaunchConfig>(
-                    );
+                    .contains_resource::<crate::diagnostics::performance::BenchmarkLaunchConfig>();
                 playing
                     || flying
                     || mounted

@@ -163,6 +163,7 @@ pub(super) enum PanelAction {
     SetCataloguePage(usize),
     SetPropertyPage {
         group_id: BimPropertyGroupId,
+        group_name: String,
         page: usize,
     },
     SetMaterialPage(usize),
@@ -689,8 +690,15 @@ pub(super) fn apply_panel_action(
         PanelAction::SetCataloguePage(page) => {
             ui_state.pages.catalogue_page = page;
         }
-        PanelAction::SetPropertyPage { group_id, page } => {
-            ui_state.pages.property_pages.insert(group_id, page);
+        PanelAction::SetPropertyPage {
+            group_id,
+            group_name,
+            page,
+        } => {
+            ui_state
+                .pages
+                .property_pages
+                .insert((group_id, group_name), page);
         }
         PanelAction::SetMaterialPage(page) => {
             ui_state.pages.material_page = page;

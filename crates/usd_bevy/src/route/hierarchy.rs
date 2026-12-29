@@ -1,8 +1,8 @@
 //! Semantic hierarchy metadata projected from the authoritative USD Stage.
 
 use bevy::prelude::{Entity, World};
-use openusd::vt::Value;
 use openusd::usd::PrimPredicate;
+use openusd::vt::Value;
 use std::collections::HashMap;
 
 use super::super::RouteCtx;
@@ -13,6 +13,8 @@ use crate::prim_ref::{
 };
 
 const DISPLAY_NAME_FIELD: &str = "ui:displayName";
+const STANDARD_DISPLAY_NAME_FIELD: &str = "displayName";
+const UI_HINTS_FIELD: &str = "uiHints";
 const TARGET_KIND_FIELD: &str = "usdhub:targetKind";
 const TARGET_ID_FIELD: &str = "usdhub:targetId";
 
@@ -69,7 +71,7 @@ fn build_metadata_index(
 ) -> HierarchyMetadataIndex {
     let mut display_names = HashMap::new();
     let _ = stage.traverse(PrimPredicate::ALL, |composed_path| {
-        if let Ok(Some(value)) = read_legacy_display_name(stage, &composed_path) {
+        if let Ok(Some(value)) = read_prim_metadata_display_name(stage, &composed_path) {
             display_names.insert(composed_path.as_str().to_owned(), value);
         }
     });
@@ -109,12 +111,29 @@ pub(super) fn apply_metadata(ctx: &RouteCtx, world: &mut World, entity: Entity) 
     }
 }
 
-/// Read both representations found in USDHub's existing files: ordinary USD
-/// `ui:displayName` attributes and the prim metadata field authored by the
-/// storage-v2 project layer. The index is prepared at the Stage→Bevy
-/// projection boundary, so this per-prim read never scans the layer stack.
+/// Read display-name metadata in strict precedence order:
+/// 1. `ui:displayName` attribute
+/// 2. `ui:displayName` legacy prim-spec metadata
+/// 3. standard OpenUSD prim metadata `displayName`
+/// 4. `uiHints.displayName`
+/// 5. raw prim name fallback (returned as `None`).
+///
+/// The index is prepared at the Stage→Bevy projection boundary, so per-prim
+/// reads remain O(1) without rescanning the layer stack.
 fn as_text(value: Value) -> Option<String> {
     crate::read::util::decode_metadata_string(&value)
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+fn decode_ui_hints_display_name(value: Value) -> Option<String> {
+    match value {
+        Value::Dictionary(entries) => entries
+            .get(STANDARD_DISPLAY_NAME_FIELD)
+            .cloned()
+            .and_then(as_text),
+        _ => None,
+    }
 }
 
 fn read_display_name(ctx: &RouteCtx, index: Option<&HierarchyMetadataIndex>) -> Option<String> {
@@ -133,21 +152,63 @@ fn read_attribute_display_name(ctx: &RouteCtx) -> anyhow::Result<Option<String>>
         .and_then(as_text))
 }
 
-fn read_legacy_display_name(
+fn read_prim_metadata_display_name(
     stage: &openusd::usd::Stage,
     composed_path: &openusd::sdf::Path,
 ) -> anyhow::Result<Option<String>> {
     let prim = stage.prim(composed_path.clone())?;
+    if let Some(value) = read_prim_stack_field_text(&prim, DISPLAY_NAME_FIELD)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = prim
+        .metadata::<Value>(STANDARD_DISPLAY_NAME_FIELD)?
+        .and_then(as_text)
+    {
+        return Ok(Some(value));
+    }
+    if let Some(value) = read_prim_stack_field_text(&prim, STANDARD_DISPLAY_NAME_FIELD)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = prim
+        .metadata::<Value>(UI_HINTS_FIELD)?
+        .and_then(decode_ui_hints_display_name)
+    {
+        return Ok(Some(value));
+    }
+    read_prim_stack_ui_hints_display_name(&prim)
+}
+
+fn read_prim_stack_field_text(
+    prim: &openusd::usd::Prim,
+    field: &str,
+) -> anyhow::Result<Option<String>> {
     // Prim::prim_stack is strength ordered; keep the first decodable opinion
     // at the composed path, including references. A failed read is not absence.
     for site in prim.prim_stack()? {
         let Some(spec) = site.layer.prim(site.path.clone())? else {
             continue;
         };
-        let Some(value) = spec.field(DISPLAY_NAME_FIELD)? else {
+        let Some(value) = spec.field(field)? else {
             continue;
         };
         if let Some(value) = as_text(value) {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn read_prim_stack_ui_hints_display_name(
+    prim: &openusd::usd::Prim,
+) -> anyhow::Result<Option<String>> {
+    for site in prim.prim_stack()? {
+        let Some(spec) = site.layer.prim(site.path.clone())? else {
+            continue;
+        };
+        let Some(value) = spec.field(UI_HINTS_FIELD)? else {
+            continue;
+        };
+        if let Some(value) = decode_ui_hints_display_name(value) {
             return Ok(Some(value));
         }
     }
@@ -197,7 +258,7 @@ pub(super) fn read_authored_hierarchy_metadata(
     let ctx = RouteCtx::new(stage, &path);
     let display_name = match read_attribute_display_name(&ctx)? {
         Some(name) => Some(name),
-        None => read_legacy_display_name(stage, &path)?,
+        None => read_prim_metadata_display_name(stage, &path)?,
     };
     let type_name = prim.type_name()?.map(|token| token.as_str().to_owned());
     let authored_visible = !matches!(

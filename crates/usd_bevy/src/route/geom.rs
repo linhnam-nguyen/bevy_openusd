@@ -134,6 +134,8 @@ impl PrimRoute for VisibilityRoute {
         }
         if changed.is_empty()
             || changed.contains(&"ui:displayName")
+            || changed.contains(&"displayName")
+            || changed.contains(&"uiHints")
             || changed.contains(&"customData")
             || changed
                 .iter()
@@ -272,6 +274,7 @@ fn is_known_non_geometry_property(property: &str) -> bool {
                 | "documentation"
                 | "comment"
                 | "displayName"
+                | "uiHints"
                 | "assetInfo"
                 | "customData"
         )

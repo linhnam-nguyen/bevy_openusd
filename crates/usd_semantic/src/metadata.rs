@@ -2,10 +2,8 @@
 
 use anyhow::Result;
 use openusd::sdf::Path;
-use openusd::tf::Token;
 use openusd::usd::Stage;
 use openusd::vt::Value;
-use openusd_schemas::ui::SceneGraphPrimAPI;
 use usd_model::{CanonicalValue, SemanticInfo, SemanticProperty};
 
 use crate::config::SemanticConfig;
@@ -33,9 +31,9 @@ pub fn extract_metadata(
 
     let family = configured_text_from_properties(&properties, config.family_property.as_deref());
     let type_id = configured_text_from_properties(&properties, config.type_id_property.as_deref());
-    let bim = crate::nvidia::extract_bim_identity(&properties, &config.nvidia_revit.identity);
+    let bim = crate::nvidia::extract_bim_identity_with_config(&properties, &config.nvidia_revit);
     let bim_classification =
-        crate::nvidia::extract_bim_classification(&properties, &config.nvidia_revit.classification);
+        crate::nvidia::extract_bim_classification_with_config(&properties, &config.nvidia_revit);
 
     Ok((
         SemanticInfo {
@@ -52,13 +50,166 @@ pub fn extract_metadata(
 }
 
 fn authored_display_name(stage: &Stage, path: &Path) -> Result<Option<String>> {
-    let Some(scene_graph) = SceneGraphPrimAPI::get(stage, path.clone())? else {
-        return Ok(None);
-    };
-    Ok(scene_graph
-        .display_name_attr()
-        .get::<Token>()?
-        .map(|value| value.as_str().to_owned()))
+    let prim = stage.prim(path.clone())?;
+    if let Some(value) = prim
+        .attribute("ui:displayName")
+        .get::<Value>()?
+        .and_then(|value| decode_non_empty_metadata_text(&value))
+    {
+        return Ok(Some(value));
+    }
+    if let Some(value) = read_prim_stack_field_text(&prim, "ui:displayName")? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = prim
+        .metadata::<Value>("displayName")?
+        .and_then(|value| decode_non_empty_metadata_text(&value))
+    {
+        return Ok(Some(value));
+    }
+    if let Some(value) = read_prim_stack_field_text(&prim, "displayName")? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = prim
+        .metadata::<Value>("uiHints")?
+        .and_then(|value| decode_ui_hints_display_name(&value))
+    {
+        return Ok(Some(value));
+    }
+    read_prim_stack_ui_hints_display_name(&prim)
+}
+
+fn read_prim_stack_field_text(prim: &openusd::usd::Prim, field: &str) -> Result<Option<String>> {
+    for site in prim.prim_stack()? {
+        let Some(spec) = site.layer.prim(site.path.clone())? else {
+            continue;
+        };
+        let Some(value) = spec.field(field)? else {
+            continue;
+        };
+        if let Some(text) = decode_non_empty_metadata_text(&value) {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
+fn read_prim_stack_ui_hints_display_name(prim: &openusd::usd::Prim) -> Result<Option<String>> {
+    for site in prim.prim_stack()? {
+        let Some(spec) = site.layer.prim(site.path.clone())? else {
+            continue;
+        };
+        let Some(value) = spec.field("uiHints")? else {
+            continue;
+        };
+        if let Some(text) = decode_ui_hints_display_name(&value) {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
+fn decode_ui_hints_display_name(value: &Value) -> Option<String> {
+    match value {
+        Value::Dictionary(entries) => entries
+            .get("displayName")
+            .and_then(decode_non_empty_metadata_text),
+        _ => None,
+    }
+}
+
+fn decode_non_empty_metadata_text(value: &Value) -> Option<String> {
+    let decoded = match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Token(token) => Some(token.as_str().to_owned()),
+        Value::UnregisteredValue(literal) => decode_unregistered_string_literal(literal),
+        _ => None,
+    }?;
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn decode_unregistered_string_literal(literal: &str) -> Option<String> {
+    let trimmed = literal.trim();
+    for quote in ["\"\"\"", "'''", "\"", "'"] {
+        if trimmed.len() >= quote.len() * 2
+            && trimmed.starts_with(quote)
+            && trimmed.ends_with(quote)
+        {
+            let body = &trimmed[quote.len()..trimmed.len() - quote.len()];
+            return Some(unescape_usda_string(body));
+        }
+    }
+    if trimmed == "None"
+        || trimmed == "true"
+        || trimmed == "false"
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('(')
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('@')
+        || trimmed.parse::<f64>().is_ok()
+    {
+        return None;
+    }
+    Some(literal.to_owned())
+}
+
+fn unescape_usda_string(body: &str) -> String {
+    if !body.contains('\\') {
+        return body.to_owned();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            break;
+        };
+        match escaped {
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{b}'),
+            'x' => {
+                let mut code = 0u32;
+                let mut digits = 0;
+                while digits < 2 {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    chars.next();
+                    code = code * 16 + digit;
+                    digits += 1;
+                }
+                if digits > 0
+                    && let Some(decoded) = char::from_u32(code)
+                {
+                    out.push(decoded);
+                }
+            }
+            '0'..='7' => {
+                let mut code = escaped.to_digit(8).unwrap_or_default();
+                for _ in 1..3 {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
+                        break;
+                    };
+                    chars.next();
+                    code = code * 8 + digit;
+                }
+                if let Some(decoded) = char::from_u32(code) {
+                    out.push(decoded);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn extract_custom_properties(stage: &Stage, path: &Path) -> Result<Vec<SemanticProperty>> {

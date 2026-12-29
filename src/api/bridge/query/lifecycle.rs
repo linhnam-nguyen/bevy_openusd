@@ -11,36 +11,66 @@ use crate::viewport::navigation::camera::{CameraMount, CameraOrientationState};
 use crate::viewport::rendering::scene::SelectedTargets;
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
 use crate::viewport::rendering::scene::{
-    ActiveHierarchyProvider, CurrentHierarchyProjection, SceneAnchorIndex,
-    refresh_projection_visibility,
+    ActiveHierarchyProvider, ClassificationProjectionKey, CurrentHierarchyProjection,
+    SceneAnchorIndex, refresh_projection_visibility,
 };
 use crate::viewport::stage::{LoaderTuning, Spawned, StageHandle, StageInfo};
 
-/// Rebuilds the active virtual provider only when the semantic snapshot
-/// changes. Prim projection refresh remains owned by `SceneAnchorIndex`.
+/// Rebuilds the active virtual provider only when the semantic snapshot,
+/// recipe, or scene topology revision changes. Visibility-only updates refresh
+/// rows in place without bumping the authoritative projection revision.
 pub(crate) fn refresh_active_hierarchy_projection(
-    provider: Res<ActiveHierarchyProvider>,
+    mut provider: ResMut<ActiveHierarchyProvider>,
     semantic: Res<crate::semantic::viewport::SemanticSyncState>,
     scene_index: Res<SceneAnchorIndex>,
     mut current_projection: ResMut<CurrentHierarchyProjection>,
     mut color_plan: Option<ResMut<ClassificationColorPlan>>,
 ) {
-    if provider.source() != HierarchySource::BimClassification
-        || (!semantic.is_changed() && !provider.is_changed() && !scene_index.is_changed())
-    {
+    if provider.source() != HierarchySource::BimClassification {
         return;
     }
     let (Some(recipe), Some(snapshot), Some(index)) = (
-        provider.classification_recipe(),
+        provider.classification_recipe().cloned(),
         semantic.snapshot(),
         semantic.shared_bim_index(),
     ) else {
         return;
     };
+    let key = ClassificationProjectionKey {
+        snapshot_id: snapshot.snapshot_id.clone(),
+        recipe: recipe.clone(),
+        scene_revision: scene_index.revision(),
+    };
+    if current_projection.source() == HierarchySource::BimClassification
+        && provider.installed_classification_matches(&key, current_projection.revision())
+    {
+        if scene_index.is_changed() {
+            refresh_projection_visibility(&mut current_projection, &scene_index);
+        }
+        if provider.is_changed()
+            && let Some(intent) = color_plan.as_ref().and_then(|plan| plan.intent())
+        {
+            let mut service = crate::bim::BimReadService::with_index(snapshot, index);
+            let entries = match service.classification_color_entries(&recipe, &intent) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    bevy::log::warn!(
+                        error = %error,
+                        "classification color intent could not be materialized"
+                    );
+                    Vec::new()
+                }
+            };
+            if let Some(plan) = color_plan.as_deref_mut() {
+                plan.replace_entries(entries);
+            }
+        }
+        return;
+    }
     let mut service = crate::bim::BimReadService::with_index(snapshot, index);
     let color_intent = color_plan.as_ref().and_then(|plan| plan.intent());
     let color_entries = color_intent.as_ref().map(|intent| {
-        match service.classification_color_entries(recipe, intent) {
+        match service.classification_color_entries(&recipe, intent) {
             Ok(entries) => entries,
             Err(error) => {
                 bevy::log::warn!(
@@ -51,11 +81,17 @@ pub(crate) fn refresh_active_hierarchy_projection(
             }
         }
     });
-    let Ok(mut projection) = service.classification_projection(recipe) else {
+    let revision = provider.peek_next_classification_revision();
+    let Ok(mut projection) = service.classification_projection_with_revision(&recipe, revision)
+    else {
         return;
     };
     refresh_projection_visibility(&mut projection, &scene_index);
     *current_projection = projection;
+    let provider_mut = provider.bypass_change_detection();
+    let allocated = provider_mut.next_classification_revision();
+    debug_assert_eq!(allocated, revision);
+    provider_mut.set_installed_classification(key, allocated);
     if let (Some(plan), Some(entries)) = (color_plan.as_deref_mut(), color_entries) {
         plan.replace_entries(entries);
     }

@@ -3,7 +3,8 @@
 use usd_model::HashDigest;
 
 use crate::nvidia::{
-    NvidiaRevitClassificationConfig, NvidiaRevitConfig, NvidiaRevitIdentityConfig,
+    NvidiaRevitClassificationConfig, NvidiaRevitConfig, NvidiaRevitFallbackAdapter,
+    NvidiaRevitIdentityConfig,
 };
 
 /// Candidate authored-property names for resolving a stable source identity.
@@ -102,6 +103,7 @@ impl SemanticConfig {
                     type_name_property: Some("BIM:Type:Name".to_owned()),
                     ..Default::default()
                 },
+                fallback_adapters: vec![NvidiaRevitFallbackAdapter::hoops_cad_revit()],
                 ..Default::default()
             },
             ..Default::default()

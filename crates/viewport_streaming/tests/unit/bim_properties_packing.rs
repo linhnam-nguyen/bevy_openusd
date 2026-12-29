@@ -45,6 +45,7 @@ fn large_bim_property_response_packs_at_scale_without_prefix_rebuilds() {
                 })
                 .collect(),
         }],
+        parent_bim_entity: None,
     };
 
     let started = Instant::now();

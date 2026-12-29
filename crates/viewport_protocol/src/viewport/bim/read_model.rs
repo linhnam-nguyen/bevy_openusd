@@ -24,6 +24,8 @@ pub struct BimClassificationFieldDescriptor {
     pub key: BimFieldKey,
     pub label: String,
     pub scope: BimPropertyScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl BimClassificationFieldDescriptor {
@@ -32,7 +34,15 @@ impl BimClassificationFieldDescriptor {
             key,
             label: label.into(),
             scope,
+            group: None,
         }
+    }
+
+    pub fn with_group(mut self, group: impl Into<String>) -> Self {
+        let group = group.into();
+        let trimmed = group.trim();
+        self.group = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
     }
 }
 
@@ -141,18 +151,30 @@ pub struct BimPropertyProvenanceReadModel {
     pub new_value: Option<CanonicalValue>,
 }
 
+/// Explicit hint identifying the nearest ancestor BIM entity when the current
+/// single selection is a non-BIM descendant or carries only material metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BimParentEntityHint {
+    pub anchor: SceneAnchor,
+    pub display_name: String,
+    pub property_count: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BimPropertiesReadModel {
     pub targets: Vec<SceneAnchor>,
     #[serde(default)]
     pub selection_revision: u64,
     pub groups: Vec<BimPropertyGroupReadModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bim_entity: Option<BimParentEntityHint>,
 }
 
 /// One bounded transport page of an authoritative BIM property result.
 ///
-/// `targets` and `diff` are carried only on the first page by the server. The
-/// client must assemble pages by `page_index`, never by arrival count.
+/// `targets`, `diff`, and `parent_bim_entity` are carried only on the first
+/// page by the server. The client must assemble pages by `page_index`, never
+/// by arrival count.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BimPropertiesPage {
     pub selection_revision: u64,
@@ -164,6 +186,8 @@ pub struct BimPropertiesPage {
     pub groups: Vec<BimPropertyGroupReadModel>,
     #[serde(default)]
     pub diff: Option<super::diff::BimPropertyDiffReadModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bim_entity: Option<BimParentEntityHint>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -190,6 +214,10 @@ pub struct BimPropertiesDeliveryError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BimPropertyNameMatch {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub measurement: Option<MeasurementMetadata>,
     pub object_count: u32,
 }
@@ -197,6 +225,10 @@ pub struct BimPropertyNameMatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BimPropertyValueMatch {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub value: CanonicalValue,
     pub display_value: String,
     pub measurement: Option<MeasurementMetadata>,
@@ -208,6 +240,10 @@ pub struct BimObjectMatch {
     pub anchor: SceneAnchor,
     pub label: String,
     pub property: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_group: Option<String>,
     pub value: CanonicalValue,
     pub display_value: String,
 }
@@ -217,6 +253,10 @@ pub struct BimReplacementPreviewRow {
     pub anchor: SceneAnchor,
     pub label: String,
     pub property: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_group: Option<String>,
     pub old_value: String,
     pub proposed_value: String,
     /// The typed compare-and-set value captured when the preview was built.

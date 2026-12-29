@@ -306,6 +306,8 @@ pub enum ClassificationColorSource {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HierarchyChildrenPage {
     pub source: HierarchySource,
+    #[serde(default)]
+    pub revision: u64,
     pub parent_id: Option<HierarchyNodeId>,
     pub page: u32,
     pub page_size: u32,

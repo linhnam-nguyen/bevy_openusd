@@ -10,12 +10,12 @@ mod properties;
 mod provenance;
 mod search;
 
+pub(crate) use crate::comparison::ghost::{HistoricalGhostState, hydrate_historical_ghosts};
+pub(crate) use crate::comparison::visualization::draw_semantic_diff;
 pub(crate) use classification::presentation::{
     ClassificationColorDiagnostics, ClassificationColorMaterialCache, ClassificationColorPlan,
     refresh_classification_color_plan, sync_classification_color_overrides,
 };
-pub(crate) use crate::comparison::ghost::{HistoricalGhostState, hydrate_historical_ghosts};
-pub(crate) use crate::comparison::visualization::draw_semantic_diff;
 pub(crate) use provenance::BimProvenanceService;
 
 #[cfg(test)]
@@ -152,6 +152,13 @@ impl<'snapshot> BimReadService<'snapshot> {
         properties::read_properties(self, selection, selection_revision, policy)
     }
 
+    pub(crate) fn parent_bim_entity_hint(
+        &self,
+        anchor: &SceneAnchor,
+    ) -> Option<viewport_protocol::BimParentEntityHint> {
+        properties::parent_bim_entity_hint(self, anchor)
+    }
+
     pub(crate) fn property_diff(
         &self,
         baseline: &SemanticSnapshot,
@@ -196,11 +203,12 @@ impl<'snapshot> BimReadService<'snapshot> {
         ))
     }
 
-    pub(crate) fn classification_projection(
+    pub(crate) fn classification_projection_with_revision(
         &mut self,
         recipe: &ClassificationRecipe,
+        revision: u64,
     ) -> Result<CurrentHierarchyProjection, BimQueryError> {
-        self.ensure_classification_cache(recipe)?;
+        self.ensure_classification_cache_with_revision(recipe, Some(revision))?;
         let cache = self
             .classification_cache
             .take()
@@ -246,15 +254,26 @@ impl<'snapshot> BimReadService<'snapshot> {
         &mut self,
         recipe: &ClassificationRecipe,
     ) -> Result<(), BimQueryError> {
+        self.ensure_classification_cache_with_revision(recipe, None)
+    }
+
+    fn ensure_classification_cache_with_revision(
+        &mut self,
+        recipe: &ClassificationRecipe,
+        revision: Option<u64>,
+    ) -> Result<(), BimQueryError> {
         recipe.validate()?;
         let needs_rebuild = self.classification_cache.as_ref().is_none_or(|cache| {
-            cache.snapshot_id != self.snapshot.snapshot_id || cache.recipe != *recipe
+            cache.snapshot_id != self.snapshot.snapshot_id
+                || cache.recipe != *recipe
+                || revision.is_some_and(|expected| cache.build_count != expected)
         });
         if needs_rebuild {
-            let build_count = self
-                .classification_cache
-                .as_ref()
-                .map_or(1, |cache| cache.build_count.saturating_add(1));
+            let build_count = revision.unwrap_or_else(|| {
+                self.classification_cache
+                    .as_ref()
+                    .map_or(1, |cache| cache.build_count.saturating_add(1))
+            });
             let index = self.index.classification(self.snapshot, recipe);
             let color_groups = Arc::new(index.color_groups().to_vec());
             let read_model = Arc::new(index.read_model(self.snapshot, build_count));

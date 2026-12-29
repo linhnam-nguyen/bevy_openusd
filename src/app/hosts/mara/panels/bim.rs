@@ -12,9 +12,7 @@ use viewport_protocol::{
 
 use super::super::MaraPageState;
 use super::{ActionQueue, PanelAction, page_window, push_action};
-use crate::api::{
-    BimCatalogueLoadState, BimPropertiesLoadState, ViewportReadModelState,
-};
+use crate::api::{BimCatalogueLoadState, BimPropertiesLoadState, ViewportReadModelState};
 use crate::viewport::rendering::scene::ActiveHierarchyProvider;
 
 pub(in crate::app::hosts::mara) const CATALOGUE_PAGE_SIZE: usize = 12;
@@ -25,7 +23,10 @@ pub(in crate::app::hosts::mara) enum BimPropertiesViewState {
     StageNotLoaded,
     NoSelection,
     NotRequested,
-    Loading { received_pages: u32, total_pages: u32 },
+    Loading {
+        received_pages: u32,
+        total_pages: u32,
+    },
     Error(String),
     Ready(BimPropertiesReadModel),
 }
@@ -34,7 +35,10 @@ pub(in crate::app::hosts::mara) enum BimPropertiesViewState {
 pub(in crate::app::hosts::mara) enum BimCatalogueViewState {
     StageNotLoaded,
     NotRequested,
-    Loading { received_pages: u32, total_pages: u32 },
+    Loading {
+        received_pages: u32,
+        total_pages: u32,
+    },
     Error(String),
     Ready(BimClassificationFieldCatalogue),
 }
@@ -45,7 +49,7 @@ pub(in crate::app::hosts::mara) struct BimSnapshot {
     pub(in crate::app::hosts::mara) properties: BimPropertiesViewState,
     pub(in crate::app::hosts::mara) catalogue: BimCatalogueViewState,
     pub(in crate::app::hosts::mara) catalogue_page: usize,
-    pub(in crate::app::hosts::mara) property_pages: HashMap<BimPropertyGroupId, usize>,
+    pub(in crate::app::hosts::mara) property_pages: HashMap<(BimPropertyGroupId, String), usize>,
 }
 
 pub(in crate::app::hosts::mara) fn snapshot(world: &World, pages: &MaraPageState) -> BimSnapshot {
@@ -142,7 +146,10 @@ pub(super) fn render(
                         PanelAction::Command(ViewportCommand::RequestBimProperties),
                     );
                 }
-                if ui.button("Refresh classification field catalogue").clicked() {
+                if ui
+                    .button("Refresh classification field catalogue")
+                    .clicked()
+                {
                     push_action(
                         &q_req_cat,
                         PanelAction::Command(
@@ -244,8 +251,12 @@ pub(super) fn render(
             } else {
                 for field in &cat.fields[win.start..win.end] {
                     cat_pods.push(
-                        Pod::new(MaraId::new(("mara.bim", "cat_field", field.key.stable_key())))
-                            .with_readout(&field.label, format!("{:?}", field.scope)),
+                        Pod::new(MaraId::new((
+                            "mara.bim",
+                            "cat_field",
+                            field.key.stable_key(),
+                        )))
+                        .with_readout(&field.label, format!("{:?}", field.scope)),
                     );
                 }
                 if win.total_pages > 1 {
@@ -307,12 +318,10 @@ pub(super) fn render(
                 "usd.bim.empty",
                 "BIM Properties",
                 "options",
-                vec![
-                    Pod::new(MaraId::new(("mara.bim", "none"))).with_readout(
-                        "status",
-                        "Not requested for current selection — click Read BIM properties",
-                    ),
-                ],
+                vec![Pod::new(MaraId::new(("mara.bim", "none"))).with_readout(
+                    "status",
+                    "Not requested for current selection — click Read BIM properties",
+                )],
             );
         }
         BimPropertiesViewState::Loading {
@@ -328,10 +337,7 @@ pub(super) fn render(
                 "usd.bim.loading",
                 "BIM Properties",
                 "options",
-                vec![
-                    Pod::new(MaraId::new(("mara.bim", "loading")))
-                        .with_readout("status", status),
-                ],
+                vec![Pod::new(MaraId::new(("mara.bim", "loading"))).with_readout("status", status)],
             );
         }
         BimPropertiesViewState::Error(msg) => {
@@ -340,8 +346,7 @@ pub(super) fn render(
                 "BIM Properties",
                 "options",
                 vec![
-                    Pod::new(MaraId::new(("mara.bim", "error")))
-                        .with_readout("error", msg.clone()),
+                    Pod::new(MaraId::new(("mara.bim", "error"))).with_readout("error", msg.clone()),
                 ],
             );
         }
@@ -357,7 +362,8 @@ pub(super) fn render(
                 );
             }
             for group in &props.groups {
-                let desired_page = snap.property_pages.get(&group.id).copied().unwrap_or(0);
+                let page_key = (group.id, group.name.clone());
+                let desired_page = snap.property_pages.get(&page_key).copied().unwrap_or(0);
                 let win = page_window(
                     group.properties.len(),
                     desired_page,
@@ -381,45 +387,50 @@ pub(super) fn render(
                 let total_pages = win.total_pages;
                 let units = rows.len().saturating_add(1 + usize::from(has_pager)).max(1);
                 let q_group = queue.clone();
-                let section_key = format!("{:?}", group.id);
+                let section_key = format!("{:?}:{}", group.id, group.name);
                 prop_pods.push(
-                    Pod::new(MaraId::new(("mara.bim", "group", group.id))).with_custom_units(
-                        units,
-                        move |ui| {
-                            ui.section(&group_name, &section_key, true, |ui| {
-                                ui.readout("displaying", &range_label);
-                                if rows.is_empty() {
-                                    ui.readout("status", "No properties in group");
-                                } else {
-                                    for (k, v) in &rows {
-                                        ui.readout(k, v);
+                    Pod::new(MaraId::new((
+                        "mara.bim",
+                        "group",
+                        group.id,
+                        group.name.as_str(),
+                    )))
+                    .with_custom_units(units, move |ui| {
+                        ui.section(&group_name, &section_key, true, |ui| {
+                            ui.readout("displaying", &range_label);
+                            if rows.is_empty() {
+                                ui.readout("status", "No properties in group");
+                            } else {
+                                for (k, v) in &rows {
+                                    ui.readout(k, v);
+                                }
+                            }
+                            if has_pager {
+                                ui.horizontal(|ui| {
+                                    if page > 0 && ui.button("Previous").clicked() {
+                                        push_action(
+                                            &q_group,
+                                            PanelAction::SetPropertyPage {
+                                                group_id,
+                                                group_name: group_name.clone(),
+                                                page: page - 1,
+                                            },
+                                        );
                                     }
-                                }
-                                if has_pager {
-                                    ui.horizontal(|ui| {
-                                        if page > 0 && ui.button("Previous").clicked() {
-                                            push_action(
-                                                &q_group,
-                                                PanelAction::SetPropertyPage {
-                                                    group_id,
-                                                    page: page - 1,
-                                                },
-                                            );
-                                        }
-                                        if page + 1 < total_pages && ui.button("Next").clicked() {
-                                            push_action(
-                                                &q_group,
-                                                PanelAction::SetPropertyPage {
-                                                    group_id,
-                                                    page: page + 1,
-                                                },
-                                            );
-                                        }
-                                    });
-                                }
-                            });
-                        },
-                    ),
+                                    if page + 1 < total_pages && ui.button("Next").clicked() {
+                                        push_action(
+                                            &q_group,
+                                            PanelAction::SetPropertyPage {
+                                                group_id,
+                                                group_name: group_name.clone(),
+                                                page: page + 1,
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    }),
                 );
             }
             body.add_normal("usd.bim.properties", "BIM Properties", "options", prop_pods);

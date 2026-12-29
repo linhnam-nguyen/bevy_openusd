@@ -22,9 +22,9 @@ pub use query::{
 };
 pub use read_model::{
     BimClassificationFieldCatalogue, BimClassificationFieldCataloguePage,
-    BimClassificationFieldDescriptor, BimObjectMatch, BimPropertiesDeliveryError,
-    BimPropertiesDeliveryErrorKind, BimPropertiesPage, BimPropertiesReadModel, BimPropertyGroupId,
-    BimPropertyGroupReadModel, BimPropertyNameMatch, BimPropertyProvenanceReadModel,
-    BimPropertyProvenanceStatus, BimPropertyReadModel, BimPropertyValueMatch,
-    BimReplacementPreviewRow, BimSearchResult, BimUnitOption, CommonValue,
+    BimClassificationFieldDescriptor, BimObjectMatch, BimParentEntityHint,
+    BimPropertiesDeliveryError, BimPropertiesDeliveryErrorKind, BimPropertiesPage,
+    BimPropertiesReadModel, BimPropertyGroupId, BimPropertyGroupReadModel, BimPropertyNameMatch,
+    BimPropertyProvenanceReadModel, BimPropertyProvenanceStatus, BimPropertyReadModel,
+    BimPropertyValueMatch, BimReplacementPreviewRow, BimSearchResult, BimUnitOption, CommonValue,
 };

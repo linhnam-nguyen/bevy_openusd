@@ -33,6 +33,9 @@ pub(in crate::api::bridge) fn build_read_model(
         })
         .and_then(CurrentHierarchyProjection::prim_roots_read_model)
         .unwrap_or_else(|| scene_index.roots_read_model());
+    let hierarchy_source =
+        current_projection.map_or(HierarchySource::Prim, CurrentHierarchyProjection::source);
+    let hierarchy_revision = current_projection.map_or(0, CurrentHierarchyProjection::revision);
     ViewportReadModel {
         protocol_version: PROTOCOL_VERSION,
         stage: StageReadModel {
@@ -44,6 +47,8 @@ pub(in crate::api::bridge) fn build_read_model(
         scene,
         selection: selection.clone(),
         selection_revision,
+        hierarchy_source,
+        hierarchy_revision,
         viewer_settings: settings.clone(),
         camera_source: match camera_mount {
             CameraMount::Arcball => CameraSource::Arcball,

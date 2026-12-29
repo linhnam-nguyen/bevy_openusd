@@ -173,3 +173,41 @@ fn property_descriptor_precedence_authored_display_name_over_suffix() {
     assert_eq!(other.label, "custom_prop");
     assert_eq!(other.scope, BimPropertyScope::Other);
 }
+
+#[test]
+fn hoops_property_descriptor_strips_metadata_and_material_namespaces() {
+    let grouped = nvidia_revit_property_descriptor_with_display_name(
+        "omni:hoops:metadata:Constraints:tn__DefaultElevation_tG",
+        Some("omni:hoops:metadata:Constraints:Default Elevation"),
+    );
+    assert_eq!(
+        grouped.key,
+        "omni:hoops:metadata:Constraints:tn__DefaultElevation_tG"
+    );
+    assert_eq!(grouped.label, "Default Elevation");
+    assert_eq!(grouped.group.as_deref(), Some("Constraints"));
+    assert_eq!(grouped.scope, BimPropertyScope::Other);
+
+    let colon_in_leaf = nvidia_revit_property_descriptor_with_display_name(
+        "omni:hoops:metadata:Identity Data:Room:Number",
+        None,
+    );
+    assert_eq!(colon_in_leaf.label, "Room:Number");
+    assert_eq!(colon_in_leaf.group.as_deref(), Some("Identity Data"));
+    assert_eq!(colon_in_leaf.scope, BimPropertyScope::Other);
+
+    let ungrouped = nvidia_revit_property_descriptor_with_display_name(
+        "omni:hoops:metadata:UNIQUE_ID",
+        Some("omni:hoops:metadata:UNIQUE_ID"),
+    );
+    assert_eq!(ungrouped.label, "UNIQUE_ID");
+    assert_eq!(ungrouped.group.as_deref(), Some("Other"));
+
+    let material = nvidia_revit_property_descriptor_with_display_name(
+        "omni:hoops:material:diffuseColor",
+        None,
+    );
+    assert_eq!(material.label, "diffuseColor");
+    assert_eq!(material.group.as_deref(), Some("Material"));
+    assert_eq!(material.scope, BimPropertyScope::Other);
+}

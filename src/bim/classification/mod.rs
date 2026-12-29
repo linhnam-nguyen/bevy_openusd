@@ -333,6 +333,14 @@ pub(super) fn projected_entity_name(entity: &EntitySnapshot) -> String {
         .family_name
         .as_deref()
         .and_then(non_empty);
+    if element_id.is_some_and(is_opaque_guid_identifier) {
+        if let Some(display_name) = entity.semantic.display_name.as_deref().and_then(non_empty) {
+            return display_name.to_owned();
+        }
+        if let Some(leaf) = entity.prim_path.rsplit('/').next().and_then(non_empty) {
+            return leaf.to_owned();
+        }
+    }
     match (element_id, family) {
         (Some(element_id), Some(family)) => format!("{element_id}-{family}"),
         (Some(element_id), None) => element_id.to_owned(),
@@ -345,6 +353,23 @@ pub(super) fn projected_entity_name(entity: &EntitySnapshot) -> String {
             .unwrap_or(entity.prim_path.as_str())
             .to_owned(),
     }
+}
+
+fn is_opaque_guid_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let is_hex = |slice: &[u8]| slice.iter().all(u8::is_ascii_hexdigit);
+    let matches_uuid_prefix = bytes.len() >= 36
+        && is_hex(&bytes[0..8])
+        && bytes[8] == b'-'
+        && is_hex(&bytes[9..13])
+        && bytes[13] == b'-'
+        && is_hex(&bytes[14..18])
+        && bytes[18] == b'-'
+        && is_hex(&bytes[19..23])
+        && bytes[23] == b'-'
+        && is_hex(&bytes[24..36]);
+    matches_uuid_prefix
+        && (bytes.len() == 36 || (bytes.len() == 45 && bytes[36] == b'-' && is_hex(&bytes[37..45])))
 }
 
 fn non_empty(value: &str) -> Option<&str> {

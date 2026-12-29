@@ -17,13 +17,15 @@ pub enum BimPropertyScope {
 }
 
 /// Human-facing projection metadata for one raw BIM property. The raw key is
-/// retained as the edit/search/provenance authority; label and scope are only
-/// presentation metadata.
+/// retained as the edit/search/provenance authority; label, group, and scope
+/// are only presentation metadata.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BimPropertyDescriptor {
     pub key: String,
     pub label: String,
     pub scope: BimPropertyScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl BimPropertyDescriptor {
@@ -32,7 +34,15 @@ impl BimPropertyDescriptor {
             key: key.into(),
             label: label.into(),
             scope,
+            group: None,
         }
+    }
+
+    pub fn with_group(mut self, group: impl Into<String>) -> Self {
+        let group = group.into();
+        let trimmed = group.trim();
+        self.group = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
     }
 }
 

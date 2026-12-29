@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::super::comparison::ComparisonPresentationReadModel;
+use super::super::hierarchy::HierarchySource;
 use super::camera::CameraOrientationReadModel;
 use super::identity::{CameraSource, GroundGridOrigin};
 use super::scene::{CurveTuning, SceneReadModel, StageReadModel};
@@ -79,6 +80,10 @@ pub struct ViewportReadModel {
     #[serde(default)]
     pub selection_revision: u64,
     #[serde(default)]
+    pub hierarchy_source: HierarchySource,
+    #[serde(default)]
+    pub hierarchy_revision: u64,
+    #[serde(default)]
     pub viewer_settings: ViewerSettingsReadModel,
     pub camera_source: CameraSource,
     pub camera_orientation: CameraOrientationReadModel,
@@ -104,6 +109,8 @@ impl ViewportReadModel {
             scene: SceneReadModel::default(),
             selection: SelectionReadModel::default(),
             selection_revision: 0,
+            hierarchy_source: HierarchySource::Prim,
+            hierarchy_revision: 0,
             viewer_settings: ViewerSettingsReadModel::default(),
             camera_source: CameraSource::Arcball,
             camera_orientation: CameraOrientationReadModel::default(),
