@@ -4,6 +4,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use viewport_protocol::RendererConfiguration;
 
+use super::grouped_outline::GroupedEdgeOutline;
 use super::*;
 
 fn triangle_mesh() -> Mesh {
@@ -90,12 +91,12 @@ fn edge_child(world: &World, source: Entity) -> Option<Entity> {
 }
 
 fn insert_edge_overlay_materials(app: &mut App) -> EdgeOverlayMaterial {
-    let materials = {
-        let mut assets = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
-        EdgeOverlayMaterial::new(&mut assets)
-    };
-    app.insert_resource(materials.clone());
-    materials
+    use bevy::ecs::system::RunSystemOnce;
+
+    app.world_mut()
+        .run_system_once(init_edge_overlay_material)
+        .expect("init_edge_overlay_material system must run cleanly");
+    app.world().resource::<EdgeOverlayMaterial>().clone()
 }
 
 fn edge_cache_with_budget(max_segments: usize) -> EdgeOverlayCache {
@@ -1873,4 +1874,1150 @@ fn over_cap_deferred_asset_added_event_does_not_trigger_spurious_full_pass() {
         777,
         "deferred AssetEvent::Added while over cap must not trigger a spurious full pass"
     );
+}
+
+#[test]
+fn feature_edges_suppress_under_wireframe_mode_and_restore_on_shaded_and_uniform_color() {
+    use viewport_protocol::RenderMode;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                render_mode: RenderMode::Shaded,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays);
+    insert_edge_overlay_materials(&mut app);
+
+    let quad_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let source = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/Panel"), Mesh3d(quad_handle)))
+        .id();
+
+    // Frame 1: Shaded + feature_edges ON -> feature overlay active.
+    app.update();
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(stats.enabled);
+    assert!(stats.feature_edges_active);
+    assert_eq!(stats.total_segments, 4);
+    assert!(is_edge_visible(app.world(), source));
+
+    // Frame 2: Wireframe suppresses Feature edges without mutating feature_edges toggle.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::Wireframe;
+    app.update();
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(
+        !stats.enabled,
+        "Wireframe mode must suppress Feature edge overlays when edges == false"
+    );
+    assert!(!stats.feature_edges_active);
+    assert_eq!(stats.total_segments, 0);
+    assert!(!is_edge_visible(app.world(), source));
+    assert!(
+        app.world()
+            .resource::<DisplayToggles>()
+            .renderer
+            .feature_edges,
+        "suppressing Feature edges under Wireframe must not mutate toggles.renderer.feature_edges"
+    );
+
+    // Frame 3: UniformColor restores Feature edges automatically.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::UniformColor;
+    app.update();
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(stats.enabled);
+    assert!(stats.feature_edges_active);
+    assert_eq!(stats.total_segments, 4);
+    assert!(is_edge_visible(app.world(), source));
+
+    // Frame 4 -> 5: Wireframe -> Shaded suppresses and restores cleanly.
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::Wireframe;
+    app.update();
+    assert!(!app.world().resource::<EdgeOverlayStats>().enabled);
+    assert!(!is_edge_visible(app.world(), source));
+
+    app.world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer
+        .render_mode = RenderMode::Shaded;
+    app.update();
+    assert!(app.world().resource::<EdgeOverlayStats>().enabled);
+    assert!(
+        app.world()
+            .resource::<EdgeOverlayStats>()
+            .feature_edges_active
+    );
+    assert!(is_edge_visible(app.world(), source));
+
+    // Frame 6: Explicit wireframe `edges: true` remains independent in Wireframe render mode.
+    app.world_mut().resource_mut::<DisplayToggles>().renderer = RendererConfiguration {
+        edges: true,
+        feature_edges: true,
+        render_mode: RenderMode::Wireframe,
+        ..Default::default()
+    };
+    app.update();
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(stats.enabled);
+    assert!(!stats.feature_edges_active);
+    assert!(is_edge_visible(app.world(), source));
+}
+
+#[test]
+fn dynamically_deformed_direct_and_subset_meshes_skip_static_feature_edges_while_static_sibling_renders()
+ {
+    use std::sync::Arc;
+
+    use bevy::mesh::morph::MeshMorphWeights;
+    use bevy::mesh::skinning::SkinnedMesh;
+    use usd_bevy::ExtendedSkinMesh;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays);
+    insert_edge_overlay_materials(&mut app);
+
+    let static_quad = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let static_subset_quad = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let skinned_quad = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let extended_quad = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let morph_quad = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let subset_skinned_quad = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let replacement_quad = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+
+    let static_direct = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/StaticDirect"), Mesh3d(static_quad)))
+        .id();
+    let static_subset = app
+        .world_mut()
+        .spawn((
+            UsdMeshSubsetPart {
+                mesh_path: Arc::from("/StaticSplit"),
+                subset_path: Some(Arc::from("/StaticSplit/MatA")),
+                face_indices: Arc::from([0, 1]),
+            },
+            Mesh3d(static_subset_quad),
+        ))
+        .id();
+    let skinned_direct = app
+        .world_mut()
+        .spawn((
+            UsdPrimRef::new("/SkinnedWing"),
+            Mesh3d(skinned_quad),
+            SkinnedMesh::default(),
+        ))
+        .id();
+    let extended_direct = app
+        .world_mut()
+        .spawn((
+            UsdPrimRef::new("/ExtendedWing"),
+            Mesh3d(extended_quad),
+            ExtendedSkinMesh,
+        ))
+        .id();
+    let morph_direct = app
+        .world_mut()
+        .spawn((
+            UsdPrimRef::new("/MorphWing"),
+            Mesh3d(morph_quad),
+            MeshMorphWeights::Value { weights: vec![0.5] },
+        ))
+        .id();
+    let skinned_subset = app
+        .world_mut()
+        .spawn((
+            UsdMeshSubsetPart {
+                mesh_path: Arc::from("/AnimatedBird"),
+                subset_path: Some(Arc::from("/AnimatedBird/WingSubset")),
+                face_indices: Arc::from([0, 1]),
+            },
+            Mesh3d(subset_skinned_quad),
+            SkinnedMesh::default(),
+        ))
+        .id();
+
+    // Frame 1: only the 2 static entities receive feature edges; all 4 deformed entities are skipped.
+    app.update();
+    assert!(is_edge_visible(app.world(), static_direct));
+    assert!(is_edge_visible(app.world(), static_subset));
+    for deformed in [
+        skinned_direct,
+        extended_direct,
+        morph_direct,
+        skinned_subset,
+    ] {
+        assert_eq!(
+            edge_child(app.world(), deformed),
+            None,
+            "dynamically deformed entity must not receive a static bind-pose feature edge child"
+        );
+        assert!(
+            !app.world()
+                .resource::<EdgeOverlayCache>()
+                .entity_meshes
+                .contains_key(&deformed)
+        );
+    }
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert_eq!(stats.total_segments, 8);
+    assert_eq!(stats.cached_meshes, 2);
+
+    // Frame 2 (steady-state incremental path): replacing Mesh3d on an already-deformed entity
+    // and spawning a new skinned entity must still produce zero static feature edges for them.
+    app.world_mut()
+        .entity_mut(skinned_direct)
+        .insert(Mesh3d(replacement_quad.clone()));
+    let late_skinned = app
+        .world_mut()
+        .spawn((
+            UsdPrimRef::new("/LateSkinned"),
+            Mesh3d(replacement_quad),
+            SkinnedMesh::default(),
+        ))
+        .id();
+    app.update();
+
+    assert_eq!(edge_child(app.world(), skinned_direct), None);
+    assert_eq!(edge_child(app.world(), late_skinned), None);
+    assert!(is_edge_visible(app.world(), static_direct));
+    assert!(is_edge_visible(app.world(), static_subset));
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 8);
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 2);
+}
+
+#[test]
+fn dynamic_deformation_attach_clears_existing_feature_edge_overlay_and_detach_readmits() {
+    use std::sync::Arc;
+
+    use bevy::mesh::morph::MeshMorphWeights;
+    use bevy::mesh::skinning::SkinnedMesh;
+    use usd_bevy::ExtendedSkinMesh;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays);
+    insert_edge_overlay_materials(&mut app);
+
+    let tri_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+    let quad_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let subset_tri = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(triangle_mesh());
+
+    let subject = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/DynamicSubject"), Mesh3d(tri_handle)))
+        .id();
+    let static_sibling = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/StaticSibling"), Mesh3d(quad_handle)))
+        .id();
+    let subset_subject = app
+        .world_mut()
+        .spawn((
+            UsdMeshSubsetPart {
+                mesh_path: Arc::from("/DynamicSplit"),
+                subset_path: Some(Arc::from("/DynamicSplit/Part")),
+                face_indices: Arc::from([0]),
+            },
+            Mesh3d(subset_tri),
+        ))
+        .id();
+
+    // Frame 1: all three start static -> 3 + 4 + 3 = 10 segments, 3 cached meshes.
+    app.update();
+    assert!(is_edge_visible(app.world(), subject));
+    assert!(is_edge_visible(app.world(), static_sibling));
+    assert!(is_edge_visible(app.world(), subset_subject));
+    assert_eq!(
+        app.world().resource::<EdgeOverlayStats>().total_segments,
+        10
+    );
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 3);
+
+    // Frame 2: SkinnedMesh attaches dynamically to subject, ExtendedSkinMesh to subset_subject.
+    app.world_mut().entity_mut(subject).insert((
+        SkinnedMesh::default(),
+        MeshMorphWeights::Value {
+            weights: vec![0.25],
+        },
+    ));
+    app.world_mut()
+        .entity_mut(subset_subject)
+        .insert(ExtendedSkinMesh);
+    app.update();
+
+    assert_eq!(
+        edge_child(app.world(), subject),
+        None,
+        "attaching SkinnedMesh must immediately clear pre-existing EdgeOverlay child"
+    );
+    assert_eq!(
+        edge_child(app.world(), subset_subject),
+        None,
+        "attaching ExtendedSkinMesh to UsdMeshSubsetPart must clear its EdgeOverlay child"
+    );
+    assert!(
+        !app.world()
+            .resource::<EdgeOverlayCache>()
+            .entity_meshes
+            .contains_key(&subject)
+    );
+    assert!(
+        !app.world()
+            .resource::<EdgeOverlayCache>()
+            .entity_segments
+            .contains_key(&subject)
+    );
+    assert!(is_edge_visible(app.world(), static_sibling));
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 4);
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 1);
+
+    // Frame 3: removing only SkinnedMesh while MeshMorphWeights remains keeps subject excluded.
+    app.world_mut().entity_mut(subject).remove::<SkinnedMesh>();
+    app.update();
+    assert_eq!(edge_child(app.world(), subject), None);
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 4);
+
+    // Frame 4: removing MeshMorphWeights alone re-admits subject while subset_subject stays excluded.
+    app.world_mut()
+        .entity_mut(subject)
+        .remove::<MeshMorphWeights>();
+    app.update();
+
+    assert!(is_edge_visible(app.world(), subject));
+    assert_eq!(edge_child(app.world(), subset_subject), None);
+    assert!(is_edge_visible(app.world(), static_sibling));
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 7);
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 2);
+
+    // Frame 5: removing ExtendedSkinMesh alone re-admits subset_subject.
+    app.world_mut()
+        .entity_mut(subset_subject)
+        .remove::<ExtendedSkinMesh>();
+    app.update();
+
+    assert!(is_edge_visible(app.world(), subject));
+    assert!(is_edge_visible(app.world(), subset_subject));
+    assert!(is_edge_visible(app.world(), static_sibling));
+    assert_eq!(
+        app.world().resource::<EdgeOverlayStats>().total_segments,
+        10
+    );
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 3);
+
+    // Frame 6: isolated SkinnedMesh attach clears static_sibling without affecting other entities.
+    app.world_mut()
+        .entity_mut(static_sibling)
+        .insert(SkinnedMesh::default());
+    app.update();
+
+    assert_eq!(
+        edge_child(app.world(), static_sibling),
+        None,
+        "attaching SkinnedMesh alone must clear pre-existing EdgeOverlay child"
+    );
+    assert!(
+        !app.world()
+            .resource::<EdgeOverlayCache>()
+            .entity_meshes
+            .contains_key(&static_sibling)
+    );
+    assert!(
+        !app.world()
+            .resource::<EdgeOverlayCache>()
+            .entity_segments
+            .contains_key(&static_sibling)
+    );
+    assert!(is_edge_visible(app.world(), subject));
+    assert!(is_edge_visible(app.world(), subset_subject));
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().total_segments, 6);
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 2);
+
+    // Frame 7: isolated SkinnedMesh detach re-admits static_sibling cleanly.
+    app.world_mut()
+        .entity_mut(static_sibling)
+        .remove::<SkinnedMesh>();
+    app.update();
+
+    assert!(is_edge_visible(app.world(), subject));
+    assert!(is_edge_visible(app.world(), subset_subject));
+    assert!(is_edge_visible(app.world(), static_sibling));
+    assert_eq!(
+        app.world().resource::<EdgeOverlayStats>().total_segments,
+        10
+    );
+    assert_eq!(app.world().resource::<EdgeOverlayStats>().cached_meshes, 3);
+}
+
+const CPU_DEFORM_EDGE_TEST_USDA: &str = r#"#usda 1.0
+def Material "MatA" {
+    token outputs:surface.connect = </MatA/Shader.outputs:surface>
+    def Shader "Shader" {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.9, 0.2, 0.1)
+        token outputs:surface
+    }
+}
+def Material "MatB" {
+    token outputs:surface.connect = </MatB/Shader.outputs:surface>
+    def Shader "Shader" {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.1, 0.3, 0.9)
+        token outputs:surface
+    }
+}
+def Mesh "StaticSibling" {
+    int[] faceVertexCounts = [3, 3]
+    int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+    point3f[] points = [(3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0)]
+}
+def SkelRoot "RigRoot" {
+    def Skeleton "Skel" {
+        uniform token[] joints = ["Root", "Root/Tip"]
+        uniform matrix4d[] bindTransforms = [
+            ((1,0,0,0), (0,1,0,0), (0,0,1,0), (0,0,0,1)),
+            ((1,0,0,0), (0,1,0,0), (0,0,1,0), (0,1,0,1))
+        ]
+        uniform matrix4d[] restTransforms = [
+            ((1,0,0,0), (0,1,0,0), (0,0,1,0), (0,0,0,1)),
+            ((1,0,0,0), (0,1,0,0), (0,0,1,0), (0,1,0,1))
+        ]
+        rel skel:animationSource = </RigRoot/Anim>
+    }
+    def SkelAnimation "Anim" {
+        uniform token[] joints = ["Root", "Root/Tip"]
+        float3[] translations.timeSamples = {
+            0: [(0, 0, 0), (0, 1, 0)],
+            10: [(0, 0, 0), (0, 2, 0)]
+        }
+        quatf[] rotations = [(1, 0, 0, 0), (1, 0, 0, 0)]
+        half3[] scales = [(1, 1, 1), (1, 1, 1)]
+    }
+    def Mesh "DirectCpuSkin" (prepend apiSchemas = ["SkelBindingAPI"]) {
+        rel skel:skeleton = </RigRoot/Skel>
+        matrix4d primvars:skel:geomBindTransform = ((1,0,0,0), (0,1,0,0), (0,0,1,0), (0.5,0,0,1))
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] primvars:skel:jointIndices = [0, 0, 1] (elementSize = 1, interpolation = "vertex")
+        float[] primvars:skel:jointWeights = [1, 1, 1] (elementSize = 1, interpolation = "vertex")
+    }
+    def Mesh "SplitCpuSkin" (prepend apiSchemas = ["SkelBindingAPI"]) {
+        rel skel:skeleton = </RigRoot/Skel>
+        matrix4d primvars:skel:geomBindTransform = ((1,0,0,0), (0,1,0,0), (0,0,1,0), (0,0.5,0,1))
+        int[] faceVertexCounts = [3, 3]
+        int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+        point3f[] points = [(-2, 0, 0), (-1, 0, 0), (-1, 1, 0), (-2, 1, 0)]
+        int[] primvars:skel:jointIndices = [0, 0, 1, 1] (elementSize = 1, interpolation = "vertex")
+        float[] primvars:skel:jointWeights = [1, 1, 1, 1] (elementSize = 1, interpolation = "vertex")
+        def GeomSubset "Lower" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [0]
+            rel material:binding = </MatA>
+        }
+        def GeomSubset "Upper" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [1]
+            rel material:binding = </MatB>
+        }
+    }
+}
+"#;
+
+struct CpuDeformEdgeScene {
+    app: App,
+    static_sibling: Entity,
+    direct_cpu_skin: Entity,
+    split_cpu_skin_parent: Entity,
+    split_subset_parts: Vec<Entity>,
+}
+
+fn build_cpu_deform_edge_scene() -> CpuDeformEdgeScene {
+    use bevy::camera::visibility::VisibilityPlugin;
+    use bevy::image::Image;
+    use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+    use bevy::transform::TransformPlugin;
+    use usd_bevy::{
+        CpuDeformBinding, ExtendedSkinMaterial, LiveStage, LiveStagePlugin, LiveStageSet,
+        ProgressiveProjectionState, ProjectionReadiness, UsdPlugin, UsdSnippet,
+    };
+
+    let stage = UsdSnippet::new(CPU_DEFORM_EDGE_TEST_USDA)
+        .open_stage()
+        .expect("inline CPU-deform USDA stage must open");
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .add_plugins(TransformPlugin)
+        .add_plugins(VisibilityPlugin)
+        .add_plugins(UsdPlugin)
+        .add_plugins(LiveStagePlugin)
+        .init_asset::<Mesh>()
+        .init_asset::<Image>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<ExtendedSkinMaterial>()
+        .init_asset::<SkinnedMeshInverseBindposes>()
+        .insert_resource(DisplayToggles {
+            renderer: RendererConfiguration {
+                edges: false,
+                feature_edges: true,
+                feature_edge_crease_angle_deg: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .add_systems(Update, sync_edge_overlays.after(LiveStageSet::Animation));
+    insert_edge_overlay_materials(&mut app);
+
+    app.world_mut().insert_non_send(LiveStage::new(stage));
+    for _ in 0..64 {
+        app.update();
+        if app
+            .world()
+            .resource::<ProgressiveProjectionState>()
+            .readiness()
+            == ProjectionReadiness::Ready
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        app.world()
+            .resource::<ProgressiveProjectionState>()
+            .readiness(),
+        ProjectionReadiness::Ready,
+        "inline stage must finish progressive projection"
+    );
+
+    let find_prim = |world: &mut World, path: &str| -> Entity {
+        let mut query = world.query::<(Entity, &UsdPrimRef)>();
+        query
+            .iter(world)
+            .find_map(|(entity, prim)| (prim.path == path).then_some(entity))
+            .unwrap_or_else(|| panic!("expected projected entity for prim {path}"))
+    };
+
+    let static_sibling = find_prim(app.world_mut(), "/StaticSibling");
+    let direct_cpu_skin = find_prim(app.world_mut(), "/RigRoot/DirectCpuSkin");
+    let split_cpu_skin_parent = find_prim(app.world_mut(), "/RigRoot/SplitCpuSkin");
+    let split_subset_parts: Vec<Entity> = app
+        .world()
+        .get::<Children>(split_cpu_skin_parent)
+        .into_iter()
+        .flat_map(|children| children.iter())
+        .filter(|&child| app.world().get::<UsdMeshSubsetPart>(child).is_some())
+        .collect();
+
+    assert!(
+        app.world()
+            .get::<CpuDeformBinding>(static_sibling)
+            .is_none(),
+        "static sibling must not carry CpuDeformBinding"
+    );
+    assert!(
+        app.world()
+            .get::<CpuDeformBinding>(direct_cpu_skin)
+            .is_some(),
+        "non-identity geomBindTransform mesh must route to CpuDeformBinding via native_animation"
+    );
+    assert!(
+        app.world().get::<Mesh3d>(direct_cpu_skin).is_some(),
+        "direct CPU-deformed mesh must carry Mesh3d"
+    );
+    assert!(
+        app.world()
+            .get::<CpuDeformBinding>(split_cpu_skin_parent)
+            .is_some(),
+        "GeomSubset-split non-identity geomBindTransform parent must carry CpuDeformBinding"
+    );
+    assert!(
+        app.world().get::<Mesh3d>(split_cpu_skin_parent).is_none(),
+        "GeomSubset-split parent delegates Mesh3d to UsdMeshSubsetPart children"
+    );
+    assert_eq!(
+        split_subset_parts.len(),
+        2,
+        "GeomSubset-split mesh must project two UsdMeshSubsetPart children"
+    );
+    for &part in &split_subset_parts {
+        assert!(
+            app.world().get::<Mesh3d>(part).is_some(),
+            "each UsdMeshSubsetPart child must carry Mesh3d"
+        );
+        assert!(
+            app.world().get::<CpuDeformBinding>(part).is_none(),
+            "CpuDeformBinding lives on the split parent, not directly on UsdMeshSubsetPart children"
+        );
+    }
+
+    CpuDeformEdgeScene {
+        app,
+        static_sibling,
+        direct_cpu_skin,
+        split_cpu_skin_parent,
+        split_subset_parts,
+    }
+}
+
+fn overlay_entity_count(world: &mut World) -> usize {
+    world.query::<&EdgeOverlay>().iter(world).count()
+}
+
+#[test]
+fn cpu_deform_binding_direct_and_subset_meshes_skip_feature_edges_while_static_sibling_and_wireframe_render()
+ {
+    use usd_bevy::StageTime;
+
+    let mut scene = build_cpu_deform_edge_scene();
+
+    // Under Feature mode, only the static sibling receives feature edges; both the
+    // direct CpuDeformBinding mesh and the UsdMeshSubsetPart children under a
+    // CpuDeformBinding parent emit zero overlays and zero segments.
+    assert!(
+        is_edge_visible(scene.app.world(), scene.static_sibling),
+        "static sibling must keep feature edges"
+    );
+    assert_eq!(
+        edge_child(scene.app.world(), scene.direct_cpu_skin),
+        None,
+        "direct CpuDeformBinding mesh must emit zero Feature EdgeOverlay children"
+    );
+    assert!(
+        !scene
+            .app
+            .world()
+            .resource::<EdgeOverlayCache>()
+            .entity_meshes
+            .contains_key(&scene.direct_cpu_skin)
+    );
+    for &part in &scene.split_subset_parts {
+        assert_eq!(
+            edge_child(scene.app.world(), part),
+            None,
+            "UsdMeshSubsetPart under CpuDeformBinding parent must emit zero Feature EdgeOverlay children"
+        );
+        assert!(
+            !scene
+                .app
+                .world()
+                .resource::<EdgeOverlayCache>()
+                .entity_meshes
+                .contains_key(&part)
+        );
+    }
+    let stats = *scene.app.world().resource::<EdgeOverlayStats>();
+    assert!(stats.enabled);
+    assert!(stats.feature_edges_active);
+    assert_eq!(stats.total_segments, 4);
+    assert_eq!(stats.cached_meshes, 1);
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 1);
+
+    // Stepping StageTime runs real CPU skinning via SkinRoute, replacing Mesh3d handles
+    // on both direct and subset parts. The incremental sync path must continue excluding
+    // them with zero additional edge mesh builds or overlays.
+    let builds_before_play = stats.mesh_builds;
+    let direct_mesh_before = scene
+        .app
+        .world()
+        .get::<Mesh3d>(scene.direct_cpu_skin)
+        .expect("direct mesh exists")
+        .0
+        .id();
+    let part_meshes_before: Vec<_> = scene
+        .split_subset_parts
+        .iter()
+        .map(|&part| {
+            scene
+                .app
+                .world()
+                .get::<Mesh3d>(part)
+                .expect("subset mesh exists")
+                .0
+                .id()
+        })
+        .collect();
+
+    scene.app.world_mut().resource_mut::<StageTime>().current = 10.0;
+    scene.app.update();
+
+    let direct_mesh_after = scene
+        .app
+        .world()
+        .get::<Mesh3d>(scene.direct_cpu_skin)
+        .expect("direct mesh updated")
+        .0
+        .id();
+    assert_ne!(
+        direct_mesh_after, direct_mesh_before,
+        "animation tick must resample CPU-deformed direct mesh"
+    );
+    for (&part, before_id) in scene.split_subset_parts.iter().zip(part_meshes_before) {
+        let after_id = scene
+            .app
+            .world()
+            .get::<Mesh3d>(part)
+            .expect("subset mesh updated")
+            .0
+            .id();
+        assert_ne!(
+            after_id, before_id,
+            "animation tick must resample CPU-deformed UsdMeshSubsetPart mesh"
+        );
+        assert_eq!(edge_child(scene.app.world(), part), None);
+    }
+    assert_eq!(edge_child(scene.app.world(), scene.direct_cpu_skin), None);
+    let stats_after_play = *scene.app.world().resource::<EdgeOverlayStats>();
+    assert_eq!(stats_after_play.mesh_builds, builds_before_play);
+    assert_eq!(stats_after_play.total_segments, 4);
+    assert_eq!(stats_after_play.cached_meshes, 1);
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 1);
+
+    // Updating bounds on excluded CPU-deformed entities (direct and subset parts)
+    // must not trigger a spurious full pass on static siblings.
+    scene.app.update();
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.direct_cpu_skin)
+        .insert(Aabb::from_min_max(Vec3::ZERO, Vec3::splat(2.0)));
+    for &part in &scene.split_subset_parts {
+        scene
+            .app
+            .world_mut()
+            .entity_mut(part)
+            .insert(Aabb::from_min_max(Vec3::ZERO, Vec3::splat(2.0)));
+    }
+    scene
+        .app
+        .world_mut()
+        .resource_mut::<EdgeOverlayStats>()
+        .total_segments = 777;
+    scene.app.update();
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        777,
+        "bounds updates on excluded CpuDeformBinding meshes must not trigger a spurious full pass"
+    );
+
+    // Explicit Wireframe overlay mode (`edges == true`) remains unaffected and renders
+    // overlays for CPU-deformed meshes as well; returning to Feature mode clears them.
+    scene
+        .app
+        .world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer = RendererConfiguration {
+        edges: true,
+        feature_edges: true,
+        feature_edge_crease_angle_deg: 30,
+        ..Default::default()
+    };
+    scene.app.update();
+
+    assert!(is_edge_visible(scene.app.world(), scene.static_sibling));
+    assert!(is_edge_visible(scene.app.world(), scene.direct_cpu_skin));
+    for &part in &scene.split_subset_parts {
+        assert!(is_edge_visible(scene.app.world(), part));
+    }
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 4);
+
+    scene
+        .app
+        .world_mut()
+        .resource_mut::<DisplayToggles>()
+        .renderer = RendererConfiguration {
+        edges: false,
+        feature_edges: true,
+        feature_edge_crease_angle_deg: 30,
+        ..Default::default()
+    };
+    scene.app.update();
+
+    assert!(is_edge_visible(scene.app.world(), scene.static_sibling));
+    assert_eq!(edge_child(scene.app.world(), scene.direct_cpu_skin), None);
+    for &part in &scene.split_subset_parts {
+        assert_eq!(edge_child(scene.app.world(), part), None);
+    }
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        4
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .cached_meshes,
+        1
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 1);
+}
+
+#[test]
+fn cpu_deform_binding_dynamic_detach_readmits_and_reattach_or_rebuild_clears_overlays() {
+    use usd_bevy::{CpuDeformBinding, LiveStage};
+
+    let mut scene = build_cpu_deform_edge_scene();
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        4
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 1);
+
+    // 1. Removing CpuDeformBinding from the direct mesh re-admits its 3 feature edges
+    //    on the next sync_edge_overlays tick while the split subset parts stay excluded.
+    let direct_binding = scene
+        .app
+        .world_mut()
+        .entity_mut(scene.direct_cpu_skin)
+        .take::<CpuDeformBinding>()
+        .expect("direct mesh initially has CpuDeformBinding");
+    scene.app.update();
+
+    assert!(is_edge_visible(scene.app.world(), scene.direct_cpu_skin));
+    for &part in &scene.split_subset_parts {
+        assert_eq!(edge_child(scene.app.world(), part), None);
+    }
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        7
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .cached_meshes,
+        2
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 2);
+
+    // 2. Removing CpuDeformBinding from the split parent re-admits both UsdMeshSubsetPart
+    //    children (3 segments each -> +6 = 13 total).
+    let split_binding = scene
+        .app
+        .world_mut()
+        .entity_mut(scene.split_cpu_skin_parent)
+        .take::<CpuDeformBinding>()
+        .expect("split parent initially has CpuDeformBinding");
+    scene.app.update();
+
+    for &part in &scene.split_subset_parts {
+        assert!(is_edge_visible(scene.app.world(), part));
+    }
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        13
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .cached_meshes,
+        4
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 4);
+
+    // 3. Re-attaching CpuDeformBinding to the direct mesh immediately clears and despawns
+    //    its overlay and unbinds its cache consumer, leaving subset parts and static sibling.
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.direct_cpu_skin)
+        .insert(direct_binding);
+    scene.app.update();
+
+    assert_eq!(edge_child(scene.app.world(), scene.direct_cpu_skin), None);
+    assert!(
+        !scene
+            .app
+            .world()
+            .resource::<EdgeOverlayCache>()
+            .entity_meshes
+            .contains_key(&scene.direct_cpu_skin)
+    );
+    assert!(
+        !scene
+            .app
+            .world()
+            .resource::<EdgeOverlayCache>()
+            .entity_segments
+            .contains_key(&scene.direct_cpu_skin)
+    );
+    for &part in &scene.split_subset_parts {
+        assert!(is_edge_visible(scene.app.world(), part));
+    }
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        10
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .cached_meshes,
+        3
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 3);
+
+    // 4. Re-attaching CpuDeformBinding to the split parent immediately clears and despawns
+    //    both UsdMeshSubsetPart overlays and unbinds their cache consumers.
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.split_cpu_skin_parent)
+        .insert(split_binding);
+    scene.app.update();
+
+    for &part in &scene.split_subset_parts {
+        assert_eq!(
+            edge_child(scene.app.world(), part),
+            None,
+            "attaching CpuDeformBinding to split parent must clear UsdMeshSubsetPart overlay"
+        );
+        assert!(
+            !scene
+                .app
+                .world()
+                .resource::<EdgeOverlayCache>()
+                .entity_meshes
+                .contains_key(&part)
+        );
+        assert!(
+            !scene
+                .app
+                .world()
+                .resource::<EdgeOverlayCache>()
+                .entity_segments
+                .contains_key(&part)
+        );
+    }
+    assert!(is_edge_visible(scene.app.world(), scene.static_sibling));
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        4
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .cached_meshes,
+        1
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayCache>()
+            .entity_meshes
+            .len(),
+        1
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 1);
+
+    // 5. Detach both again so all 4 renderables hold live overlays, then trigger a real
+    //    LiveStage subtree resync so native_animation::rebuild re-attaches CpuDeformBinding
+    //    and sync_edge_overlays clears all deformed overlays with zero leaks.
+    let _ = scene
+        .app
+        .world_mut()
+        .entity_mut(scene.direct_cpu_skin)
+        .take::<CpuDeformBinding>();
+    let _ = scene
+        .app
+        .world_mut()
+        .entity_mut(scene.split_cpu_skin_parent)
+        .take::<CpuDeformBinding>();
+    scene.app.update();
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        13
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 4);
+
+    scene
+        .app
+        .world()
+        .get_non_send::<LiveStage>()
+        .expect("live stage present")
+        .enqueue_resync("/RigRoot");
+    scene.app.update();
+
+    assert!(
+        scene
+            .app
+            .world()
+            .get::<CpuDeformBinding>(scene.direct_cpu_skin)
+            .is_some(),
+        "live resync must rebuild CpuDeformBinding on direct mesh"
+    );
+    assert!(
+        scene
+            .app
+            .world()
+            .get::<CpuDeformBinding>(scene.split_cpu_skin_parent)
+            .is_some(),
+        "live resync must rebuild CpuDeformBinding on split parent"
+    );
+    assert_eq!(edge_child(scene.app.world(), scene.direct_cpu_skin), None);
+    let rebuilt_parts: Vec<Entity> = scene
+        .app
+        .world()
+        .get::<Children>(scene.split_cpu_skin_parent)
+        .into_iter()
+        .flat_map(|children| children.iter())
+        .filter(|&child| scene.app.world().get::<UsdMeshSubsetPart>(child).is_some())
+        .collect();
+    assert_eq!(rebuilt_parts.len(), 2);
+    for part in rebuilt_parts {
+        assert_eq!(edge_child(scene.app.world(), part), None);
+    }
+    assert!(is_edge_visible(scene.app.world(), scene.static_sibling));
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .total_segments,
+        4
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayStats>()
+            .cached_meshes,
+        1
+    );
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<EdgeOverlayCache>()
+            .entity_meshes
+            .len(),
+        1
+    );
+    assert_eq!(overlay_entity_count(scene.app.world_mut()), 1);
 }

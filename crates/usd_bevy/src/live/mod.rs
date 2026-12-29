@@ -36,6 +36,7 @@ pub use change::{
 };
 pub use deformed_sort::UsdDeformedSortPlugin;
 pub use index::PrimEntities;
+pub use native_animation::CpuDeformBinding;
 pub use native_instance_dependency::NativeInstanceDependencyIndex;
 pub(crate) use native_instance_dependency::native_proxy_sources;
 pub use path::{

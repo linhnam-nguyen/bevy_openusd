@@ -342,4 +342,149 @@ mod tests {
             Some(120)
         );
     }
+
+    #[test]
+    fn renderer_configuration_propagates_feature_edges_and_adaptive_quality_to_governor() {
+        use std::time::{Duration, Instant};
+
+        use crate::diagnostics::performance::{RendererCounters, collect_renderer_counters_system};
+        use crate::viewport::rendering::governor::{
+            AdaptiveQualityDirectives, FrameSampleCondition, GovernorFrameSample,
+            ViewQualityGovernor,
+        };
+
+        let mut app = command_test_app();
+        app.init_resource::<RendererCounters>()
+            .init_resource::<ViewQualityGovernor>()
+            .add_systems(Last, collect_renderer_counters_system);
+
+        // Invalid crease angle must reject cleanly without modifying DisplayToggles.
+        let bad_req = app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+            ViewportCommand::SetRendererConfiguration {
+                configuration: RendererConfiguration {
+                    feature_edges: true,
+                    feature_edge_crease_angle_deg: 0,
+                    ..Default::default()
+                },
+            },
+        );
+        app.update();
+        let rejected = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("invalid crease angle must publish rejection");
+        assert_eq!(rejected.request_id.as_deref(), Some(bad_req.as_str()));
+        assert!(matches!(
+            rejected.event,
+            ViewportEvent::CommandRejected { .. }
+        ));
+        assert!(
+            !app.world()
+                .resource::<DisplayToggles>()
+                .renderer
+                .feature_edges
+        );
+
+        // Valid Adaptive + Feature edges command updates DisplayToggles, publishes
+        // PresentationChanged, and syncs ViewQualityGovernor via collect_renderer_counters_system.
+        let adaptive_config = RendererConfiguration {
+            feature_edges: true,
+            feature_edge_crease_angle_deg: 45,
+            quality_policy: QualityPolicy::Adaptive,
+            quality_floor: QualityFloor::High,
+            ..Default::default()
+        };
+        let adaptive_req = app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+            ViewportCommand::SetRendererConfiguration {
+                configuration: adaptive_config,
+            },
+        );
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<DisplayToggles>().renderer,
+            adaptive_config
+        );
+        let event = app
+            .world_mut()
+            .resource_mut::<ViewportEventOutbox>()
+            .pop()
+            .expect("valid configuration must publish PresentationChanged");
+        assert_eq!(event.request_id.as_deref(), Some(adaptive_req.as_str()));
+        let ViewportEvent::PresentationChanged { presentation } = event.event else {
+            panic!("expected PresentationChanged event");
+        };
+        assert_eq!(presentation.renderer, adaptive_config);
+
+        // Drive slow frames directly on the governor after collect_renderer_counters_system
+        // synced Adaptive + High floor: directives scale down to High tier.
+        let mut now = Instant::now();
+        let slow_sample = GovernorFrameSample {
+            epoch: app.world().resource::<ViewQualityGovernor>().epoch(),
+            target_frame_ms: 16.666,
+            cpu_duration_ms: 35.0,
+            gpu_duration_ms: None,
+            gpu_timing_available: false,
+            upload_duration_ms: None,
+            submitted_draw_batches: Some(200),
+            submitted_triangles: Some(100_000),
+            draw_counters_complete: true,
+            includes_gpu_indirect_culling: false,
+            condition: FrameSampleCondition::SteadyState,
+        };
+        {
+            let mut governor = app.world_mut().resource_mut::<ViewQualityGovernor>();
+            for _ in 0..18 {
+                let _ = governor.observe(slow_sample, now);
+                now += Duration::from_millis(60);
+            }
+        }
+        let high_floor_directives = app.world().resource::<ViewQualityGovernor>().directives();
+        assert!(
+            high_floor_directives.edge_budget_scale < 1.0,
+            "Adaptive policy synced from SetRendererConfiguration must allow governor scaling"
+        );
+
+        // Lowering quality_floor via SetRendererConfiguration to Low lets the governor step further.
+        let low_floor_config = RendererConfiguration {
+            quality_floor: QualityFloor::Low,
+            ..adaptive_config
+        };
+        app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+            ViewportCommand::SetRendererConfiguration {
+                configuration: low_floor_config,
+            },
+        );
+        app.update();
+        {
+            let mut governor = app.world_mut().resource_mut::<ViewQualityGovernor>();
+            for _ in 0..24 {
+                let _ = governor.observe(slow_sample, now);
+                now += Duration::from_millis(60);
+            }
+        }
+        let low_floor_directives = app.world().resource::<ViewQualityGovernor>().directives();
+        assert!(
+            low_floor_directives.edge_budget_scale < high_floor_directives.edge_budget_scale,
+            "lowering quality_floor via command must permit deeper adaptive scaling"
+        );
+
+        // Switching back to Fixed immediately restores exact baseline directives via
+        // collect_renderer_counters_system.
+        let fixed_config = RendererConfiguration {
+            quality_policy: QualityPolicy::Fixed,
+            ..low_floor_config
+        };
+        app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+            ViewportCommand::SetRendererConfiguration {
+                configuration: fixed_config,
+            },
+        );
+        app.update();
+        assert_eq!(
+            app.world().resource::<ViewQualityGovernor>().directives(),
+            AdaptiveQualityDirectives::baseline()
+        );
+    }
 }

@@ -842,3 +842,152 @@ fn adaptive_shadow_governor_scales_and_restores_exact_baseline_without_altering_
         4
     );
 }
+
+#[test]
+fn bridge_renderer_configuration_round_trip_drives_edge_stats_and_quality_governor() {
+    use std::time::{Duration, Instant};
+
+    use viewport_protocol::{QualityFloor, ViewportCommand};
+
+    use crate::animation::UsdStageTime;
+    use crate::api::{ViewportBridgePlugin, ViewportReadModelState};
+    use crate::diagnostics::performance::{RendererCounters, collect_renderer_counters_system};
+    use crate::physics::PhysicsActive;
+    use crate::viewport::navigation::camera::{CameraMount, CameraOrientationState, FlyTo};
+    use crate::viewport::rendering::governor::{
+        AdaptiveQualityDirectives, FrameSampleCondition, GovernorFrameSample, ViewQualityGovernor,
+    };
+    use crate::viewport::rendering::sampling::{
+        DlssCameraActivation, DlssCapability, SamplingCoordinatorState,
+    };
+    use crate::viewport::rendering::scene::SelectedPrim;
+    use crate::viewport::stage::{LoaderTuning, ReloadRequest, Spawned, StageInfo};
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .add_plugins(ViewportBridgePlugin)
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_resource::<usd_bevy::PendingStageChanges>()
+        .init_resource::<ReloadRequest>()
+        .init_resource::<SelectedPrim>()
+        .init_resource::<SamplingCoordinatorState>()
+        .init_resource::<DlssCapability>()
+        .init_resource::<DlssCameraActivation>()
+        .init_resource::<CameraMount>()
+        .init_resource::<CameraOrientationState>()
+        .init_resource::<FlyTo>()
+        .init_resource::<UsdStageTime>()
+        .init_resource::<DisplayToggles>()
+        .init_resource::<LoaderTuning>()
+        .init_resource::<PhysicsActive>()
+        .init_resource::<Spawned>()
+        .insert_resource(StageInfo {
+            path: "fixtures/spinner.usda".to_owned(),
+            ..default()
+        })
+        .init_resource::<EdgeOverlayCache>()
+        .init_resource::<EdgeOverlayStats>()
+        .init_resource::<RendererCounters>()
+        .init_resource::<ViewQualityGovernor>()
+        .add_systems(Startup, init_edge_overlay_material)
+        .add_systems(
+            Update,
+            sync_edge_overlays.after(crate::viewport::ViewportFrameSet::ApplyCommands),
+        )
+        .add_systems(Last, collect_renderer_counters_system);
+
+    let quad_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(quad_mesh());
+    let source = app
+        .world_mut()
+        .spawn((UsdPrimRef::new("/Panel"), Mesh3d(quad_handle)))
+        .id();
+
+    let desired = RendererConfiguration {
+        feature_edges: true,
+        feature_edge_crease_angle_deg: 60,
+        quality_policy: QualityPolicy::Adaptive,
+        quality_floor: QualityFloor::Low,
+        ..Default::default()
+    };
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SetRendererConfiguration {
+            configuration: desired,
+        },
+    );
+    app.update();
+
+    assert_eq!(app.world().resource::<DisplayToggles>().renderer, desired);
+    assert_eq!(
+        app.world()
+            .resource::<ViewportReadModelState>()
+            .snapshot()
+            .expect("authoritative snapshot must be reduced")
+            .presentation
+            .renderer,
+        desired
+    );
+    let stats = *app.world().resource::<EdgeOverlayStats>();
+    assert!(stats.enabled);
+    assert!(stats.feature_edges_active);
+    assert_eq!(stats.total_segments, 4);
+    assert!(edge_child(app.world(), source).is_some());
+
+    // Drive slow samples after collect_renderer_counters_system synced Adaptive + Low floor.
+    let mut now = Instant::now();
+    {
+        let mut governor = app.world_mut().resource_mut::<ViewQualityGovernor>();
+        for _ in 0..18 {
+            let _ = governor.observe(
+                GovernorFrameSample {
+                    epoch: 0,
+                    target_frame_ms: 16.666,
+                    cpu_duration_ms: 35.0,
+                    gpu_duration_ms: None,
+                    gpu_timing_available: false,
+                    upload_duration_ms: None,
+                    submitted_draw_batches: Some(200),
+                    submitted_triangles: Some(100_000),
+                    draw_counters_complete: true,
+                    includes_gpu_indirect_culling: false,
+                    condition: FrameSampleCondition::SteadyState,
+                },
+                now,
+            );
+            now += Duration::from_millis(60);
+        }
+    }
+    assert!(
+        app.world()
+            .resource::<ViewQualityGovernor>()
+            .directives()
+            .edge_budget_scale
+            < 1.0
+    );
+
+    // Switching to Wireframe + Fixed suppresses Feature edges & restores baseline governor directives.
+    app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+        ViewportCommand::SetRendererConfiguration {
+            configuration: RendererConfiguration {
+                render_mode: RenderMode::Wireframe,
+                quality_policy: QualityPolicy::Fixed,
+                ..desired
+            },
+        },
+    );
+    app.update();
+    assert!(!app.world().resource::<EdgeOverlayStats>().enabled);
+    assert!(
+        !app.world()
+            .resource::<EdgeOverlayStats>()
+            .feature_edges_active
+    );
+    assert_eq!(
+        app.world().resource::<ViewQualityGovernor>().directives(),
+        AdaptiveQualityDirectives::baseline()
+    );
+}

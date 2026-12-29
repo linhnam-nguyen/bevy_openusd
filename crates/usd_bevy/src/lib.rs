@@ -25,8 +25,8 @@ pub use extended_skin::{
 };
 pub use live::{
     AnimatedPrims, AuthoredSuppressionGuard, BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission,
-    DEFAULT_MAX_BINARY_LAYER_BYTES, LAYER_MIRROR_CONTEXT_ID, LiveRevision, LiveStage,
-    LiveStagePlugin, LiveStageSet, NativeInstanceDependencyIndex, PathId, PathStore,
+    CpuDeformBinding, DEFAULT_MAX_BINARY_LAYER_BYTES, LAYER_MIRROR_CONTEXT_ID, LiveRevision,
+    LiveStage, LiveStagePlugin, LiveStageSet, NativeInstanceDependencyIndex, PathId, PathStore,
     PendingStageChanges, PerformanceCounters, PersistedChangeSnapshot, PrimEntities,
     ProgressiveProjectionState, ProjectOpenReadiness, ProjectOpenReadinessState, ProjectionBudget,
     ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry, ProjectionReadiness,

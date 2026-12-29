@@ -13,11 +13,13 @@ use bevy::camera::visibility::{
 };
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::system::SystemParam;
+use bevy::mesh::morph::MeshMorphWeights;
+use bevy::mesh::skinning::SkinnedMesh;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
 use usd_bevy::route::instancer::UsdPrototypePart;
-use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
-use viewport_protocol::{QualityPolicy, SceneAnchor};
+use usd_bevy::{CpuDeformBinding, ExtendedSkinMesh, UsdMeshSubsetPart, UsdPrimRef};
+use viewport_protocol::QualityPolicy;
 
 use super::DisplayToggles;
 use crate::viewport::navigation::selection::{
@@ -31,6 +33,7 @@ mod cache;
 mod feature_edges;
 mod grouped_outline;
 pub(super) mod mesh;
+mod overlay;
 mod ranking;
 
 pub(in crate::viewport::presentation) use cache::EdgeOverlayCache;
@@ -39,15 +42,20 @@ use cache::{
 };
 use feature_edges::{EdgeOverlayCandidate, EdgePinTier};
 use grouped_outline::{
-    GroupedEdgeOutline, OutlineGroupKey, collect_grouped_outline_boxes,
-    hide_grouped_outline_entity, resolve_outline_groups, sync_grouped_outline_entity,
+    OutlineGroupKey, collect_grouped_outline_boxes, hide_grouped_outline_entity,
+    resolve_outline_groups, sync_grouped_outline_entity,
+};
+pub(crate) use overlay::EdgeOverlay;
+pub(super) use overlay::init_edge_overlay_material;
+use overlay::{
+    EdgeOverlayMaterial, GroupedOutlineFilter, GroupedOutlineQueryItem, PerEntityOverlayFilter,
+    PerEntityOverlayQueryItem, apply_one_edge_overlay, resolve_edge_overlay_mode, resolve_pin_tier,
+    set_edge_visibility, update_edge_material_alpha,
 };
 use ranking::{
-    ActiveCameraSet, EntityVisibilityInputs, WorldAabb, collect_active_cameras, is_descendant_of,
-    is_prim_path_match, qualify_entity_for_budget,
+    ActiveCameraSet, EntityVisibilityInputs, WorldAabb, collect_active_cameras,
+    qualify_entity_for_budget,
 };
-
-const BASE_EDGE_OVERLAY_ALPHA: f32 = 0.9;
 
 /// Observable proof that the independent edge pass is enabled and doing work.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,68 +71,38 @@ pub(crate) struct EdgeOverlayStats {
     pub grouped_outline_fallback: bool,
 }
 
-/// Shared edge presentation materials separating fadeable ordinary overlays
-/// from crisp full-alpha pinned (selected/hovered) overlays.
-#[derive(Resource, Debug, Clone)]
-pub(super) struct EdgeOverlayMaterial {
-    ordinary: Handle<StandardMaterial>,
-    pinned: Handle<StandardMaterial>,
-}
-
-impl EdgeOverlayMaterial {
-    fn create_standard_material() -> StandardMaterial {
-        StandardMaterial {
-            base_color: Color::srgba(0.12, 0.80, 1.0, BASE_EDGE_OVERLAY_ALPHA),
-            unlit: true,
-            alpha_mode: AlphaMode::Blend,
-            cull_mode: None,
-            // Metal rejects depth bias for the generated LineList topology.
-            depth_bias: 0.0,
-            ..default()
-        }
-    }
-
-    fn new(materials: &mut Assets<StandardMaterial>) -> Self {
-        Self {
-            ordinary: materials.add(Self::create_standard_material()),
-            pinned: materials.add(Self::create_standard_material()),
-        }
-    }
-}
-
-/// Marks a child or managed entity as part of the cached edge presentation pass.
-#[derive(Component, Debug)]
-pub(crate) struct EdgeOverlay {
-    source_mesh: AssetId<Mesh>,
-}
-
-impl EdgeOverlay {
-    pub(super) const fn new(source_mesh: AssetId<Mesh>) -> Self {
-        Self { source_mesh }
-    }
-
-    pub(super) fn set_source_mesh(&mut self, source_mesh: AssetId<Mesh>) {
-        self.source_mesh = source_mesh;
-    }
-}
-
-pub(super) fn init_edge_overlay_material(
-    mut commands: Commands,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    existing: Option<Res<EdgeOverlayMaterial>>,
-) {
-    if existing.is_some() {
-        return;
-    }
-
-    commands.insert_resource(EdgeOverlayMaterial::new(&mut materials));
-}
-
 type SourceFilter = Or<(
     With<UsdPrimRef>,
     With<UsdPrototypePart>,
     With<UsdMeshSubsetPart>,
 )>;
+
+type DeformationFlags<'a> = (
+    Has<SkinnedMesh>,
+    Has<ExtendedSkinMesh>,
+    Has<MeshMorphWeights>,
+    Has<CpuDeformBinding>,
+    Has<UsdMeshSubsetPart>,
+    Option<&'a ChildOf>,
+);
+
+fn is_dynamically_deformed(
+    (
+        has_skinned,
+        has_extended_skin,
+        has_morph_weights,
+        has_cpu_deform,
+        has_subset_part,
+        child_of,
+    ): (bool, bool, bool, bool, bool, Option<&ChildOf>),
+    cpu_deform_parents: &Query<(), With<CpuDeformBinding>>,
+) -> bool {
+    has_skinned
+        || has_extended_skin
+        || has_morph_weights
+        || has_cpu_deform
+        || (has_subset_part && child_of.is_some_and(|parent| cpu_deform_parents.contains(parent.0)))
+}
 
 type SourceQueryItem<'a> = (
     Entity,
@@ -144,37 +122,7 @@ type SourceQueryItem<'a> = (
         Option<Ref<'a, ViewVisibility>>,
         Has<NoCpuCulling>,
     ),
-);
-
-type PerEntityOverlayQueryItem<'a> = (
-    Entity,
-    &'a mut EdgeOverlay,
-    &'a mut Mesh3d,
-    &'a mut MeshMaterial3d<StandardMaterial>,
-    &'a mut Visibility,
-    Option<&'a ChildOf>,
-);
-
-type PerEntityOverlayFilter = (
-    Without<UsdPrimRef>,
-    Without<UsdPrototypePart>,
-    Without<UsdMeshSubsetPart>,
-    Without<GroupedEdgeOutline>,
-);
-
-type GroupedOutlineQueryItem<'a> = (
-    Entity,
-    &'a mut EdgeOverlay,
-    &'a mut Mesh3d,
-    &'a mut MeshMaterial3d<StandardMaterial>,
-    &'a mut Visibility,
-);
-
-type GroupedOutlineFilter = (
-    With<GroupedEdgeOutline>,
-    Without<UsdPrimRef>,
-    Without<UsdPrototypePart>,
-    Without<UsdMeshSubsetPart>,
+    DeformationFlags<'a>,
 );
 
 #[derive(SystemParam)]
@@ -212,7 +160,7 @@ pub(super) struct EdgeSyncQueries<'w, 's> {
     changed_visibility_or_bounds: Query<
         'w,
         's,
-        Entity,
+        DeformationFlags<'static>,
         (
             SourceFilter,
             With<Mesh3d>,
@@ -255,6 +203,26 @@ pub(super) struct EdgeSyncQueries<'w, 's> {
     grouped_outlines: Query<'w, 's, GroupedOutlineQueryItem<'static>, GroupedOutlineFilter>,
 }
 
+#[derive(SystemParam)]
+pub(super) struct DeformationQueries<'w, 's> {
+    added_deformation: Query<
+        'w,
+        's,
+        (Entity, Option<&'static Children>, Has<CpuDeformBinding>),
+        Or<(
+            Added<SkinnedMesh>,
+            Added<ExtendedSkinMesh>,
+            Added<MeshMorphWeights>,
+            Added<CpuDeformBinding>,
+        )>,
+    >,
+    cpu_deform_parents: Query<'w, 's, (), With<CpuDeformBinding>>,
+    removed_skinned: RemovedComponents<'w, 's, SkinnedMesh>,
+    removed_extended_skin: RemovedComponents<'w, 's, ExtendedSkinMesh>,
+    removed_morph_weights: RemovedComponents<'w, 's, MeshMorphWeights>,
+    removed_cpu_deform: RemovedComponents<'w, 's, CpuDeformBinding>,
+}
+
 struct PreparedSource<'a> {
     entity: Entity,
     source_mesh_id: AssetId<Mesh>,
@@ -268,10 +236,11 @@ struct PreparedSource<'a> {
 }
 
 /// Synchronizes the independent edge pass on renderer-config, mesh, camera,
-/// visibility, budget-scale, hover, or selection changes.
+/// visibility, budget-scale, hover, selection, or deformation changes.
 pub(super) fn sync_edge_overlays(
     mut res: EdgeSyncResources,
     mut queries: EdgeSyncQueries,
+    mut deformation: DeformationQueries,
     mut commands: Commands,
 ) {
     let Some(material) = res.material.as_deref().cloned() else {
@@ -309,21 +278,45 @@ pub(super) fn sync_edge_overlays(
             .is_some_and(|section| section.enabled && section.visible)
         || res.crop.as_ref().is_some_and(|crop| crop.enabled());
 
-    let mode = if clip_active {
-        EdgeOverlayMode::Disabled
-    } else if res.toggles.renderer.edges {
-        EdgeOverlayMode::Wireframe
-    } else if res.toggles.renderer.feature_edges {
-        EdgeOverlayMode::Feature {
-            crease_angle_deg: res.toggles.renderer.feature_edge_crease_angle_deg,
-        }
-    } else {
-        EdgeOverlayMode::Disabled
-    };
+    let mode = resolve_edge_overlay_mode(clip_active, &res.toggles.renderer);
+    let exclude_deformed = matches!(mode, EdgeOverlayMode::Feature { .. });
 
     let enabled = mode != EdgeOverlayMode::Disabled;
     res.stats.enabled = enabled;
-    res.stats.feature_edges_active = matches!(mode, EdgeOverlayMode::Feature { .. });
+    res.stats.feature_edges_active = exclude_deformed;
+
+    let mut existing_entity_became_deformed = false;
+    if exclude_deformed {
+        let is_tracked_or_has_overlay = |candidate: Entity| {
+            res.cache.entity_meshes.contains_key(&candidate)
+                || queries
+                    .source_children
+                    .get(candidate)
+                    .is_ok_and(|children| {
+                        children
+                            .iter()
+                            .any(|child| queries.overlays.get(child).is_ok())
+                    })
+        };
+        for (entity, children, has_cpu_deform) in &deformation.added_deformation {
+            if is_tracked_or_has_overlay(entity)
+                || (has_cpu_deform
+                    && children
+                        .is_some_and(|children| children.iter().any(is_tracked_or_has_overlay)))
+            {
+                existing_entity_became_deformed = true;
+                break;
+            }
+        }
+    }
+    let removed_skinned = deformation.removed_skinned.read().count() > 0;
+    let removed_extended_skin = deformation.removed_extended_skin.read().count() > 0;
+    let removed_morph_weights = deformation.removed_morph_weights.read().count() > 0;
+    let removed_cpu_deform = deformation.removed_cpu_deform.read().count() > 0;
+    let deformation_removed =
+        removed_skinned || removed_extended_skin || removed_morph_weights || removed_cpu_deform;
+    let deformation_changed =
+        exclude_deformed && (existing_entity_became_deformed || deformation_removed);
 
     let mut any_removed = false;
     for source in queries.removed_meshes.read() {
@@ -387,8 +380,10 @@ pub(super) fn sync_edge_overlays(
     };
     let camera_changed = budget_active
         && res.cache.last_camera_signature.as_ref() != Some(&active_cameras.signature);
-    let visibility_or_bounds_changed =
-        budget_active && !queries.changed_visibility_or_bounds.is_empty();
+    let visibility_or_bounds_changed = budget_active
+        && queries.changed_visibility_or_bounds.iter().any(|flags| {
+            !(exclude_deformed && is_dynamically_deformed(flags, &deformation.cpu_deform_parents))
+        });
 
     let active_variant = match mode {
         EdgeOverlayMode::Disabled => None,
@@ -409,6 +404,7 @@ pub(super) fn sync_edge_overlays(
         let mut full_pass = mode_changed
             || any_removed
             || any_asset_invalidated
+            || deformation_changed
             || (budget_active
                 && (budget_scale_changed
                     || pinning_changed
@@ -420,13 +416,16 @@ pub(super) fn sync_edge_overlays(
                 > res.cache.budget.effective_cap(effective_scale);
 
         if !full_pass && mesh_changed {
-            let any_source_view_visible =
-                queries
-                    .sources
-                    .iter()
-                    .any(|(_, _, _, _, _, _, _, (_, _, view_vis, _))| {
-                        view_vis.as_ref().is_some_and(|v| v.get())
-                    });
+            let any_source_view_visible = queries.sources.iter().any(
+                |(_, _, _, _, _, _, _, (_, _, view_vis, _), deformation_flags)| {
+                    !(exclude_deformed
+                        && is_dynamically_deformed(
+                            deformation_flags,
+                            &deformation.cpu_deform_parents,
+                        ))
+                        && view_vis.as_ref().is_some_and(|v| v.get())
+                },
+            );
             let mut incremental = Vec::new();
             for entity in &queries.changed_sources {
                 let Ok((
@@ -438,10 +437,16 @@ pub(super) fn sync_edge_overlays(
                     entity_material,
                     (local_aabb, global_transform, local_transform),
                     (visibility, inherited_visibility, view_visibility, has_no_cpu_culling),
+                    deformation_flags,
                 )) = queries.sources.get(entity)
                 else {
                     continue;
                 };
+                if exclude_deformed
+                    && is_dynamically_deformed(deformation_flags, &deformation.cpu_deform_parents)
+                {
+                    continue;
+                }
                 let mesh_id = mesh.0.id();
                 // Ignore deferred `AssetEvent::Added` notifications for meshes
                 // already bound and cached on an earlier frame.
@@ -623,7 +628,14 @@ pub(super) fn sync_edge_overlays(
 
             let mut live_entities = HashSet::new();
             let mut any_source_view_visible = false;
-            for (entity, mesh, _, _, _, _, _, (_, _, view_vis, _)) in &queries.sources {
+            for (entity, mesh, _, _, _, _, _, (_, _, view_vis, _), deformation_flags) in
+                &queries.sources
+            {
+                if exclude_deformed
+                    && is_dynamically_deformed(deformation_flags, &deformation.cpu_deform_parents)
+                {
+                    continue;
+                }
                 live_entities.insert(entity);
                 res.cache.bind_consumer(entity, mesh.0.id());
                 if view_vis.as_ref().is_some_and(|v| v.get()) {
@@ -632,11 +644,14 @@ pub(super) fn sync_edge_overlays(
             }
             res.cache.reconcile_consumers(&live_entities);
 
-            // Despawn any orphaned per-entity overlays whose parent lost USD source markers.
-            for (overlay_entity, _, _, _, _, parent) in &queries.overlays {
+            // Immediately hide and despawn any orphaned per-entity overlays whose
+            // parent lost USD source markers or became dynamically deformed under
+            // Feature mode.
+            for (overlay_entity, _, _, _, mut visibility, parent) in &mut queries.overlays {
                 if let Some(parent) = parent
                     && !live_entities.contains(&parent.0)
                 {
+                    set_edge_visibility(&mut visibility, Visibility::Hidden);
                     commands.entity(overlay_entity).despawn();
                 }
             }
@@ -652,8 +667,14 @@ pub(super) fn sync_edge_overlays(
                 entity_material,
                 (local_aabb, global_transform, local_transform),
                 (visibility, inherited_visibility, view_visibility, has_no_cpu_culling),
+                deformation_flags,
             ) in &queries.sources
             {
+                if exclude_deformed
+                    && is_dynamically_deformed(deformation_flags, &deformation.cpu_deform_parents)
+                {
+                    continue;
+                }
                 let mesh_id = mesh.0.id();
                 let pin_tier = resolve_pin_tier(
                     entity,
@@ -910,122 +931,6 @@ pub(super) fn sync_edge_overlays(
         && counters.configuration_edges_enabled != res.stats.enabled
     {
         counters.configuration_edges_enabled = res.stats.enabled;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_pin_tier(
-    entity: Entity,
-    prim_ref: Option<&UsdPrimRef>,
-    selection_base: Option<&SelectionBaseMaterial>,
-    entity_material: Option<&MeshMaterial3d<StandardMaterial>>,
-    hover_root: Option<Entity>,
-    hovered_anchor: Option<&SceneAnchor>,
-    hover_color_material: Option<&HoverColorMaterial>,
-    selected_projection: Option<&SelectedRenderableProjection>,
-    parents: &Query<(Option<&ChildOf>, Option<&Visibility>), Without<EdgeOverlay>>,
-) -> EdgePinTier {
-    let hovered_by_path = hovered_anchor.is_some_and(|anchor| {
-        prim_ref.is_some_and(|prim| is_prim_path_match(&prim.path, &anchor.prim_path))
-    });
-    let hovered_by_root = hover_root.is_some_and(|root| is_descendant_of(entity, root, parents));
-    let hovered_by_material = hover_color_material
-        .is_some_and(|hover_mat| entity_material.is_some_and(|mat| mat.0 == hover_mat.0));
-    let in_selected_projection =
-        selected_projection.is_some_and(|proj| proj.renderables().contains(&entity));
-    let hovered_by_color_override = selection_base.is_some()
-        && hovered_anchor.is_some()
-        && selected_projection.is_some_and(|proj| proj.generation() > 0 && !in_selected_projection);
-
-    if hovered_by_path || hovered_by_root || hovered_by_material || hovered_by_color_override {
-        EdgePinTier::Hovered
-    } else if in_selected_projection || selection_base.is_some() {
-        EdgePinTier::Selected
-    } else {
-        EdgePinTier::Ordinary
-    }
-}
-
-fn update_edge_material_alpha(
-    materials: &mut Assets<StandardMaterial>,
-    handle: &Handle<StandardMaterial>,
-    fade_alpha: f32,
-) {
-    let Some(mut material) = materials.get_mut(handle) else {
-        return;
-    };
-    let desired_alpha = (BASE_EDGE_OVERLAY_ALPHA * fade_alpha).clamp(0.1, 1.0);
-    let current = material.base_color.to_srgba();
-    if (current.alpha - desired_alpha).abs() > 1.0e-3 {
-        material.base_color = Color::srgba(current.red, current.green, current.blue, desired_alpha);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_one_edge_overlay(
-    commands: &mut Commands,
-    source: Entity,
-    source_mesh_id: AssetId<Mesh>,
-    children: Option<&Children>,
-    edge_handle: Option<Handle<Mesh>>,
-    mesh_assets: &Assets<Mesh>,
-    material: &Handle<StandardMaterial>,
-    overlays: &mut Query<PerEntityOverlayQueryItem<'static>, PerEntityOverlayFilter>,
-) {
-    let existing_child =
-        children.and_then(|children| children.iter().find(|child| overlays.get(*child).is_ok()));
-
-    if mesh_assets.get(source_mesh_id).is_none() {
-        if let Some(child) = existing_child
-            && let Ok((_, _, _, _, mut visibility, _)) = overlays.get_mut(child)
-        {
-            set_edge_visibility(&mut visibility, Visibility::Hidden);
-        }
-        return;
-    }
-
-    if let Some(child) = existing_child {
-        let Ok((_, mut overlay, mut edge_mesh, mut edge_material, mut visibility, _)) =
-            overlays.get_mut(child)
-        else {
-            return;
-        };
-
-        if overlay.source_mesh != source_mesh_id {
-            overlay.source_mesh = source_mesh_id;
-        }
-        if edge_material.0 != *material {
-            edge_material.0 = material.clone();
-        }
-        if let Some(edge_handle) = edge_handle {
-            if edge_mesh.0 != edge_handle {
-                edge_mesh.0 = edge_handle;
-            }
-            set_edge_visibility(&mut visibility, Visibility::Inherited);
-        } else {
-            set_edge_visibility(&mut visibility, Visibility::Hidden);
-        }
-        return;
-    }
-
-    let Some(edge_handle) = edge_handle else {
-        return;
-    };
-
-    commands.entity(source).with_children(|parent| {
-        parent.spawn((
-            EdgeOverlay::new(source_mesh_id),
-            Mesh3d(edge_handle),
-            MeshMaterial3d(material.clone()),
-            bevy::pbr::wireframe::NoWireframe,
-            Visibility::Inherited,
-        ));
-    });
-}
-
-fn set_edge_visibility(visibility: &mut Visibility, desired: Visibility) {
-    if *visibility != desired {
-        *visibility = desired;
     }
 }
 

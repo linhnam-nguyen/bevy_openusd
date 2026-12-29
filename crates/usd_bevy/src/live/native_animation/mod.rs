@@ -48,8 +48,16 @@ pub(super) struct SharedPose {
     pub(super) blend_bindings: Vec<BlendBinding>,
 }
 
-#[derive(bevy::prelude::Component)]
-pub(in crate::live) struct CpuDeformBinding(openusd::sdf::Path);
+/// Marks a USD mesh entity whose [`Mesh3d`](bevy::mesh::Mesh3d) is dynamically
+/// deformed on the CPU per animation sample (for example, non-identity
+/// `geomBindTransform` or CPU skinning/blend-shape fallback).
+///
+/// For multi-material meshes split across
+/// [`UsdMeshSubsetPart`](crate::UsdMeshSubsetPart) children, this component is
+/// attached to the parent `Mesh` entity while `Mesh3d` lives on each subset
+/// child.
+#[derive(bevy::prelude::Component, Debug)]
+pub struct CpuDeformBinding(pub(in crate::live) openusd::sdf::Path);
 
 /// Compact, typed playback targets owned by one visual composition.
 #[derive(Default)]
