@@ -3,6 +3,18 @@ use openusd::usd::Stage;
 
 use crate::read::util::targets_at;
 
+/// Output channel selected from a connected texture shader (such as
+/// `UsdUVTexture.outputs:a` or `outputs:r`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureChannel {
+    R,
+    G,
+    B,
+    A,
+    Rgb,
+    Rgba,
+}
+
 /// Decoded UsdPreviewSurface material. Each channel is `None` (unauthored),
 /// a scalar, or a texture asset path (caller resolves via the AssetServer).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -28,6 +40,8 @@ pub struct ReadPreviewMaterial {
     pub uv_transform: Option<UvTransform>,
     /// Texture shader sampling metadata keyed by surface input name.
     pub texture_wraps: std::collections::BTreeMap<String, [u8; 2]>,
+    /// Connected texture output port keyed by surface input name.
+    pub texture_channels: std::collections::BTreeMap<String, TextureChannel>,
 }
 
 /// A 2D texture-coordinate transform read from a `UsdTransform2d` node:

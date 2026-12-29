@@ -4,16 +4,16 @@ use bevy::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConsumerRecord {
-    material: String,
     dependencies: Vec<String>,
     entity: Entity,
 }
 
-/// Reverse index from actual shading-network prim paths to gprims consuming
-/// the corresponding Material.
+/// Reverse index from actual shading-network and `GeomSubset` prim paths to
+/// gprims consuming the corresponding Material bindings.
 ///
-/// The index is maintained while gprims are projected, so a shader or texture
-/// edit can target only affected consumers instead of scanning every prim.
+/// The index is maintained while gprims are projected, so a shader, texture,
+/// or subset binding edit can target only affected consumers instead of
+/// scanning every prim.
 #[derive(Resource, Default)]
 pub(crate) struct MaterialConsumerIndex {
     by_dependency: HashMap<String, HashSet<String>>,
@@ -21,48 +21,37 @@ pub(crate) struct MaterialConsumerIndex {
 }
 
 impl MaterialConsumerIndex {
-    pub(super) fn update(
-        &mut self,
-        consumer: &str,
-        binding: Option<&str>,
-        dependencies: &[String],
-        entity: Entity,
-    ) {
-        let next = binding.map(|material| {
-            let mut dependencies = dependencies.to_vec();
-            if !dependencies.iter().any(|path| path == material) {
-                dependencies.push(material.to_owned());
-                dependencies.sort_unstable();
-            }
-            (material.to_owned(), dependencies)
-        });
-        if self.by_consumer.get(consumer).is_some_and(|current| {
-            next.as_ref().is_some_and(|(material, dependencies)| {
-                current.material == *material && current.dependencies == *dependencies
-            })
-        }) {
+    pub(super) fn update(&mut self, consumer: &str, mut dependencies: Vec<String>, entity: Entity) {
+        dependencies.sort_unstable();
+        dependencies.dedup();
+        if dependencies.is_empty() {
+            self.remove_consumer(consumer);
+            return;
+        }
+        if self
+            .by_consumer
+            .get(consumer)
+            .is_some_and(|current| current.dependencies == dependencies)
+        {
             if let Some(current) = self.by_consumer.get_mut(consumer) {
                 current.entity = entity;
             }
             return;
         }
         self.remove_consumer(consumer);
-        if let Some((material, dependencies)) = next {
-            for dependency in &dependencies {
-                self.by_dependency
-                    .entry(dependency.clone())
-                    .or_default()
-                    .insert(consumer.to_owned());
-            }
-            self.by_consumer.insert(
-                consumer.to_owned(),
-                ConsumerRecord {
-                    material,
-                    dependencies,
-                    entity,
-                },
-            );
+        for dependency in &dependencies {
+            self.by_dependency
+                .entry(dependency.clone())
+                .or_default()
+                .insert(consumer.to_owned());
         }
+        self.by_consumer.insert(
+            consumer.to_owned(),
+            ConsumerRecord {
+                dependencies,
+                entity,
+            },
+        );
     }
 
     pub(crate) fn remove_consumer(&mut self, consumer: &str) {
@@ -74,7 +63,7 @@ impl MaterialConsumerIndex {
         }
     }
 
-    pub(super) fn consumer_entities_for(&self, changed_path: &str) -> Vec<(String, Entity)> {
+    pub(crate) fn consumer_entities_for(&self, changed_path: &str) -> Vec<(String, Entity)> {
         self.by_dependency
             .get(changed_path)
             .into_iter()

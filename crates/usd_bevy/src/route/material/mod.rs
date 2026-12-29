@@ -12,6 +12,7 @@ mod material_cache;
 mod provenance;
 mod sampling;
 mod texture_cache;
+mod texture_compose;
 
 pub use archive::archive_paths_for_stage;
 pub use builder::MaterialRoute;

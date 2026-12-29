@@ -46,17 +46,30 @@ pub(crate) fn note_hierarchy_metadata_revision(world: &mut World, revision: u64)
     hierarchy::note_metadata_revision(world, revision);
 }
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use super::ProjectionSeed;
 use super::cache::{
     ProjectionCache, intern_mesh, intern_mesh_profiled, lookup_source_mesh, remember_source_mesh,
 };
-use super::cache_key::source_mesh_key;
+use super::cache_key::{source_mesh_key, source_mesh_subset_key};
+use super::geom_subset::{
+    MeshSubsetPartPlan, MeshSubsetPlan, despawn_subset_part_children,
+    mesh_has_geom_subset_children, plan_mesh_subsets, remove_parent_renderable,
+    strip_skinning_components, subset_local_extent, subset_part_children,
+};
 use super::profile::{GeometryProfile, hash_prim_path, record_mesh_sample};
-use super::{DisplayPurposes, PrimRoute, RouteCtx, track_mesh_projection};
+use super::{
+    DisplayPurposes, PrimRoute, RouteCtx, remove_mesh_projection_consumer, track_mesh_projection,
+};
 use crate::live::{PerformanceCounters, ProgressiveProjectionState};
 use crate::read::geom::{
-    VisibilityState, read_effective_purpose, read_mesh, read_mesh_extent, read_visibility_at,
+    ReadMesh, VisibilityState, read_effective_purpose, read_mesh, read_mesh_extent,
+    read_visibility_at,
 };
+
+pub use super::geom_subset::UsdMeshSubsetPart;
 
 /// The prim's effective (inherited) USD `purpose`: `"default"`, `"render"`,
 /// `"proxy"`, or `"guide"`. Carried so gameplay/UI can query or re-filter it.
@@ -165,7 +178,10 @@ pub(crate) fn deferred_mesh_supported(ctx: &RouteCtx) -> bool {
     let Ok(prim) = ctx.stage.prim(ctx.path.clone()) else {
         return false;
     };
-    if !matches!(prim.is_instance_proxy(), Ok(false)) || !matches!(prim.is_instance(), Ok(false)) {
+    if !matches!(prim.is_instance_proxy(), Ok(false))
+        || !matches!(prim.is_instance(), Ok(false))
+        || mesh_has_geom_subset_children(ctx.stage, ctx.path)
+    {
         return false;
     }
     let mut path = Some(ctx.path.clone());
@@ -289,11 +305,20 @@ impl MeshRoute {
             );
             return false;
         }
-        if let Some(seed) = world
-            .get_resource_mut::<ProjectionSeed>()
-            .and_then(|mut seeds| seeds.take_mesh(ctx.prim_str()))
+        let has_geom_subsets = mesh_has_geom_subset_children(ctx.stage, ctx.path);
+        if !has_geom_subsets
+            && let Some(seed) = world
+                .get_resource_mut::<ProjectionSeed>()
+                .and_then(|mut seeds| seeds.take_mesh(ctx.prim_str()))
             && world.resource::<Assets<Mesh>>().contains(&seed.handle)
         {
+            despawn_subset_part_children(world, entity);
+            if world
+                .get::<Mesh3d>(entity)
+                .is_some_and(|m| m.0 != seed.handle)
+            {
+                strip_skinning_components(world, entity);
+            }
             let material = super::material::needs_placeholder_material(world, entity)
                 .then(|| super::fallback_material(world));
             let attached = if let Ok(mut e) = world.get_entity_mut(entity) {
@@ -335,6 +360,16 @@ impl MeshRoute {
         let Ok(Some(read)) = read_result else {
             return false;
         };
+        if has_geom_subsets
+            && let MeshSubsetPlan::Split { parts, .. } =
+                plan_mesh_subsets(ctx.stage, ctx.path, &read)
+        {
+            if let Some(mut seeds) = world.get_resource_mut::<ProjectionSeed>() {
+                let _ = seeds.take_mesh(ctx.prim_str());
+            }
+            return attach_split_mesh(ctx, world, entity, &read, &parts);
+        }
+        despawn_subset_part_children(world, entity);
         bevy::log::trace!(
             target: "usd_bevy::route::geom",
             "{}: mesh {} points -> Mesh3d",
@@ -388,9 +423,14 @@ impl MeshRoute {
                 source_cache_hit,
             );
         }
+        if world
+            .get::<Mesh3d>(entity)
+            .is_some_and(|m| m.0 != mesh_handle)
+        {
+            strip_skinning_components(world, entity);
+        }
         let material = super::material::needs_placeholder_material(world, entity)
             .then(|| super::fallback_material(world));
-        let mesh_handle = mesh_handle;
         let attached = if let Ok(mut e) = world.get_entity_mut(entity) {
             if let Some([min, max]) = read.extent {
                 e.insert(UsdLocalExtent { min, max });
@@ -410,6 +450,109 @@ impl MeshRoute {
         }
         attached
     }
+}
+
+fn attach_split_mesh(
+    ctx: &RouteCtx,
+    world: &mut World,
+    mesh_entity: Entity,
+    read: &ReadMesh,
+    parts: &[MeshSubsetPartPlan],
+) -> bool {
+    remove_parent_renderable(world, mesh_entity);
+    if let Ok(mut parent) = world.get_entity_mut(mesh_entity) {
+        if let Some([min, max]) = read.extent {
+            parent.insert(UsdLocalExtent { min, max });
+        } else {
+            parent.remove::<UsdLocalExtent>();
+        }
+    }
+
+    let mut previous: HashMap<Option<Arc<str>>, Entity> = subset_part_children(world, mesh_entity)
+        .into_iter()
+        .filter_map(|child| {
+            let key = world.get::<UsdMeshSubsetPart>(child)?.subset_path.clone();
+            Some((key, child))
+        })
+        .collect();
+
+    let mesh_path: Arc<str> = Arc::from(ctx.prim_str());
+    let mut attached_any = false;
+    for part in parts {
+        let subset_key: Option<Arc<str>> = part
+            .subset_path
+            .as_ref()
+            .map(|path| Arc::from(path.as_str()));
+        let part_entity = previous.remove(&subset_key).unwrap_or_else(|| {
+            world
+                .spawn((
+                    Transform::IDENTITY,
+                    Visibility::Inherited,
+                    ChildOf(mesh_entity),
+                ))
+                .id()
+        });
+
+        let source_key = world
+            .get_resource::<ProjectionCache>()
+            .and_then(|_| source_mesh_subset_key(read, &part.face_indices));
+        let source_hit = source_key
+            .as_ref()
+            .and_then(|key| lookup_source_mesh(world, key));
+        let mesh_handle = if let Some(handle) = source_hit {
+            if let Some(mut state) = world.get_resource_mut::<ProgressiveProjectionState>() {
+                state.record_source_mesh_cache_hit();
+            }
+            handle
+        } else {
+            if let Some(mut counters) = world.get_resource_mut::<PerformanceCounters>() {
+                counters.animation_mesh_allocations(1);
+            }
+            let mesh = crate::mesh::mesh_from_usd_subset(read, Some(&part.face_indices));
+            let handle = intern_mesh(world, mesh);
+            if let Some(key) = source_key {
+                remember_source_mesh(world, key, handle.clone());
+            }
+            handle
+        };
+
+        if world
+            .get::<Mesh3d>(part_entity)
+            .is_some_and(|m| m.0 != mesh_handle)
+        {
+            strip_skinning_components(world, part_entity);
+        }
+        let local_extent = subset_local_extent(read, &part.face_indices)
+            .or_else(|| read.extent.map(|[min, max]| (min, max)));
+        let placeholder = super::material::needs_placeholder_material(world, part_entity)
+            .then(|| super::fallback_material(world));
+        let marker = UsdMeshSubsetPart {
+            mesh_path: Arc::clone(&mesh_path),
+            subset_path: subset_key,
+            face_indices: Arc::from(part.face_indices.as_slice()),
+        };
+
+        if let Ok(mut child) = world.get_entity_mut(part_entity) {
+            child.insert((marker, Mesh3d(mesh_handle.clone())));
+            child.remove::<bevy::camera::primitives::Aabb>();
+            if let Some((min, max)) = local_extent {
+                child.insert(UsdLocalExtent { min, max });
+            } else {
+                child.remove::<UsdLocalExtent>();
+            }
+            if let Some(material) = placeholder {
+                child.insert(MeshMaterial3d(material));
+            }
+            attached_any = true;
+        }
+        track_mesh_projection(world, part_entity, &mesh_handle);
+    }
+
+    for stale in previous.into_values() {
+        remove_mesh_projection_consumer(world, stale);
+        world.despawn(stale);
+    }
+    attached_any
 }
 
 impl PrimRoute for MeshRoute {

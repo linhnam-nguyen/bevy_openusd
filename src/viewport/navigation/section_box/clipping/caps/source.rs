@@ -17,12 +17,12 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::instancer::UsdPrototypePart;
 use usd_bevy::route::{
     material::ProjectedSourceMaterial,
     volume::{VolumeRelation, classify_box},
 };
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 use viewport_protocol::RenderMode;
 
 // Opt-in local qualification; never advertise this as an accepted capability.
@@ -81,6 +81,7 @@ pub(super) fn collect_caps(
             Without<MeshMorphWeights>,
             Without<GeneratedLodSource>,
             Without<UsdPrototypePart>,
+            Without<UsdMeshSubsetPart>,
         ),
     >,
     mut cache: Local<HashMap<AssetId<Mesh>, Option<Arc<ClosedGeometry>>>>,

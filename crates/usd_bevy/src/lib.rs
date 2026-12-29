@@ -45,7 +45,7 @@ pub use route::audio::UsdSpatialAudio;
 pub use route::camera::{Projection, UsdCamera};
 pub use route::coverage::UsdProcedural;
 pub use route::curves::CurvesRoute;
-pub use route::geom::{UsdDisplayName, UsdKind, UsdLocalExtent, UsdPurpose};
+pub use route::geom::{UsdDisplayName, UsdKind, UsdLocalExtent, UsdMeshSubsetPart, UsdPurpose};
 pub use route::instancer::{
     PointInstancerSelection, PointInstancerStats, UsdInstanceId, UsdPointOccurrence,
 };

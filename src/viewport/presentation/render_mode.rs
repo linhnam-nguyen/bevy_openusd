@@ -9,9 +9,9 @@ use std::collections::HashSet;
 use super::material::SurfaceVariants;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::instancer::UsdPrototypePart;
 use usd_bevy::route::material::ProjectedSourceMaterial;
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 use viewport_protocol::RenderMode;
 
 use super::{DisplayToggles, ProductMaterialOverride};
@@ -81,7 +81,11 @@ pub(super) fn apply_render_mode(
                 Option<&mut OriginalRenderMaterial>,
                 Option<&mut SelectionBaseMaterial>,
             ),
-            Or<(With<UsdPrimRef>, With<UsdPrototypePart>)>,
+            Or<(
+                With<UsdPrimRef>,
+                With<UsdPrototypePart>,
+                With<UsdMeshSubsetPart>,
+            )>,
         >,
         Query<
             (
@@ -91,10 +95,15 @@ pub(super) fn apply_render_mode(
                 Option<&mut SelectionBaseMaterial>,
             ),
             (
-                Or<(With<UsdPrimRef>, With<UsdPrototypePart>)>,
+                Or<(
+                    With<UsdPrimRef>,
+                    With<UsdPrototypePart>,
+                    With<UsdMeshSubsetPart>,
+                )>,
                 Or<(
                     Added<UsdPrimRef>,
                     Added<UsdPrototypePart>,
+                    Added<UsdMeshSubsetPart>,
                     Changed<MeshMaterial3d<StandardMaterial>>,
                 )>,
             ),
@@ -199,7 +208,11 @@ fn apply_render_mode_core(
                 Option<&mut OriginalRenderMaterial>,
                 Option<&mut SelectionBaseMaterial>,
             ),
-            Or<(With<UsdPrimRef>, With<UsdPrototypePart>)>,
+            Or<(
+                With<UsdPrimRef>,
+                With<UsdPrototypePart>,
+                With<UsdMeshSubsetPart>,
+            )>,
         >,
         Query<
             (
@@ -209,10 +222,15 @@ fn apply_render_mode_core(
                 Option<&mut SelectionBaseMaterial>,
             ),
             (
-                Or<(With<UsdPrimRef>, With<UsdPrototypePart>)>,
+                Or<(
+                    With<UsdPrimRef>,
+                    With<UsdPrototypePart>,
+                    With<UsdMeshSubsetPart>,
+                )>,
                 Or<(
                     Added<UsdPrimRef>,
                     Added<UsdPrototypePart>,
+                    Added<UsdMeshSubsetPart>,
                     Changed<MeshMaterial3d<StandardMaterial>>,
                 )>,
             ),

@@ -25,6 +25,7 @@ pub mod curves;
 pub mod dome;
 mod fallback_material;
 pub mod geom;
+pub(crate) mod geom_subset;
 pub mod gpu_instancing;
 pub mod instancer;
 pub mod instancer_dependency;
@@ -380,15 +381,23 @@ pub(crate) fn track_mesh_projection(world: &mut World, entity: Entity, mesh: &Ha
     }
 }
 
-/// Remove an entity from the projection dirty state and mesh consumer index.
+/// Remove an entity (and any generated subset parts) from the projection dirty
+/// state and mesh consumer index.
 pub(crate) fn remove_mesh_projection_consumer(world: &mut World, entity: Entity) {
+    let subset_children = geom_subset::subset_part_children(world, entity);
     if let Some(mut dirty) = world.get_resource_mut::<projection_dirty::RenderProjectionDirtySet>()
     {
         dirty.remove(entity);
+        for child in &subset_children {
+            dirty.remove(*child);
+        }
     }
     if let Some(mut consumers) =
         world.get_resource_mut::<projection_dirty::MeshProjectionConsumers>()
     {
         consumers.remove(entity);
+        for child in &subset_children {
+            consumers.remove(*child);
+        }
     }
 }

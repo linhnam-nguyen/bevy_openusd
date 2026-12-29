@@ -12,7 +12,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy::prelude::*;
 use usd_bevy::route::{gpu_instancing::UsdInstancedDraw, instancer::UsdPrototypePart};
-use usd_bevy::{UsdLocalExtent, UsdPointOccurrence};
+use usd_bevy::{UsdLocalExtent, UsdMeshSubsetPart, UsdPointOccurrence};
 use viewport_protocol::SceneAnchor;
 
 use crate::viewport::navigation::selection::{
@@ -177,6 +177,7 @@ pub(crate) struct ContextualRepresentationChanges<'w, 's> {
             Added<UsdPointOccurrence>,
             Added<UsdInstancedDraw>,
             Added<UsdPrototypePart>,
+            Added<UsdMeshSubsetPart>,
         )>,
     >,
     removed_lod: RemovedComponents<'w, 's, GeneratedLodSource>,
@@ -185,6 +186,7 @@ pub(crate) struct ContextualRepresentationChanges<'w, 's> {
     removed_point_occurrence: RemovedComponents<'w, 's, UsdPointOccurrence>,
     removed_instanced_draw: RemovedComponents<'w, 's, UsdInstancedDraw>,
     removed_prototype_part: RemovedComponents<'w, 's, UsdPrototypePart>,
+    removed_subset_part: RemovedComponents<'w, 's, UsdMeshSubsetPart>,
 }
 
 impl ContextualRepresentationChanges<'_, '_> {
@@ -196,6 +198,7 @@ impl ContextualRepresentationChanges<'_, '_> {
         let removed_point = self.removed_point_occurrence.read().count() > 0;
         let removed_instanced = self.removed_instanced_draw.read().count() > 0;
         let removed_prototype = self.removed_prototype_part.read().count() > 0;
+        let removed_subset = self.removed_subset_part.read().count() > 0;
         removed_mesh
             || !self.added_meshes.is_empty()
             || !self.added_unsupported.is_empty()
@@ -205,6 +208,7 @@ impl ContextualRepresentationChanges<'_, '_> {
             || removed_point
             || removed_instanced
             || removed_prototype
+            || removed_subset
     }
 }
 

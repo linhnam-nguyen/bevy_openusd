@@ -94,10 +94,12 @@ pub(crate) struct RectangleSources<'w, 's> {
             Option<&'static RenderLayers>,
             Has<usd_bevy::UsdPrimRef>,
             Has<usd_bevy::route::instancer::UsdPrototypePart>,
+            Has<usd_bevy::UsdMeshSubsetPart>,
         ),
         Or<(
             With<usd_bevy::UsdPrimRef>,
             With<usd_bevy::route::instancer::UsdPrototypePart>,
+            With<usd_bevy::UsdMeshSubsetPart>,
             With<crate::viewport::rendering::residency::SceneResidencyOccurrence>,
             With<GeneratedLodSource>,
         )>,
@@ -270,8 +272,19 @@ impl RectangleSources<'_, '_> {
         let mut work = CoverageWork::default();
         let mut assets = HashMap::new();
         let mut packed_assets = HashMap::new();
-        for (entity, mesh, global, visible, full, skinned, morph, entity_layers, prim, prototype) in
-            &self.renderables
+        for (
+            entity,
+            mesh,
+            global,
+            visible,
+            full,
+            skinned,
+            morph,
+            entity_layers,
+            prim,
+            prototype,
+            subset_part,
+        ) in &self.renderables
         {
             if !visible.get()
                 || clip.is_some_and(|clip| clip.is_excluded(entity))
@@ -298,6 +311,7 @@ impl RectangleSources<'_, '_> {
             if clip.is_some_and(SectionClipProjectionState::active_volumes)
                 && !prim
                 && !prototype
+                && !subset_part
                 && full.is_none()
             {
                 return Err(RectangleError::UnsupportedClipping);

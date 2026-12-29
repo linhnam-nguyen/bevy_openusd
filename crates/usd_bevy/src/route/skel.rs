@@ -54,6 +54,26 @@ impl PrimRoute for SkinRoute {
         // Skinning invalidates authored normals; drop them so the mesh builder
         // recomputes flat normals from the deformed positions.
         read.normals = None;
+        let subset_parts = super::geom_subset::subset_part_children(world, entity);
+        if !subset_parts.is_empty() {
+            for part_entity in subset_parts {
+                let Some(faces) = world
+                    .get::<super::geom_subset::UsdMeshSubsetPart>(part_entity)
+                    .map(|part| part.face_indices.clone())
+                else {
+                    continue;
+                };
+                let mesh = crate::mesh::mesh_from_usd_subset(&read, Some(&faces));
+                let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
+                track_mesh_projection(world, part_entity, &handle);
+                if let Some(mut m) = world.get_mut::<Mesh3d>(part_entity) {
+                    m.0 = handle;
+                } else if let Ok(mut e) = world.get_entity_mut(part_entity) {
+                    e.insert(Mesh3d(handle));
+                }
+            }
+            return;
+        }
         let (mesh, build_metrics) = if profile_enabled {
             crate::mesh::mesh_from_usd_profiled(&read)
         } else {

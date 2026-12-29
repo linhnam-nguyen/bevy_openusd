@@ -10,7 +10,9 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, WgpuFeatures};
 use bevy::render::renderer::RenderDevice;
 
-use super::archive::{ArchiveIndex, read_texture_bytes};
+use crate::read::shade::TextureChannel;
+
+use super::archive::{ArchiveIndex, ArchiveLookupStats, read_texture_bytes};
 
 /// Counters collected by [`UsdTextureCache`] so texture-cache changes can be
 /// based on observed hit/miss and loading behavior.
@@ -59,10 +61,76 @@ impl TextureCacheKey {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum DerivedTextureKey {
+    BaseColorOpacity {
+        diffuse_path: Option<String>,
+        opacity_path: String,
+        opacity_channel: Option<TextureChannel>,
+        wrap: [u8; 2],
+    },
+    MetallicRoughness {
+        roughness_path: Option<String>,
+        roughness_channel: Option<TextureChannel>,
+        metallic_path: Option<String>,
+        metallic_channel: Option<TextureChannel>,
+        wrap: [u8; 2],
+    },
+    SingleChannelSwizzle {
+        path: String,
+        channel: TextureChannel,
+        wrap: [u8; 2],
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct DerivedTextureEntry {
+    pub(super) handle: Handle<Image>,
+    pub(super) channel_flags: [bool; 2],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TextureDeviceConstraints {
+    pub(super) border_supported: bool,
+    pub(super) max_extent: Option<u32>,
+}
+
+impl TextureDeviceConstraints {
+    pub(super) fn is_compatible(&self, image: &Image, wrap: [u8; 2]) -> bool {
+        let size = image.texture_descriptor.size;
+        if self
+            .max_extent
+            .is_some_and(|max| size.width > max || size.height > max)
+        {
+            return false;
+        }
+        let black_axes = wrap.map(|mode| mode == 3);
+        use bevy::image::{ImageAddressMode, ImageSampler};
+        let ImageSampler::Descriptor(sampler) = &image.sampler else {
+            return !black_axes.contains(&true);
+        };
+        let actual = [sampler.address_mode_u, sampler.address_mode_v]
+            .map(|mode| mode == ImageAddressMode::ClampToBorder);
+        actual == black_axes.map(|black| black && self.border_supported)
+    }
+}
+
+pub(super) fn device_constraints(world: &World) -> TextureDeviceConstraints {
+    let device = world.get_resource::<RenderDevice>();
+    TextureDeviceConstraints {
+        border_supported: device.is_some_and(|d| {
+            d.features()
+                .contains(WgpuFeatures::ADDRESS_MODE_CLAMP_TO_BORDER)
+        }),
+        max_extent: device.map(|d| d.limits().max_texture_dimension_2d),
+    }
+}
+
 /// Cache of loaded USD textures keyed by authored asset path and color space.
 #[derive(Resource, Default)]
 pub struct UsdTextureCache {
     pub textures: HashMap<TextureCacheKey, Handle<Image>>,
+    pub(super) derived_textures: HashMap<DerivedTextureKey, DerivedTextureEntry>,
     pub archive_paths: Vec<PathBuf>,
     pub(super) archive_indices: HashMap<PathBuf, ArchiveIndex>,
     pub(super) stats: TextureCacheStats,
@@ -138,6 +206,7 @@ impl UsdTextureCache {
 
     pub(crate) fn invalidate_textures(&mut self) {
         self.textures.clear();
+        self.derived_textures.clear();
         self.decoded_images.clear();
         // Encoded reuse and live projected/hydrated materials can outlive the
         // alias generation. Prune metadata by Image lifetime, not Stage lifetime.
@@ -145,6 +214,24 @@ impl UsdTextureCache {
             .context_revision
             .checked_add(1)
             .expect("texture context revision exhausted");
+    }
+
+    pub(super) fn record_archive_stats(&mut self, archive_stats: ArchiveLookupStats) {
+        self.stats.archive_scans += archive_stats.archives_scanned;
+        self.stats.archive_entries_scanned += archive_stats.entries_scanned;
+        self.stats.archive_hits += archive_stats.hits;
+        self.stats.archive_misses += archive_stats.misses;
+        self.stats.archive_index_builds += archive_stats.index_builds;
+        self.stats.archive_index_invalidations += archive_stats.index_invalidations;
+        self.stats.archive_entries_indexed += archive_stats.entries_indexed;
+    }
+
+    pub(super) fn record_decode_call(&mut self) {
+        self.stats.decode_calls += 1;
+    }
+
+    pub(super) fn record_load_failure(&mut self) {
+        self.stats.load_failures += 1;
     }
 
     pub(super) fn archive_indices(&self) -> &HashMap<PathBuf, ArchiveIndex> {
@@ -156,6 +243,47 @@ impl UsdTextureCache {
     }
 }
 
+pub(super) fn intern_decoded_image(
+    world: &mut World,
+    bevy_image: Image,
+    wrap: [u8; 2],
+    normal: bool,
+) -> Handle<Image> {
+    let size = bevy_image.texture_descriptor.size;
+    let format = bevy_image.texture_descriptor.format;
+    let image_key = (
+        wrap,
+        FixedHasher.hash_one((size.width, size.height, format, normal, &bevy_image.data)),
+    );
+    let cached_image = world
+        .get_resource::<UsdTextureCache>()
+        .and_then(|cache| cache.decoded_images.get(&image_key))
+        .filter(|handle| {
+            world
+                .resource::<Assets<Image>>()
+                .get(*handle)
+                .is_some_and(|image| {
+                    image.texture_descriptor == bevy_image.texture_descriptor
+                        && image.asset_usage == bevy_image.asset_usage
+                        && image.sampler == bevy_image.sampler
+                        && image.data == bevy_image.data
+                })
+        })
+        .cloned();
+    let handle =
+        cached_image.unwrap_or_else(|| world.resource_mut::<Assets<Image>>().add(bevy_image));
+
+    let black_axes = wrap.map(|mode| mode == 3);
+    if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
+        if cache.decoded_images.len() >= 256 && !cache.decoded_images.contains_key(&image_key) {
+            cache.decoded_images.clear();
+        }
+        cache.decoded_images.insert(image_key, handle.clone());
+        cache.remember_authored_black_border(&handle, black_axes);
+    }
+    handle
+}
+
 pub(super) fn resolve_sampled_texture(
     world: &mut World,
     path: &str,
@@ -163,30 +291,11 @@ pub(super) fn resolve_sampled_texture(
     normal: bool,
     wrap: [u8; 2],
 ) -> Option<Handle<Image>> {
-    let border_supported = world.get_resource::<RenderDevice>().is_some_and(|device| {
-        device
-            .features()
-            .contains(WgpuFeatures::ADDRESS_MODE_CLAMP_TO_BORDER)
-    });
-    let max_extent = world
-        .get_resource::<RenderDevice>()
-        .map(|device| device.limits().max_texture_dimension_2d);
+    let constraints = device_constraints(world);
     let black_axes = wrap.map(|mode| mode == 3);
     // A previously CPU-warmed image or an image from another device must not
     // bypass the current device's sampler/extent constraints.
-    let compatible = |image: &Image| {
-        let size = image.texture_descriptor.size;
-        if max_extent.is_some_and(|max| size.width > max || size.height > max) {
-            return false;
-        }
-        use bevy::image::{ImageAddressMode, ImageSampler};
-        let ImageSampler::Descriptor(sampler) = &image.sampler else {
-            return !black_axes.contains(&true);
-        };
-        let actual = [sampler.address_mode_u, sampler.address_mode_v]
-            .map(|mode| mode == ImageAddressMode::ClampToBorder);
-        actual == black_axes.map(|black| black && border_supported)
-    };
+    let compatible = |image: &Image| constraints.is_compatible(image, wrap);
     let key = TextureCacheKey::with_normal(path, is_srgb, normal, wrap);
     let cached = world
         .get_resource::<UsdTextureCache>()
@@ -204,7 +313,7 @@ pub(super) fn resolve_sampled_texture(
         world
             .get_resource::<Assets<Image>>()
             .and_then(|images| images.get(handle))
-            .is_some_and(&compatible)
+            .is_some_and(compatible)
     });
     if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
         cache.stats.lookups += 1;
@@ -222,18 +331,12 @@ pub(super) fn resolve_sampled_texture(
 
     let (bytes, archive_stats) = read_texture_bytes(world, path);
     if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
-        cache.stats.archive_scans += archive_stats.archives_scanned;
-        cache.stats.archive_entries_scanned += archive_stats.entries_scanned;
-        cache.stats.archive_hits += archive_stats.hits;
-        cache.stats.archive_misses += archive_stats.misses;
-        cache.stats.archive_index_builds += archive_stats.index_builds;
-        cache.stats.archive_index_invalidations += archive_stats.index_invalidations;
-        cache.stats.archive_entries_indexed += archive_stats.entries_indexed;
+        cache.record_archive_stats(archive_stats);
     }
 
     let Some(bytes) = bytes else {
         if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
-            cache.stats.load_failures += 1;
+            cache.record_load_failure();
         }
         return None;
     };
@@ -258,7 +361,7 @@ pub(super) fn resolve_sampled_texture(
             world
                 .resource::<Assets<Image>>()
                 .get(h)
-                .is_some_and(&compatible)
+                .is_some_and(compatible)
         });
     if let Some(handle) = reused {
         if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
@@ -268,11 +371,11 @@ pub(super) fn resolve_sampled_texture(
         return Some(handle);
     }
     if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
-        cache.stats.decode_calls += 1;
+        cache.record_decode_call();
     }
     let Ok(img) = image::load_from_memory(&source.0) else {
         if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
-            cache.stats.load_failures += 1;
+            cache.record_load_failure();
         }
         return None;
     };
@@ -280,12 +383,15 @@ pub(super) fn resolve_sampled_texture(
     let (width, height) = rgba.dimensions();
     // Source projection is the fallback for rejected derived payloads. Do not
     // submit the same impossible extent to the GPU through the source route.
-    if max_extent.is_some_and(|max| width > max || height > max) {
+    if constraints
+        .max_extent
+        .is_some_and(|max| width > max || height > max)
+    {
         bevy::log::warn!(
             "USD texture {path} ({width}x{height}) exceeds the active device extent; using the existing material fallback"
         );
         if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
-            cache.stats.load_failures += 1;
+            cache.record_load_failure();
         }
         return None;
     }
@@ -309,35 +415,11 @@ pub(super) fn resolve_sampled_texture(
     );
 
     super::sampling::finalize(&mut bevy_image, is_srgb, normal);
-    super::sampling::apply_wrap(&mut bevy_image, wrap, border_supported);
+    super::sampling::apply_wrap(&mut bevy_image, wrap, constraints.border_supported);
     let image_size = bevy_image.data.as_ref().map_or(0, Vec::len);
-    let image_key = (
-        wrap,
-        FixedHasher.hash_one((width, height, format, normal, &bevy_image.data)),
-    );
-    let cached_image = world
-        .get_resource::<UsdTextureCache>()
-        .and_then(|cache| cache.decoded_images.get(&image_key))
-        .filter(|handle| {
-            world
-                .resource::<Assets<Image>>()
-                .get(*handle)
-                .is_some_and(|image| {
-                    image.texture_descriptor == bevy_image.texture_descriptor
-                        && image.asset_usage == bevy_image.asset_usage
-                        && image.sampler == bevy_image.sampler
-                        && image.data == bevy_image.data
-                })
-        })
-        .cloned();
-    let handle =
-        cached_image.unwrap_or_else(|| world.resource_mut::<Assets<Image>>().add(bevy_image));
+    let handle = intern_decoded_image(world, bevy_image, wrap, normal);
 
     if let Some(mut cache) = world.get_resource_mut::<UsdTextureCache>() {
-        if cache.decoded_images.len() >= 256 && !cache.decoded_images.contains_key(&image_key) {
-            cache.decoded_images.clear();
-        }
-        cache.decoded_images.insert(image_key, handle.clone());
         const SOURCE_BUDGET: usize = 128 * 1024 * 1024;
         const IMAGE_BUDGET: usize = 256 * 1024 * 1024;
         if source.0.len() <= SOURCE_BUDGET && image_size <= IMAGE_BUDGET {
@@ -355,7 +437,6 @@ pub(super) fn resolve_sampled_texture(
             }
             cache.encoded.insert(source, handle.clone());
         }
-        cache.remember_authored_black_border(&handle, black_axes);
         cache.textures.insert(key, handle.clone());
     }
 

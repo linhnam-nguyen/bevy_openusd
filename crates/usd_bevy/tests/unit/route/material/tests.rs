@@ -8,7 +8,7 @@ use bevy::render::render_resource::TextureFormat;
 
 use crate::read::shade::ReadPreviewMaterial;
 
-use super::material_cache::intern_material;
+use super::material_cache::intern_material_for_geometry;
 use super::texture_cache::resolve_sampled_texture;
 use super::*;
 
@@ -432,12 +432,27 @@ fn material_binding_cache_reuses_and_invalidates_descriptors() {
         diffuse_color: Some([0.1, 0.8, 0.1]),
         ..Default::default()
     };
-    let first = intern_material(&mut world, "/World/Materials/Shared", &first_descriptor)
-        .expect("first material should be added");
-    let reused = intern_material(&mut world, "/World/Materials/Shared", &first_descriptor)
-        .expect("same material should be reused");
-    let changed = intern_material(&mut world, "/World/Materials/Shared", &changed_descriptor)
-        .expect("changed material should be rebuilt");
+    let first = intern_material_for_geometry(
+        &mut world,
+        "/World/Materials/Shared",
+        &first_descriptor,
+        false,
+    )
+    .expect("first material should be added");
+    let reused = intern_material_for_geometry(
+        &mut world,
+        "/World/Materials/Shared",
+        &first_descriptor,
+        false,
+    )
+    .expect("same material should be reused");
+    let changed = intern_material_for_geometry(
+        &mut world,
+        "/World/Materials/Shared",
+        &changed_descriptor,
+        false,
+    )
+    .expect("changed material should be rebuilt");
 
     assert_eq!(first, reused);
     assert_ne!(first, changed);

@@ -148,15 +148,6 @@ pub(in crate::route) fn intern_material_for_geometry(
     Some(handle)
 }
 
-/// Material for a consumer using the schema's single-sided default.
-pub(in crate::route) fn intern_material(
-    world: &mut World,
-    binding: &str,
-    descriptor: &ReadPreviewMaterial,
-) -> Option<Handle<StandardMaterial>> {
-    intern_material_for_geometry(world, binding, descriptor, false)
-}
-
 /// Remove retired material assets only after no projected mesh references them.
 pub(super) fn cleanup_retired_materials(world: &mut World) {
     let retired = world

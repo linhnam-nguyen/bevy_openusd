@@ -18,7 +18,7 @@ use super::channels::{
     ColourSetter, MATERIALX_STD_SURFACE_CHANNELS, OMNIPBR_CHANNELS, OMNISURFACE_CHANNELS,
     PREVIEW_CHANNELS, ScalarSetter, TextureSetter,
 };
-use super::types::{ReadPreviewMaterial, UvTransform};
+use super::types::{ReadPreviewMaterial, TextureChannel, UvTransform};
 
 /// Read a `Material` prim and return its decoded surface inputs.
 pub fn read_preview_material(
@@ -75,8 +75,8 @@ pub fn read_preview_material(
     }
     for (channel, bind_colour, bind_scalar, bind_texture) in channels {
         let (value, texture) = resolve_channel(stage, material, &shader, channel)?;
-        if let Some((tex, wrap)) = texture {
-            bind_texture(&mut out, tex, wrap);
+        if let Some((tex, wrap, port)) = texture {
+            bind_texture(&mut out, tex, wrap, port);
         }
         match value {
             Some(ResolvedValue::Color3(c)) => bind_colour(&mut out, c),
@@ -283,12 +283,14 @@ enum ResolvedValue {
     Scalar(f32),
 }
 
+type ResolvedTexture = (String, [u8; 2], Option<TextureChannel>);
+
 fn resolve_channel(
     stage: &Stage,
     material: &Path,
     shader: &Path,
     channel: &str,
-) -> anyhow::Result<(Option<ResolvedValue>, Option<(String, [u8; 2])>)> {
+) -> anyhow::Result<(Option<ResolvedValue>, Option<ResolvedTexture>)> {
     let mat_attr = format!("inputs:{channel}");
     let mat_path = material.append_property(&mat_attr)?;
     let (v, t) = resolve_attr_chain(stage, &mat_path)?;
@@ -297,6 +299,20 @@ fn resolve_channel(
     }
     let sh_path = shader.append_property(&mat_attr)?;
     resolve_attr_chain(stage, &sh_path)
+}
+
+fn texture_output_channel(connection: &Path) -> Option<TextureChannel> {
+    let (_, property) = connection.as_str().rsplit_once('.')?;
+    let port = property.strip_prefix("outputs:").unwrap_or(property);
+    match port {
+        "r" | "x" => Some(TextureChannel::R),
+        "g" | "y" => Some(TextureChannel::G),
+        "b" | "z" => Some(TextureChannel::B),
+        "a" | "w" => Some(TextureChannel::A),
+        "rgb" => Some(TextureChannel::Rgb),
+        "rgba" => Some(TextureChannel::Rgba),
+        _ => None,
+    }
 }
 
 fn read_texture_wrap(stage: &Stage, prim: &Path) -> anyhow::Result<[u8; 2]> {
@@ -318,7 +334,7 @@ fn read_texture_wrap(stage: &Stage, prim: &Path) -> anyhow::Result<[u8; 2]> {
 fn resolve_attr_chain(
     stage: &Stage,
     attr_path: &Path,
-) -> anyhow::Result<(Option<ResolvedValue>, Option<(String, [u8; 2])>)> {
+) -> anyhow::Result<(Option<ResolvedValue>, Option<ResolvedTexture>)> {
     let mut cur = attr_path.clone();
     for _ in 0..16 {
         if let Some(next) = connections_at(stage, &cur)?.into_iter().next() {
@@ -328,7 +344,11 @@ fn resolve_attr_chain(
                     let Some(file) = read_texture_file(stage, &prim)? else {
                         return Ok((None, None));
                     };
-                    return Ok((None, Some((file, read_texture_wrap(stage, &prim)?))));
+                    let channel = texture_output_channel(&next);
+                    return Ok((
+                        None,
+                        Some((file, read_texture_wrap(stage, &prim)?, channel)),
+                    ));
                 }
                 ShaderKind::NormalMap => {
                     cur = prim.append_property("inputs:in")?;
@@ -354,8 +374,10 @@ fn resolve_attr_chain(
         }
         let default = default_at(stage, &cur)?;
         match default.clone() {
-            Some(Value::AssetPath(s)) => return Ok((None, Some((s.as_str().to_string(), [0, 0])))),
-            Some(Value::String(s)) => return Ok((None, Some((s, [0, 0])))),
+            Some(Value::AssetPath(s)) => {
+                return Ok((None, Some((s.as_str().to_string(), [0, 0], None))));
+            }
+            Some(Value::String(s)) => return Ok((None, Some((s, [0, 0], None)))),
             _ => {}
         }
         return Ok((default.and_then(value_to_preview), None));

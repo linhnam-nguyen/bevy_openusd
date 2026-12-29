@@ -9,7 +9,7 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
 use bevy::render::render_resource::Face;
-use usd_bevy::UsdPrimRef;
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 
 /// Maximum number of visible renderable meshes whose exact 8 world-space OBB
 /// corners (or single-sided planar descriptors) are retained verbatim in
@@ -691,6 +691,7 @@ fn drain_relevant_asset_events<T: Asset>(
 #[derive(SystemParam)]
 pub(crate) struct ExtentRemovedComponents<'w, 's> {
     prims: RemovedComponents<'w, 's, UsdPrimRef>,
+    subset_parts: RemovedComponents<'w, 's, UsdMeshSubsetPart>,
     transforms: RemovedComponents<'w, 's, Transform>,
     global_transforms: RemovedComponents<'w, 's, GlobalTransform>,
     extents: RemovedComponents<'w, 's, usd_bevy::UsdLocalExtent>,
@@ -704,6 +705,7 @@ impl ExtentRemovedComponents<'_, '_> {
     fn drain_any(&mut self) -> bool {
         let mut changed = false;
         changed |= self.prims.read().count() > 0;
+        changed |= self.subset_parts.read().count() > 0;
         changed |= self.transforms.read().count() > 0;
         changed |= self.global_transforms.read().count() > 0;
         changed |= self.extents.read().count() > 0;
@@ -735,10 +737,12 @@ pub(crate) fn compute_extent(
     dirty_prims: Query<
         Entity,
         (
-            With<UsdPrimRef>,
+            Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
             Or<(
                 Added<UsdPrimRef>,
                 Changed<UsdPrimRef>,
+                Added<UsdMeshSubsetPart>,
+                Changed<UsdMeshSubsetPart>,
                 Changed<Transform>,
                 Changed<GlobalTransform>,
                 Changed<usd_bevy::UsdLocalExtent>,
@@ -758,7 +762,7 @@ pub(crate) fn compute_extent(
             Option<&MeshMaterial3d<StandardMaterial>>,
             Option<&InheritedVisibility>,
         ),
-        With<UsdPrimRef>,
+        Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
     >,
     mut removed: ExtentRemovedComponents,
     mut asset_inputs: ExtentAssetInputs,

@@ -88,8 +88,13 @@ fn package_texture_identity_survives_a_b_a_activation_sequence() {
         diffuse_texture: Some("textures/albedo.png".to_owned()),
         ..Default::default()
     };
-    let material_a =
-        super::material_cache::intern_material(&mut world, "/Material", &descriptor).unwrap();
+    let material_a = super::material_cache::intern_material_for_geometry(
+        &mut world,
+        "/Material",
+        &descriptor,
+        false,
+    )
+    .unwrap();
 
     assert!(
         resolve_texture(&mut world, "textures/missing.png", true).is_none(),
@@ -102,8 +107,13 @@ fn package_texture_identity_survives_a_b_a_activation_sequence() {
     let rel_b = resolve_texture(&mut world, "textures/albedo.png", true)
         .expect("candidate B relative lookup succeeds");
     assert_eq!(first_pixel(&world, &rel_b), [0, 0, 255, 255]);
-    let material_b =
-        super::material_cache::intern_material(&mut world, "/Material", &descriptor).unwrap();
+    let material_b = super::material_cache::intern_material_for_geometry(
+        &mut world,
+        "/Material",
+        &descriptor,
+        false,
+    )
+    .unwrap();
     assert_ne!(
         material_a, material_b,
         "equal authored descriptors can resolve different stage texture bytes"

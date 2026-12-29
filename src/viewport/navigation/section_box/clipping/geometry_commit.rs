@@ -13,11 +13,11 @@ use bevy::ecs::system::{SystemParam, SystemState};
 use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::{
     instancer::UsdPrototypePart,
     material::{MaterialBindingOverride, ProjectedSourceMaterial},
 };
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 
 use super::super::super::selection::{SelectionBaseMaterial, SelectionColorOverride};
 use super::super::{SectionBoxState, crop::ViewportCrop};
@@ -57,6 +57,7 @@ pub(crate) struct GeometryChanges<'w, 's> {
                 Changed<MeshMaterial3d<StandardMaterial>>,
                 Changed<MeshMaterial3d<SectionClipMaterial>>,
                 Or<(
+                    Changed<UsdMeshSubsetPart>,
                     Changed<SelectionBaseMaterial>,
                     Changed<SelectionColorOverride>,
                     Changed<OriginalRenderMaterial>,
@@ -87,6 +88,7 @@ pub(crate) struct GeometryChanges<'w, 's> {
     removed_morph: RemovedComponents<'w, 's, MeshMorphWeights>,
     removed_prim: RemovedComponents<'w, 's, UsdPrimRef>,
     removed_part: RemovedComponents<'w, 's, UsdPrototypePart>,
+    removed_subset_part: RemovedComponents<'w, 's, UsdMeshSubsetPart>,
     removed_layers: RemovedComponents<'w, 's, RenderLayers>,
     removed_claim: RemovedComponents<'w, 's, MaterialBindingOverride>,
     removed_material_bindings: (
@@ -113,6 +115,7 @@ impl GeometryChanges<'_, '_> {
         result.extend(self.removed_morph.read());
         result.extend(self.removed_prim.read());
         result.extend(self.removed_part.read());
+        result.extend(self.removed_subset_part.read());
         result.extend(self.removed_layers.read());
         result.extend(self.removed_claim.read());
         let (standard, wrapper, base, tint, original) = &mut self.removed_material_bindings;
@@ -143,7 +146,7 @@ struct GeometryInputs {
     local: Option<[u32; 16]>,
     parent: Option<Entity>,
     source: Option<AssetId<StandardMaterial>>,
-    markers: [bool; 5],
+    markers: [bool; 6],
 }
 
 impl GeometryInputs {
@@ -164,6 +167,7 @@ impl GeometryInputs {
             markers: [
                 target.contains::<UsdPrimRef>(),
                 target.contains::<UsdPrototypePart>(),
+                target.contains::<UsdMeshSubsetPart>(),
                 target.contains::<GeneratedLodSource>(),
                 target.contains::<SkinnedMesh>(),
                 target.contains::<MeshMorphWeights>(),
@@ -189,6 +193,7 @@ fn relevant(world: &World, projection: &SectionClipProjectionState, entity: Enti
                 .is_some_and(ViewportCrop::enabled)
                 && (world.get::<UsdPrimRef>(entity).is_some()
                     || world.get::<UsdPrototypePart>(entity).is_some()
+                    || world.get::<UsdMeshSubsetPart>(entity).is_some()
                     || world.get::<GeneratedLodSource>(entity).is_some()))
                 || (world
                     .get_resource::<SectionBoxState>()
@@ -592,6 +597,7 @@ fn publish(world: &mut World, entity: Entity, accepted: bool, retry: bool) {
         .is_some_and(ViewportCrop::enabled)
         && (world.get::<UsdPrimRef>(entity).is_some()
             || world.get::<UsdPrototypePart>(entity).is_some()
+            || world.get::<UsdMeshSubsetPart>(entity).is_some()
             || world.get::<GeneratedLodSource>(entity).is_some());
     let section_enabled = world
         .get_resource::<SectionBoxState>()

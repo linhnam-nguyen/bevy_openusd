@@ -13,7 +13,7 @@ use bevy::{
     },
 };
 
-use crate::UsdPrimRef;
+use crate::{UsdMeshSubsetPart, UsdPrimRef};
 
 /// Uses Bevy's current posed AABB for eligible standard-skinned sorted draws.
 /// This is opt-in pending native image and timing qualification.
@@ -68,7 +68,10 @@ type StandardSkins<'w, 's> = Query<
         Ref<'static, GlobalTransform>,
         &'static MeshMaterial3d<StandardMaterial>,
     ),
-    (With<UsdPrimRef>, With<DynamicSkinnedMeshBounds>),
+    (
+        Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
+        With<DynamicSkinnedMeshBounds>,
+    ),
 >;
 
 fn extract_centers(

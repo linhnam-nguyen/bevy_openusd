@@ -19,6 +19,7 @@ pub use custom::{
     read_custom_attrs, read_custom_data, read_custom_layer_data, read_effective_purpose,
     read_effective_visibility_at, read_kind, read_purpose, read_visibility, read_visibility_at,
 };
+pub(crate) use mesh::is_material_bind_face_subset;
 pub use mesh::{
     Interpolation, MeshPrimvar, Orientation, ReadMesh, ReadSubset, SubdivScheme, read_double_sided,
     read_mesh, read_mesh_extent,

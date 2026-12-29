@@ -1,19 +1,26 @@
 mod full;
 mod subtree;
 
+use bevy::asset::AssetId;
+use bevy::mesh::morph::MeshMorphWeights;
+use bevy::mesh::skinning::SkinnedMesh;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use super::change::StageChangeBatch;
 use super::index::PrimEntities;
+use super::native_animation::CpuDeformBinding;
 use super::native_instance_dependency::NativeInstanceDependencyIndex;
-use super::path::{PathId, PathStore, prim_of, property_of, validate_prim_path};
+use super::path::{PathId, PathStore, parent_path, prim_of, property_of, validate_prim_path};
 use super::performance::PerformanceCounters;
 use super::projection::registry_of;
 use super::stage::LiveStage;
+use crate::extended_skin::ExtendedSkinMesh;
 use crate::route::SchemaRegistry;
+use crate::route::geom_subset::subset_part_children;
 use crate::route::instancer_dependency::PointInstancerDependencyIndex;
 use crate::route::material::cleanup_retired_materials;
+use crate::route::skel::UsdBlendShapeBinding;
 use full::reconcile_full;
 use subtree::reconcile_subtrees;
 
@@ -265,6 +272,12 @@ fn apply_sparse_changed_info<'a, I>(
         counters.reconcile_distinct_prims(plan.changed.len() as u64);
     }
 
+    let skinned_snapshots = capture_affected_skinned_meshes(
+        world,
+        map,
+        plan.changed.iter().chain(native_dependents.changed.iter()),
+    );
+
     executor.execute_sparse(
         world,
         live,
@@ -276,6 +289,65 @@ fn apply_sparse_changed_info<'a, I>(
             native_dependents,
         },
     );
+
+    if !skinned_snapshots.is_empty()
+        && skinned_snapshots
+            .iter()
+            .any(|(&owner, before)| mesh_render_topology(world, owner) != *before)
+    {
+        super::native_animation::rebuild(world, live, map);
+    }
+}
+
+type MeshRenderTopology = (Option<AssetId<Mesh>>, Vec<(Entity, Option<AssetId<Mesh>>)>);
+
+fn has_skin_or_morph_component(world: &World, entity: Entity) -> bool {
+    world.get::<SkinnedMesh>(entity).is_some()
+        || world.get::<ExtendedSkinMesh>(entity).is_some()
+        || world.get::<MeshMorphWeights>(entity).is_some()
+        || world.get::<UsdBlendShapeBinding>(entity).is_some()
+        || world.get::<CpuDeformBinding>(entity).is_some()
+}
+
+fn mesh_render_topology(world: &World, owner: Entity) -> MeshRenderTopology {
+    let parent_mesh = world.get::<Mesh3d>(owner).map(|mesh| mesh.0.id());
+    let parts = subset_part_children(world, owner)
+        .into_iter()
+        .map(|child| (child, world.get::<Mesh3d>(child).map(|mesh| mesh.0.id())))
+        .collect();
+    (parent_mesh, parts)
+}
+
+fn capture_affected_skinned_meshes<'a>(
+    world: &World,
+    map: &PrimEntities,
+    changes: impl Iterator<Item = &'a PrimChange<'a>>,
+) -> HashMap<Entity, MeshRenderTopology> {
+    let mut snapshots = HashMap::new();
+    let paths = world.resource::<PathStore>();
+    for change in changes {
+        let mut candidates = [None, None];
+        candidates[0] = map.entity_id(change.path);
+        if let Some(prim) = paths.path(change.path) {
+            let parent = parent_path(prim);
+            if parent != "/" {
+                candidates[1] = map.entity(&paths, parent);
+            }
+        }
+        for owner in candidates.into_iter().flatten() {
+            if snapshots.contains_key(&owner) {
+                continue;
+            }
+            let is_skinned = has_skin_or_morph_component(world, owner)
+                || subset_part_children(world, owner)
+                    .into_iter()
+                    .any(|child| has_skin_or_morph_component(world, child));
+            if is_skinned {
+                snapshots.insert(owner, mesh_render_topology(world, owner));
+            }
+        }
+    }
+    snapshots
 }
 
 fn execute_sparse_work(

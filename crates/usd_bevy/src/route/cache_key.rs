@@ -37,11 +37,30 @@ impl Hasher for KeyBytes {
 /// Transform, visibility, material binding, extent, and other projection-only
 /// state are intentionally excluded so those edits can reuse the same mesh.
 pub(crate) fn source_mesh_key(read: &ReadMesh) -> Option<MeshSourceKey> {
+    encode_mesh_key(b"usd_bevy/base_mesh/v1", read, None)
+}
+
+/// Exact encoded inputs for a `mesh_from_usd_subset` slice of `read`.
+pub(crate) fn source_mesh_subset_key(
+    read: &ReadMesh,
+    face_subset: &[i32],
+) -> Option<MeshSourceKey> {
+    encode_mesh_key(b"usd_bevy/subset_mesh/v1", read, Some(face_subset))
+}
+
+fn encode_mesh_key(
+    tag: &[u8],
+    read: &ReadMesh,
+    face_subset: Option<&[i32]>,
+) -> Option<MeshSourceKey> {
     let mut hasher = KeyBytes::default();
-    hasher.write(b"usd_bevy/base_mesh/v1");
+    hasher.write(tag);
     hash_vec3(&read.points, &mut hasher);
     read.face_vertex_counts.hash(&mut hasher);
     read.face_vertex_indices.hash(&mut hasher);
+    if let Some(subset) = face_subset {
+        subset.hash(&mut hasher);
+    }
     hash_vec3_primvar(read.normals.as_ref(), &mut hasher);
     hash_vec2_primvar(read.uvs.as_ref(), &mut hasher);
     std::mem::discriminant(&read.orientation).hash(&mut hasher);

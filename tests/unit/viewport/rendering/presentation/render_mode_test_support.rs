@@ -59,7 +59,11 @@ pub(super) fn apply_render_mode_counted(
                 Option<&mut OriginalRenderMaterial>,
                 Option<&mut SelectionBaseMaterial>,
             ),
-            Or<(With<UsdPrimRef>, With<UsdPrototypePart>)>,
+            Or<(
+                With<UsdPrimRef>,
+                With<UsdPrototypePart>,
+                With<UsdMeshSubsetPart>,
+            )>,
         >,
         Query<
             (
@@ -69,10 +73,15 @@ pub(super) fn apply_render_mode_counted(
                 Option<&mut SelectionBaseMaterial>,
             ),
             (
-                Or<(With<UsdPrimRef>, With<UsdPrototypePart>)>,
+                Or<(
+                    With<UsdPrimRef>,
+                    With<UsdPrototypePart>,
+                    With<UsdMeshSubsetPart>,
+                )>,
                 Or<(
                     Added<UsdPrimRef>,
                     Added<UsdPrototypePart>,
+                    Added<UsdMeshSubsetPart>,
                     Changed<MeshMaterial3d<StandardMaterial>>,
                 )>,
             ),

@@ -10,9 +10,7 @@ use bevy::prelude::*;
 use openusd::sdf::Path;
 
 use crate::read::geom::{VisibilityState, read_mesh, read_visibility_at};
-use crate::read::shade::{
-    material_network_dependencies, read_material_binding, read_preview_material,
-};
+use crate::read::shade::{material_network_dependencies, read_preview_material};
 use crate::read::xform::read_local_xform_at;
 use crate::route::{
     RouteCtx, mark_render_projection_dirty, profile::GeometryProfile,
@@ -158,60 +156,109 @@ fn collect(
             .get_resource::<GeometryProfile>()
             .is_some_and(|profile| profile.enabled)
             .then(Instant::now);
-        if let Some(mesh) = read_mesh(ctx.stage, path)? {
+        if let Some(read) = read_mesh(ctx.stage, path)? {
             let read_ms = read_start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
-            let mesh = super::bake_mesh(world, path, mesh, read_ms);
-            if visible
-                && let Some(bounds) = world
-                    .resource::<Assets<Mesh>>()
-                    .get(&mesh)
-                    .and_then(MeshAabb::get_aabb)
-            {
-                let center = Vec3::from(bounds.center);
-                let half = Vec3::from(bounds.half_extents);
-                let occurrence_bounds =
-                    prototype.bounds.get_or_insert(super::UsdOccurrenceBounds {
-                        min: Vec3::splat(f32::INFINITY),
-                        max: Vec3::splat(f32::NEG_INFINITY),
-                    });
-                for axis in 0..8 {
-                    let sign = Vec3::new(
-                        if axis & 1 == 0 { -1.0 } else { 1.0 },
-                        if axis & 2 == 0 { -1.0 } else { 1.0 },
-                        if axis & 4 == 0 { -1.0 } else { 1.0 },
+            let double_sided = crate::read::geom::read_double_sided(ctx.stage, path)?;
+            let plan = crate::route::geom_subset::plan_mesh_subsets(ctx.stage, path, &read);
+            let resolve_binding_material =
+                |binding: Option<&Path>, world: &mut World, dependencies: &mut Vec<String>| {
+                    binding
+                        .and_then(|binding| {
+                            dependencies.push(binding.to_string());
+                            if let Ok(deps) = material_network_dependencies(ctx.stage, binding) {
+                                dependencies.extend(deps);
+                            }
+                            let description =
+                                read_preview_material(ctx.stage, binding).ok().flatten()?;
+                            crate::route::material::intern_material_for_geometry(
+                                world,
+                                binding.as_str(),
+                                &description,
+                                double_sided,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            crate::route::fallback_material_for_geometry(world, double_sided)
+                        })
+                };
+            let include_bounds =
+                |mesh_handle: &Handle<Mesh>, world: &World, prototype: &mut Prototype| {
+                    if visible
+                        && let Some(bounds) = world
+                            .resource::<Assets<Mesh>>()
+                            .get(mesh_handle)
+                            .and_then(MeshAabb::get_aabb)
+                    {
+                        let center = Vec3::from(bounds.center);
+                        let half = Vec3::from(bounds.half_extents);
+                        let occurrence_bounds =
+                            prototype.bounds.get_or_insert(super::UsdOccurrenceBounds {
+                                min: Vec3::splat(f32::INFINITY),
+                                max: Vec3::splat(f32::NEG_INFINITY),
+                            });
+                        for axis in 0..8 {
+                            let sign = Vec3::new(
+                                if axis & 1 == 0 { -1.0 } else { 1.0 },
+                                if axis & 2 == 0 { -1.0 } else { 1.0 },
+                                if axis & 4 == 0 { -1.0 } else { 1.0 },
+                            );
+                            let corner = affine.transform_point3(center + sign * half);
+                            occurrence_bounds.min = occurrence_bounds.min.min(corner);
+                            occurrence_bounds.max = occurrence_bounds.max.max(corner);
+                        }
+                    }
+                };
+            match plan {
+                crate::route::geom_subset::MeshSubsetPlan::Single {
+                    effective_binding,
+                    subset_paths,
+                } => {
+                    prototype.dependencies.extend(subset_paths);
+                    let mesh = super::bake_mesh(world, path, read, read_ms);
+                    include_bounds(&mesh, world, prototype);
+                    let material = resolve_binding_material(
+                        effective_binding.as_ref(),
+                        world,
+                        &mut prototype.dependencies,
                     );
-                    let corner = affine.transform_point3(center + sign * half);
-                    occurrence_bounds.min = occurrence_bounds.min.min(corner);
-                    occurrence_bounds.max = occurrence_bounds.max.max(corner);
+                    prototype.parts.push(Part {
+                        path: UsdPrototypePart(Arc::from(path.as_str())),
+                        affine,
+                        visible,
+                        mesh,
+                        material,
+                    });
+                }
+                crate::route::geom_subset::MeshSubsetPlan::Split {
+                    parts,
+                    subset_paths,
+                } => {
+                    prototype.dependencies.extend(subset_paths);
+                    for part in parts {
+                        let mesh = crate::route::cache::intern_mesh(
+                            world,
+                            crate::mesh::mesh_from_usd_subset(&read, Some(&part.face_indices)),
+                        );
+                        include_bounds(&mesh, world, prototype);
+                        let material = resolve_binding_material(
+                            part.material_binding.as_ref(),
+                            world,
+                            &mut prototype.dependencies,
+                        );
+                        let part_key = match part.subset_path {
+                            Some(subset_path) => Arc::from(subset_path.as_str()),
+                            None => Arc::from(format!("{}#remainder", path.as_str())),
+                        };
+                        prototype.parts.push(Part {
+                            path: UsdPrototypePart(part_key),
+                            affine,
+                            visible,
+                            mesh,
+                            material,
+                        });
+                    }
                 }
             }
-            let double_sided = crate::read::geom::read_double_sided(ctx.stage, path)?;
-            let binding = read_material_binding(ctx.stage, path)?;
-            let material = binding
-                .as_ref()
-                .and_then(|binding| {
-                    prototype.dependencies.push(binding.to_string());
-                    if let Ok(dependencies) = material_network_dependencies(ctx.stage, binding) {
-                        prototype.dependencies.extend(dependencies);
-                    }
-                    let description = read_preview_material(ctx.stage, binding).ok().flatten()?;
-                    crate::route::material::intern_material_for_geometry(
-                        world,
-                        binding.as_str(),
-                        &description,
-                        double_sided,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    crate::route::fallback_material_for_geometry(world, double_sided)
-                });
-            prototype.parts.push(Part {
-                path: UsdPrototypePart(Arc::from(path.as_str())),
-                affine,
-                visible,
-                mesh,
-                material,
-            });
         }
     }
     for child in prim.children()? {

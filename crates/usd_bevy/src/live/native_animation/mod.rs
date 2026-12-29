@@ -49,7 +49,7 @@ pub(super) struct SharedPose {
 }
 
 #[derive(bevy::prelude::Component)]
-pub(super) struct CpuDeformBinding(openusd::sdf::Path);
+pub(in crate::live) struct CpuDeformBinding(openusd::sdf::Path);
 
 /// Compact, typed playback targets owned by one visual composition.
 #[derive(Default)]

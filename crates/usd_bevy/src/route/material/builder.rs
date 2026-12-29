@@ -1,13 +1,19 @@
 use bevy::prelude::*;
 use bevy::render::render_resource::Face;
+use openusd::sdf::Path;
 
-use crate::read::geom::read_double_sided;
+use crate::read::geom::{is_material_bind_face_subset, read_double_sided};
 
 use crate::read::shade::{
     ReadPreviewMaterial, material_network_dependencies, read_material_binding,
     read_preview_material,
 };
 
+use super::super::geom::MeshRoute;
+use super::super::geom_subset::{
+    MeshSubsetPartPlan, MeshSubsetPlan, UsdMeshSubsetPart, mesh_has_geom_subset_children,
+    resolve_mesh_subset_plan, subset_part_children,
+};
 use super::super::{PrimRoute, ProjectionSeed, RouteCtx, mark_render_projection_dirty};
 use super::consumers::MaterialConsumerIndex;
 use super::material_cache::{
@@ -15,12 +21,19 @@ use super::material_cache::{
 };
 use super::provenance::MaterialProjectionProvenance;
 use super::texture_cache::resolve_sampled_texture;
+use super::texture_compose::{
+    resolve_base_color_texture, resolve_metallic_roughness_texture, resolve_occlusion_texture,
+};
 
 /// Maps a bound Material → the entity's [`MeshMaterial3d`].
 pub struct MaterialRoute;
 
 fn is_material_network_prim(ctx: &RouteCtx) -> bool {
     matches!(ctx.type_name.as_deref(), Some("Material" | "Shader"))
+}
+
+fn is_geom_subset_prim(ctx: &RouteCtx) -> bool {
+    ctx.type_name.as_deref() == Some("GeomSubset")
 }
 
 fn material_patch_relevant(ctx: &RouteCtx, changed: &[&str]) -> bool {
@@ -30,6 +43,11 @@ fn material_patch_relevant(ctx: &RouteCtx, changed: &[&str]) -> bool {
             .any(|p| *p == "doubleSided" || p.starts_with("material:binding"))
     {
         return true;
+    }
+    if is_geom_subset_prim(ctx) {
+        return changed
+            .iter()
+            .any(|p| matches!(*p, "indices" | "familyName" | "elementType"));
     }
     if !is_material_network_prim(ctx) {
         return false;
@@ -41,28 +59,22 @@ fn material_patch_relevant(ctx: &RouteCtx, changed: &[&str]) -> bool {
     })
 }
 
-fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
-    let double_sided = read_double_sided(ctx.stage, ctx.path).unwrap_or(false);
-    let binding_path = read_material_binding(ctx.stage, ctx.path).ok().flatten();
-    let binding = binding_path.as_ref().map(|path| path.as_str().to_owned());
-    if world
-        .get_resource::<MaterialProjectionProvenance>()
-        .is_none()
-    {
-        world.init_resource::<MaterialProjectionProvenance>();
-    }
-    if world.get_resource::<MaterialConsumerIndex>().is_none() {
-        world.init_resource::<MaterialConsumerIndex>();
-    }
+fn resolve_and_attach_single_binding(
+    ctx: &RouteCtx,
+    world: &mut World,
+    target_entity: Entity,
+    binding_path: Option<&Path>,
+    double_sided: bool,
+    seed: Option<Handle<StandardMaterial>>,
+    dependencies_out: &mut Vec<String>,
+) -> bool {
+    let binding = binding_path.map(|path| path.as_str().to_owned());
     let memo_key = binding
         .as_ref()
         .map(|path| (path.clone(), ctx.time.map(f64::to_bits)));
     // A prepared seed can outlive cache qualification while progressive
     // projection is in flight. Validate it against the current composed
     // descriptor and dependencies, not an earlier projection memo.
-    let seed = world
-        .get_resource_mut::<ProjectionSeed>()
-        .and_then(|mut seeds| seeds.take_authoritative_material(ctx.prim_str()));
     if seed.is_some()
         && let Some(key) = memo_key.as_ref()
         && let Some(mut memo) = world.get_resource_mut::<InitialMaterialMemo>()
@@ -78,7 +90,7 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
     });
     let (dependencies, network_resolved) = if let Some(read) = &memoized {
         (read.dependencies.clone(), true)
-    } else if let Some(path) = &binding_path {
+    } else if let Some(path) = binding_path {
         match material_network_dependencies(ctx.stage, path) {
             Ok(dependencies) => (dependencies, true),
             Err(_) => (vec![path.as_str().to_owned()], false),
@@ -86,14 +98,12 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
     } else {
         (Vec::new(), false)
     };
-    world.resource_mut::<MaterialConsumerIndex>().update(
-        ctx.prim_str(),
-        binding.as_deref(),
-        &dependencies,
-        entity,
-    );
+    if let Some(binding_str) = binding.as_ref() {
+        dependencies_out.push(binding_str.clone());
+    }
+    dependencies_out.extend(dependencies.iter().cloned());
 
-    let material = binding_path.as_ref().and_then(|binding_path| {
+    let material = binding_path.and_then(|binding_path| {
         let descriptor = if let Some(read) = memoized {
             read.descriptor
         } else {
@@ -117,69 +127,271 @@ fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
             }
             descriptor
         };
-        let handle = seed
-            .filter(|handle| {
-                world
-                    .resource::<Assets<StandardMaterial>>()
-                    .get(handle)
-                    .is_some_and(|material| {
-                        material_seed_matches(material, &descriptor, double_sided)
-                    })
-            })
-            .or_else(|| {
-                intern_material_for_geometry(
-                    world,
-                    binding_path.as_str(),
-                    &descriptor,
-                    double_sided,
-                )
-            });
-        if handle.is_some() {
+        seed.filter(|handle| {
             world
-                .resource_mut::<MaterialProjectionProvenance>()
-                .mark_authored(ctx.prim_str());
-        }
-        handle
+                .resource::<Assets<StandardMaterial>>()
+                .get(handle)
+                .is_some_and(|material| material_seed_matches(material, &descriptor, double_sided))
+        })
+        .or_else(|| {
+            intern_material_for_geometry(world, binding_path.as_str(), &descriptor, double_sided)
+        })
     });
-    if material.is_none() {
+
+    let authored = material.is_some();
+    let Some(handle) = material.or_else(|| {
+        world
+            .get::<Mesh3d>(target_entity)
+            .is_some()
+            .then(|| crate::route::fallback_material_for_geometry(world, double_sided))
+    }) else {
+        return authored;
+    };
+    if world
+        .get::<crate::extended_skin::ExtendedSkinMesh>(target_entity)
+        .is_some()
+        && let Some(base) = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(&handle)
+            .cloned()
+        && crate::extended_skin::set_extended_material(world, target_entity, base)
+    {
+        if world
+            .get::<super::ProjectedSourceMaterial>(target_entity)
+            .is_none_or(|source| source.0 != handle)
+        {
+            world
+                .entity_mut(target_entity)
+                .insert(super::ProjectedSourceMaterial(handle.clone()));
+        }
+        mark_render_projection_dirty(world, target_entity);
+        return authored;
+    }
+    let changed = super::project_authored_material(world, target_entity, handle);
+    if changed {
+        mark_render_projection_dirty(world, target_entity);
+    }
+    authored
+}
+
+fn subset_parts_match_plan(
+    world: &World,
+    mesh_entity: Entity,
+    parts: &[MeshSubsetPartPlan],
+) -> bool {
+    let children = subset_part_children(world, mesh_entity);
+    if children.len() != parts.len() {
+        return false;
+    }
+    parts.iter().all(|plan| {
+        let expected_path = plan.subset_path.as_ref().map(Path::as_str);
+        children.iter().any(|&child| {
+            world.get::<UsdMeshSubsetPart>(child).is_some_and(|part| {
+                part.subset_path.as_deref() == expected_path
+                    && part.face_indices.as_ref() == plan.face_indices.as_slice()
+            })
+        })
+    })
+}
+
+fn apply_split_mesh_materials(
+    ctx: &RouteCtx,
+    world: &mut World,
+    mesh_entity: Entity,
+    double_sided: bool,
+    parts: &[MeshSubsetPartPlan],
+    subset_paths: Vec<String>,
+) {
+    if let Some(mut seeds) = world.get_resource_mut::<ProjectionSeed>() {
+        let _ = seeds.take_authoritative_material(ctx.prim_str());
+    }
+    if !subset_parts_match_plan(world, mesh_entity, parts) {
+        MeshRoute.attach(ctx, world, mesh_entity);
+    }
+    let children = subset_part_children(world, mesh_entity);
+    let mut dependencies = subset_paths;
+    let mut all_authored = !parts.is_empty();
+    for plan in parts {
+        let expected_path = plan.subset_path.as_ref().map(Path::as_str);
+        let Some(&part_entity) = children.iter().find(|&&child| {
+            world
+                .get::<UsdMeshSubsetPart>(child)
+                .is_some_and(|part| part.subset_path.as_deref() == expected_path)
+        }) else {
+            all_authored = false;
+            continue;
+        };
+        let part_authored = resolve_and_attach_single_binding(
+            ctx,
+            world,
+            part_entity,
+            plan.material_binding.as_ref(),
+            double_sided,
+            None,
+            &mut dependencies,
+        );
+        all_authored &= part_authored;
+    }
+    world
+        .resource_mut::<MaterialConsumerIndex>()
+        .update(ctx.prim_str(), dependencies, mesh_entity);
+    if all_authored {
+        world
+            .resource_mut::<MaterialProjectionProvenance>()
+            .mark_authored(ctx.prim_str());
+    } else {
         world
             .resource_mut::<MaterialProjectionProvenance>()
             .mark_fallback(ctx.prim_str());
     }
-    let Some(handle) = material.or_else(|| {
-        world
-            .get::<Mesh3d>(entity)
-            .is_some()
-            .then(|| crate::route::fallback_material_for_geometry(world, double_sided))
-    }) else {
-        return;
-    };
-    if world
-        .get::<crate::extended_skin::ExtendedSkinMesh>(entity)
-        .is_some()
+}
+
+fn reproject_geom_subset_owner(
+    ctx: &RouteCtx,
+    world: &mut World,
+    subset_entity: Entity,
+    force_rebuild: bool,
+) {
+    let mut owners = world
+        .get_resource::<MaterialConsumerIndex>()
+        .map(|index| index.consumer_entities_for(ctx.prim_str()))
+        .unwrap_or_default();
+    if owners.is_empty()
+        && let Some(parent_entity) = world.get::<ChildOf>(subset_entity).map(ChildOf::parent)
+        && let Some(parent_prim) = world.get::<crate::UsdPrimRef>(parent_entity)
+        && let Some(expected_parent) = ctx.path.parent()
+        && parent_prim.path == expected_parent.as_str()
+        && ctx
+            .stage
+            .prim(expected_parent.clone())
+            .ok()
+            .and_then(|prim| prim.type_name().ok().flatten())
+            .as_deref()
+            == Some("Mesh")
     {
-        if let Some(base) = world
-            .resource::<Assets<StandardMaterial>>()
-            .get(&handle)
-            .cloned()
-        {
-            if crate::extended_skin::set_extended_material(world, entity, base) {
-                if world
-                    .get::<super::ProjectedSourceMaterial>(entity)
-                    .is_none_or(|source| source.0 != handle)
-                {
-                    world
-                        .entity_mut(entity)
-                        .insert(super::ProjectedSourceMaterial(handle.clone()));
+        owners.push((expected_parent.as_str().to_owned(), parent_entity));
+    }
+    for (owner_path, owner_entity) in owners {
+        if world.get_entity(owner_entity).is_err() {
+            if let Some(mut index) = world.get_resource_mut::<MaterialConsumerIndex>() {
+                index.remove_consumer(&owner_path);
+            }
+            continue;
+        }
+        let Ok(path) = openusd::sdf::path(&owner_path) else {
+            continue;
+        };
+        let owner_ctx = RouteCtx::at(ctx.stage, &path, ctx.time);
+        if force_rebuild {
+            MeshRoute.attach(&owner_ctx, world, owner_entity);
+        }
+        apply_bound_material(&owner_ctx, world, owner_entity);
+    }
+}
+
+fn apply_bound_material(ctx: &RouteCtx, world: &mut World, entity: Entity) {
+    if world
+        .get_resource::<MaterialProjectionProvenance>()
+        .is_none()
+    {
+        world.init_resource::<MaterialProjectionProvenance>();
+    }
+    if world.get_resource::<MaterialConsumerIndex>().is_none() {
+        world.init_resource::<MaterialConsumerIndex>();
+    }
+    if is_geom_subset_prim(ctx) {
+        return;
+    }
+
+    let double_sided = read_double_sided(ctx.stage, ctx.path).unwrap_or(false);
+    let has_split_children = !subset_part_children(world, entity).is_empty();
+    let is_mesh = ctx.type_name.as_deref() == Some("Mesh");
+    let has_geom_subsets = is_mesh && mesh_has_geom_subset_children(ctx.stage, ctx.path);
+
+    if has_geom_subsets {
+        if let Some(plan) = resolve_mesh_subset_plan(ctx.stage, ctx.path) {
+            match plan {
+                MeshSubsetPlan::Split {
+                    parts,
+                    subset_paths,
+                } => {
+                    apply_split_mesh_materials(
+                        ctx,
+                        world,
+                        entity,
+                        double_sided,
+                        &parts,
+                        subset_paths,
+                    );
+                    return;
                 }
-                mark_render_projection_dirty(world, entity);
-                return;
+                MeshSubsetPlan::Single {
+                    effective_binding,
+                    subset_paths,
+                } => {
+                    if has_split_children {
+                        MeshRoute.attach(ctx, world, entity);
+                    }
+                    let seed = world
+                        .get_resource_mut::<ProjectionSeed>()
+                        .and_then(|mut seeds| seeds.take_authoritative_material(ctx.prim_str()));
+                    let mut dependencies = subset_paths;
+                    let authored = resolve_and_attach_single_binding(
+                        ctx,
+                        world,
+                        entity,
+                        effective_binding.as_ref(),
+                        double_sided,
+                        seed,
+                        &mut dependencies,
+                    );
+                    world.resource_mut::<MaterialConsumerIndex>().update(
+                        ctx.prim_str(),
+                        dependencies,
+                        entity,
+                    );
+                    if authored {
+                        world
+                            .resource_mut::<MaterialProjectionProvenance>()
+                            .mark_authored(ctx.prim_str());
+                    } else {
+                        world
+                            .resource_mut::<MaterialProjectionProvenance>()
+                            .mark_fallback(ctx.prim_str());
+                    }
+                    return;
+                }
             }
         }
+    } else if has_split_children {
+        MeshRoute.attach(ctx, world, entity);
     }
-    let changed = super::project_authored_material(world, entity, handle);
-    if changed {
-        mark_render_projection_dirty(world, entity);
+
+    let binding_path = read_material_binding(ctx.stage, ctx.path).ok().flatten();
+    let seed = world
+        .get_resource_mut::<ProjectionSeed>()
+        .and_then(|mut seeds| seeds.take_authoritative_material(ctx.prim_str()));
+    let mut dependencies = Vec::new();
+    let authored = resolve_and_attach_single_binding(
+        ctx,
+        world,
+        entity,
+        binding_path.as_ref(),
+        double_sided,
+        seed,
+        &mut dependencies,
+    );
+    world
+        .resource_mut::<MaterialConsumerIndex>()
+        .update(ctx.prim_str(), dependencies, entity);
+    if authored {
+        world
+            .resource_mut::<MaterialProjectionProvenance>()
+            .mark_authored(ctx.prim_str());
+    } else {
+        world
+            .resource_mut::<MaterialProjectionProvenance>()
+            .mark_fallback(ctx.prim_str());
     }
 }
 
@@ -251,7 +463,7 @@ fn source_alpha_mode(read: &ReadPreviewMaterial) -> AlphaMode {
         .filter(|value| value.is_finite() && *value > 0.0)
     {
         AlphaMode::Mask(cutoff.clamp(0.0, 1.0))
-    } else if read.opacity.is_some_and(|a| a < 1.0) {
+    } else if read.opacity.is_some_and(|a| a < 1.0) || read.opacity_texture.is_some() {
         AlphaMode::Blend
     } else {
         AlphaMode::Opaque
@@ -330,21 +542,40 @@ pub(super) fn build_standard_material(
     let mut m = build_material_parameters(read);
     // Resolve textures from cache/disk/usdz; sampler is part of the source recipe.
     let wrap = |name: &str| read.texture_wraps.get(name).copied().unwrap_or([0, 0]);
-    if let Some(p) = &read.diffuse_texture {
-        m.base_color_texture = resolve_sampled_texture(world, p, true, false, wrap("diffuseColor"));
-    }
+    let channel = |name: &str| read.texture_channels.get(name).copied();
+    m.base_color_texture = resolve_base_color_texture(
+        world,
+        read.diffuse_texture.as_deref(),
+        wrap("diffuseColor"),
+        read.opacity_texture.as_deref(),
+        wrap("opacity"),
+        channel("opacity"),
+    );
     if let Some(p) = &read.normal_texture {
         m.normal_map_texture = resolve_sampled_texture(world, p, false, true, wrap("normal"));
     }
-    if let Some(p) = &read.metallic_texture {
-        m.metallic_roughness_texture =
-            resolve_sampled_texture(world, p, false, false, wrap("metallic"));
+    let (mr_tex, has_roughness_tex, has_metallic_tex) = resolve_metallic_roughness_texture(
+        world,
+        read.roughness_texture.as_deref(),
+        wrap("roughness"),
+        channel("roughness"),
+        read.metallic_texture.as_deref(),
+        wrap("metallic"),
+        channel("metallic"),
+    );
+    m.metallic_roughness_texture = mr_tex;
+    if has_roughness_tex {
+        m.perceptual_roughness = 1.0;
+    }
+    if has_metallic_tex {
+        m.metallic = 1.0;
     }
     if let Some(p) = &read.emissive_texture {
         m.emissive_texture = resolve_sampled_texture(world, p, true, false, wrap("emissiveColor"));
     }
     if let Some(p) = &read.occlusion_texture {
-        m.occlusion_texture = resolve_sampled_texture(world, p, false, false, wrap("occlusion"));
+        m.occlusion_texture =
+            resolve_occlusion_texture(world, p, wrap("occlusion"), channel("occlusion"));
     }
 
     m
@@ -371,6 +602,18 @@ impl PrimRoute for MaterialRoute {
         {
             return;
         }
+        if is_geom_subset_prim(ctx) {
+            if !is_material_bind_face_subset(ctx.stage, ctx.path) {
+                return;
+            }
+            let already_tracked = world
+                .get_resource::<MaterialConsumerIndex>()
+                .is_some_and(|index| !index.consumer_entities_for(ctx.prim_str()).is_empty());
+            if !already_tracked {
+                reproject_geom_subset_owner(ctx, world, entity, true);
+            }
+            return;
+        }
         apply_bound_material(ctx, world, entity);
     }
 
@@ -380,6 +623,20 @@ impl PrimRoute for MaterialRoute {
                 .get::<super::super::geom::DeferredSourceMesh>(entity)
                 .is_some()
         {
+            return;
+        }
+        if is_geom_subset_prim(ctx) {
+            let tracked = world
+                .get_resource::<MaterialConsumerIndex>()
+                .is_some_and(|index| !index.consumer_entities_for(ctx.prim_str()).is_empty());
+            if !tracked && !is_material_bind_face_subset(ctx.stage, ctx.path) {
+                return;
+            }
+            let topology_changed = changed.is_empty()
+                || changed
+                    .iter()
+                    .any(|p| matches!(*p, "indices" | "familyName" | "elementType"));
+            reproject_geom_subset_owner(ctx, world, entity, topology_changed);
             return;
         }
         apply_bound_material(ctx, world, entity);

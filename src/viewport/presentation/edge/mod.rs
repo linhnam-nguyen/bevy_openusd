@@ -15,8 +15,8 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::system::SystemParam;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::instancer::UsdPrototypePart;
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 use viewport_protocol::{QualityPolicy, SceneAnchor};
 
 use super::DisplayToggles;
@@ -120,7 +120,11 @@ pub(super) fn init_edge_overlay_material(
     commands.insert_resource(EdgeOverlayMaterial::new(&mut materials));
 }
 
-type SourceFilter = Or<(With<UsdPrimRef>, With<UsdPrototypePart>)>;
+type SourceFilter = Or<(
+    With<UsdPrimRef>,
+    With<UsdPrototypePart>,
+    With<UsdMeshSubsetPart>,
+)>;
 
 type SourceQueryItem<'a> = (
     Entity,
@@ -154,6 +158,7 @@ type PerEntityOverlayQueryItem<'a> = (
 type PerEntityOverlayFilter = (
     Without<UsdPrimRef>,
     Without<UsdPrototypePart>,
+    Without<UsdMeshSubsetPart>,
     Without<GroupedEdgeOutline>,
 );
 
@@ -169,6 +174,7 @@ type GroupedOutlineFilter = (
     With<GroupedEdgeOutline>,
     Without<UsdPrimRef>,
     Without<UsdPrototypePart>,
+    Without<UsdMeshSubsetPart>,
 );
 
 #[derive(SystemParam)]

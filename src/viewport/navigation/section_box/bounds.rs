@@ -7,7 +7,7 @@ use bevy::ecs::hierarchy::Children;
 use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy::prelude::*;
 use usd_bevy::route::{gpu_instancing::UsdInstancedDraw, instancer::UsdPrototypePart};
-use usd_bevy::{UsdLocalExtent, UsdPointOccurrence};
+use usd_bevy::{UsdLocalExtent, UsdMeshSubsetPart, UsdPointOccurrence};
 use viewport_protocol::SceneAnchor;
 
 use super::SectionBoxBounds;
@@ -31,6 +31,7 @@ pub(crate) type ContextualRenderableItem<'a> = (
     Has<UsdPointOccurrence>,
     Has<UsdInstancedDraw>,
     Has<UsdPrototypePart>,
+    Has<UsdMeshSubsetPart>,
 );
 
 /// Strict complete-scope query for contextual actions.
@@ -84,6 +85,7 @@ pub(crate) fn contextual_bounds(
                 point_occurrence,
                 instanced_draw,
                 prototype_part,
+                subset_part,
             ) = renderables.get(entity).ok()?;
             if generated_lod
                 || skinned
@@ -91,6 +93,7 @@ pub(crate) fn contextual_bounds(
                 || point_occurrence
                 || instanced_draw
                 || prototype_part
+                || subset_part
             {
                 return None;
             }

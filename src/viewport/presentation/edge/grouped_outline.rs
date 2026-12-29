@@ -11,8 +11,8 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::instancer::UsdPrototypePart;
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 use viewport_protocol::SceneAnchor;
 
 use super::EdgeOverlay;
@@ -201,6 +201,7 @@ pub(super) fn sync_grouped_outline_entity(
             With<GroupedEdgeOutline>,
             Without<UsdPrimRef>,
             Without<UsdPrototypePart>,
+            Without<UsdMeshSubsetPart>,
         ),
     >,
 ) -> u64 {
@@ -287,6 +288,7 @@ pub(super) fn hide_grouped_outline_entity(
             With<GroupedEdgeOutline>,
             Without<UsdPrimRef>,
             Without<UsdPrototypePart>,
+            Without<UsdMeshSubsetPart>,
         ),
     >,
 ) {

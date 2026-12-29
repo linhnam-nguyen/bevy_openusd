@@ -17,8 +17,8 @@ use bevy::mesh::{PrimitiveTopology, morph::MeshMorphWeights, skinning::SkinnedMe
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
 use bevy::render::{Extract, render_resource::Face};
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::{gpu_instancing::UsdInstancedDraw, instancer::UsdPrototypePart};
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 use viewport_protocol::viewport::interaction::RectangleSelectionIntent;
 use viewport_protocol::{RenderMode, SceneAnchor};
 
@@ -104,6 +104,7 @@ pub(crate) struct VisibilitySources<'w, 's> {
             Has<MeshMorphWeights>,
             Has<UsdPrimRef>,
             Has<UsdPrototypePart>,
+            Has<UsdMeshSubsetPart>,
             Has<SceneResidencyOccurrence>,
             Has<MeshMaterial3d<SectionClipMaterial>>,
         ),
@@ -188,6 +189,7 @@ impl VisibilitySources<'_, '_> {
             morph,
             prim,
             prototype,
+            subset_part,
             resident,
             clipped,
         ) in &self.sources
@@ -201,7 +203,7 @@ impl VisibilitySources<'_, '_> {
             if !camera_layers.intersects(&layers) {
                 continue;
             }
-            if !(prim || prototype || resident)
+            if !(prim || prototype || subset_part || resident)
                 || lod
                 || skin
                 || morph

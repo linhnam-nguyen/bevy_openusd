@@ -15,7 +15,7 @@ use super::projection::{
 };
 
 #[cfg(feature = "solari")]
-use usd_bevy::UsdPrimRef;
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 
 #[cfg(feature = "solari")]
 pub(super) fn evaluate_mesh(
@@ -113,7 +113,7 @@ pub(super) fn disable_projection(
     marked_entities: &mut Query<
         Entity,
         (
-            With<UsdPrimRef>,
+            Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
             With<bevy::solari::prelude::RaytracingMesh3d>,
         ),
     >,

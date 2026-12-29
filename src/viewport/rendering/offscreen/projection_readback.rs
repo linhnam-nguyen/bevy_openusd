@@ -29,7 +29,9 @@ use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::texture::GpuImage;
 use bevy::render::view::{ExtractedView, RenderVisibleEntities, ViewTarget};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
-use usd_bevy::{LiveStage, ProgressiveProjectionState, ProjectionReadiness, UsdPrimRef};
+use usd_bevy::{
+    LiveStage, ProgressiveProjectionState, ProjectionReadiness, UsdMeshSubsetPart, UsdPrimRef,
+};
 use viewport_protocol::InitialGpuProjection;
 
 use super::OffscreenTarget;
@@ -450,6 +452,7 @@ fn extract_projection(
             ),
             Or<(
                 With<UsdPrimRef>,
+                With<UsdMeshSubsetPart>,
                 With<SceneResidencyOccurrence>,
                 With<WarmPreviewMesh>,
             )>,

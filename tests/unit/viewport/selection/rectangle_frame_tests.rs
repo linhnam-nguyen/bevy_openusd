@@ -99,7 +99,7 @@ fn source_removal_and_unavailable_source_cannot_match_old_revision() {
     resident_proof(&mut stamp).sources.insert(
         Entity::PLACEHOLDER,
         GeometryStamp {
-            ticks: [Some(Tick::new(1)); 8],
+            ticks: [Some(Tick::new(1)); 9],
         },
     );
     let revision = press(&mut fence, stamp.clone());
@@ -143,6 +143,7 @@ fn per_hit_static_surface_alignment_allows_unrelated_deformed_sibling_and_reject
         None,
         None,
         Some(Tick::new(1)),
+        None,
         None,
         None,
         None,

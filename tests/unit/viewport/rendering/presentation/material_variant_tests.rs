@@ -230,3 +230,111 @@ fn ordinary_variant_reconciles_enabled_optional_texture_inputs() {
         );
     }
 }
+
+#[test]
+fn extended_skin_selection_preserves_nonopaque_alpha_texture_uvs_and_double_sided() {
+    use crate::viewport::navigation::selection::{
+        SelectedRenderableProjection, SelectedTargets, SelectionBoundaryFallback,
+        register_selection_projection_observers, sync_selected_renderable_projection,
+        sync_skin_selection_color_overrides,
+    };
+    use crate::viewport::presentation::ViewerSettingsState;
+    use crate::viewport::rendering::scene::SceneAnchorIndex;
+    use bevy::math::Affine2;
+    use usd_bevy::{ExtendedSkinExtension, ExtendedSkinMaterial, UsdMeshSubsetPart};
+    use viewport_protocol::{ColorRgb8, SceneAnchor, SelectionReadModel};
+
+    let mut app = App::new();
+    app.init_resource::<Assets<Mesh>>();
+    app.init_resource::<Assets<Image>>();
+    app.init_resource::<Assets<ExtendedSkinMaterial>>();
+    app.init_resource::<SelectedTargets>();
+    app.init_resource::<SelectedRenderableProjection>();
+    app.init_resource::<SelectionBoundaryFallback>();
+    let mut settings = ViewerSettingsState::default();
+    settings.0.selection.color_change_enabled = true;
+    settings.0.selection.selection_color = ColorRgb8::new(56, 189, 248);
+    app.insert_resource(settings);
+    register_selection_projection_observers(&mut app);
+    app.add_systems(
+        Update,
+        (
+            sync_selected_renderable_projection,
+            sync_skin_selection_color_overrides,
+        )
+            .chain(),
+    );
+
+    let alpha_tex = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::default());
+    let uv_xform =
+        Affine2::from_scale_angle_translation(Vec2::new(2.0, 3.0), 0.5, Vec2::new(0.1, 0.2));
+    let base_handle = app
+        .world_mut()
+        .resource_mut::<Assets<ExtendedSkinMaterial>>()
+        .add(ExtendedSkinMaterial {
+            base: StandardMaterial {
+                base_color: Color::srgba(1.0, 1.0, 1.0, 0.65),
+                base_color_texture: Some(alpha_tex.clone()),
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                uv_transform: uv_xform,
+                ..default()
+            },
+            extension: ExtendedSkinExtension {},
+        });
+    let mesh_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        ));
+    let parent = app.world_mut().spawn_empty().id();
+    let subset_child = app
+        .world_mut()
+        .spawn((
+            UsdMeshSubsetPart {
+                mesh_path: std::sync::Arc::from("/Wing"),
+                subset_path: Some(std::sync::Arc::from("/Wing/Feathers")),
+                face_indices: std::sync::Arc::from([0_i32]),
+            },
+            Mesh3d(mesh_handle),
+            MeshMaterial3d(base_handle.clone()),
+            ChildOf(parent),
+        ))
+        .id();
+
+    let anchor = SceneAnchor::active_session("/Wing");
+    app.world_mut()
+        .insert_resource(SceneAnchorIndex::from_test_entity(anchor.clone(), parent));
+    app.world_mut()
+        .resource_mut::<SelectedTargets>()
+        .replace(SelectionReadModel {
+            primary: Some(anchor.clone()),
+            targets: vec![anchor],
+        })
+        .expect("select subset parent anchor");
+    app.update();
+
+    let active_handle = &app
+        .world()
+        .get::<MeshMaterial3d<ExtendedSkinMaterial>>(subset_child)
+        .expect("extended material on subset child")
+        .0;
+    assert_ne!(active_handle, &base_handle);
+    let tinted = app
+        .world()
+        .resource::<Assets<ExtendedSkinMaterial>>()
+        .get(active_handle)
+        .expect("tinted extended material");
+    assert_eq!(tinted.base.alpha_mode, AlphaMode::Blend);
+    assert_eq!(tinted.base.base_color_texture.as_ref(), Some(&alpha_tex));
+    assert!((tinted.base.base_color.to_srgba().alpha - 0.65).abs() < 1e-4);
+    assert!(tinted.base.double_sided);
+    assert_eq!(tinted.base.cull_mode, None);
+    assert_eq!(tinted.base.uv_transform, uv_xform);
+}

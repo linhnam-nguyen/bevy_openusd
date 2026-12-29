@@ -14,7 +14,7 @@ use bevy::mesh::Mesh3d;
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
 #[cfg(feature = "solari")]
-use usd_bevy::{MeshProjectionConsumers, RenderProjectionDirtySet, UsdPrimRef};
+use usd_bevy::{MeshProjectionConsumers, RenderProjectionDirtySet, UsdMeshSubsetPart, UsdPrimRef};
 
 #[cfg(feature = "solari")]
 use super::SolariCapability;
@@ -56,6 +56,15 @@ pub(super) struct SolariProjectionEntry {
 }
 
 #[cfg(feature = "solari")]
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct SolariRemovedComponents<'w, 's> {
+    prims: RemovedComponents<'w, 's, UsdPrimRef>,
+    subset_parts: RemovedComponents<'w, 's, UsdMeshSubsetPart>,
+    meshes: RemovedComponents<'w, 's, Mesh3d>,
+    materials: RemovedComponents<'w, 's, MeshMaterial3d<StandardMaterial>>,
+}
+
+#[cfg(feature = "solari")]
 pub(super) fn sync_solari_usd_projection(
     capability: ResMut<SolariCapability>,
     toggles: Res<DisplayToggles>,
@@ -71,18 +80,16 @@ pub(super) fn sync_solari_usd_projection(
             Option<&MeshMaterial3d<StandardMaterial>>,
             Option<&bevy::solari::prelude::RaytracingMesh3d>,
         ),
-        With<UsdPrimRef>,
+        Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
     >,
     marked_entities: Query<
         Entity,
         (
-            With<UsdPrimRef>,
+            Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
             With<bevy::solari::prelude::RaytracingMesh3d>,
         ),
     >,
-    removed_prims: RemovedComponents<UsdPrimRef>,
-    removed_meshes: RemovedComponents<Mesh3d>,
-    removed_materials: RemovedComponents<MeshMaterial3d<StandardMaterial>>,
+    removed: SolariRemovedComponents,
     mesh_asset_events: Option<MessageReader<AssetEvent<Mesh>>>,
     dirty_set: Option<ResMut<RenderProjectionDirtySet>>,
     mesh_consumers: Option<Res<MeshProjectionConsumers>>,
@@ -97,9 +104,7 @@ pub(super) fn sync_solari_usd_projection(
         commands,
         projection_query,
         marked_entities,
-        removed_prims,
-        removed_meshes,
-        removed_materials,
+        removed,
         mesh_asset_events,
         dirty_set,
         mesh_consumers,
@@ -124,18 +129,16 @@ fn sync_solari_usd_projection_core(
             Option<&MeshMaterial3d<StandardMaterial>>,
             Option<&bevy::solari::prelude::RaytracingMesh3d>,
         ),
-        With<UsdPrimRef>,
+        Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
     >,
     mut marked_entities: Query<
         Entity,
         (
-            With<UsdPrimRef>,
+            Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
             With<bevy::solari::prelude::RaytracingMesh3d>,
         ),
     >,
-    mut removed_prims: RemovedComponents<UsdPrimRef>,
-    mut removed_meshes: RemovedComponents<Mesh3d>,
-    mut removed_materials: RemovedComponents<MeshMaterial3d<StandardMaterial>>,
+    mut removed: SolariRemovedComponents,
     mut mesh_asset_events: Option<MessageReader<AssetEvent<Mesh>>>,
     mut dirty_set: Option<ResMut<RenderProjectionDirtySet>>,
     mesh_consumers: Option<Res<MeshProjectionConsumers>>,
@@ -209,10 +212,15 @@ fn sync_solari_usd_projection_core(
     }
 
     let mut affected = HashSet::new();
-    for entity in removed_prims.read().chain(removed_meshes.read()) {
+    for entity in removed
+        .prims
+        .read()
+        .chain(removed.subset_parts.read())
+        .chain(removed.meshes.read())
+    {
         remove_entry(entity, &mut state, &mut diagnostics, &mut commands);
     }
-    for entity in removed_materials.read() {
+    for entity in removed.materials.read() {
         if let Ok((entity, mesh, material, marker)) = projection_query.get(entity) {
             update_entry(
                 entity,
@@ -294,7 +302,7 @@ fn full_projection_scan(
             Option<&MeshMaterial3d<StandardMaterial>>,
             Option<&bevy::solari::prelude::RaytracingMesh3d>,
         ),
-        With<UsdPrimRef>,
+        Or<(With<UsdPrimRef>, With<UsdMeshSubsetPart>)>,
     >,
 ) {
     state.entries.clear();

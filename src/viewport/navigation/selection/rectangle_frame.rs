@@ -10,8 +10,8 @@ use bevy::ecs::change_detection::{DetectChanges, Tick};
 use bevy::ecs::system::SystemParam;
 use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy::prelude::*;
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::{gpu_instancing::UsdInstancedDraw, instancer::UsdPrototypePart};
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 
 use super::SelectedTargets;
 use super::rectangle_selection::SourceReadiness;
@@ -33,7 +33,7 @@ struct NodeStamp {
 
 #[derive(Clone, Debug, PartialEq)]
 struct GeometryStamp {
-    ticks: [Option<Tick>; 8],
+    ticks: [Option<Tick>; 9],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +165,7 @@ pub(crate) struct FrameSources<'w, 's> {
             Or<(
                 With<UsdPrimRef>,
                 With<UsdPrototypePart>,
+                With<UsdMeshSubsetPart>,
                 With<SceneResidencyOccurrence>,
                 With<GeneratedLodSource>,
             )>,
@@ -181,6 +182,7 @@ pub(crate) struct FrameSources<'w, 's> {
             Option<Ref<'static, GeneratedLodSource>>,
             Option<Ref<'static, UsdPrimRef>>,
             Option<Ref<'static, UsdPrototypePart>>,
+            Option<Ref<'static, UsdMeshSubsetPart>>,
             Option<Ref<'static, SceneResidencyOccurrence>>,
             Option<Ref<'static, SkinnedMesh>>,
             Option<Ref<'static, MeshMorphWeights>>,
@@ -190,6 +192,7 @@ pub(crate) struct FrameSources<'w, 's> {
             Or<(
                 With<UsdPrimRef>,
                 With<UsdPrototypePart>,
+                With<UsdMeshSubsetPart>,
                 With<SceneResidencyOccurrence>,
                 With<GeneratedLodSource>,
                 With<UsdInstancedDraw>,
@@ -314,7 +317,8 @@ impl FrameSources<'_, '_> {
                     return None;
                 }
                 let mut sources = HashMap::new();
-                for (entity, mesh, packed, lod, prim, part, resident, skin, morph) in &self.sources
+                for (entity, mesh, packed, lod, prim, part, subset_part, resident, skin, morph) in
+                    &self.sources
                 {
                     if sources.len() >= MAX_FRAME_NODES {
                         return None;
@@ -335,6 +339,7 @@ impl FrameSources<'_, '_> {
                                 changed(resident),
                                 changed(skin),
                                 changed(morph),
+                                changed(subset_part),
                             ],
                         },
                     );

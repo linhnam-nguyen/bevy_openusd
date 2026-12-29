@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::pbr::{MeshMaterial3d, StandardMaterial};
 use bevy::prelude::*;
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::instancer::UsdPrototypePart;
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 use viewport_protocol::{
     ColorRgb8, ComparisonLegendRole, ComparisonSide, ViewportEvent, ViewportEventEnvelope,
 };
@@ -183,6 +183,7 @@ fn sync_comparison_live_overrides(
             Option<&ComparisonVisibilityOverride>,
             Has<UsdPrimRef>,
             Has<UsdPrototypePart>,
+            Has<UsdMeshSubsetPart>,
         ),
         (With<Mesh3d>, Without<ComparisonGhostEntity>),
     >,
@@ -201,7 +202,7 @@ fn sync_comparison_live_overrides(
 
         let mut restore_entities = overlay_state.applied_material_entities.clone();
         restore_entities.extend(overlay_state.applied_visibility_entities.iter().copied());
-        for (entity, _, _, _, base, _, _, vis_override, _, _) in &renderables {
+        for (entity, _, _, _, base, _, _, vis_override, _, _, _) in &renderables {
             if base.is_some() || vis_override.is_some() {
                 restore_entities.insert(entity);
             }
@@ -219,6 +220,7 @@ fn sync_comparison_live_overrides(
                 _,
                 mut visibility,
                 vis_override,
+                _,
                 _,
                 _,
             )) = renderables.get_mut(entity)
@@ -301,10 +303,17 @@ fn sync_comparison_live_overrides(
     let mut work_entities: HashSet<Entity> = desired_live.keys().copied().collect();
     work_entities.extend(overlay_state.applied_material_entities.iter().copied());
     work_entities.extend(overlay_state.applied_visibility_entities.iter().copied());
-    for (entity, _, _, _, base, _, _, vis_override, has_prim, has_part) in &renderables {
+    for (entity, _, _, _, base, _, _, vis_override, has_prim, has_part, has_subset) in &renderables
+    {
         if base.is_some()
             || vis_override.is_some()
-            || belongs_to_live_scene(entity, &scene_index, &child_of, has_prim, has_part)
+            || belongs_to_live_scene(
+                entity,
+                &scene_index,
+                &child_of,
+                has_prim,
+                has_part || has_subset,
+            )
         {
             work_entities.insert(entity);
         }
@@ -328,13 +337,20 @@ fn sync_comparison_live_overrides(
             vis_override,
             has_prim,
             has_part,
+            has_subset,
         )) = renderables.get_mut(entity)
         else {
             continue;
         };
 
         let is_scene_mesh = desired_live.contains_key(&entity)
-            || belongs_to_live_scene(entity, &scene_index, &child_of, has_prim, has_part);
+            || belongs_to_live_scene(
+                entity,
+                &scene_index,
+                &child_of,
+                has_prim,
+                has_part || has_subset,
+            );
         let desired_action = if let Some(&(_, _, color, visible)) = desired_live.get(&entity) {
             if visible {
                 LiveMeshAction::Tint(color)

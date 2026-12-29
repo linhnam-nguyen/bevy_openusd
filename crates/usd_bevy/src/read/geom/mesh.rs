@@ -148,6 +148,48 @@ pub fn read_mesh_extent(stage: &Stage, prim: &Path) -> anyhow::Result<Option<[[f
     read_extent(stage, prim)
 }
 
+/// Whether `prim_path` is a `GeomSubset` with `familyName == "materialBind"`
+/// and face element type (authored `"face"` or omitted schema default).
+pub(crate) fn is_material_bind_face_subset(stage: &Stage, prim_path: &Path) -> bool {
+    let Ok(child_prim) = stage.prim(prim_path.clone()) else {
+        return false;
+    };
+    if let Ok(Some(subset)) = Subset::from_prim(child_prim.clone()) {
+        if subset
+            .family_name()
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(|t| t.as_str())
+            != Some("materialBind")
+        {
+            return false;
+        }
+        return !matches!(
+            subset.element_type().ok().flatten(),
+            Some(e) if e != openusd_schemas::geom::ElementType::Face
+        );
+    }
+    if child_prim.type_name().ok().flatten().as_deref() != Some("GeomSubset") {
+        return false;
+    }
+    if read_token(stage, prim_path, "familyName")
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some("materialBind")
+    {
+        return false;
+    }
+    !matches!(
+        read_token(stage, prim_path, "elementType")
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some(e) if e != "face"
+    )
+}
+
 fn read_material_subsets(stage: &Stage, mesh_prim: &Path) -> anyhow::Result<Vec<ReadSubset>> {
     let mut out = Vec::new();
     let prim_ref = stage.prim(mesh_prim.clone())?;
@@ -155,37 +197,18 @@ fn read_material_subsets(stage: &Stage, mesh_prim: &Path) -> anyhow::Result<Vec<
         let Ok(child_path) = mesh_prim.append_path(child_name.as_str()) else {
             continue;
         };
+        if !is_material_bind_face_subset(stage, &child_path) {
+            continue;
+        }
         let child_prim = stage.prim(child_path.clone())?;
-        if let Ok(Some(subset)) = Subset::from_prim(child_prim.clone()) {
-            if subset.family_name()?.as_ref().map(|t| t.as_str()) != Some("materialBind") {
-                continue;
-            }
-            if matches!(
-                subset.element_type()?,
-                Some(e) if e != openusd_schemas::geom::ElementType::Face
-            ) {
-                continue;
-            }
-            out.push(ReadSubset {
-                name: child_name.to_string(),
-                indices: subset.indices()?.unwrap_or_default(),
-                material_binding: crate::read::shade::read_material_binding(stage, &child_path)?,
-            });
-            continue;
-        }
-        if child_prim.type_name()?.as_deref() != Some("GeomSubset") {
-            continue;
-        }
-        if read_token(stage, &child_path, "familyName")?.as_deref() != Some("materialBind") {
-            continue;
-        }
-        if matches!(read_token(stage, &child_path, "elementType")?.as_deref(), Some(e) if e != "face")
-        {
-            continue;
-        }
+        let indices = if let Ok(Some(subset)) = Subset::from_prim(child_prim) {
+            subset.indices()?.unwrap_or_default()
+        } else {
+            read_int_array(stage, &child_path, "indices")?.unwrap_or_default()
+        };
         out.push(ReadSubset {
             name: child_name.to_string(),
-            indices: read_int_array(stage, &child_path, "indices")?.unwrap_or_default(),
+            indices,
             material_binding: crate::read::shade::read_material_binding(stage, &child_path)?,
         });
     }

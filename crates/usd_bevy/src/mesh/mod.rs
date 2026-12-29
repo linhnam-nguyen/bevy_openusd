@@ -95,10 +95,15 @@ pub(crate) fn skin_attrs_from_binding(
     })
 }
 
-/// Build the static mesh plus native Bevy skinning attributes. Playback never
-/// calls this function; it updates only the bound joint entities.
-pub(crate) fn mesh_from_usd_with_skin(read: &ReadMesh, skin: &SkinAttrs) -> bevy::mesh::Mesh {
-    let mut mesh = mesh_from_usd(read);
+/// Build a full or face-subset mesh plus native Bevy four-influence skinning
+/// attributes. Playback never calls this function; it updates only the bound
+/// joint entities.
+pub(crate) fn mesh_from_usd_with_skin_subset(
+    read: &ReadMesh,
+    skin: &SkinAttrs,
+    face_subset: Option<&[i32]>,
+) -> bevy::mesh::Mesh {
+    let mut mesh = mesh_from_usd_subset(read, face_subset);
     let points = output_point_indices(read);
     let indices = points
         .iter()
@@ -261,11 +266,14 @@ pub(crate) const ATTRIBUTE_EXTENDED_JOINT_WEIGHT_3: bevy::mesh::MeshVertexAttrib
         bevy::render::render_resource::VertexFormat::Float32x4,
     );
 
-pub(crate) fn mesh_from_usd_with_extended_skin(
+/// Build a full or face-subset mesh plus extended sixteen-influence skinning
+/// attributes.
+pub(crate) fn mesh_from_usd_with_extended_skin_subset(
     read: &ReadMesh,
     skin: &ExtendedSkinAttrs,
+    face_subset: Option<&[i32]>,
 ) -> bevy::mesh::Mesh {
-    let mut mesh = mesh_from_usd(read);
+    let mut mesh = mesh_from_usd_subset(read, face_subset);
     let points = output_point_indices(read);
     let attributes = [
         (

@@ -8,4 +8,4 @@ mod resolve;
 mod types;
 
 pub use resolve::{material_network_dependencies, read_preview_material};
-pub use types::{ReadPreviewMaterial, UvTransform, read_material_binding};
+pub use types::{ReadPreviewMaterial, TextureChannel, UvTransform, read_material_binding};

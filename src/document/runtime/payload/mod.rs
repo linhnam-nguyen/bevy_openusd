@@ -9,12 +9,13 @@
 use std::collections::{BTreeMap, HashSet};
 
 use bevy::asset::Assets;
+use bevy::ecs::hierarchy::Children;
 use bevy::image::Image;
 use bevy::pbr::StandardMaterial;
 use bevy::prelude::World;
 use serde::{Deserialize, Serialize};
-use usd_bevy::UsdPrimRef;
 use usd_bevy::route::material::{MaterialProjectionStatus, ProjectedSourceMaterial};
+use usd_bevy::{UsdMeshSubsetPart, UsdPrimRef};
 use usd_model::BlobId;
 
 mod codec;
@@ -193,13 +194,34 @@ pub(crate) fn prepare_runtime_payloads_for_stage(
         let Ok(path) = openusd::sdf::path(path) else {
             return false;
         };
-        matches!(
+        let has_binding = matches!(
             usd_bevy::read::shade::read_material_binding(stage, &path),
             Ok(Some(_))
-        ) && provenance.as_ref().is_some_and(|provenance| {
-            provenance.status(path.as_str())
-                == Some(usd_bevy::route::material::MaterialProjectionStatus::AuthoredConversion)
-        })
+        ) || stage.prim(path.clone()).ok().is_some_and(|prim| {
+            prim.child_names().ok().into_iter().flatten().any(|child| {
+                path.append_path(child.as_str())
+                    .ok()
+                    .and_then(|child_path| {
+                        let child_prim = stage.prim(child_path.clone()).ok()?;
+                        (child_prim.type_name().ok().flatten().as_deref() == Some("GeomSubset"))
+                            .then(|| {
+                                matches!(
+                                    usd_bevy::read::shade::read_material_binding(
+                                        stage,
+                                        &child_path
+                                    ),
+                                    Ok(Some(_))
+                                )
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+        });
+        has_binding
+            && provenance.as_ref().is_some_and(|provenance| {
+                provenance.status(path.as_str())
+                    == Some(usd_bevy::route::material::MaterialProjectionStatus::AuthoredConversion)
+            })
     })
 }
 
@@ -228,11 +250,27 @@ fn prepare_runtime_payloads_with_path_set<F: Fn(&str) -> bool>(
     // camera material. In particular a clipped entity need not have a
     // MeshMaterial3d<StandardMaterial> at all.
     let (bindings, missing_source) = {
-        let mut query = world.query::<(&UsdPrimRef, Option<&ProjectedSourceMaterial>)>();
+        let mut subset_parts = world.query_filtered::<(), bevy::prelude::With<UsdMeshSubsetPart>>();
+        let mut query = world.query::<(
+            &UsdPrimRef,
+            Option<&ProjectedSourceMaterial>,
+            Option<&Children>,
+        )>();
         let mut bindings = Vec::new();
         let mut missing_source = false;
-        for (prim, source) in query.iter(world) {
+        for (prim, source, children) in query.iter(world) {
             if !snapshot_paths.contains(prim.path.as_str()) || !include(prim.path.as_str()) {
+                continue;
+            }
+            // Multi-material split meshes delegate rendering and material
+            // ownership to UsdMeshSubsetPart children; keep their source
+            // projection authoritative without emitting a single-material seed.
+            let has_split_subsets = children.is_some_and(|children| {
+                children
+                    .iter()
+                    .any(|&child| subset_parts.get(world, child).is_ok())
+            });
+            if has_split_subsets {
                 continue;
             }
             if let Some(provenance) = &provenance {

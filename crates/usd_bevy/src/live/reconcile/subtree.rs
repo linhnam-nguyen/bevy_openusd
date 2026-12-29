@@ -172,6 +172,7 @@ pub(super) fn execute_subtree_work(
         removed,
     } = work;
     let stage = &live.projection_stage();
+    let mut removed_material_consumers = Vec::new();
     for (path_id, entity) in removed {
         let Some(path) = world
             .resource::<PathStore>()
@@ -180,6 +181,15 @@ pub(super) fn execute_subtree_work(
         else {
             continue;
         };
+        if let Some(material_idx) =
+            world.get_resource::<crate::route::material::MaterialConsumerIndex>()
+        {
+            for (consumer_path, consumer_entity) in material_idx.consumer_entities_for(&path) {
+                if !current_paths.contains(&consumer_path) {
+                    removed_material_consumers.push((consumer_path, consumer_entity));
+                }
+            }
+        }
         if let Some(mut semantic_idx) = world.get_resource_mut::<SemanticEntityIndex>() {
             semantic_idx.remove_entity(entity);
         }
@@ -253,6 +263,18 @@ pub(super) fn execute_subtree_work(
             && let Ok(p) = openusd::sdf::path(path)
         {
             executor.patch_prim(registry, stage, &p, world, entity, &[]);
+        }
+    }
+
+    // 4b. Reproject consumers whose removed dependency (such as a deleted
+    // GeomSubset or Material) lived outside the repatched subtree.
+    let mut repatched_consumers = HashSet::new();
+    for (consumer_path, consumer_entity) in removed_material_consumers {
+        if repatched_consumers.insert(consumer_path.clone())
+            && world.get_entity(consumer_entity).is_ok()
+            && let Ok(p) = openusd::sdf::path(&consumer_path)
+        {
+            executor.patch_prim(registry, stage, &p, world, consumer_entity, &[]);
         }
     }
 

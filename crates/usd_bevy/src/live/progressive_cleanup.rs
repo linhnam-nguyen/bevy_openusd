@@ -35,6 +35,7 @@ pub(super) fn clear_projection(world: &mut World, map: &mut PrimEntities) {
         {
             materials.remove_consumer(&path);
         }
+        crate::route::remove_mesh_projection_consumer(world, entity);
         world.despawn(entity);
         let paths = world.resource::<PathStore>();
         map.remove_path(&paths, &path);
