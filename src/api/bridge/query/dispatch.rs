@@ -148,6 +148,7 @@ fn dispatch_candidate_query(
             origin,
             Some(&candidate.selection),
             Some(&candidate.semantic),
+            Some(&candidate.index),
             outbox,
         ),
         ViewportCommand::RequestBimPropertyProvenance {
@@ -525,6 +526,7 @@ pub(crate) fn dispatch_scene_query_commands(
                             selection.as_deref(),
                             semantic.as_deref(),
                             semantic_diff.as_deref(),
+                            Some(&scene_index),
                             &mut outbox,
                         );
                     }
@@ -539,6 +541,7 @@ pub(crate) fn dispatch_scene_query_commands(
                     selection.as_deref(),
                     semantic.as_deref(),
                     semantic_diff.as_deref(),
+                    Some(&scene_index),
                     &mut outbox,
                 );
             }

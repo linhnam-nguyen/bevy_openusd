@@ -11,6 +11,7 @@ mod chunks;
 mod constants;
 mod dispatch;
 mod events;
+mod selection;
 mod session;
 
 pub use channel_set::{ChannelOptions, DataChannelSet};

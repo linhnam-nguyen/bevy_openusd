@@ -6,6 +6,7 @@ use super::bim_properties::queue_bim_properties;
 use super::chunks::{queue_runtime_blob, queue_runtime_manifest, queue_snapshot};
 use super::constants::MAX_APPLICATION_MESSAGE_BYTES;
 use super::dispatch::{encoded_size, next_server_envelope};
+use super::selection::{queue_selection_changed, queue_selection_delta};
 use super::session::ApplicationSessionState;
 
 pub(super) fn queue_server_event_for_request(
@@ -27,6 +28,9 @@ pub(super) fn queue_server_event_for_request(
         ServerEvent::Viewport(ViewportEvent::Snapshot { state: snapshot }) => {
             queue_snapshot(state, request_id, *snapshot, false);
         }
+        ServerEvent::Viewport(ViewportEvent::InteractionChanged { state: model }) => {
+            queue_interaction_changed(state, request_id.as_deref(), model);
+        }
         ServerEvent::Viewport(ViewportEvent::SearchResults {
             query,
             offset,
@@ -35,6 +39,38 @@ pub(super) fn queue_server_event_for_request(
             has_more,
         }) => {
             queue_search_results(state, request_id, query, offset, total, matches, has_more);
+        }
+        ServerEvent::Viewport(ViewportEvent::HierarchySearchResults {
+            source,
+            query,
+            offset,
+            total,
+            matches,
+            has_more,
+        }) => {
+            queue_hierarchy_search_results(
+                state, request_id, source, query, offset, total, matches, has_more,
+            );
+        }
+        ServerEvent::Viewport(ViewportEvent::SelectionChanged { selection }) => {
+            queue_selection_changed(state, request_id.as_deref(), selection);
+        }
+        ServerEvent::Viewport(ViewportEvent::SelectionDeltaApplied {
+            revision,
+            added,
+            removed,
+            primary,
+            count,
+        }) => {
+            queue_selection_delta(
+                state,
+                request_id.as_deref(),
+                revision,
+                added,
+                removed,
+                primary,
+                count,
+            );
         }
         ServerEvent::Viewport(ViewportEvent::SceneChildren { page }) => {
             queue_scene_children_page(state, request_id, page);
@@ -133,6 +169,112 @@ pub(super) fn queue_search_results(
 
     warn!(
         "[viewport-data-channel] dropping search result page because one result exceeds the application message limit"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn queue_hierarchy_search_results(
+    state: &mut ApplicationSessionState,
+    request_id: Option<String>,
+    source: viewport_protocol::HierarchySource,
+    query: String,
+    offset: u32,
+    total: u32,
+    matches: Vec<viewport_protocol::HierarchySearchMatch>,
+    has_more: bool,
+) {
+    let event = ServerEvent::Viewport(ViewportEvent::HierarchySearchResults {
+        source,
+        query: query.clone(),
+        offset,
+        total,
+        matches: matches.clone(),
+        has_more,
+    });
+    if queue_bounded_event(state, request_id.as_deref(), event).is_ok() {
+        return;
+    }
+
+    if matches.len() > 1 {
+        let split = matches.len() / 2;
+        let mut first = matches;
+        let second = first.split_off(split);
+        queue_hierarchy_search_results(
+            state,
+            request_id.clone(),
+            source,
+            query.clone(),
+            offset,
+            total,
+            first,
+            true,
+        );
+        queue_hierarchy_search_results(
+            state,
+            request_id,
+            source,
+            query,
+            offset.saturating_add(split as u32),
+            total,
+            second,
+            has_more,
+        );
+        return;
+    }
+
+    if let Some(mut result) = matches.into_iter().next() {
+        result.reveal_pages.clear();
+        let fallback = ServerEvent::Viewport(ViewportEvent::HierarchySearchResults {
+            source,
+            query,
+            offset,
+            total,
+            matches: vec![result],
+            has_more,
+        });
+        if queue_bounded_event(state, request_id.as_deref(), fallback).is_ok() {
+            return;
+        }
+    }
+
+    warn!(
+        "[viewport-data-channel] dropping hierarchy search result page because one result exceeds the application message limit"
+    );
+}
+
+fn queue_interaction_changed(
+    state: &mut ApplicationSessionState,
+    request_id: Option<&str>,
+    mut model: viewport_protocol::viewport::interaction::InteractionReadModel,
+) {
+    let event = ServerEvent::Viewport(ViewportEvent::InteractionChanged {
+        state: model.clone(),
+    });
+    let Err(encoded_bytes) = queue_bounded_event(state, request_id, event) else {
+        return;
+    };
+
+    if model.group_coverage.take().is_some() {
+        let selection_revision = model.stamp.selection_revision;
+        let compact = ServerEvent::Viewport(ViewportEvent::InteractionChanged { state: model });
+        match queue_bounded_event(state, request_id, compact) {
+            Ok(()) => {
+                warn!(
+                    "[viewport-data-channel] omitted oversized group_coverage from InteractionChanged to preserve authoritative token/stamp: encoded_bytes={encoded_bytes:?}, limit_bytes={MAX_APPLICATION_MESSAGE_BYTES}, selection_revision={selection_revision}"
+                );
+                return;
+            }
+            Err(compacted_bytes) => {
+                warn!(
+                    "[viewport-data-channel] dropping oversized InteractionChanged even after compacting group_coverage: encoded_bytes={compacted_bytes:?}, limit_bytes={MAX_APPLICATION_MESSAGE_BYTES}"
+                );
+                return;
+            }
+        }
+    }
+
+    warn!(
+        "[viewport-data-channel] dropping oversized application event instead of blocking the queue: event_kind=viewport.interaction_changed, encoded_bytes={encoded_bytes:?}, limit_bytes={MAX_APPLICATION_MESSAGE_BYTES}"
     );
 }
 
@@ -283,6 +425,10 @@ fn server_event_kind(event: &ServerEvent) -> &'static str {
         ServerEvent::Viewport(ViewportEvent::HierarchySearchResults { .. }) => {
             "viewport.hierarchy_search_results"
         }
+        ServerEvent::Viewport(ViewportEvent::InteractionChanged { .. }) => {
+            "viewport.interaction_changed"
+        }
+        ServerEvent::Viewport(ViewportEvent::SelectionChunk { .. }) => "viewport.selection_chunk",
         ServerEvent::Viewport(ViewportEvent::ComparisonPresentationChanged { .. }) => {
             "viewport.comparison_presentation_changed"
         }

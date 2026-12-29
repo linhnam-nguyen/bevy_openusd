@@ -14,7 +14,9 @@ mod repair;
 mod selection;
 mod spatial;
 mod spatial_selection;
-pub(crate) use spatial_selection::CanonicalSpatialStamp;
+pub(crate) use spatial_selection::{
+    CanonicalSpatialStamp, WorldBoundsMargin, conservative_world_bounds,
+};
 mod viewpoint;
 mod visual_composition;
 pub(crate) use visual_composition::{EditPayloadPins, VisualStreamingHealth};

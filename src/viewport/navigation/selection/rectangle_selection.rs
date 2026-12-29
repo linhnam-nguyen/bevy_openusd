@@ -18,6 +18,7 @@ use super::rectangle_geometry::{
 use crate::viewport::navigation::section_box::{SectionBoxState, SectionClipProjectionState};
 use crate::viewport::rendering::residency::{
     CanonicalSpatialStamp, GeneratedLodSource, ResidencyAuthority, VisualStreamingHealth,
+    WorldBoundsMargin, conservative_world_bounds,
 };
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use usd_bevy::live::source_mesh::CanonicalStaticMeshInput;
@@ -693,34 +694,9 @@ fn source_bounds(
     Ok((min, max))
 }
 
-fn world_bounds(
-    (min, max): (DVec3, DVec3),
-    matrix: DMat4,
-) -> Result<(DVec3, DVec3), RectangleError> {
-    if !matrix.is_finite() || !min.is_finite() || !max.is_finite() || min.cmpgt(max).any() {
-        return Err(GeometryError::InvalidGeometry.into());
-    }
-    let mut low = DVec3::splat(f64::INFINITY);
-    let mut high = DVec3::splat(f64::NEG_INFINITY);
-    for i in 0..8 {
-        let point = DVec3::new(
-            if i & 1 == 0 { min.x } else { max.x },
-            if i & 2 == 0 { min.y } else { max.y },
-            if i & 4 == 0 { min.z } else { max.z },
-        );
-        let world = matrix.transform_point3(point);
-        low = low.min(world);
-        high = high.max(world);
-    }
-    // Account for cancellation in affine sums using absolute operand bounds.
-    let m = min.abs().max(max.abs());
-    let padding = (matrix.x_axis.truncate().abs() * m.x
-        + matrix.y_axis.truncate().abs() * m.y
-        + matrix.z_axis.truncate().abs() * m.z
-        + matrix.w_axis.truncate().abs()
-        + DVec3::ONE)
-        * (32.0 * f64::EPSILON);
-    Ok((low - padding, high + padding))
+fn world_bounds(bounds: (DVec3, DVec3), matrix: DMat4) -> Result<(DVec3, DVec3), RectangleError> {
+    conservative_world_bounds(bounds, matrix, WorldBoundsMargin::NarrowPhase)
+        .ok_or_else(|| GeometryError::InvalidGeometry.into())
 }
 
 fn mesh_relations(

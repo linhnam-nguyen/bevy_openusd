@@ -15,7 +15,10 @@ pub use scene::{
     CurveTuning, FocusMode, InitialGpuProjection, PrimNodeReadModel, SceneChildrenPage,
     ScenePageReference, SceneReadModel, SceneSearchMatch, StageLoadState, StageReadModel,
 };
-pub use selection::SelectionReadModel;
+pub use selection::{
+    AssembledSelection, SelectionChunk, SelectionChunkAssembler, SelectionChunkKind,
+    SelectionReadModel,
+};
 pub use settings::{
     DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG, DEFAULT_GIZMO_SIZE_LEVEL, GizmoSizePreset,
     MAX_FEATURE_EDGE_CREASE_ANGLE_DEG, MAX_GIZMO_SIZE_LEVEL, MIN_FEATURE_EDGE_CREASE_ANGLE_DEG,

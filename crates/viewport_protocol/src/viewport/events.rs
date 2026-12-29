@@ -16,8 +16,8 @@ use super::hierarchy::{
 };
 use super::read_models::{
     CameraOrientationReadModel, CameraSource, FocusMode, PresentationReadModel, SceneAnchor,
-    SceneChildrenPage, SceneSearchMatch, SelectionReadModel, StageLoadState, TimelineReadModel,
-    ViewerSettingsReadModel, ViewportReadModel,
+    SceneChildrenPage, SceneSearchMatch, SelectionChunk, SelectionReadModel, StageLoadState,
+    TimelineReadModel, ViewerSettingsReadModel, ViewportReadModel,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +90,12 @@ pub enum ViewportEvent {
         removed: Vec<SceneAnchor>,
         primary: Option<SceneAnchor>,
         count: u32,
+    },
+    /// Delivers one bounded chunk of an oversized authoritative selection
+    /// update. Selection updates fitting within the transport message ceiling
+    /// continue to use `SelectionChanged` or `SelectionDeltaApplied`.
+    SelectionChunk {
+        chunk: SelectionChunk,
     },
     CameraTransitionStarted {
         target: SceneAnchor,

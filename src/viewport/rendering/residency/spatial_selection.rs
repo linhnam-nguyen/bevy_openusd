@@ -5,7 +5,7 @@
 //! No geometry or renderer entity is retained by the spatial index.
 use std::collections::{BTreeMap, VecDeque};
 
-use bevy::math::{DVec3, DVec4};
+use bevy::math::{DMat4, DVec3, DVec4};
 use bevy::prelude::*;
 use rstar::{AABB, RTreeObject, SelectionFunction};
 use usd_bevy::live::source_mesh::{CanonicalSourceRevision, CanonicalStaticMeshInput};
@@ -20,6 +20,68 @@ use crate::viewport::rendering::scene::SceneAnchorIndex;
 // Incremental metadata preparation, not per-gesture resident enumeration.
 const MEMBERS_PER_UPDATE: usize = 64;
 const SOURCE_WORK_PER_UPDATE: usize = 1_000_000;
+
+/// Conservative world-space AABB padding tier shared by broad-phase canonical
+/// envelopes and narrow-phase world bounds validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorldBoundsMargin {
+    /// Narrow-phase AABB padding applied when validating re-evaluated geometry.
+    NarrowPhase,
+    /// Broad-phase canonical envelope padding strictly enclosing `NarrowPhase`
+    /// across all finite coordinates, including near-origin and large-offset
+    /// transforms.
+    CanonicalEnvelope,
+}
+
+impl WorldBoundsMargin {
+    const fn epsilon_scale(self) -> f64 {
+        match self {
+            Self::NarrowPhase => 32.0 * f64::EPSILON,
+            Self::CanonicalEnvelope => 64.0 * f64::EPSILON,
+        }
+    }
+}
+
+/// Transforms a finite local AABB into a conservatively padded world-space AABB.
+///
+/// Returns `None` if any input, transformed corner, or padded bound is
+/// non-finite or if `min > max` on any axis.
+pub(crate) fn conservative_world_bounds(
+    (min, max): (DVec3, DVec3),
+    matrix: DMat4,
+    margin: WorldBoundsMargin,
+) -> Option<(DVec3, DVec3)> {
+    if !matrix.is_finite() || !min.is_finite() || !max.is_finite() || min.cmpgt(max).any() {
+        return None;
+    }
+    let mut low = DVec3::splat(f64::INFINITY);
+    let mut high = DVec3::splat(f64::NEG_INFINITY);
+    for i in 0..8 {
+        let corner = DVec3::new(
+            if i & 1 == 0 { min.x } else { max.x },
+            if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z },
+        );
+        let world = matrix.transform_point3(corner);
+        if !world.is_finite() {
+            return None;
+        }
+        low = low.min(world);
+        high = high.max(world);
+    }
+    // Include intermediate multiplication magnitudes and a unit floor so
+    // near-origin axes and large cancelling affine sums retain a positive margin.
+    let local = min.abs().max(max.abs());
+    let magnitude = matrix.x_axis.truncate().abs() * local.x
+        + matrix.y_axis.truncate().abs() * local.y
+        + matrix.z_axis.truncate().abs() * local.z
+        + matrix.w_axis.truncate().abs();
+    let padding =
+        (magnitude + DVec3::ONE) * margin.epsilon_scale() + DVec3::splat(f64::MIN_POSITIVE);
+    let padded_low = low - padding;
+    let padded_high = high + padding;
+    (padded_low.is_finite() && padded_high.is_finite()).then_some((padded_low, padded_high))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CanonicalSpatialStamp {
@@ -338,42 +400,17 @@ fn qualify_member(
         return unresolved;
     };
     let (min, max) = input.local_bounds();
-    let transform = input.world_from_local().as_dmat4();
-    let mut lo = DVec3::splat(f64::INFINITY);
-    let mut hi = DVec3::splat(f64::NEG_INFINITY);
-    for i in 0..8 {
-        let corner = DVec3::new(
-            f64::from(if i & 1 == 0 { min.x } else { max.x }),
-            f64::from(if i & 2 == 0 { min.y } else { max.y }),
-            f64::from(if i & 4 == 0 { min.z } else { max.z }),
-        );
-        let world = transform.transform_point3(corner);
-        if !world.is_finite() {
-            return unresolved;
-        }
-        lo = lo.min(world);
-        hi = hi.max(world);
-    }
-    // Include intermediate multiplication magnitudes, not only the final
-    // coordinate: large cancelling affine terms can produce a small result.
-    let local = min.abs().max(max.abs()).as_dvec3();
-    let magnitude = transform.x_axis.truncate().abs() * local.x
-        + transform.y_axis.truncate().abs() * local.y
-        + transform.z_axis.truncate().abs() * local.z
-        + transform.w_axis.truncate().abs();
-    let margin = magnitude * (64.0 * f64::EPSILON) + DVec3::splat(f64::MIN_POSITIVE);
-    let bounds = Bounds3 {
-        min: (lo - margin).to_array(),
-        max: (hi + margin).to_array(),
-    };
-    if bounds
-        .min
-        .into_iter()
-        .chain(bounds.max)
-        .any(|value| !value.is_finite())
-    {
+    let Some((lo, hi)) = conservative_world_bounds(
+        (min.as_dvec3(), max.as_dvec3()),
+        input.world_from_local().as_dmat4(),
+        WorldBoundsMargin::CanonicalEnvelope,
+    ) else {
         return unresolved;
-    }
+    };
+    let bounds = Bounds3 {
+        min: lo.to_array(),
+        max: hi.to_array(),
+    };
     MemberQualification::Qualified(
         CanonicalSpatialPart {
             source: source.clone(),

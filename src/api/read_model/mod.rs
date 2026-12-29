@@ -8,11 +8,12 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::Resource;
 use viewport_protocol::{
-    BimClassificationFieldCatalogue, BimClassificationFieldCataloguePage, BimPropertiesPage,
-    BimPropertiesReadModel, BimPropertyGroupId, BimPropertyGroupReadModel, DEFAULT_SCENE_PAGE_SIZE,
-    EditorStateReadModel, MAX_BIM_CLASSIFICATION_FIELDS, MAX_BIM_CLASSIFICATION_PAGES,
-    MAX_BIM_PROPERTY_COUNT, MAX_BIM_PROPERTY_PAGES, PrimNodeReadModel, RequestId, SceneAnchor,
-    SceneChildrenPage, SceneSearchMatch, StageLoadState, ViewportEvent, ViewportEventEnvelope,
+    AssembledSelection, BimClassificationFieldCatalogue, BimClassificationFieldCataloguePage,
+    BimPropertiesPage, BimPropertiesReadModel, BimPropertyGroupId, BimPropertyGroupReadModel,
+    DEFAULT_SCENE_PAGE_SIZE, EditorStateReadModel, MAX_BIM_CLASSIFICATION_FIELDS,
+    MAX_BIM_CLASSIFICATION_PAGES, MAX_BIM_PROPERTY_COUNT, MAX_BIM_PROPERTY_PAGES,
+    PrimNodeReadModel, RequestId, SceneAnchor, SceneChildrenPage, SceneSearchMatch,
+    SelectionChunkAssembler, StageLoadState, ViewportEvent, ViewportEventEnvelope,
     ViewportReadModel,
 };
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -132,6 +133,7 @@ pub(crate) struct ViewportReadModelState {
     bim_catalogue_assembly: Option<BimCataloguePageAssembly>,
     bim_catalogue_error: Option<String>,
     catalogue_refresh_needed: Option<(u64, u64)>,
+    pending_selection: SelectionChunkAssembler,
     last_error: Option<String>,
 }
 impl ViewportReadModelState {
@@ -469,6 +471,7 @@ impl ViewportReadModelState {
                 }
             }
             ViewportEvent::SelectionChanged { selection } => {
+                self.pending_selection.clear();
                 let changed = self
                     .snapshot
                     .as_ref()
@@ -487,28 +490,41 @@ impl ViewportReadModelState {
                 primary,
                 count,
             } => {
-                let mut applied = false;
-                if let Some(snapshot) = &mut self.snapshot {
-                    let no_op = *revision == snapshot.selection_revision
-                        && added.is_empty()
-                        && removed.is_empty()
-                        && primary.as_ref() == snapshot.selection.primary.as_ref()
-                        && *count == snapshot.selection.targets.len() as u32;
-                    if no_op {
-                        return;
+                self.pending_selection.clear();
+                self.apply_selection_delta(*revision, added, removed, primary.clone(), *count);
+            }
+            ViewportEvent::SelectionChunk { chunk } => {
+                if let Ok(Some(assembled)) = self.pending_selection.push(chunk.clone()) {
+                    match assembled {
+                        AssembledSelection::Replace {
+                            revision,
+                            selection,
+                        } => {
+                            let mut changed = false;
+                            if let Some(snapshot) = &mut self.snapshot {
+                                if revision.is_some_and(|rev| rev < snapshot.selection_revision) {
+                                    return;
+                                }
+                                if let Some(rev) = revision {
+                                    snapshot.selection_revision = rev;
+                                }
+                                changed = snapshot.selection != selection;
+                                snapshot.selection = selection;
+                            }
+                            if changed {
+                                self.invalidate_selection();
+                            }
+                        }
+                        AssembledSelection::Delta {
+                            revision,
+                            added,
+                            removed,
+                            primary,
+                            count,
+                        } => {
+                            self.apply_selection_delta(revision, &added, &removed, primary, count);
+                        }
                     }
-                    if snapshot.selection_revision.saturating_add(1) == *revision
-                        && snapshot
-                            .selection
-                            .apply_delta(added, removed, primary.clone(), *count)
-                            .is_ok()
-                    {
-                        snapshot.selection_revision = *revision;
-                        applied = true;
-                    }
-                }
-                if applied {
-                    self.invalidate_selection();
                 }
             }
             ViewportEvent::CameraSourceChanged { source } => {
@@ -573,6 +589,7 @@ impl ViewportReadModelState {
     }
 
     fn apply_snapshot(&mut self, snapshot: ViewportReadModel) {
+        self.pending_selection.clear();
         if !snapshot.stage.loaded {
             let should_invalidate = self.snapshot.as_ref().is_some_and(|prev| {
                 prev.stage.loaded
@@ -726,6 +743,7 @@ impl ViewportReadModelState {
     }
 
     fn invalidate_stage(&mut self) {
+        self.pending_selection.clear();
         self.stage_epoch = self.stage_epoch.saturating_add(1);
         self.bim_properties = None;
         self.pending_bim = None;
@@ -736,6 +754,39 @@ impl ViewportReadModelState {
         self.bim_catalogue_assembly = None;
         self.bim_catalogue_error = None;
         self.catalogue_refresh_needed = None;
+    }
+
+    fn apply_selection_delta(
+        &mut self,
+        revision: u64,
+        added: &[SceneAnchor],
+        removed: &[SceneAnchor],
+        primary: Option<SceneAnchor>,
+        count: u32,
+    ) {
+        let mut applied = false;
+        if let Some(snapshot) = &mut self.snapshot {
+            let no_op = revision == snapshot.selection_revision
+                && added.is_empty()
+                && removed.is_empty()
+                && primary.as_ref() == snapshot.selection.primary.as_ref()
+                && count == snapshot.selection.targets.len() as u32;
+            if no_op {
+                return;
+            }
+            if snapshot.selection_revision.saturating_add(1) == revision
+                && snapshot
+                    .selection
+                    .apply_delta(added, removed, primary, count)
+                    .is_ok()
+            {
+                snapshot.selection_revision = revision;
+                applied = true;
+            }
+        }
+        if applied {
+            self.invalidate_selection();
+        }
     }
 
     fn invalidate_selection(&mut self) {

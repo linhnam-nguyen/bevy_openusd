@@ -699,7 +699,7 @@ fn retired_visibility_cannot_change_logical_resident_or_hierarchy_state() {
         LogicalHierarchyCandidate, LogicalOccurrence, LogicalOccurrenceForest, LogicalPrimRecord,
     };
     use crate::viewport::rendering::scene::CurrentHierarchyProjection;
-    use viewport_protocol::{HierarchyNodeId, HierarchySource};
+    use viewport_protocol::{HierarchyNodeId, HierarchySource, HierarchyVisibilityState};
     for hierarchy in [false, true] {
         let mut app = command_test_app();
         let root = SceneAnchor::active_session("/World");
@@ -808,13 +808,53 @@ fn retired_visibility_cannot_change_logical_resident_or_hierarchy_state() {
         assert_ne!(after.3, before.3);
         assert_eq!((after.4, after.5), (before.4, before.5));
         let events = drain(&mut app);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.request_id.as_deref() == Some("hide-b"))
-                .count(),
-            1
-        );
+        let hide_b_events: Vec<_> = events
+            .iter()
+            .filter(|event| event.request_id.as_deref() == Some("hide-b"))
+            .collect();
+        let root_node_id = HierarchyNodeId::for_scene_anchor(&root);
+        if hierarchy {
+            assert_eq!(hide_b_events.len(), 1);
+            assert!(matches!(
+                &hide_b_events[0].event,
+                ViewportEvent::HierarchyVisibilityChanged {
+                    source: HierarchySource::Prim,
+                    target,
+                    visibility: HierarchyVisibilityState::Hidden,
+                    ..
+                } if target == &root_node_id
+            ));
+        } else {
+            assert_eq!(hide_b_events.len(), 2);
+            assert_eq!(
+                hide_b_events
+                    .iter()
+                    .filter(|event| matches!(
+                        &event.event,
+                        ViewportEvent::PrimVisibilityChanged {
+                            target,
+                            visible: false,
+                        } if target == &root
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                hide_b_events
+                    .iter()
+                    .filter(|event| matches!(
+                        &event.event,
+                        ViewportEvent::HierarchyVisibilityChanged {
+                            source: HierarchySource::Prim,
+                            target,
+                            visibility: HierarchyVisibilityState::Hidden,
+                            ..
+                        } if target == &root_node_id
+                    ))
+                    .count(),
+                1
+            );
+        }
         assert!(
             !events
                 .iter()

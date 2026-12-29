@@ -36,7 +36,7 @@ pub use constants::{
     DEFAULT_SCENE_PAGE_SIZE, DEFAULT_SCENE_SEARCH_PAGE_SIZE, MAX_CLASSIFICATION_COLOR_ENTRIES,
     MAX_EDITOR_TEXT_BYTES, MAX_HIERARCHY_NODE_ID_BYTES, MAX_HIERARCHY_SEARCH_QUERY_BYTES,
     MAX_RUNTIME_MUTATIONS, MAX_RUNTIME_SOURCE_ID_BYTES, MAX_SCENE_PAGE_SIZE,
-    MAX_SCENE_SEARCH_RESULTS, MAX_SELECTION_TARGETS,
+    MAX_SCENE_SEARCH_RESULTS, MAX_SELECTION_CHUNKS, MAX_SELECTION_TARGETS,
 };
 pub use editor::{
     EditorOperation, EditorPrimReadModel, EditorStateReadModel, EditorValue, RuntimeMutation,
@@ -44,16 +44,17 @@ pub use editor::{
 };
 pub use events::{ViewportEvent, ViewportEventEnvelope, ViewportWireMessage};
 pub use read_models::{
-    CameraOrientationReadModel, CameraProjectionMode, CameraSource, ColorRgb8, CurveTuning,
-    DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG, DEFAULT_GIZMO_SIZE_LEVEL, FocusMode, GizmoSizePreset,
-    GroundGridOrigin, InitialGpuProjection, MAX_FEATURE_EDGE_CREASE_ANGLE_DEG,
+    AssembledSelection, CameraOrientationReadModel, CameraProjectionMode, CameraSource, ColorRgb8,
+    CurveTuning, DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG, DEFAULT_GIZMO_SIZE_LEVEL, FocusMode,
+    GizmoSizePreset, GroundGridOrigin, InitialGpuProjection, MAX_FEATURE_EDGE_CREASE_ANGLE_DEG,
     MAX_GIZMO_SIZE_LEVEL, MIN_FEATURE_EDGE_CREASE_ANGLE_DEG, MIN_GIZMO_SIZE_LEVEL, OverlayKind,
     PresentationReadModel, PrimNodeReadModel, QualityFloor, QualityPolicy, RenderMode,
     RendererConfiguration, SamplingPreference, SamplingProvider, SamplingReadModel, SceneAnchor,
     SceneChildrenPage, ScenePageReference, SceneReadModel, SceneSearchMatch, SectionBoxReadModel,
-    SelectionPresentationSettings, SelectionReadModel, StageLoadState, StageReadModel,
-    StandardView, TimelinePlaybackReadiness, TimelineReadModel, ViewerEnvironmentSettings,
-    ViewerSettingsCapabilities, ViewerSettingsReadModel, ViewportReadModel,
+    SelectionChunk, SelectionChunkAssembler, SelectionChunkKind, SelectionPresentationSettings,
+    SelectionReadModel, StageLoadState, StageReadModel, StandardView, TimelinePlaybackReadiness,
+    TimelineReadModel, ViewerEnvironmentSettings, ViewerSettingsCapabilities,
+    ViewerSettingsReadModel, ViewportReadModel,
 };
 pub use usd_model::comparison::{
     ChangeCategory, ChangeCategorySet, ChangePresence, TemporalQualifier,

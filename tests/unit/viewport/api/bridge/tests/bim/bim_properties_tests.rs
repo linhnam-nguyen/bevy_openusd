@@ -81,6 +81,115 @@ mod tests {
     }
 
     #[test]
+    fn live_scene_anchor_without_semantic_entry_returns_empty_properties_read() {
+        let mut app = properties_test_app();
+        let semantic_wall = SceneAnchor::active_session("/World/WallA");
+        let proxy_mesh =
+            SceneAnchor::active_session("/SceneRoot/Source/Instances/Doors/tn__150892_/Mesh_1319");
+        app.world_mut()
+            .insert_resource(SceneAnchorIndex::from_test_nodes(vec![
+                PrimNodeReadModel {
+                    anchor: semantic_wall.clone(),
+                    parent: None,
+                    label: "WallA".to_owned(),
+                    display_name: None,
+                    visible: true,
+                    has_children: false,
+                },
+                PrimNodeReadModel {
+                    anchor: proxy_mesh.clone(),
+                    parent: None,
+                    label: "Mesh_1319".to_owned(),
+                    display_name: None,
+                    visible: true,
+                    has_children: false,
+                },
+            ]));
+
+        for (primary, targets) in [
+            (None, vec![proxy_mesh.clone()]),
+            (None, vec![semantic_wall.clone(), proxy_mesh.clone()]),
+        ] {
+            let mut selection = SelectedTargets::default();
+            selection
+                .replace(SelectionReadModel { targets, primary })
+                .expect("selection is valid");
+            let expected_targets = selection.0.targets.clone();
+            let revision = selection.revision();
+            app.world_mut().insert_resource(selection);
+
+            let request_id = app
+                .world_mut()
+                .resource_mut::<ViewportCommandInbox>()
+                .send(ViewportCommand::RequestBimProperties);
+            app.update();
+
+            let events = app
+                .world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .take_published();
+            assert_eq!(events.len(), 1, "expected exactly one BIM properties event");
+            let event = &events[0];
+            assert_eq!(event.request_id.as_deref(), Some(request_id.as_str()));
+            let ViewportEvent::BimPropertiesRead { properties, diff } = &event.event else {
+                panic!("expected BimPropertiesRead, got {:?}", event.event);
+            };
+            assert!(diff.is_none());
+            assert_eq!(properties.targets, expected_targets);
+            assert_eq!(properties.selection_revision, revision);
+            assert!(properties.groups.is_empty());
+        }
+    }
+
+    #[test]
+    fn unknown_anchor_absent_from_semantic_and_scene_index_remains_rejected() {
+        let mut app = properties_test_app();
+        let semantic_wall = SceneAnchor::active_session("/World/WallA");
+        let missing = SceneAnchor::active_session("/World/DoesNotExist");
+        app.world_mut()
+            .insert_resource(SceneAnchorIndex::from_test_nodes(vec![PrimNodeReadModel {
+                anchor: semantic_wall.clone(),
+                parent: None,
+                label: "WallA".to_owned(),
+                display_name: None,
+                visible: true,
+                has_children: false,
+            }]));
+
+        for targets in [vec![missing.clone()], vec![semantic_wall, missing]] {
+            let mut selection = SelectedTargets::default();
+            selection
+                .replace(SelectionReadModel {
+                    targets,
+                    primary: None,
+                })
+                .expect("selection is valid");
+            app.world_mut().insert_resource(selection);
+
+            let request_id = app
+                .world_mut()
+                .resource_mut::<ViewportCommandInbox>()
+                .send(ViewportCommand::RequestBimProperties);
+            app.update();
+
+            let events = app
+                .world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .take_published();
+            assert_eq!(events.len(), 1, "expected exactly one rejection event");
+            let event = &events[0];
+            assert_eq!(event.request_id.as_deref(), Some(request_id.as_str()));
+            let ViewportEvent::CommandRejected { reason, .. } = &event.event else {
+                panic!("expected CommandRejected, got {:?}", event.event);
+            };
+            assert!(
+                reason.contains("BIM target not found"),
+                "unexpected rejection reason: {reason}"
+            );
+        }
+    }
+
+    #[test]
     fn warmed_scene_answers_hierarchy_and_read_only_bim_before_canonical_install()
     -> anyhow::Result<()> {
         use openusd::{usd::Stage, vt::Value};

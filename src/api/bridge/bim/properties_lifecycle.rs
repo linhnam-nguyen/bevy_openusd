@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use super::properties;
 use crate::api::ViewportEventOutbox;
 use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState};
-use crate::viewport::rendering::scene::SelectedTargets;
+use crate::viewport::rendering::scene::{SceneAnchorIndex, SelectedTargets};
 
 /// One property request retained until the current generation is readable.
 /// The latest request replaces an older one because the frontend read model is
@@ -49,6 +49,7 @@ pub(in crate::api::bridge) fn replay_pending_bim_properties(
     selection: Option<Res<SelectedTargets>>,
     semantic: Option<Res<SemanticSyncState>>,
     semantic_diff: Option<Res<SemanticDiffState>>,
+    scene_index: Option<Res<SceneAnchorIndex>>,
     candidate: Option<Res<crate::viewport::stage::CandidateReadModel>>,
     mut outbox: ResMut<ViewportEventOutbox>,
 ) {
@@ -77,6 +78,7 @@ pub(in crate::api::bridge) fn replay_pending_bim_properties(
         Some(&selection),
         Some(&semantic),
         semantic_diff.as_deref(),
+        scene_index.as_deref(),
         &mut outbox,
     );
 }

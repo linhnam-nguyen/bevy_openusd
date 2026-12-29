@@ -11,7 +11,13 @@ use super::constants::{
 };
 use super::dispatch::{encoded_size, next_server_envelope};
 use super::events::{queue_bounded_event, snapshot_event};
+use super::selection::queue_chunked_selection_replace;
 use super::session::ApplicationSessionState;
+
+/// Maximum serialized byte size of an inline `snapshot.selection` carried
+/// inside multi-chunk `SnapshotChunk` frames before detaching into dedicated
+/// `SelectionChunk` frames.
+const MAX_INLINE_SNAPSHOT_SELECTION_BYTES: usize = 2 * 1024;
 
 pub(super) fn queue_runtime_manifest(
     state: &mut ApplicationSessionState,
@@ -169,6 +175,72 @@ pub(super) fn queue_snapshot(
     }
 
     state.server_sequence = state.server_sequence.saturating_sub(1);
+    let mut detached_selection = detach_oversized_snapshot_selection(&mut snapshot);
+    if detached_selection.is_some()
+        && queue_bounded_event(
+            state,
+            request_id.as_deref(),
+            snapshot_event(snapshot.clone(), session_snapshot),
+        )
+        .is_ok()
+    {
+        if let Some((selection, selection_revision)) = detached_selection {
+            queue_chunked_selection_replace(
+                state,
+                request_id.as_deref(),
+                Some(selection_revision),
+                selection,
+            );
+        }
+        return;
+    }
+
+    queue_snapshot_chunks(
+        state,
+        request_id.clone(),
+        snapshot,
+        session_snapshot,
+        &mut detached_selection,
+    );
+    if let Some((selection, selection_revision)) = detached_selection {
+        queue_chunked_selection_replace(
+            state,
+            request_id.as_deref(),
+            Some(selection_revision),
+            selection,
+        );
+    }
+}
+
+fn take_snapshot_selection(snapshot: &mut ViewportReadModel) -> (SelectionReadModel, u64) {
+    let selection = std::mem::take(&mut snapshot.selection);
+    let selection_revision = snapshot.selection_revision;
+    if selection_revision > 0 {
+        snapshot.selection_revision = 0;
+    }
+    (selection, selection_revision)
+}
+
+fn detach_oversized_snapshot_selection(
+    snapshot: &mut ViewportReadModel,
+) -> Option<(SelectionReadModel, u64)> {
+    if snapshot.selection.targets.is_empty() {
+        return None;
+    }
+    let selection_bytes = serde_json::to_vec(&snapshot.selection).map_or(usize::MAX, |b| b.len());
+    if selection_bytes <= MAX_INLINE_SNAPSHOT_SELECTION_BYTES && !snapshot.scene.prims.is_empty() {
+        return None;
+    }
+    Some(take_snapshot_selection(snapshot))
+}
+
+fn queue_snapshot_chunks(
+    state: &mut ApplicationSessionState,
+    request_id: Option<String>,
+    mut snapshot: ViewportReadModel,
+    session_snapshot: bool,
+    detached_selection: &mut Option<(SelectionReadModel, u64)>,
+) {
     let snapshot_id = request_id
         .clone()
         .unwrap_or_else(|| format!("snapshot-{}", state.server_sequence));
@@ -176,6 +248,9 @@ pub(super) fn queue_snapshot(
 
     loop {
         if snapshot.scene.prims.is_empty() {
+            if detached_selection.is_none() && !snapshot.selection.targets.is_empty() {
+                *detached_selection = Some(take_snapshot_selection(&mut snapshot));
+            }
             queue_compact_snapshot(state, request_id, snapshot, session_snapshot);
             return;
         }
@@ -233,6 +308,9 @@ pub(super) fn queue_snapshot(
                 error!(
                     "[viewport-data-channel] snapshot chunk sizing failed without an oversized prim; sending a compact snapshot"
                 );
+                if detached_selection.is_none() && !snapshot.selection.targets.is_empty() {
+                    *detached_selection = Some(take_snapshot_selection(&mut snapshot));
+                }
                 queue_compact_snapshot(state, request_id, snapshot, session_snapshot);
                 return;
             }

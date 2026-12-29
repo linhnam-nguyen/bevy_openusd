@@ -10,9 +10,16 @@ use viewport_protocol::{
 };
 
 use crate::api::ViewportEventOutbox;
-use crate::bim::BimProvenanceService;
+use crate::bim::{BimProvenanceService, BimQueryError};
 use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState};
-use crate::viewport::rendering::scene::SelectedTargets;
+use crate::viewport::rendering::scene::{SceneAnchorIndex, SelectedTargets};
+
+struct PropertyReadInputs<'a> {
+    selection: Option<&'a SelectedTargets>,
+    semantic: Option<&'a SemanticSyncState>,
+    semantic_diff: Option<&'a SemanticDiffState>,
+    scene_index: Option<&'a SceneAnchorIndex>,
+}
 
 pub(in crate::api::bridge) fn dispatch(
     request_id: String,
@@ -20,14 +27,18 @@ pub(in crate::api::bridge) fn dispatch(
     selection: Option<&SelectedTargets>,
     semantic: Option<&SemanticSyncState>,
     semantic_diff: Option<&SemanticDiffState>,
+    scene_index: Option<&SceneAnchorIndex>,
     outbox: &mut ViewportEventOutbox,
 ) {
     dispatch_with_policy(
         request_id,
         origin,
-        selection,
-        semantic,
-        semantic_diff,
+        PropertyReadInputs {
+            selection,
+            semantic,
+            semantic_diff,
+            scene_index,
+        },
         true,
         outbox,
     );
@@ -38,20 +49,36 @@ pub(in crate::api::bridge) fn dispatch_read_only(
     origin: &CommandOrigin,
     selection: Option<&SelectedTargets>,
     semantic: Option<&SemanticSyncState>,
+    scene_index: Option<&SceneAnchorIndex>,
     outbox: &mut ViewportEventOutbox,
 ) {
-    dispatch_with_policy(request_id, origin, selection, semantic, None, false, outbox);
+    dispatch_with_policy(
+        request_id,
+        origin,
+        PropertyReadInputs {
+            selection,
+            semantic,
+            semantic_diff: None,
+            scene_index,
+        },
+        false,
+        outbox,
+    );
 }
 
 fn dispatch_with_policy(
     request_id: String,
     origin: &CommandOrigin,
-    selection: Option<&SelectedTargets>,
-    semantic: Option<&SemanticSyncState>,
-    semantic_diff: Option<&SemanticDiffState>,
+    inputs: PropertyReadInputs<'_>,
     allow_value_edit: bool,
     outbox: &mut ViewportEventOutbox,
 ) {
+    let PropertyReadInputs {
+        selection,
+        semantic,
+        semantic_diff,
+        scene_index,
+    } = inputs;
     let Some(selection) = selection else {
         reject_for_origin(
             outbox,
@@ -101,8 +128,23 @@ fn dispatch_with_policy(
                 groups: Vec::new(),
             }
         }
+        Err(BimQueryError::TargetNotFound(_))
+            if scene_index.is_some_and(|scene_index| {
+                !selection_model.targets.is_empty()
+                    && selection_model
+                        .targets
+                        .iter()
+                        .all(|target| scene_index.contains_logical_anchor(target))
+            }) =>
+        {
+            BimPropertiesReadModel {
+                targets: selection_model.targets.clone(),
+                selection_revision: selection.revision(),
+                groups: Vec::new(),
+            }
+        }
         Err(error) => {
-            reject_for_origin(outbox, origin, request_id, error);
+            reject_for_origin(outbox, origin, request_id, error.to_string());
             return;
         }
     };
@@ -119,14 +161,12 @@ fn read_properties(
     selection: &SelectionReadModel,
     selection_revision: u64,
     allow_value_edit: bool,
-) -> Result<BimPropertiesReadModel, String> {
-    crate::bim::BimReadService::with_index(snapshot, index)
-        .read_properties(
-            selection,
-            selection_revision,
-            crate::bim::BimReadPolicy { allow_value_edit },
-        )
-        .map_err(|error| error.to_string())
+) -> Result<BimPropertiesReadModel, BimQueryError> {
+    crate::bim::BimReadService::with_index(snapshot, index).read_properties(
+        selection,
+        selection_revision,
+        crate::bim::BimReadPolicy { allow_value_edit },
+    )
 }
 
 pub(in crate::api::bridge) fn submit_provenance(

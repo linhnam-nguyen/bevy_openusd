@@ -20,6 +20,7 @@ use crate::viewport::navigation::camera::{
 use crate::viewport::navigation::interaction::{ControllerAuthority, InteractionState};
 use crate::viewport::rendering::scene::{
     CurrentHierarchyProjection, HierarchyVisibilityTarget, SceneAnchorIndex,
+    refresh_projection_visibility_events,
 };
 use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets};
 use crate::viewport::stage::StageInfo;
@@ -551,14 +552,20 @@ pub(super) fn apply_tree_commands(
                         };
                     }
                 }
-                if current_projection.source() == viewport_protocol::HierarchySource::Prim {
-                    let node_id = viewport_protocol::HierarchyNodeId::for_scene_anchor(&target);
-                    let _ = current_projection.apply_visibility(&node_id, visible);
-                }
                 outbox.push(ViewportEventEnvelope::new(
-                    Some(request_id),
-                    ViewportEvent::PrimVisibilityChanged { target, visible },
+                    Some(request_id.clone()),
+                    ViewportEvent::PrimVisibilityChanged {
+                        target: target.clone(),
+                        visible,
+                    },
                 ));
+                for event in refresh_projection_visibility_events(
+                    &mut current_projection,
+                    &scene_index,
+                    &[target],
+                ) {
+                    outbox.push(ViewportEventEnvelope::new(Some(request_id.clone()), event));
+                }
             }
             ViewportTreeCommand::ScopedVisibility {
                 request_id,
@@ -639,14 +646,12 @@ pub(super) fn apply_tree_commands(
                     );
                     continue;
                 }
+                let mut touched_anchors = Vec::with_capacity(scopes.len());
                 for (target, visible) in scopes {
                     if let Some(root) = scene_index.resolve(&target) {
                         set_subtree_visibility(root, &children, &mut visibility, visible);
                     }
-                    if current_projection.source() == viewport_protocol::HierarchySource::Prim {
-                        let node_id = viewport_protocol::HierarchyNodeId::for_scene_anchor(&target);
-                        let _ = current_projection.apply_visibility(&node_id, visible);
-                    }
+                    touched_anchors.push(target.clone());
                     outbox.push(ViewportEventEnvelope::new(
                         Some(request_id.clone()),
                         ViewportEvent::PrimVisibilityChanged { target, visible },
@@ -661,14 +666,13 @@ pub(super) fn apply_tree_commands(
                         };
                     }
                 }
-                current_projection.refresh_visibility(|target| match target {
-                    HierarchyVisibilityTarget::SceneAnchor(anchor) => {
-                        scene_index.visibility_for_anchor(anchor)
-                    }
-                    HierarchyVisibilityTarget::PrimPath(path) => {
-                        scene_index.visibility_for_prim_path(path)
-                    }
-                });
+                for event in refresh_projection_visibility_events(
+                    &mut current_projection,
+                    &scene_index,
+                    &touched_anchors,
+                ) {
+                    outbox.push(ViewportEventEnvelope::new(Some(request_id.clone()), event));
+                }
             }
             ViewportTreeCommand::SetHierarchyNodeVisibility {
                 request_id,

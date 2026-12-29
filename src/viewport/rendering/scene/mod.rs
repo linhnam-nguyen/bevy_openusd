@@ -25,12 +25,14 @@ pub(crate) use crate::viewport::navigation::selection::{
     SelectedPrim, SelectedTargets, sync_selected_instance_identity,
 };
 pub(crate) use crate::viewport::rendering::debug::skeleton::{
-    HideMeshesFlag, ShowJointGizmosFlag, SkeletonGizmos, draw_joint_gizmos,
-    hide_meshes_on_startup, setup_skeleton_gizmos_on_top,
+    HideMeshesFlag, ShowJointGizmosFlag, SkeletonGizmos, draw_joint_gizmos, hide_meshes_on_startup,
+    setup_skeleton_gizmos_on_top,
 };
 pub(crate) use crate::viewport::rendering::solari::{SolariCapability, SolariCapabilityPlugin};
 pub(crate) use entity_order::EntityOrder;
-pub(crate) use hierarchy::visibility::refresh_projection_visibility;
+pub(crate) use hierarchy::visibility::{
+    refresh_projection_visibility, refresh_projection_visibility_events,
+};
 pub(crate) use hierarchy::{
     ActiveHierarchyProvider, BimClassificationRecipeState, CurrentHierarchyProjection,
     HierarchyPageIndex, HierarchyVisibilityIndex, HierarchyVisibilityTarget,
