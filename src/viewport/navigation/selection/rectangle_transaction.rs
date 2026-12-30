@@ -16,7 +16,6 @@ use super::rectangle_selection::{RectangleSources, checked_targets};
 use super::rectangle_visibility::{Poll, Request, UNAVAILABLE_REASON, VisibilitySources};
 use crate::viewport::navigation::input::{HostUiInputCapture, ViewerInteractionGate};
 use crate::viewport::navigation::interaction::{InteractionState, InteractionView};
-use crate::viewport::navigation::section_box::clipping::caps::SectionCapQualification;
 use crate::viewport::navigation::section_box::{SectionBoxState, SectionClipProjectionState};
 use crate::viewport::presentation::queues::CommandOrigin;
 use crate::viewport::presentation::{ViewportCommandInbox, ViewportEventOutbox};
@@ -67,8 +66,6 @@ pub(crate) struct RectangleCommandValidation<'w, 's> {
     gate: ViewerInteractionGate<'w>,
     capture: Option<Res<'w, HostUiInputCapture>>,
     interaction: Option<Res<'w, InteractionState>>,
-    clip: Option<Res<'w, SectionClipProjectionState>>,
-    caps: Option<Res<'w, SectionCapQualification>>,
 }
 
 impl RectangleCommandValidation<'_, '_> {
@@ -86,8 +83,6 @@ impl RectangleCommandValidation<'_, '_> {
                 .interaction
                 .as_ref()
                 .is_some_and(|state| state.owns_pointer())
-            || (self.caps.as_ref().is_some_and(|caps| caps.0)
-                && self.clip.as_ref().is_some_and(|clip| clip.active_volumes()))
         {
             return Err("Hierarchy group interaction is no longer admitted");
         }
@@ -151,8 +146,6 @@ impl RectangleCommandValidation<'_, '_> {
                 .interaction
                 .as_ref()
                 .is_some_and(|state| state.owns_pointer())
-            || (self.caps.as_ref().is_some_and(|caps| caps.0)
-                && self.clip.as_ref().is_some_and(|clip| clip.active_volumes()))
         {
             return Err("Rectangle interaction is no longer admitted");
         }

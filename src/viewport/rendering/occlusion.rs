@@ -368,7 +368,6 @@ fn sync_occlusion(
             .as_ref()
             .is_none_or(|interaction| !interaction.owns_pointer())
         && packed.is_empty()
-        && std::env::var_os("NEMETON_QUALIFY_SECTION_CAPS").is_none()
         && std::env::var_os("NEMETON_QUALIFY_RECTANGLE_VISIBILITY").is_none()
     {
         if let Some((

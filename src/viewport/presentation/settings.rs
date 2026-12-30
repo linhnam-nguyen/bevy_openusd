@@ -55,20 +55,12 @@ impl ViewerSettingsState {
         )
     }
 
-    pub(crate) fn set_sampling_capabilities(
-        &mut self,
-        dlss_available: bool,
-        fsr_available: bool,
-    ) {
+    pub(crate) fn set_sampling_capabilities(&mut self, dlss_available: bool, fsr_available: bool) {
         self.0.capabilities.dlss_available = dlss_available;
         self.0.capabilities.fsr_available = fsr_available;
     }
 
-    pub(crate) fn set_sampling(
-        &mut self,
-        preference_enabled: bool,
-        provider: SamplingProvider,
-    ) {
+    pub(crate) fn set_sampling(&mut self, preference_enabled: bool, provider: SamplingProvider) {
         self.0.sampling.preference.enabled = preference_enabled;
         self.0.sampling.provider = provider;
     }

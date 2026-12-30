@@ -150,6 +150,7 @@ pub(crate) struct HoveredTarget {
     last_visual_context: Option<usd_bevy::VisualContextId>,
     last_gpu_representation: Option<u64>,
     last_section_clip_revision: Option<u64>,
+    last_caps_revision: Option<u64>,
     last_click_sequence: Option<u64>,
     pending_gpu_point_pick: Option<(u64, f32)>,
     /// Every observed render-view change increments this epoch. A V0→V1→V0
@@ -433,16 +434,13 @@ pub(crate) fn select_point_click(
         crate::viewport::navigation::interaction::ControllerAuthority,
     ),
     stage_info: Option<Res<crate::viewport::stage::StageInfo>>,
-    hierarchy_and_caps: (
+    hierarchy_and_overlays: (
         Option<Res<crate::viewport::rendering::scene::CurrentHierarchyProjection>>,
-        Option<
-            Res<crate::viewport::navigation::section_box::clipping::caps::SectionCapQualification>,
-        >,
         Option<Res<HoveredOverlayPick>>,
         Option<ResMut<ClickedOverlayPick>>,
     ),
 ) {
-    let (hierarchy, caps, hovered_overlay, mut clicked_overlay) = hierarchy_and_caps;
+    let (hierarchy, hovered_overlay, mut clicked_overlay) = hierarchy_and_overlays;
     let (rectangle_sources, visibility, frame_sources, frame_tick, mut outbox) = rectangle;
     let head = click
         .pending
@@ -474,10 +472,6 @@ pub(crate) fn select_point_click(
     if overflowed
         || gate.locked()
         || !input.pick_admitted()
-        || (caps.as_ref().is_some_and(|caps| caps.0)
-            && section_clip
-                .as_ref()
-                .is_some_and(|clip| clip.active_volumes()))
         || !input.can_resolve_pick()
         || capture
             .as_ref()
@@ -1093,9 +1087,7 @@ pub(crate) fn update_hover_target(
     section_view: (
         Option<Res<SectionBoxState>>,
         Option<Res<SectionClipProjectionState>>,
-        Option<
-            Res<crate::viewport::navigation::section_box::clipping::caps::SectionCapQualification>,
-        >,
+        Option<Res<crate::viewport::navigation::section_box::clipping::caps::CapCandidates>>,
     ),
     clip_materials: Option<Res<Assets<SectionClipMaterial>>>,
     clipped: Query<&MeshMaterial3d<SectionClipMaterial>>,
@@ -1139,7 +1131,7 @@ pub(crate) fn update_hover_target(
         }
         return;
     }
-    let (section_box, section_clip, caps) = section_view;
+    let (section_box, section_clip, cap_candidates) = section_view;
     let (generated_meshes, meshes, derivatives, ordinary_meshes) = generated_source;
     let Ok((camera_entity, camera, camera_global, camera_local, projection)) = cameras.single()
     else {
@@ -1196,26 +1188,6 @@ pub(crate) fn update_hover_target(
     }
     // Only a click created in this exact view may own the hover ray and GPU
     // request. Otherwise the cursor can hover normally while click is discarded.
-    // The local cap trial has no qualified visible-surface readback yet.
-    // Keep view observation intact so crop tools and Uncrop stay available.
-    if caps.as_ref().is_some_and(|caps| caps.0)
-        && section_clip
-            .as_ref()
-            .is_some_and(|clip| clip.active_volumes())
-    {
-        clear_hovered_overlay(hovered_overlay.as_deref_mut());
-        hovered.pick_valid = false;
-        hovered.raw_hit = None;
-        hovered.surface_normal = None;
-        hovered.surface_entity = None;
-        hovered.surface_triangle = None;
-        hovered.pick_ray = None;
-        hovered.pending_gpu_point_pick = None;
-        hovered.anchor = None;
-        hovered.last_focused = None;
-        hovered.last_click_sequence = None;
-        return;
-    }
     let front = (clicks.input_epoch == input.primary_epoch())
         .then(|| clicks.pending.front())
         .flatten()
@@ -1253,6 +1225,8 @@ pub(crate) fn update_hover_target(
         .as_deref()
         .map(SectionClipProjectionState::pick_revision);
     let section_clip_changed = hovered.last_section_clip_revision != section_clip_revision;
+    let caps_revision = cap_candidates.as_deref().map(|caps| caps.revision);
+    let caps_changed = hovered.last_caps_revision != caps_revision;
 
     if !pointer_changed
         && !viewport_changed
@@ -1262,6 +1236,7 @@ pub(crate) fn update_hover_target(
         && !context_changed
         && !gpu_changed
         && !section_clip_changed
+        && !caps_changed
         && !click_changed
         && !overlay_changed
     {
@@ -1326,6 +1301,7 @@ pub(crate) fn update_hover_target(
     hovered.last_visual_context = visual_context;
     hovered.last_gpu_representation = gpu_representation;
     hovered.last_section_clip_revision = section_clip_revision;
+    hovered.last_caps_revision = caps_revision;
     hovered.pending_gpu_point_pick = None;
     stats.raycasts = stats.raycasts.saturating_add(1);
     hovered.raw_hit = None;
@@ -1375,6 +1351,7 @@ pub(crate) fn update_hover_target(
                                 ResolvedHoverHit {
                                     anchor,
                                     distance,
+                                    world_point: None,
                                     normal,
                                     entity: Some(*entity),
                                     canonical_triangle,
@@ -1404,6 +1381,7 @@ pub(crate) fn update_hover_target(
                         hit = Some(ResolvedHoverHit {
                             anchor,
                             distance: clip_hit.distance,
+                            world_point: None,
                             normal: None,
                             entity: None,
                             canonical_triangle: Some(clip_hit.canonical_triangle),
@@ -1442,6 +1420,7 @@ pub(crate) fn update_hover_target(
                             hit = Some(ResolvedHoverHit {
                                 anchor,
                                 distance: clip_hit.distance,
+                                world_point: None,
                                 normal: None,
                                 entity: None,
                                 canonical_triangle: Some(clip_hit.canonical_triangle),
@@ -1454,6 +1433,28 @@ pub(crate) fn update_hover_target(
                                 "section-clipped mesh cannot be picked exactly");
                         }
                     }
+                }
+                if let Some(caps) = cap_candidates.as_deref()
+                    && let Some(cap_hit) =
+                        crate::viewport::navigation::section_box::clipping::caps::pick_section_caps_matching(
+                            caps,
+                            ray,
+                            |entity| anchor_for_hit(entity, &scene_index, &child_of).is_some(),
+                        )
+                    && hit
+                        .as_ref()
+                        .is_none_or(|best| cap_hit.distance < best.distance)
+                    && let Some(anchor) =
+                        anchor_for_hit(cap_hit.pick_entity, &scene_index, &child_of)
+                {
+                    hit = Some(ResolvedHoverHit {
+                        anchor,
+                        distance: cap_hit.distance,
+                        world_point: Some(cap_hit.world_point),
+                        normal: Some(cap_hit.normal),
+                        entity: Some(cap_hit.pick_entity),
+                        canonical_triangle: None,
+                    });
                 }
                 let overlay_hit = pick_nearest_overlay(
                     &overlay_targets,
@@ -1490,10 +1491,13 @@ pub(crate) fn update_hover_target(
                         hovered.surface_normal = resolved.normal;
                         hovered.surface_entity = resolved.normal.and(resolved.entity);
                         hovered.surface_triangle = resolved.canonical_triangle;
+                        let world_point = resolved
+                            .world_point
+                            .unwrap_or_else(|| ray.get_point(resolved.distance));
                         hovered.raw_hit =
                             Some(viewport_protocol::viewport::interaction::GeometricHit {
                                 anchor: resolved.anchor.clone(),
-                                world_point: ray.get_point(resolved.distance).to_array(),
+                                world_point: world_point.to_array(),
                             });
                         resolved.anchor
                     })
@@ -1516,6 +1520,7 @@ pub(crate) fn update_hover_target(
 struct ResolvedHoverHit {
     anchor: SceneAnchor,
     distance: f32,
+    world_point: Option<Vec3>,
     normal: Option<Vec3>,
     entity: Option<Entity>,
     canonical_triangle: Option<u32>,

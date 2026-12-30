@@ -19,7 +19,7 @@ mod skin_color;
 mod tree;
 use apply::apply_pending_outline_work;
 pub(crate) use fallback::{SelectionBoundaryFallback, sync_selection_boundary_fallback};
-pub(crate) use render::SelectionOutlinePlugin;
+pub(crate) use render::{SelectionOutlinePlugin, SelectionOutlineRenderSet};
 pub(crate) use skin_color::sync_skin_selection_color_overrides;
 pub(crate) use tree::collect_mesh_descendants;
 

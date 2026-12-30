@@ -28,6 +28,7 @@ impl ViewportCrop {
             section_caps_supported: false,
             surface_clipping_active: pose.is_some(),
             unsupported_surface_count: 0,
+            uncapped_surface_count: 0,
         }
     }
     pub(crate) fn clear(&mut self) {

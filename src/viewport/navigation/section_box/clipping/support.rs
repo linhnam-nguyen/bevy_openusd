@@ -7,9 +7,7 @@ use bevy::pbr::{ExtendedMaterial, StandardMaterial};
 use bevy::prelude::*;
 use viewport_protocol::{RenderMode, SceneAnchor};
 
-use super::super::super::selection::{
-    SelectionBaseMaterial, SelectionColorOverride, collect_mesh_descendants,
-};
+use super::super::super::selection::{SelectionBaseMaterial, collect_mesh_descendants};
 use crate::viewport::presentation::material::same_material_content;
 use crate::viewport::rendering::scene::SceneAnchorIndex;
 use crate::viewport::rendering::scene::visualization::OriginalRenderMaterial;
@@ -203,7 +201,8 @@ pub(super) fn prepare_surface_variant(
     {
         let changed = source_changed
             || material.extension.clip != desired.extension.clip
-            || material.extension.surface != desired.extension.surface;
+            || material.extension.surface != desired.extension.surface
+            || material.extension.base_alpha_is_opaque != desired.extension.base_alpha_is_opaque;
         if changed && let Some(mut material) = clip_materials.get_mut(&handle) {
             if source_changed {
                 material.base = desired.base.clone();
@@ -249,6 +248,7 @@ fn build_surface_material(
         extension: SectionClipExtension {
             clip: uniform,
             surface,
+            base_alpha_is_opaque: matches!(source.alpha_mode, AlphaMode::Opaque),
         },
     })
 }
@@ -388,4 +388,5 @@ fn same_surface_content(a: &SectionClipMaterial, b: &SectionClipMaterial) -> boo
     same_material_content(&a.base, &b.base)
         && a.extension.clip == b.extension.clip
         && a.extension.surface == b.extension.surface
+        && a.extension.base_alpha_is_opaque == b.extension.base_alpha_is_opaque
 }

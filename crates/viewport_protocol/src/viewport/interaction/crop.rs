@@ -63,6 +63,9 @@ pub struct CropViewState {
     pub surface_clipping_active: bool,
     #[serde(default)]
     pub unsupported_surface_count: u32,
+    /// Count of intersecting clipped surfaces that could not safely be capped.
+    #[serde(default)]
+    pub uncapped_surface_count: u32,
 }
 
 #[cfg(test)]

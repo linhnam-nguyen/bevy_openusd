@@ -46,6 +46,10 @@ const MASK_SHADER: Handle<Shader> = uuid_handle!("fb9328bb-4633-4f90-b4c7-8fd28c
 const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const MAX_DEPTH_VERTICES_PER_FRAME: usize = 4_000_000;
 
+/// Core3d system set for selection-outline mask and composite passes.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SelectionOutlineRenderSet;
+
 pub(crate) struct SelectionOutlinePlugin;
 
 impl Plugin for SelectionOutlinePlugin {
@@ -83,6 +87,7 @@ impl Plugin for SelectionOutlinePlugin {
             .add_systems(
                 Core3d,
                 render_outline
+                    .in_set(SelectionOutlineRenderSet)
                     .after(main_opaque_pass_3d)
                     .before(main_transparent_pass_3d)
                     .in_set(Core3dSystems::MainPass),

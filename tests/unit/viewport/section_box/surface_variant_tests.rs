@@ -388,3 +388,160 @@ fn sparse_geometry_cancellation_preserves_large_pending_fifo_without_tombstones(
         (entities.len() + 1, entities.len() + 1)
     );
 }
+
+#[test]
+fn clipped_opaque_material_overrides_alpha_mode_for_shadow_prepass_only() {
+    use bevy::pbr::Material;
+
+    let mut originals = Assets::<StandardMaterial>::default();
+    let opaque = originals.add(StandardMaterial {
+        alpha_mode: AlphaMode::Opaque,
+        ..Default::default()
+    });
+    let masked = originals.add(StandardMaterial {
+        alpha_mode: AlphaMode::Mask(0.35),
+        ..Default::default()
+    });
+    let blended = originals.add(StandardMaterial {
+        alpha_mode: AlphaMode::Blend,
+        ..Default::default()
+    });
+
+    let mut variants = Assets::<SectionClipMaterial>::default();
+    let mut cache = HashMap::new();
+
+    let section_uniform = SectionClipUniform {
+        enabled: 1,
+        ..Default::default()
+    };
+    let crop_uniform = SectionClipUniform {
+        crop_enabled: 1,
+        ..Default::default()
+    };
+
+    let opaque_route = ComposedClipRoute::from_current(opaque.clone());
+
+    // Section-clipped opaque surface uses Mask(0.0) override while keeping base Opaque.
+    let (_, section_opaque) = ensure_clip_material_with_dirty(
+        &opaque_route,
+        &originals,
+        &mut variants,
+        &mut cache,
+        section_uniform,
+        None,
+        false,
+    )
+    .unwrap();
+    let section_mat = variants.get(&section_opaque).unwrap();
+    assert_eq!(section_mat.base.alpha_mode, AlphaMode::Opaque);
+    assert_eq!(
+        section_mat.extension.alpha_mode_override(),
+        Some(AlphaMode::Mask(0.0))
+    );
+    assert_eq!(section_mat.alpha_mode(), AlphaMode::Mask(0.0));
+
+    // Crop-clipped opaque surface also uses Mask(0.0) override while keeping base Opaque.
+    let (_, crop_opaque) = ensure_clip_material_with_dirty(
+        &opaque_route,
+        &originals,
+        &mut variants,
+        &mut cache,
+        crop_uniform,
+        None,
+        false,
+    )
+    .unwrap();
+    let crop_mat = variants.get(&crop_opaque).unwrap();
+    assert_eq!(crop_mat.base.alpha_mode, AlphaMode::Opaque);
+    assert_eq!(
+        crop_mat.extension.alpha_mode_override(),
+        Some(AlphaMode::Mask(0.0))
+    );
+    assert_eq!(crop_mat.alpha_mode(), AlphaMode::Mask(0.0));
+
+    // Unclipped opaque surface has no alpha-mode override.
+    let (_, unclipped_opaque) = ensure_clip_material_with_dirty(
+        &opaque_route,
+        &originals,
+        &mut variants,
+        &mut cache,
+        SectionClipUniform::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    let unclipped_mat = variants.get(&unclipped_opaque).unwrap();
+    assert_eq!(unclipped_mat.base.alpha_mode, AlphaMode::Opaque);
+    assert_eq!(unclipped_mat.extension.alpha_mode_override(), None);
+    assert_eq!(unclipped_mat.alpha_mode(), AlphaMode::Opaque);
+
+    // Clipped Blend and Mask(0.35) materials retain None override (base mode stays intact).
+    let masked_route = ComposedClipRoute::from_current(masked);
+    let (_, clipped_masked) = ensure_clip_material_with_dirty(
+        &masked_route,
+        &originals,
+        &mut variants,
+        &mut cache,
+        section_uniform,
+        None,
+        false,
+    )
+    .unwrap();
+    let masked_mat = variants.get(&clipped_masked).unwrap();
+    assert_eq!(masked_mat.extension.alpha_mode_override(), None);
+    assert_eq!(masked_mat.alpha_mode(), AlphaMode::Mask(0.35));
+
+    let blended_route = ComposedClipRoute::from_current(blended.clone());
+    let (_, clipped_blended) = ensure_clip_material_with_dirty(
+        &blended_route,
+        &originals,
+        &mut variants,
+        &mut cache,
+        crop_uniform,
+        None,
+        false,
+    )
+    .unwrap();
+    let blended_mat = variants.get(&clipped_blended).unwrap();
+    assert_eq!(blended_mat.extension.alpha_mode_override(), None);
+    assert_eq!(blended_mat.alpha_mode(), AlphaMode::Blend);
+
+    // Inspection transparency always wins over the clipped opaque Mask(0.0) override.
+    let (_, inspected_opaque) = ensure_clip_material_with_dirty(
+        &opaque_route,
+        &originals,
+        &mut variants,
+        &mut cache,
+        section_uniform,
+        Some(0.45),
+        false,
+    )
+    .unwrap();
+    let inspected_mat = variants.get(&inspected_opaque).unwrap();
+    assert_eq!(inspected_mat.base.alpha_mode, AlphaMode::Opaque);
+    assert_eq!(
+        inspected_mat.extension.alpha_mode_override(),
+        Some(AlphaMode::Blend)
+    );
+    assert_eq!(inspected_mat.alpha_mode(), AlphaMode::Blend);
+
+    // Updating a cached Blend source in-place to Opaque refreshes base_alpha_is_opaque.
+    originals.get_mut(&blended).unwrap().alpha_mode = AlphaMode::Opaque;
+    let (_, refreshed) = ensure_clip_material_with_dirty(
+        &blended_route,
+        &originals,
+        &mut variants,
+        &mut cache,
+        crop_uniform,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(refreshed, clipped_blended);
+    let refreshed_mat = variants.get(&refreshed).unwrap();
+    assert_eq!(refreshed_mat.base.alpha_mode, AlphaMode::Opaque);
+    assert_eq!(
+        refreshed_mat.extension.alpha_mode_override(),
+        Some(AlphaMode::Mask(0.0))
+    );
+}

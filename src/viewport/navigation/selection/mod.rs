@@ -30,9 +30,9 @@ pub(crate) use hover::{
     PointClick, select_point_click, update_hover_target,
 };
 pub(crate) use outline::{
-    SelectionBoundaryFallback, SelectionOutline, SelectionOutlinePlugin, SelectionOutlineState,
-    collect_mesh_descendants, sync_selection_boundary_fallback, sync_selection_outlines,
-    sync_skin_selection_color_overrides,
+    SelectionBoundaryFallback, SelectionOutline, SelectionOutlinePlugin, SelectionOutlineRenderSet,
+    SelectionOutlineState, collect_mesh_descendants, sync_selection_boundary_fallback,
+    sync_selection_outlines, sync_skin_selection_color_overrides,
 };
 pub(crate) use presentation::{
     CoarseSelectionPresentation, CoarseSelectionProxyState, SelectionPresentationPolicy,

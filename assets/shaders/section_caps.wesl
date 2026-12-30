@@ -1,4 +1,4 @@
-// Reverse-Z stencil counting in a separate Depth24PlusStencil8 attachment.
+// Reverse-Z stencil counting in a sample-count-matched Depth24PlusStencil8 attachment.
 struct CapUniform {
     clip_from_world: mat4x4<f32>,
     world_from_clip: mat4x4<f32>,
@@ -6,11 +6,16 @@ struct CapUniform {
     viewport: vec4<f32>,
     plane: vec4<f32>,
     planes: array<vec4<f32>, 12>,
-    color: vec4<f32>,
+    base_color: vec4<f32>,
+    emissive: vec4<f32>,
+    reflectance_roughness: vec4<f32>,
+    metallic: f32,
     plane_count: u32,
+    material_flags: u32,
+    _padding: u32,
 }
+
 @group(0) @binding(0) var<uniform> cap: CapUniform;
-@group(1) @binding(0) var mask_texture: texture_2d<f32>;
 
 @vertex
 fn fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -50,27 +55,18 @@ fn plane_depth(position: vec4<f32>) -> f32 {
 }
 
 @fragment
-fn seed_plane(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 {
+fn seed_plane(
+    @builtin(position) position: vec4<f32>,
+@if(MASK_MULTISAMPLED)
+    @builtin(sample_index) sample_index: u32,
+) -> @builtin(frag_depth) f32 {
+@if(MASK_MULTISAMPLED)
+    let _unused_sample = sample_index;
     return plane_depth(position);
 }
 
 @fragment
 fn fill_mask(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    // The stencil test, not a convex contour approximation, supplies coverage.
+    // The per-sample stencil test supplies exact solid interior coverage.
     return vec4(1.0);
-}
-
-struct CapFragment {
-    @location(0) color: vec4<f32>,
-    @builtin(frag_depth) depth: f32,
-}
-@fragment
-fn composite(@builtin(position) position: vec4<f32>) -> CapFragment {
-    if textureLoad(mask_texture, vec2<i32>(position.xy), 0).r < 0.5 { discard; }
-    var out: CapFragment;
-    out.depth = plane_depth(position);
-    // Original linear base color is the explicitly qualified fallback, not
-    // a texture remap or a modification of the authored material.
-    out.color = vec4(cap.color.rgb, 1.0);
-    return out;
 }

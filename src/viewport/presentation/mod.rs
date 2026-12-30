@@ -225,6 +225,14 @@ impl Plugin for OverlaysPlugin {
                     .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
                     .before(bevy::pbr::MaterialSpecializationCheckSystems),
             )
+            // Collect solid section caps immediately after clipping classification
+            // so picking, published crop status, and render extraction observe one frame.
+            .configure_sets(
+                PostUpdate,
+                crate::viewport::navigation::section_box::clipping::caps::CapCollectionSet
+                    .after(sync_section_box_clipping)
+                    .before(update_hover_target),
+            )
             // Picking and published crop status must observe the committed
             // classification, not the preceding frame's render layers.
             .add_systems(
@@ -420,8 +428,8 @@ impl Default for DisplayToggles {
     }
 }
 
-pub use crate::viewport::rendering::scene::extent::{SceneExtent, SceneFramingGeometry};
 use crate::viewport::rendering::scene::extent::compute_extent;
+pub use crate::viewport::rendering::scene::extent::{SceneExtent, SceneFramingGeometry};
 
 #[allow(clippy::too_many_arguments)]
 fn sync_shadow_cascade_distance(

@@ -1,28 +1,25 @@
-//! Per-view stencil resources and ordered cap composition.
-use super::{
-    pipeline::{CapPipelines, CapUniform, MASK_FORMAT, STENCIL_FORMAT},
-    source::{CapCandidates, Occurrence},
-    topology::ClosedGeometry,
-};
-use bevy::asset::AssetId;
+//! Per-view MSAA 1x/4x stencil resources, tight scissoring, and PBR cap composition.
+use super::pipeline::{CapPipelineKey, CapPipelines, CapUniform, MASK_FORMAT, STENCIL_FORMAT};
+use super::source::{CapCandidates, MAX_CAP_JOBS, Occurrence};
+use super::topology::ClosedGeometry;
 use bevy::camera::{MainPassResolutionOverride, Viewport};
-use bevy::core_pipeline::prepass::{DeferredPrepass, DepthPrepass};
+use bevy::core_pipeline::prepass::DeferredPrepass;
+use bevy::pbr::{MeshPipeline, MeshPipelineKey, MeshViewBindGroup, ViewKeyCache};
 use bevy::prelude::*;
 use bevy::render::Extract;
-use bevy::render::camera::ExtractedCamera;
-use bevy::render::render_resource::*;
+use bevy::render::camera::{ExtractedCamera, TemporalJitter};
+use bevy::render::render_resource::{
+    BindGroup, BindGroupEntries, Buffer, BufferInitDescriptor, BufferUsages, DynamicUniformBuffer,
+    LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
+    RenderPassDescriptor, StoreOp, TextureDescriptor, TextureDimension, TextureUsages,
+    WgpuFeatures,
+};
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
-
-// A bounded initial qualification path. Never publish partial candidate coverage
-// as an advertised product capability. Cap jobs are ephemeral, not USD objects.
-const MAX_CAP_JOBS: usize = 256;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(super) fn extract_caps(mut commands: Commands, candidates: Extract<Res<CapCandidates>>) {
     commands.insert_resource((**candidates).clone());
@@ -33,10 +30,20 @@ pub(super) struct GeometryBuffer {
     buffer: Buffer,
     vertices: u32,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScissorRect {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
 struct CapJob {
     buffer: Buffer,
     vertices: u32,
-    uniform: BindGroup,
+    uniform_offset: u32,
+    scissor: ScissorRect,
 }
 
 #[derive(Component)]
@@ -44,7 +51,8 @@ pub(super) struct CapView {
     stencil: CachedTexture,
     mask: CachedTexture,
     pipelines: CapPipelines,
-    mask_binding: BindGroup,
+    stencil_uniform: BindGroup,
+    composite_binding: BindGroup,
     viewport: Option<Viewport>,
     jobs: Vec<CapJob>,
 }
@@ -57,9 +65,21 @@ pub(super) struct CapGpu<'w> {
     textures: ResMut<'w, TextureCache>,
 }
 
+struct PendingCapView {
+    entity: Entity,
+    stencil: CachedTexture,
+    mask: CachedTexture,
+    pipelines: CapPipelines,
+    viewport: Option<Viewport>,
+    jobs: Vec<CapJob>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_caps(
     mut commands: Commands,
     candidates: Res<CapCandidates>,
+    mesh_pipeline: Option<Res<MeshPipeline>>,
+    view_key_cache: Option<Res<ViewKeyCache>>,
     mut gpu: CapGpu,
     views: Query<
         (
@@ -69,39 +89,67 @@ pub(super) fn prepare_caps(
             &ViewTarget,
             &ViewDepthStencilTexture,
             Option<&MainPassResolutionOverride>,
-            Option<&CapView>,
+            Option<&TemporalJitter>,
         ),
-        (Without<DeferredPrepass>, Without<DepthPrepass>),
+        Without<DeferredPrepass>,
     >,
     previous: Query<Entity, With<CapView>>,
-    mut buffers: Local<HashMap<AssetId<Mesh>, GeometryBuffer>>,
-    mut pipelines: Local<HashMap<(TextureFormat, TextureFormat), CapPipelines>>,
+    mut buffers: Local<HashMap<u64, GeometryBuffer>>,
+    mut pipelines: Local<HashMap<CapPipelineKey, CapPipelines>>,
+    mut uniforms: Local<DynamicUniformBuffer<CapUniform>>,
 ) {
     let mut retained = HashSet::new();
     let mut used = HashSet::new();
+    uniforms.clear();
+
     if candidates.occurrences.is_empty() {
         buffers.clear();
     }
-    for (entity, view, camera, target, depth, resolution, _) in &views {
+
+    let (Some(mesh_pipeline), Some(view_key_cache)) =
+        (mesh_pipeline.as_deref(), view_key_cache.as_deref())
+    else {
+        for entity in &previous {
+            commands.entity(entity).remove::<CapView>();
+        }
+        return;
+    };
+
+    let supports_unclipped_depth = gpu
+        .device
+        .features()
+        .contains(WgpuFeatures::DEPTH_CLIP_CONTROL);
+    let mut pending_views = Vec::new();
+
+    for (entity, view, camera, target, depth, resolution, temporal_jitter) in &views {
         if candidates.camera.map(MainEntity::from) != Some(view.retained_view_entity.main_entity)
             || candidates.occurrences.is_empty()
         {
             continue;
         }
         let texture = depth.texture();
+        let sample_count = texture.sample_count();
         let size = texture.size();
         let output = target
             .sampled_main_texture()
             .unwrap_or_else(|| target.main_texture());
         let limit = gpu.device.limits().max_texture_dimension_2d;
-        if texture.sample_count() != 1
-            || output.sample_count() != 1
+        if !matches!(sample_count, 1 | 4)
+            || output.sample_count() != sample_count
             || output.size() != size
             || size.width == 0
             || size.height == 0
             || size.width > limit
             || size.height > limit
             || size.depth_or_array_layers != 1
+        {
+            continue;
+        }
+        let Some(&view_key) = view_key_cache.get(&view.retained_view_entity) else {
+            continue;
+        };
+        if view_key.msaa_samples() != sample_count
+            || view_key.contains(MeshPipelineKey::DEFERRED_PREPASS)
         {
             continue;
         }
@@ -113,33 +161,61 @@ pub(super) fn prepare_caps(
         if extent.min_element() == 0 || origin.saturating_add(extent).cmpgt(target_size).any() {
             continue;
         }
-        let clip_from_world = view
-            .clip_from_world
-            .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
+        let mut clip_from_view = view.clip_from_view;
+        if let Some(temporal_jitter) = temporal_jitter {
+            temporal_jitter.jitter_projection(&mut clip_from_view, extent.as_vec2());
+        }
+        let clip_from_world = if temporal_jitter.is_some() {
+            clip_from_view * view.world_from_view.to_matrix().inverse()
+        } else {
+            view.clip_from_world
+                .unwrap_or_else(|| clip_from_view * view.world_from_view.to_matrix().inverse())
+        };
         let world_from_clip = clip_from_world.inverse();
         if !clip_from_world.is_finite() || !world_from_clip.is_finite() {
             continue;
         }
-        let pipelines = pipelines
-            .entry((target.main_texture_format(), texture.format()))
-            .or_insert_with(|| {
-                CapPipelines::new(&gpu.cache, target.main_texture_format(), texture.format())
-            })
+        let is_orthographic = view.clip_from_view.w_axis.w == 1.0;
+
+        let pipeline_key = CapPipelineKey {
+            color_format: target.main_texture_format(),
+            depth_format: texture.format(),
+            sample_count,
+            view_key,
+            unclipped_depth: supports_unclipped_depth,
+        };
+        let cap_pipelines = pipelines
+            .entry(pipeline_key)
+            .or_insert_with(|| CapPipelines::new(&gpu.cache, mesh_pipeline, pipeline_key))
             .clone();
-        let mut jobs = Vec::new();
+
         let viewport_uniform = Vec4::new(
             origin.x as f32,
             origin.y as f32,
             extent.x as f32,
             extent.y as f32,
         );
+
+        let mut jobs = Vec::new();
         for occurrence in &candidates.occurrences {
-            if !depth_range_qualified(occurrence, clip_from_world) {
+            if occurrence.cap_planes.is_empty() {
                 continue;
             }
-            used.insert(occurrence.mesh_id);
+            if !depth_range_qualified(
+                occurrence,
+                clip_from_world,
+                is_orthographic,
+                supports_unclipped_depth,
+            ) {
+                continue;
+            }
+            let Some(scissor) = compute_scissor_rect(occurrence, clip_from_world, origin, extent)
+            else {
+                continue;
+            };
+            used.insert(occurrence.geometry_id);
             let recreate = buffers
-                .get(&occurrence.mesh_id)
+                .get(&occurrence.geometry_id)
                 .is_none_or(|old| !Arc::ptr_eq(&old.source, &occurrence.geometry));
             if recreate {
                 let mut bytes = Vec::with_capacity(occurrence.geometry.vertices.len() * 12);
@@ -154,7 +230,7 @@ pub(super) fn prepare_caps(
                     usage: BufferUsages::VERTEX,
                 });
                 buffers.insert(
-                    occurrence.mesh_id,
+                    occurrence.geometry_id,
                     GeometryBuffer {
                         source: occurrence.geometry.clone(),
                         buffer,
@@ -162,7 +238,7 @@ pub(super) fn prepare_caps(
                     },
                 );
             }
-            let Some(buffer) = buffers.get(&occurrence.mesh_id) else {
+            let Some(buffer) = buffers.get(&occurrence.geometry_id) else {
                 continue;
             };
             let mut planes = [Vec4::ZERO; 12];
@@ -170,53 +246,50 @@ pub(super) fn prepare_caps(
                 continue;
             }
             planes[..occurrence.planes.len()].copy_from_slice(&occurrence.planes);
-            for &plane in &occurrence.planes {
-                if !straddles(occurrence, plane) {
-                    continue;
+            for &plane in &occurrence.cap_planes {
+                if jobs.len() >= MAX_CAP_JOBS {
+                    break;
                 }
-                let mut uniform = UniformBuffer::from(CapUniform {
+                let uniform_offset = uniforms.push(&CapUniform {
                     clip_from_world,
                     world_from_clip,
                     world_from_local: occurrence.world_from_local,
                     viewport: viewport_uniform,
                     plane,
                     planes,
-                    color: occurrence.color,
+                    base_color: occurrence.material.base_color,
+                    emissive: occurrence.material.emissive,
+                    reflectance_roughness: occurrence
+                        .material
+                        .reflectance
+                        .extend(occurrence.material.perceptual_roughness),
+                    metallic: occurrence.material.metallic,
                     plane_count: occurrence.planes.len() as u32,
+                    material_flags: occurrence.material.flags,
+                    _padding: 0,
                 });
-                uniform.write_buffer(&gpu.device, &gpu.queue);
-                let Some(binding) = uniform.binding() else {
-                    continue;
-                };
-                let uniform = gpu.device.create_bind_group(
-                    "section_cap_uniform",
-                    &gpu.cache.get_bind_group_layout(&pipelines.uniform),
-                    &BindGroupEntries::sequential((binding,)),
-                );
                 jobs.push(CapJob {
                     buffer: buffer.buffer.clone(),
                     vertices: buffer.vertices,
-                    uniform,
+                    uniform_offset,
+                    scissor,
                 });
-                if jobs.len() > MAX_CAP_JOBS {
-                    break;
-                }
             }
-            if jobs.len() > MAX_CAP_JOBS {
+            if jobs.len() >= MAX_CAP_JOBS {
                 break;
             }
         }
-        // If a frame exceeds the trial budget, leave its surfaces uncapped.
-        if jobs.is_empty() || jobs.len() > MAX_CAP_JOBS {
+        if jobs.is_empty() {
             continue;
         }
+
         let stencil = gpu.textures.get(
             &gpu.device,
             TextureDescriptor {
                 label: Some("section_cap_stencil"),
                 size,
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count,
                 dimension: TextureDimension::D2,
                 format: STENCIL_FORMAT,
                 usage: TextureUsages::RENDER_ATTACHMENT,
@@ -229,28 +302,56 @@ pub(super) fn prepare_caps(
                 label: Some("section_cap_mask"),
                 size,
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count,
                 dimension: TextureDimension::D2,
                 format: MASK_FORMAT,
                 usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
         );
-        let mask_binding = gpu.device.create_bind_group(
-            "section_cap_mask",
-            &gpu.cache.get_bind_group_layout(&pipelines.mask_binding),
-            &BindGroupEntries::sequential((&mask.default_view,)),
-        );
-        commands.entity(entity).insert(CapView {
+        pending_views.push(PendingCapView {
+            entity,
             stencil,
             mask,
-            pipelines,
-            mask_binding,
+            pipelines: cap_pipelines,
             viewport,
             jobs,
         });
-        retained.insert(entity);
     }
+
+    if !pending_views.is_empty() {
+        uniforms.write_buffer(&gpu.device, &gpu.queue);
+        if let Some(uniform_binding) = uniforms.binding() {
+            for pending in pending_views {
+                let stencil_uniform = gpu.device.create_bind_group(
+                    "section_cap_uniform",
+                    &gpu.cache
+                        .get_bind_group_layout(&pending.pipelines.stencil_uniform),
+                    &BindGroupEntries::sequential((uniform_binding.clone(),)),
+                );
+                let composite_binding = gpu.device.create_bind_group(
+                    "section_cap_composite",
+                    &gpu.cache
+                        .get_bind_group_layout(&pending.pipelines.composite_binding),
+                    &BindGroupEntries::sequential((
+                        uniform_binding.clone(),
+                        &pending.mask.default_view,
+                    )),
+                );
+                retained.insert(pending.entity);
+                commands.entity(pending.entity).insert(CapView {
+                    stencil: pending.stencil,
+                    mask: pending.mask,
+                    pipelines: pending.pipelines,
+                    stencil_uniform,
+                    composite_binding,
+                    viewport: pending.viewport,
+                    jobs: pending.jobs,
+                });
+            }
+        }
+    }
+
     for entity in &previous {
         if !retained.contains(&entity) {
             commands.entity(entity).remove::<CapView>();
@@ -280,30 +381,94 @@ fn corners(occurrence: &Occurrence) -> impl Iterator<Item = Vec3> + '_ {
         ))
     })
 }
-fn depth_range_qualified(occurrence: &Occurrence, matrix: Mat4) -> bool {
-    // Counting needs every depth crossing behind the plane. Reject an original
-    // mesh crossing either frustum depth boundary; do not infer missing winding.
+
+/// Behind-plane reverse-Z stencil counting evaluates strictly behind the visible
+/// cut plane (`depth_tri < depth_plane < 1.0`), so near-plane crossings do not
+/// lose behind-plane winding. Guard only finite orthographic far-plane clipping
+/// when hardware depth clamping (`DEPTH_CLIP_CONTROL`) is unavailable.
+pub(super) fn depth_range_qualified(
+    occurrence: &Occurrence,
+    clip_from_world: Mat4,
+    is_orthographic: bool,
+    unclipped_depth: bool,
+) -> bool {
+    if unclipped_depth || !is_orthographic {
+        return corners(occurrence).all(|point| point.is_finite());
+    }
     corners(occurrence).all(|point| {
-        let clip = matrix * point.extend(1.0);
-        clip.is_finite() && clip.w > 0.0 && clip.z > 0.0 && clip.z < clip.w
+        let clip = clip_from_world * point.extend(1.0);
+        clip.is_finite() && clip.z > 0.0
     })
 }
-fn straddles(occurrence: &Occurrence, plane: Vec4) -> bool {
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+
+/// Computes a viewport-clamped 2-pixel-padded scissor rect from the projected
+/// world AABB, falling back to the full viewport when any corner crosses the
+/// near plane and returning `None` when the occurrence projects entirely outside.
+pub(super) fn compute_scissor_rect(
+    occurrence: &Occurrence,
+    clip_from_world: Mat4,
+    origin: UVec2,
+    extent: UVec2,
+) -> Option<ScissorRect> {
+    let full = ScissorRect {
+        x: origin.x,
+        y: origin.y,
+        width: extent.x,
+        height: extent.y,
+    };
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
     for point in corners(occurrence) {
-        let d = plane.dot(point.extend(1.0));
-        lo = lo.min(d);
-        hi = hi.max(d);
+        let clip = clip_from_world * point.extend(1.0);
+        if !clip.is_finite() || clip.w <= 1.0e-6 || clip.z >= clip.w {
+            return Some(full);
+        }
+        let ndc_x = clip.x / clip.w;
+        let ndc_y = clip.y / clip.w;
+        let sx = origin.x as f32 + (ndc_x * 0.5 + 0.5) * extent.x as f32;
+        let sy = origin.y as f32 + (0.5 - ndc_y * 0.5) * extent.y as f32;
+        min_x = min_x.min(sx);
+        min_y = min_y.min(sy);
+        max_x = max_x.max(sx);
+        max_y = max_y.max(sy);
     }
-    lo < -1e-5 && hi > 1e-5
+    let vp_min_x = origin.x as f32;
+    let vp_min_y = origin.y as f32;
+    let vp_max_x = (origin.x + extent.x) as f32;
+    let vp_max_y = (origin.y + extent.y) as f32;
+
+    let x0 = (min_x.floor() - 2.0).max(vp_min_x);
+    let y0 = (min_y.floor() - 2.0).max(vp_min_y);
+    let x1 = (max_x.ceil() + 2.0).min(vp_max_x);
+    let y1 = (max_y.ceil() + 2.0).min(vp_max_y);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let x = x0 as u32;
+    let y = y0 as u32;
+    let width = (x1 as u32).saturating_sub(x);
+    let height = (y1 as u32).saturating_sub(y);
+    (width > 0 && height > 0).then_some(ScissorRect {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 pub(super) fn render_caps(
-    view: ViewQuery<(&ViewTarget, &ViewDepthStencilTexture, &CapView)>,
+    view: ViewQuery<(
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        &MeshViewBindGroup,
+        &CapView,
+    )>,
     cache: Res<PipelineCache>,
     mut context: RenderContext,
 ) {
-    let (target, depth, resources) = view.into_inner();
+    let (target, depth, mesh_view, resources) = view.into_inner();
     let (Some(seed), Some(count), Some(mask), Some(composite)) = (
         cache.get_render_pipeline(resources.pipelines.seed),
         cache.get_render_pipeline(resources.pipelines.count),
@@ -312,7 +477,8 @@ pub(super) fn render_caps(
     ) else {
         return;
     };
-    for job in &resources.jobs {
+    let job_count = resources.jobs.len();
+    for (job_index, job) in resources.jobs.iter().enumerate() {
         // Independent candidate+plane stencil clear. Seed the cap depth, then
         // count original front/back faces behind it using reverse-Z Less.
         let mut pass = context.begin_tracked_render_pass(RenderPassDescriptor {
@@ -334,14 +500,21 @@ pub(super) fn render_caps(
         if let Some(viewport) = &resources.viewport {
             pass.set_camera_viewport(viewport);
         }
+        pass.set_scissor_rect(
+            job.scissor.x,
+            job.scissor.y,
+            job.scissor.width,
+            job.scissor.height,
+        );
         pass.set_render_pipeline(seed);
-        pass.set_bind_group(0, &job.uniform, &[]);
+        pass.set_bind_group(0, &resources.stencil_uniform, &[job.uniform_offset]);
         pass.draw(0..3, 0..1);
         pass.set_render_pipeline(count);
-        pass.set_bind_group(0, &job.uniform, &[]);
+        pass.set_bind_group(0, &resources.stencil_uniform, &[job.uniform_offset]);
         pass.set_vertex_buffer(0, job.buffer.slice(..));
         pass.draw(0..job.vertices, 0..1);
         drop(pass);
+
         let mut pass = context.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("section_cap_nonzero_mask"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -366,31 +539,43 @@ pub(super) fn render_caps(
         if let Some(viewport) = &resources.viewport {
             pass.set_camera_viewport(viewport);
         }
+        pass.set_scissor_rect(
+            job.scissor.x,
+            job.scissor.y,
+            job.scissor.width,
+            job.scissor.height,
+        );
         pass.set_render_pipeline(mask);
-        pass.set_bind_group(0, &job.uniform, &[]);
+        pass.set_bind_group(0, &resources.stencil_uniform, &[job.uniform_offset]);
         pass.draw(0..3, 0..1);
         drop(pass);
-        // Only the cap mask is transferred to the real depth-only scene target;
-        // keep ordinary depth, then depth-test and write the cap itself.
+
+        // Composite per-sample PBR shaded cap faces directly against Bevy's real
+        // scene color and reverse-Z depth targets. Resolve 4x MSAA only once on
+        // the final job so intermediate scissored jobs do not trigger full-screen resolves.
+        let mut color_attachment = target.get_color_attachment();
+        if job_index + 1 < job_count {
+            color_attachment.resolve_target = None;
+        }
         let mut pass = context.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("section_cap_composite"),
-            color_attachments: &[Some(target.get_color_attachment())],
-            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                view: &depth.attachment.texture.default_view,
-                depth_ops: Some(Operations {
-                    load: LoadOp::Load,
-                    store: StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
+            color_attachments: &[Some(color_attachment)],
+            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
             ..default()
         });
         if let Some(viewport) = &resources.viewport {
             pass.set_camera_viewport(viewport);
         }
+        pass.set_scissor_rect(
+            job.scissor.x,
+            job.scissor.y,
+            job.scissor.width,
+            job.scissor.height,
+        );
         pass.set_render_pipeline(composite);
-        pass.set_bind_group(0, &job.uniform, &[]);
-        pass.set_bind_group(1, &resources.mask_binding, &[]);
+        pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);
+        pass.set_bind_group(1, &mesh_view.binding_array, &[]);
+        pass.set_bind_group(2, &resources.composite_binding, &[job.uniform_offset]);
         pass.draw(0..3, 0..1);
     }
 }

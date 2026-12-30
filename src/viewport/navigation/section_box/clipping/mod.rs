@@ -122,6 +122,7 @@ pub(crate) struct SectionClipExtension {
     clip: SectionClipUniform,
     #[uniform(101)]
     surface: SurfacePresentationUniform,
+    base_alpha_is_opaque: bool,
 }
 
 impl From<&SectionClipExtension> for SectionClipMaterialKey {
@@ -159,7 +160,18 @@ impl MaterialExtension for SectionClipExtension {
     }
 
     fn alpha_mode_override(&self) -> Option<AlphaMode> {
-        (self.surface.inspection != 0).then_some(AlphaMode::Blend)
+        if self.surface.inspection != 0 {
+            Some(AlphaMode::Blend)
+        } else if self.base_alpha_is_opaque
+            && (self.clip.enabled != 0 || self.clip.crop_enabled != 0)
+        {
+            // Opaque clipped surfaces need MAY_DISCARD so depth-only shadow
+            // passes execute section_box_clipping_prepass.wesl instead of
+            // casting phantom shadows from clipped-away geometry.
+            Some(AlphaMode::Mask(0.0))
+        } else {
+            None
+        }
     }
 
     fn specialize(

@@ -7,9 +7,9 @@ use bevy::prelude::*;
 use viewport_protocol::{ColorRgb8, GroundGridOrigin};
 
 use super::{DisplayToggles, SceneExtent};
-use crate::viewport::presentation::ViewerSettingsState;
-use crate::viewport::navigation::camera::ArcballCamera;
 use crate::diagnostics::performance::GroundGridDecisionHelper;
+use crate::viewport::navigation::camera::ArcballCamera;
+use crate::viewport::presentation::ViewerSettingsState;
 
 pub(crate) fn color_from_rgb8(color: ColorRgb8) -> Color {
     Color::srgb(

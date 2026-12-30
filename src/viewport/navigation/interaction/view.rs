@@ -36,6 +36,8 @@ pub(crate) struct InteractionView<'w, 's> {
     >,
     gpu_picker: Option<Res<'w, GpuPointPicker>>,
     section_clip: Option<Res<'w, SectionClipProjectionState>>,
+    cap_status:
+        Option<Res<'w, crate::viewport::navigation::section_box::clipping::caps::CapRuntimeStatus>>,
 }
 
 impl InteractionView<'_, '_> {
@@ -168,6 +170,10 @@ pub(crate) fn publish_interaction(
     if let Some(clip) = view.section_clip.as_ref() {
         actions.crop.surface_clipping_active = clip.active_volumes();
         actions.crop.unsupported_surface_count = clip.crop_unsupported_count;
+    }
+    if let Some(cap_status) = view.cap_status.as_ref() {
+        actions.crop.section_caps_supported = cap_status.supported;
+        actions.crop.uncapped_surface_count = cap_status.uncapped_surface_count;
     }
     let resolved = raw_hit.and_then(|_| {
         view.hovered
