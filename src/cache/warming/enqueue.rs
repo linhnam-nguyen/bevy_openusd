@@ -9,7 +9,7 @@ use usd_model::HashDigest;
 use usd_project::SceneId;
 use viewport_protocol::RuntimeProfile;
 
-use crate::cache::changes::SceneDeltaHint;
+use crate::cache::changes::{PrecomputedAdvanceIdentity, SceneDeltaHint};
 use crate::cache::hydration::default_project_cache_config_hash;
 use crate::cache::sync::{PendingIntentStore, TombstoneStore};
 use crate::cache::{
@@ -73,7 +73,7 @@ impl ProjectCacheWarmQueue {
         project_root: &Path,
         targets: Vec<ProjectCacheTarget>,
     ) -> Result<bool> {
-        self.enqueue_targets_with_scope(project_root, targets, true, false, HashMap::new())
+        self.enqueue_targets_for_mutation_with_hints(project_root, targets, HashMap::new())
     }
 
     /// Establish managed Scene boundaries and attach advisory incremental delta
@@ -84,7 +84,32 @@ impl ProjectCacheWarmQueue {
         targets: Vec<ProjectCacheTarget>,
         delta_hints: HashMap<String, SceneDeltaHint>,
     ) -> Result<bool> {
-        self.enqueue_targets_with_scope(project_root, targets, true, false, delta_hints)
+        self.enqueue_targets_for_mutation_with_hints_and_identities(
+            project_root,
+            targets,
+            delta_hints,
+            HashMap::new(),
+        )
+    }
+
+    /// Establish managed Scene boundaries, reusing caller-verified precomputed
+    /// revision identities keyed by [`ProjectCacheTarget::key`] when available,
+    /// and attach advisory incremental delta hints.
+    pub(crate) fn enqueue_targets_for_mutation_with_hints_and_identities(
+        &self,
+        project_root: &Path,
+        targets: Vec<ProjectCacheTarget>,
+        delta_hints: HashMap<String, SceneDeltaHint>,
+        precomputed_identities: HashMap<String, PrecomputedAdvanceIdentity>,
+    ) -> Result<bool> {
+        self.enqueue_targets_with_scope(
+            project_root,
+            targets,
+            true,
+            false,
+            delta_hints,
+            &precomputed_identities,
+        )
     }
 
     /// Admit cache warming only for targets not already covered by an intact
@@ -123,7 +148,14 @@ impl ProjectCacheWarmQueue {
         &self,
         project_root: &Path,
     ) -> Result<bool> {
-        self.enqueue_targets_with_scope(project_root, Vec::new(), true, true, HashMap::new())
+        self.enqueue_targets_with_scope(
+            project_root,
+            Vec::new(),
+            true,
+            true,
+            HashMap::new(),
+            &HashMap::new(),
+        )
     }
 
     fn enqueue_targets_inner(
@@ -132,7 +164,14 @@ impl ProjectCacheWarmQueue {
         targets: Vec<ProjectCacheTarget>,
         fail_closed: bool,
     ) -> Result<bool> {
-        self.enqueue_targets_with_scope(project_root, targets, fail_closed, false, HashMap::new())
+        self.enqueue_targets_with_scope(
+            project_root,
+            targets,
+            fail_closed,
+            false,
+            HashMap::new(),
+            &HashMap::new(),
+        )
     }
 
     fn enqueue_targets_with_scope(
@@ -142,12 +181,19 @@ impl ProjectCacheWarmQueue {
         fail_closed: bool,
         all: bool,
         delta_hints: HashMap<String, SceneDeltaHint>,
+        precomputed_identities: &HashMap<String, PrecomputedAdvanceIdentity>,
     ) -> Result<bool> {
         // No queue mutex or Scene lifecycle mutex is taken under this lock.
         // All durable boundaries and the barrier clear are one transaction.
         let Some(prepared) =
             crate::cache::sync::with_cache_lock(project_root, "invalidate", || {
-                Self::prepare_targets_locked(project_root, targets, fail_closed, all)
+                Self::prepare_targets_locked(
+                    project_root,
+                    targets,
+                    fail_closed,
+                    all,
+                    precomputed_identities,
+                )
             })?
         else {
             return Ok(false);
@@ -215,18 +261,30 @@ impl ProjectCacheWarmQueue {
         ) {
             Ok(manifest) => manifest,
             Err(_) => {
-                return Self::prepare_targets_locked(project_root, targets, true, false).map(
-                    |opt| {
-                        opt.map(|advanced| MutationWarmPlan {
-                            advanced,
-                            readmit_pending: Vec::new(),
-                        })
-                    },
-                );
+                return Self::prepare_targets_locked(
+                    project_root,
+                    targets,
+                    true,
+                    false,
+                    &HashMap::new(),
+                )
+                .map(|opt| {
+                    opt.map(|advanced| MutationWarmPlan {
+                        advanced,
+                        readmit_pending: Vec::new(),
+                    })
+                });
             }
         };
         if crate::cache::sync::cache_invalidation_barrier(project_root)? {
-            return Self::prepare_targets_locked(project_root, targets, true, false).map(|opt| {
+            return Self::prepare_targets_locked(
+                project_root,
+                targets,
+                true,
+                false,
+                &HashMap::new(),
+            )
+            .map(|opt| {
                 opt.map(|advanced| MutationWarmPlan {
                     advanced,
                     readmit_pending: Vec::new(),
@@ -260,7 +318,8 @@ impl ProjectCacheWarmQueue {
                 readmit_pending,
             }));
         }
-        let Some(advanced) = advance_targets_locked(project_root, to_advance, config_hash, true)?
+        let Some(advanced) =
+            advance_targets_locked(project_root, to_advance, config_hash, true, &HashMap::new())?
         else {
             return Ok(None);
         };
@@ -275,6 +334,7 @@ impl ProjectCacheWarmQueue {
         mut targets: Vec<ProjectCacheTarget>,
         fail_closed: bool,
         all: bool,
+        precomputed_identities: &HashMap<String, PrecomputedAdvanceIdentity>,
     ) -> Result<Option<Vec<(ProjectCacheTarget, u64)>>> {
         let layout = crate::project::storage::ProjectStorageLayout::new(project_root);
         let manifest = match crate::project::catalog::manifest_store::ManifestStore::read_validated(
@@ -317,8 +377,14 @@ impl ProjectCacheWarmQueue {
         targets.sort_by_key(ProjectCacheTarget::key);
         targets.dedup_by_key(|target| target.key());
         let config_hash = default_project_cache_config_hash();
+        let empty = HashMap::new();
+        let identities = if reconcile {
+            &empty
+        } else {
+            precomputed_identities
+        };
         let Some(prepared) =
-            advance_targets_locked(project_root, targets, config_hash, fail_closed)?
+            advance_targets_locked(project_root, targets, config_hash, fail_closed, identities)?
         else {
             return Ok(None);
         };
@@ -347,6 +413,7 @@ fn advance_targets_locked(
     targets: Vec<ProjectCacheTarget>,
     config_hash: HashDigest,
     fail_closed: bool,
+    precomputed_identities: &HashMap<String, PrecomputedAdvanceIdentity>,
 ) -> Result<Option<Vec<(ProjectCacheTarget, u64)>>> {
     let scene_store = SceneCacheStore::new(project_root);
     let project_store = ProjectCacheStore::new(project_root);
@@ -356,11 +423,38 @@ fn advance_targets_locked(
     for target in targets {
         invalid_target |=
             matches!(&target, ProjectCacheTarget::Scene { id } if SceneId::parse(id).is_err());
+        let precomputed = precomputed_identities.get(&target.key());
         let result = match &target {
             ProjectCacheTarget::Scene { id } => SceneId::parse(id)
                 .map_err(|error| anyhow!("invalid managed Scene cache target {id}: {error}"))
-                .and_then(|scene_id| scene_store.advance_generation(scene_id, config_hash)),
-            _ => project_store.advance_generation(&target, config_hash),
+                .and_then(|scene_id| {
+                    let precomputed_scene = match precomputed {
+                        Some(PrecomputedAdvanceIdentity::Scene(identity)) => Some(identity),
+                        _ => None,
+                    };
+                    scene_store.advance_generation_with_identity(
+                        scene_id,
+                        config_hash,
+                        precomputed_scene,
+                    )
+                }),
+            _ => {
+                let precomputed_project = match precomputed {
+                    Some(PrecomputedAdvanceIdentity::Project {
+                        config_hash: precomputed_config,
+                        target_content_hash,
+                        revision_digest,
+                    }) if *precomputed_config == config_hash => {
+                        Some((*target_content_hash, *revision_digest))
+                    }
+                    _ => None,
+                };
+                project_store.advance_generation_with_identity(
+                    &target,
+                    config_hash,
+                    precomputed_project,
+                )
+            }
         };
         match result {
             Ok(generation) => prepared.push((target, generation)),

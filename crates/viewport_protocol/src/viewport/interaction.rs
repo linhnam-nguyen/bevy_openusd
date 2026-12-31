@@ -19,6 +19,10 @@ pub struct RectangleSelectionIntent {
 
 mod crop;
 pub use crop::{CropBoxPose, CropViewState, MIN_CROP_HALF_EXTENT};
+mod reposition;
+pub use reposition::{
+    ImportRepositionPivotMode, ImportRepositionReadModel, ImportRepositionSubMode,
+};
 mod state;
 pub use state::{
     ActiveInteractionTool, ContextRequest, GeometricHit, InteractionReadModel, InteractionRequest,

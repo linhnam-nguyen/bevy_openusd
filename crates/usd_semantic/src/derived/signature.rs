@@ -21,6 +21,7 @@ const PHYSICAL_OCCURRENCE_DOMAIN: &[u8] = b"nemeton.physical-occurrence.v1\0";
 const DERIVED_INDEX_DOMAIN: &[u8] = b"nemeton.derived-semantic-index.v1\0";
 
 const CANONICAL_F64_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+const FRAME_HASHER_BUFFER_LEN: usize = 16 * 1024;
 
 pub(super) struct DerivedIndexSections<'a> {
     pub(super) provenance: &'a SemanticIndexProvenance,
@@ -56,7 +57,7 @@ pub(super) fn finalize_derived_signatures(sections: &mut DerivedIndexSections<'_
     compute_derived_index_signature(sections)
 }
 
-fn compute_technical_spec_signature(
+pub(super) fn compute_technical_spec_signature(
     record: &TechnicalSpecRecord,
     stage_units: &StageUnitContext,
 ) -> HashDigest {
@@ -79,7 +80,7 @@ fn compute_technical_spec_signature(
     h.finish()
 }
 
-fn compute_engineering_entity_signature(
+pub(super) fn compute_engineering_entity_signature(
     record: &EngineeringRecord,
     technical_specs: &BTreeMap<TechnicalSpecKey, TechnicalSpecRecord>,
 ) -> HashDigest {
@@ -93,7 +94,7 @@ fn compute_engineering_entity_signature(
     h.finish()
 }
 
-fn compute_engineering_type_signature(
+pub(super) fn compute_engineering_type_signature(
     record: &EngineeringTypeRecord,
     technical_specs: &BTreeMap<TechnicalSpecKey, TechnicalSpecRecord>,
 ) -> HashDigest {
@@ -109,7 +110,9 @@ fn compute_engineering_type_signature(
     h.finish()
 }
 
-fn compute_physical_occurrence_signature(record: &PhysicalOccurrenceRecord) -> HashDigest {
+pub(super) fn compute_physical_occurrence_signature(
+    record: &PhysicalOccurrenceRecord,
+) -> HashDigest {
     let mut h = FrameHasher::new(PHYSICAL_OCCURRENCE_DOMAIN);
     h.physical_occurrence_key(&record.key);
     h.str(&record.prim_path);
@@ -129,7 +132,7 @@ fn compute_physical_occurrence_signature(record: &PhysicalOccurrenceRecord) -> H
     h.finish()
 }
 
-fn compute_derived_index_signature(sections: &DerivedIndexSections<'_>) -> HashDigest {
+pub(super) fn compute_derived_index_signature(sections: &DerivedIndexSections<'_>) -> HashDigest {
     let mut h = FrameHasher::new(DERIVED_INDEX_DOMAIN);
     h.provenance(sections.provenance);
     h.stage_units(sections.stage_units);
@@ -178,41 +181,85 @@ fn compute_derived_index_signature(sections: &DerivedIndexSections<'_>) -> HashD
     h.finish()
 }
 
-struct FrameHasher(blake3::Hasher);
+struct FrameHasher {
+    hasher: blake3::Hasher,
+    buf: [u8; FRAME_HASHER_BUFFER_LEN],
+    len: usize,
+}
 
 impl FrameHasher {
     fn new(domain: &[u8]) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(domain);
-        Self(hasher)
+        let mut frame = Self {
+            hasher: blake3::Hasher::new(),
+            buf: [0u8; FRAME_HASHER_BUFFER_LEN],
+            len: 0,
+        };
+        frame.write_bytes(domain);
+        frame
     }
 
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let remaining = FRAME_HASHER_BUFFER_LEN - self.len;
+        if bytes.len() <= remaining {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            return;
+        }
+        self.flush();
+        if bytes.len() >= FRAME_HASHER_BUFFER_LEN {
+            self.hasher.update(bytes);
+        } else {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len();
+        }
+    }
+
+    #[inline]
     fn tag(&mut self, value: u8) {
-        self.0.update(&[value]);
+        if self.len == FRAME_HASHER_BUFFER_LEN {
+            self.flush();
+        }
+        self.buf[self.len] = value;
+        self.len += 1;
     }
 
+    #[inline]
     fn bool(&mut self, value: bool) {
         self.tag(u8::from(value));
     }
 
+    #[inline]
     fn u32(&mut self, value: u32) {
-        self.0.update(&value.to_le_bytes());
+        self.write_bytes(&value.to_le_bytes());
     }
 
+    #[inline]
     fn u64(&mut self, value: u64) {
-        self.0.update(&value.to_le_bytes());
+        self.write_bytes(&value.to_le_bytes());
     }
 
+    #[inline]
     fn i32(&mut self, value: i32) {
-        self.0.update(&value.to_le_bytes());
+        self.write_bytes(&value.to_le_bytes());
     }
 
+    #[inline]
     fn i64(&mut self, value: i64) {
-        self.0.update(&value.to_le_bytes());
+        self.write_bytes(&value.to_le_bytes());
     }
 
+    #[inline]
     fn f64(&mut self, value: f64) {
-        self.0.update(&canonical_f64_bits(value).to_le_bytes());
+        self.write_bytes(&canonical_f64_bits(value).to_le_bytes());
     }
 
     fn opt<T>(&mut self, value: Option<T>, write: impl FnOnce(&mut Self, T)) {
@@ -233,17 +280,19 @@ impl FrameHasher {
         self.opt(value, Self::i64);
     }
 
+    #[inline]
     fn str(&mut self, value: &str) {
         self.u64(value.len() as u64);
-        self.0.update(value.as_bytes());
+        self.write_bytes(value.as_bytes());
     }
 
     fn opt_str(&mut self, value: Option<&str>) {
         self.opt(value, Self::str);
     }
 
+    #[inline]
     fn digest(&mut self, value: HashDigest) {
-        self.0.update(value.as_bytes());
+        self.write_bytes(value.as_bytes());
     }
 
     fn opt_digest(&mut self, value: Option<HashDigest>) {
@@ -693,8 +742,9 @@ impl FrameHasher {
         self.str(&entry.reason);
     }
 
-    fn finish(self) -> HashDigest {
-        HashDigest::new(*self.0.finalize().as_bytes())
+    fn finish(mut self) -> HashDigest {
+        self.flush();
+        HashDigest::new(*self.hasher.finalize().as_bytes())
     }
 }
 

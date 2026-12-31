@@ -94,7 +94,7 @@ pub(crate) struct PendingRuntimeDelivery {
     pub(crate) identity: RuntimeDeliveryIdentity,
     pub(crate) snapshot: Arc<SemanticSnapshot>,
     pub(crate) prepared_blobs: Vec<PreparedMeshBlob>,
-    pub(crate) prepared_runtime_payloads: PreparedRuntimePayloads,
+    pub(crate) prepared_runtime_payloads: Arc<PreparedRuntimePayloads>,
     pub(crate) cache_context: Option<ActiveProjectCacheContext>,
     pub(crate) cache_provenance: Option<DeliveryCacheProvenance>,
 }
@@ -105,7 +105,7 @@ struct DeliveryWork {
     project_root: PathBuf,
     snapshot: Arc<SemanticSnapshot>,
     prepared_blobs: Vec<PreparedMeshBlob>,
-    prepared_runtime_payloads: PreparedRuntimePayloads,
+    prepared_runtime_payloads: Arc<PreparedRuntimePayloads>,
     profile: RuntimeProfile,
     cache_context: Option<ActiveProjectCacheContext>,
     cache_provenance: Option<DeliveryCacheProvenance>,
@@ -118,7 +118,7 @@ pub(crate) struct DeliveryResult {
     pub(crate) worker_ms: f64,
     pub(crate) blob_reads: u64,
     pub(crate) bytes: u64,
-    pub(crate) prepared_runtime_payloads: PreparedRuntimePayloads,
+    pub(crate) prepared_runtime_payloads: Arc<PreparedRuntimePayloads>,
     pub(crate) cache_context: Option<ActiveProjectCacheContext>,
     pub(crate) cache_provenance: Option<DeliveryCacheProvenance>,
 }
@@ -197,6 +197,15 @@ impl Drop for DeliveryQueue {
     }
 }
 
+/// Cache identity for an immutable `PreparedRuntimePayloads` bundle captured
+/// from a fully projected (`ProjectionReadiness::Ready`) stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RuntimePayloadCacheKey {
+    pub(crate) stage_identity: (u64, u64),
+    pub(crate) projection_generation: u64,
+    pub(crate) resident_revision: u64,
+}
+
 /// Bevy-facing runtime delivery state. The only data crossing into the worker
 /// is an owned semantic snapshot and immutable prepared bytes.
 #[derive(Resource)]
@@ -205,6 +214,7 @@ pub(crate) struct RuntimeDeliveryRuntime {
     results: Mutex<mpsc::Receiver<DeliveryResult>>,
     result_backpressure: Arc<AtomicU64>,
     pub(crate) pending: Option<PendingRuntimeDelivery>,
+    cached_runtime_payloads: Option<(RuntimePayloadCacheKey, Arc<PreparedRuntimePayloads>)>,
 }
 
 impl Default for RuntimeDeliveryRuntime {
@@ -223,11 +233,32 @@ impl Default for RuntimeDeliveryRuntime {
             results: Mutex::new(result_receiver),
             result_backpressure,
             pending: None,
+            cached_runtime_payloads: None,
         }
     }
 }
 
 impl RuntimeDeliveryRuntime {
+    pub(crate) fn cached_runtime_payloads(
+        &self,
+        key: RuntimePayloadCacheKey,
+    ) -> Option<Arc<PreparedRuntimePayloads>> {
+        let (cached_key, payloads) = self.cached_runtime_payloads.as_ref()?;
+        (*cached_key == key && payloads.complete).then(|| Arc::clone(payloads))
+    }
+
+    pub(crate) fn cache_runtime_payloads(
+        &mut self,
+        key: RuntimePayloadCacheKey,
+        payloads: Arc<PreparedRuntimePayloads>,
+    ) {
+        self.cached_runtime_payloads = Some((key, payloads));
+    }
+
+    pub(crate) fn clear_cached_runtime_payloads(&mut self) {
+        self.cached_runtime_payloads = None;
+    }
+
     pub(crate) fn replace_pending(&mut self, pending: PendingRuntimeDelivery) {
         self.pending = Some(pending);
     }

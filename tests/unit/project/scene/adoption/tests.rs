@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use anyhow::Result;
-use openusd::{vt, vt::Value, usd::Stage};
+use openusd::{usd::Stage, vt, vt::Value};
 use tempfile::tempdir;
 use usd_project::{
     ProjectId, ProjectManifestV1, ProjectRoot, SceneCompositionGraph, SceneId, SceneManifestEntry,

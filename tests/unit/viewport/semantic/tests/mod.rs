@@ -3,6 +3,7 @@ mod diff;
 mod fallback;
 mod fixtures;
 mod hierarchy;
+mod initial_worker;
 mod lifecycle;
 mod payload;
 mod render_blob;

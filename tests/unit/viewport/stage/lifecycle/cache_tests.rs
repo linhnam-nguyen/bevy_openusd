@@ -24,9 +24,7 @@ use crate::cache::contract::{
     ProjectCacheLookup, SCENE_CACHE_INDEX_SCHEMA_VERSION, SCENE_SPATIAL_INDEX_SCHEMA_VERSION,
     SceneCacheDescriptorV3, SceneCacheIndex, SceneCacheState, SceneSpatialIndex,
 };
-use crate::cache::hydration::{
-    ActiveProjectCacheContext, default_project_cache_config_hash,
-};
+use crate::cache::hydration::{ActiveProjectCacheContext, default_project_cache_config_hash};
 use crate::cache::{ProjectCacheStore, ProjectCacheTarget, SceneCacheStore};
 use crate::project::catalog::manifest_store::ManifestStore;
 use crate::viewport::rendering::residency::{
@@ -233,6 +231,7 @@ fn poisoned_scene_revalidation_discards_cache_presentation_without_losing_live_s
             display_name: Some("World".to_owned()),
             visible: true,
             has_children: false,
+            movable_import_root: false,
         }],
         generation,
     ));
@@ -306,6 +305,7 @@ fn unequal_activation_and_scene_generations_revalidate_current_scene_cache() {
             display_name: Some("World".to_owned()),
             visible: true,
             has_children: false,
+            movable_import_root: false,
         }],
         scene_generation,
     ));

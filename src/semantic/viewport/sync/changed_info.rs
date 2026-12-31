@@ -26,13 +26,6 @@ pub(in crate::semantic::viewport) fn changed_info_update(
         }
     }
 
-    let mut available_paths = HashSet::new();
-    stage
-        .traverse(PrimPredicate::DEFAULT, |path| {
-            available_paths.insert(path.as_str().to_owned());
-        })
-        .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?;
-
     // 1. Capture old affected keys and paths from previous_snapshot before mutation
     let mut old_affected_keys = HashSet::new();
     let mut old_affected_paths = HashSet::new();
@@ -55,10 +48,7 @@ pub(in crate::semantic::viewport) fn changed_info_update(
     sorted_paths.sort();
 
     for path in &sorted_paths {
-        if available_paths.contains(path) {
-            let usd_path = openusd::sdf::path(path).map_err(|e| {
-                SubtreeUpdateError::ExtractionFailed(anyhow::anyhow!("invalid path {path}: {e}"))
-            })?;
+        if let Some(usd_path) = resolve_default_predicate_prim(stage, path)? {
             let entity = extractor
                 .extract_entity(stage, &usd_path)
                 .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?;
@@ -109,4 +99,38 @@ pub(in crate::semantic::viewport) fn changed_info_update(
         removed_paths,
     };
     Ok(SemanticDelta { request, snapshot })
+}
+
+fn resolve_default_predicate_prim(
+    stage: &Stage,
+    path: &str,
+) -> Result<Option<openusd::sdf::Path>, SubtreeUpdateError> {
+    let Ok(usd_path) = openusd::sdf::path(path) else {
+        return Ok(None);
+    };
+    if usd_path.is_abs_root() || usd_path.is_property() {
+        return Ok(None);
+    }
+    let prim = stage
+        .prim(usd_path.clone())
+        .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?;
+    if !prim
+        .is_valid()
+        .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?
+        || prim
+            .is_prototype()
+            .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?
+        || prim
+            .is_in_prototype()
+            .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?
+        || prim
+            .is_instance_proxy()
+            .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?
+    {
+        return Ok(None);
+    }
+    let status = stage
+        .prim_status(&usd_path)
+        .map_err(|e| SubtreeUpdateError::ExtractionFailed(e.into()))?;
+    Ok(PrimPredicate::DEFAULT.matches(status).then_some(usd_path))
 }

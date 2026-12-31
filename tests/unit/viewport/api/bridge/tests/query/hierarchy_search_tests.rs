@@ -372,6 +372,7 @@ mod tests {
             display_name: usd_display_name.map(str::to_owned),
             visible: true,
             has_children: false,
+            movable_import_root: false,
         }
     }
 }

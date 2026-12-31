@@ -3,11 +3,11 @@ use std::collections::BTreeSet;
 
 use super::SemanticDatabase;
 use super::row::{nullable_integer, nullable_text};
+use crate::semantic::query::sql::{append_order_by, build_where, group_column, limit};
 use crate::semantic::query::{
     DistinctFieldKeys, DistinctFieldKeysResult, SemanticGroup, SemanticKey, SemanticQuery,
     SemanticQueryResult, SemanticQueryRow,
 };
-use crate::semantic::query::sql::{append_order_by, build_where, group_column, limit};
 
 impl SemanticDatabase {
     pub(crate) async fn distinct_field_keys(

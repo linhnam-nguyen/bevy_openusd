@@ -1271,3 +1271,309 @@ def Xform "Child" {
     assert_eq!(fs::read(&other_child)?, other_child_bytes);
     Ok(())
 }
+
+#[test]
+fn fast_root_transform_sync_mirrors_apply_undo_clear_preserves_admission_and_falls_back()
+-> Result<()> {
+    use super::super::author::{TransformHistory, current_transform_matrix};
+    use super::super::change::StageChange;
+    use openusd::gf::Mat4d;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let child = directory.path().join("child.usda");
+    let root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    subLayers = [@./child.usda@]
+)
+def Xform "SceneRoot" {
+    def Xform "MemberAuthored" {
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (5, 0, 0, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+    def Xform "MemberUnauthored" {
+    }
+}
+"#;
+    let child_bytes = br#"#usda 1.0
+def Mesh "Mesh" {
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+}
+"#;
+    fs::write(&root, root_bytes)?;
+    fs::write(&child, child_bytes)?;
+
+    let root_key = normalize_binary_backing_key(&root);
+    let child_key = normalize_binary_backing_key(&child);
+
+    let mut backing = QualifiedBinaryBacking::new();
+    backing.encode_and_qualify_usda_layer_bounded(
+        &root,
+        root_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &child,
+        child_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+
+    let prepared = PreparedDocumentSource::capture(&root)?;
+    let (canonical, mut visual) =
+        VisualStage::open_prepared_pair(&root, prepared, None, Some(backing))?;
+
+    // Sealed digests are cached and cover both root and child layers.
+    let digests_first = visual.sealed_file_digests();
+    let digests_second = visual.sealed_file_digests();
+    assert_eq!(digests_first, digests_second);
+    assert_eq!(digests_first.len(), 2);
+
+    let mut history = TransformHistory::default();
+    let moved_a = Mat4d([
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 14.5, -2.0, 3.0, 1.0,
+    ]);
+    history.author_matrix(&canonical, "/SceneRoot/MemberAuthored", moved_a)?;
+    let change_a = vec![StageChange {
+        resynced: Vec::new(),
+        changed_info: vec![
+            "/SceneRoot/MemberAuthored.xformOp:transform".to_owned(),
+            "/SceneRoot/MemberAuthored.xformOpOrder".to_owned(),
+        ],
+    }];
+    assert!(visual.try_synchronize_fast_root_properties(&canonical, LiveRevision(1), &change_a)?);
+    assert_eq!(
+        current_transform_matrix(&visual.stage, "/SceneRoot/MemberAuthored"),
+        Some(moved_a)
+    );
+
+    // Binary admission faithfully marks root dirty_revision_override while child stays admitted.
+    let admission = visual
+        .binary_backing_admission()
+        .context("binary admission present")?;
+    assert!(!admission.visual.admitted.contains(&root_key));
+    assert_eq!(
+        admission
+            .visual
+            .fallback_reasons
+            .get(&root_key)
+            .map(String::as_str),
+        Some("dirty_revision_override")
+    );
+    assert!(admission.visual.admitted.contains(&child_key));
+
+    // Apply on unauthored prim, then Undo removing xformOp:transform & xformOpOrder via clear_transform.
+    let moved_b = Mat4d([
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -7.0, 4.0, 1.0, 1.0,
+    ]);
+    history.author_matrix(&canonical, "/SceneRoot/MemberUnauthored", moved_b)?;
+    let change_b = vec![StageChange {
+        resynced: Vec::new(),
+        changed_info: vec![
+            "/SceneRoot/MemberUnauthored.xformOp:transform".to_owned(),
+            "/SceneRoot/MemberUnauthored.xformOpOrder".to_owned(),
+        ],
+    }];
+    assert!(visual.try_synchronize_fast_root_properties(&canonical, LiveRevision(2), &change_b)?);
+    assert_eq!(
+        current_transform_matrix(&visual.stage, "/SceneRoot/MemberUnauthored"),
+        Some(moved_b)
+    );
+
+    assert!(history.undo(&canonical)?);
+    assert!(visual.try_synchronize_fast_root_properties(&canonical, LiveRevision(3), &change_b)?);
+    assert_eq!(
+        current_transform_matrix(&visual.stage, "/SceneRoot/MemberUnauthored"),
+        None,
+        "fast sync must mirror clear_transform property removal onto visual stage"
+    );
+
+    // Fallback proofs: non-transform property, structural resync, and dirty sublayer all return Ok(false).
+    let non_xform = vec![StageChange {
+        resynced: Vec::new(),
+        changed_info: vec!["/SceneRoot/MemberAuthored.bim:tag".to_owned()],
+    }];
+    assert!(!visual.try_synchronize_fast_root_properties(
+        &canonical,
+        LiveRevision(4),
+        &non_xform
+    )?);
+
+    let structural = vec![StageChange {
+        resynced: vec!["/SceneRoot/Extra".to_owned()],
+        changed_info: Vec::new(),
+    }];
+    assert!(!visual.try_synchronize_fast_root_properties(
+        &canonical,
+        LiveRevision(5),
+        &structural
+    )?);
+
+    let child_id = canonical
+        .layer_identifiers()
+        .into_iter()
+        .find(|id| id.ends_with("child.usda"))
+        .context("child.usda layer")?;
+    let prev_target = canonical.edit_target();
+    canonical.set_edit_target(openusd::usd::EditTarget::for_layer(child_id))?;
+    canonical
+        .prim("/Mesh")?
+        .create_attribute("bim:subEdit", "string")?
+        .set(Value::String("dirty-child".to_owned()))?;
+    canonical.set_edit_target(prev_target)?;
+    assert!(
+        !visual.try_synchronize_fast_root_properties(&canonical, LiveRevision(6), &change_a)?,
+        "dirty sublayer must force full VisualStage::synchronize fallback"
+    );
+
+    // Defense-in-depth: if visual.stage root attribute carries an extra field (e.g. displayName)
+    // that canonical lacks, fast root sync must return Ok(false) so full synchronize clears it.
+    let prepared_extra = PreparedDocumentSource::capture(&root)?;
+    let (canonical_extra, mut visual_extra) =
+        VisualStage::open_prepared_pair(&root, prepared_extra, None, None)?;
+    let attr_path = openusd::sdf::path("/SceneRoot/MemberAuthored.xformOp:transform")?;
+    let visual_root_id = visual_extra.stage.root_layer().identifier().to_owned();
+    visual_extra.stage.edit_layer(&visual_root_id, |edit| {
+        edit.data_mut().set_field(
+            &attr_path,
+            "displayName",
+            Value::String("stale-visual-meta".to_owned()),
+        );
+        Ok(())
+    })?;
+    let mut history_extra = TransformHistory::default();
+    history_extra.author_matrix(&canonical_extra, "/SceneRoot/MemberAuthored", moved_a)?;
+    assert!(
+        !visual_extra.try_synchronize_fast_root_properties(
+            &canonical_extra,
+            LiveRevision(1),
+            &change_a
+        )?,
+        "extra field on visual root attribute must trigger full VisualStage::synchronize fallback"
+    );
+    Ok(())
+}
+
+#[test]
+fn synchronize_visual_inspects_undrained_canonical_queue_across_mixed_and_transform_edits()
+-> Result<()> {
+    use super::super::author::{author_transform_matrix, current_transform_matrix};
+    use openusd::gf::Mat4d;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("root.usda");
+    let child = directory.path().join("child.usda");
+    let root_bytes = br#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    subLayers = [@./child.usda@]
+)
+def Xform "SceneRoot" {
+    def Xform "Member" {
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (1, 0, 0, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+}
+"#;
+    let child_bytes = br#"#usda 1.0
+def Mesh "ChildMesh" {
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+}
+"#;
+    fs::write(&root, root_bytes)?;
+    fs::write(&child, child_bytes)?;
+
+    let child_key = normalize_binary_backing_key(&child);
+    let mut backing = QualifiedBinaryBacking::new();
+    backing.encode_and_qualify_usda_layer_bounded(
+        &root,
+        root_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+    backing.encode_and_qualify_usda_layer_bounded(
+        &child,
+        child_bytes,
+        DEFAULT_MAX_BINARY_LAYER_BYTES,
+    )?;
+
+    // Sub-case A: visual_queue holds a transform edit (moved via drain_change_batch),
+    // while canonical queue holds an undrained structural DefinePrim edit. Calling
+    // visual_loaded_paths() (synchronize_visual) must fall back and mirror BOTH edits.
+    {
+        let prepared = PreparedDocumentSource::capture(&root)?;
+        let live = LiveStage::open_prepared_document_with_binary_backing(
+            &root,
+            prepared,
+            None,
+            backing.clone(),
+        )?;
+        let moved = Mat4d([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 9.0, 0.0, 0.0, 1.0,
+        ]);
+        author_transform_matrix(&live.stage, "/SceneRoot/Member", &moved)?;
+        assert!(live.drain_change_batch().is_some());
+
+        live.stage
+            .define_prim("/SceneRoot/AddedAfterDrain")?
+            .set_type_name("Xform")?;
+
+        let _ = live.visual_loaded_paths()?;
+        let (canonical_batch, projection_batch) = live.drain_batches();
+        assert!(canonical_batch.is_some());
+        assert!(projection_batch.is_some());
+
+        let visual_stage = live.projection_stage();
+        assert_eq!(
+            current_transform_matrix(&visual_stage, "/SceneRoot/Member"),
+            Some(moved),
+            "transform edit must be mirrored onto visual stage"
+        );
+        assert!(
+            visual_stage
+                .prim("/SceneRoot/AddedAfterDrain")?
+                .is_defined()?,
+            "undrained canonical structural edit must never be dropped by synchronize_visual"
+        );
+    }
+
+    // Sub-case B: visual_queue is empty and canonical queue holds an undrained pure
+    // transform edit. synchronize_visual() takes the fast path, preserves child binary
+    // admission, and leaves drain_batches() intact for subsequent Bevy reconciliation.
+    {
+        let prepared = PreparedDocumentSource::capture(&root)?;
+        let live =
+            LiveStage::open_prepared_document_with_binary_backing(&root, prepared, None, backing)?;
+        let moved = Mat4d([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -3.5, 2.0, 1.0, 1.0,
+        ]);
+        author_transform_matrix(&live.stage, "/SceneRoot/Member", &moved)?;
+
+        let _ = live.visual_loaded_paths()?;
+        assert_eq!(
+            current_transform_matrix(&live.projection_stage(), "/SceneRoot/Member"),
+            Some(moved)
+        );
+        let admission = live
+            .binary_backing_admission()
+            .context("binary admission present")?;
+        assert!(
+            admission.visual.admitted.contains(&child_key),
+            "mid-frame transform synchronize_visual must preserve untouched child binary admission"
+        );
+
+        let (canonical_batch, projection_batch) = live.drain_batches();
+        assert!(
+            canonical_batch.is_some(),
+            "synchronize_visual must not prematurely drain canonical queue"
+        );
+        assert!(
+            projection_batch.is_some(),
+            "synchronize_visual must not prematurely drain visual projection batch"
+        );
+    }
+    Ok(())
+}

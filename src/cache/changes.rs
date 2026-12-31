@@ -5,15 +5,31 @@
 //! incremental cache updates. Structural resyncs and uncertain source intervals
 //! use a clean full build: a resulting subtree cannot prove old dependency safety.
 
-use std::{collections::{BTreeSet, HashSet}, path::Path};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use openusd::sdf;
+use openusd::vt::{Value, ValueKind};
 use usd_model::HashDigest;
 use usd_project::SceneId;
 use viewport_protocol::RuntimeProfile;
 
-use super::contract::{SceneCacheEntryKind, SceneCacheIndex};
-use super::identity::{CacheRevisionIdentity, compute_stage_composition_context, scene_revision_identity_from_snapshot};
+use super::contract::{ProjectCacheTarget, SceneCacheEntryKind, SceneCacheIndex};
+use super::descriptor::ProjectCacheIdentity;
+use super::identity::{
+    CacheRevisionIdentity, StageVariantSelections, collect_stage_variant_selections,
+    compute_stage_composition_context_from_parts,
+    scene_revision_identity_from_sealed_live_and_root,
+    scene_revision_identity_from_sealed_source_and_root,
+};
+use crate::document::stages::metadata::{
+    is_stage_timeline_property, stage_has_dirty_non_root_layers,
+};
+use crate::project::scene::authoring::{
+    open_root_layer_only_stage_from_bytes, stage_root_layer_has_sublayers,
+};
 
 const MAX_HINT_CHANGES: usize = 4096;
 
@@ -91,49 +107,135 @@ impl SceneDeltaHint {
 pub(crate) struct SceneDeltaBase {
     revision: CacheRevisionIdentity,
     stage_context: HashDigest,
+    variants: StageVariantSelections,
+    base_root_stage: openusd::usd::Stage,
 }
 
-fn managed_scene_revision(
-    project_root: &Path,
-    scene_id: SceneId,
-    snapshot: &usd_bevy::LiveStage,
-) -> Result<CacheRevisionIdentity> {
-    let config_hash = super::hydration::default_project_cache_config_hash();
-    scene_revision_identity_from_snapshot(
-        project_root, scene_id, RuntimeProfile::NativeMedium, config_hash, snapshot,
+fn value_contains_asset_path(value: &Value) -> bool {
+    match value {
+        Value::AssetPath(_)
+        | Value::AssetPathVec(_)
+        | Value::ReferenceListOp(_)
+        | Value::PayloadListOp(_)
+        | Value::Payload(_) => true,
+        Value::TimeSamples(samples) => samples
+            .iter()
+            .any(|(_, sample)| value_contains_asset_path(sample)),
+        Value::Dictionary(entries) | Value::UnregisteredDictionary(entries) => {
+            entries.values().any(value_contains_asset_path)
+        }
+        Value::ValueVec(values) => values.iter().any(value_contains_asset_path),
+        _ => false,
+    }
+}
+
+fn value_kind_may_hold_asset_path(kind: ValueKind) -> bool {
+    matches!(
+        kind,
+        ValueKind::AssetPath
+            | ValueKind::AssetPathVec
+            | ValueKind::Dictionary
+            | ValueKind::UnregisteredDictionary
+            | ValueKind::ValueVec
+            | ValueKind::TimeSamples
+            | ValueKind::ReferenceListOp
+            | ValueKind::PayloadListOp
+            | ValueKind::Payload
     )
 }
 
-/// Qualify all non-root inputs against the original sealed live source. Root
-/// bytes are qualified separately against the last successful persisted save.
-/// A changed/missing dependency or resolver association must use full rebuild.
-fn matches_opened_dependencies(
-    live: &usd_bevy::LiveStage,
-    snapshot: &usd_bevy::LiveStage,
-) -> Result<bool> {
-    let entry = snapshot.opened_source_path().context("missing saved source entry")?;
-    if live.opened_source_path().as_ref() != Some(&entry) {
-        return Ok(false);
-    }
-    let mut original = live.opened_source_files().context("missing live source closure")?;
-    let mut current = snapshot.opened_source_files().context("missing saved source closure")?;
-    if original.remove(&entry).is_none() || current.remove(&entry).is_none() {
-        return Ok(false);
-    }
-    if original.len() != current.len() {
-        return Ok(false);
-    }
-    for (path, bytes) in &original {
-        let Some(other) = current.get(path) else { return Ok(false); };
-        let left: &[u8] = bytes.as_ref();
-        let right: &[u8] = other.as_ref();
-        if left != right {
-            return Ok(false);
+fn stage_root_property_may_hold_asset_path(stage: &openusd::usd::Stage, info_path: &str) -> bool {
+    let Ok(spec_path) = sdf::path(info_path) else {
+        return true;
+    };
+    let root = stage.root_layer();
+    let Ok(guard) = root.try_borrow() else {
+        return true;
+    };
+    let data = guard.data();
+    let Some(fields) = data.list_fields(&spec_path) else {
+        return false;
+    };
+    for field in fields {
+        if field == sdf::FieldKey::TypeName.as_str() {
+            match data.try_field(&spec_path, &field) {
+                Ok(Some(value)) => {
+                    if matches!(
+                        value.as_ref(),
+                        Value::Token(name)
+                            if sdf::ValueTypeName::ASSET.has_alias(name)
+                                || sdf::ValueTypeName::ASSET_ARRAY.has_alias(name)
+                    ) {
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return true,
+            }
+            continue;
+        }
+        if field == sdf::FieldKey::Clips.as_str() {
+            return true;
+        }
+        match data.field_kind(&spec_path, &field) {
+            Ok(Some(kind)) if !value_kind_may_hold_asset_path(kind) => continue,
+            Ok(Some(_)) | Ok(None) => {}
+            Err(_) => return true,
+        }
+        match data.try_field(&spec_path, &field) {
+            Ok(Some(value)) => {
+                if value_contains_asset_path(value.as_ref()) {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return true,
         }
     }
-    let original = live.opened_resolver_bindings()?.context("missing live resolver bindings")?;
-    let current = snapshot.opened_resolver_bindings()?.context("missing saved resolver bindings")?;
-    Ok(original == current)
+    false
+}
+
+/// Conservatively verify that persisted edits touch only non-structural,
+/// non-variant, non-timeline, non-asset-path root-layer properties so the
+/// sealed non-root dependency closure and variant map remain invariant without
+/// reopening the full composed stage.
+fn changes_preserve_sealed_closure_and_variants(
+    live: &usd_bevy::LiveStage,
+    baseline_root: Option<&openusd::usd::Stage>,
+    changes: &usd_bevy::PersistedChangeSnapshot,
+) -> bool {
+    if changes.truncated
+        || changes.changes.is_empty()
+        || changes.changes.len() > MAX_HINT_CHANGES
+        || stage_has_dirty_non_root_layers(&live.stage)
+        || stage_root_layer_has_sublayers(&live.stage)
+    {
+        return false;
+    }
+    for change in &changes.changes {
+        if !change.resynced.is_empty() {
+            return false;
+        }
+        for info_path in &change.changed_info {
+            let Some(property) = usd_bevy::property_of(info_path) else {
+                return false;
+            };
+            if property == "info:sourceAsset" || is_stage_timeline_property(property) {
+                return false;
+            }
+            if classify_property_name(property) == PropertyChangeClass::Unknown {
+                return false;
+            }
+            if stage_root_property_may_hold_asset_path(&live.stage, info_path)
+                || baseline_root.is_some_and(|base_root| {
+                    stage_root_property_may_hold_asset_path(base_root, info_path)
+                })
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Capture the actual source revision before canonical save, while authoring
@@ -143,18 +245,48 @@ pub(crate) fn capture_scene_delta_base(
     scene_id: SceneId,
     live: &usd_bevy::LiveStage,
 ) -> Option<SceneDeltaBase> {
+    let changes = live.snapshot_persisted_changes();
+    if !changes_preserve_sealed_closure_and_variants(live, None, &changes) {
+        return None;
+    }
     let result = (|| -> Result<SceneDeltaBase> {
         let path = crate::project::scene::authoring::scene_path(project_root, scene_id);
-        let snapshot = usd_bevy::LiveStage::open_document(&path)?;
-        let baseline = live.persisted_source_root_bytes().context("no persisted notice baseline")?;
-        let current = snapshot.opened_root_bytes().context("missing canonical root bytes")?;
-        let baseline: &[u8] = baseline.as_ref();
-        let current: &[u8] = current.as_ref();
-        ensure!(baseline == current && matches_opened_dependencies(live, &snapshot)?,
-            "canonical source changed outside the persisted notice interval");
+        let baseline = live
+            .persisted_source_root_bytes()
+            .context("no persisted notice baseline")?;
+        let disk_root = fs::read(&path).context("read canonical root bytes before save")?;
+        let baseline_bytes: &[u8] = baseline.as_ref();
+        ensure!(
+            baseline_bytes == disk_root.as_slice(),
+            "canonical root changed outside the persisted notice interval"
+        );
+        live.opened_source_proof()?
+            .validate_non_root_and_bindings(&path)?;
+        let base_root_stage = open_root_layer_only_stage_from_bytes("delta-base", baseline_bytes)?
+            .context("sublayered Scene root requires full cache rebuild")?;
+        ensure!(
+            changes_preserve_sealed_closure_and_variants(live, Some(&base_root_stage), &changes),
+            "baseline root property edits require full cache rebuild"
+        );
+        let variants = collect_stage_variant_selections(&live.stage)?;
+        let config_hash = super::hydration::default_project_cache_config_hash();
+        let revision = scene_revision_identity_from_sealed_live_and_root(
+            project_root,
+            scene_id,
+            RuntimeProfile::NativeMedium,
+            config_hash,
+            live,
+            baseline_bytes,
+            &base_root_stage,
+            &variants,
+        )?;
+        let stage_context =
+            compute_stage_composition_context_from_parts(&base_root_stage, &variants)?;
         Ok(SceneDeltaBase {
-            revision: managed_scene_revision(project_root, scene_id, &snapshot)?,
-            stage_context: compute_stage_composition_context(&snapshot.stage)?,
+            revision,
+            stage_context,
+            variants,
+            base_root_stage,
         })
     })();
     match result {
@@ -166,46 +298,283 @@ pub(crate) fn capture_scene_delta_base(
     }
 }
 
+/// Precomputed target revision identity derived from an already-open sealed
+/// live stage after verified canonical persistence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PrecomputedAdvanceIdentity {
+    Scene(CacheRevisionIdentity),
+    Project {
+        config_hash: HashDigest,
+        target_content_hash: HashDigest,
+        revision_digest: HashDigest,
+    },
+}
+
+/// Advisory delta hint and precomputed post-save revision identities derived
+/// from the verified canonical save without reopening the composed USD stage.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SavedSceneCacheQualification {
+    pub(crate) delta_hint: Option<SceneDeltaHint>,
+    pub(crate) precomputed_identities: HashMap<String, PrecomputedAdvanceIdentity>,
+}
+
+/// Collect every root-layer field that can influence external dependency
+/// discovery, resolver lookups, composition arcs, variant selections, or
+/// prim activation so precomputed sealed identities fail closed if any of
+/// these changed relative to the originally opened root layer.
+fn collect_root_dependency_fields(
+    stage: &openusd::usd::Stage,
+) -> Result<BTreeMap<(String, String), Value>> {
+    let root = stage.root_layer();
+    let guard = root
+        .try_borrow()
+        .context("borrow root layer to verify external closure invariance")?;
+    let data = guard.data();
+    let mut snapshot = BTreeMap::new();
+    let mut dep_prims = BTreeSet::new();
+
+    for spec_path in data.spec_paths() {
+        let Some(fields) = data.list_fields(&spec_path) else {
+            continue;
+        };
+        let path_str = spec_path.as_str();
+        let in_variant = path_str.contains('{');
+        let mut spec_has_dependency = in_variant;
+        for field in fields {
+            let is_structural_or_dep_field = in_variant
+                || matches!(
+                    field.as_str(),
+                    "active"
+                        | "assetInfo"
+                        | "clips"
+                        | "clipSets"
+                        | "colorConfiguration"
+                        | "expressionVariables"
+                        | "inheritPaths"
+                        | "instanceable"
+                        | "layerRelocates"
+                        | "payload"
+                        | "references"
+                        | "relocates"
+                        | "specializes"
+                        | "subLayers"
+                        | "subLayerOffsets"
+                        | "variantSelection"
+                        | "variantSetNames"
+                );
+            if is_structural_or_dep_field {
+                if let Some(value) = data.try_field(&spec_path, &field)? {
+                    snapshot.insert((path_str.to_owned(), field), value.into_owned());
+                    spec_has_dependency = true;
+                }
+                continue;
+            }
+            if field == sdf::FieldKey::TypeName.as_str() {
+                if let Some(value) = data.try_field(&spec_path, &field)?
+                    && matches!(
+                        value.as_ref(),
+                        Value::Token(name)
+                            if sdf::ValueTypeName::ASSET.has_alias(name)
+                                || sdf::ValueTypeName::ASSET_ARRAY.has_alias(name)
+                    )
+                {
+                    snapshot.insert((path_str.to_owned(), field), value.into_owned());
+                    spec_has_dependency = true;
+                }
+                continue;
+            }
+            match data.field_kind(&spec_path, &field)? {
+                Some(kind) if !value_kind_may_hold_asset_path(kind) => continue,
+                Some(_) | None => {}
+            }
+            if let Some(value) = data.try_field(&spec_path, &field)?
+                && value_contains_asset_path(value.as_ref())
+            {
+                snapshot.insert((path_str.to_owned(), field), value.into_owned());
+                spec_has_dependency = true;
+            }
+        }
+        if spec_has_dependency {
+            let mut ancestor = spec_path.prim_path();
+            while !ancestor.is_abs_root() {
+                dep_prims.insert(ancestor.clone());
+                let Some(parent) = ancestor.parent() else {
+                    break;
+                };
+                ancestor = parent;
+            }
+        }
+    }
+
+    for prim_path in dep_prims {
+        if let Some(value) = data.try_field(&prim_path, sdf::FieldKey::Specifier.as_str())? {
+            snapshot.insert(
+                (
+                    prim_path.as_str().to_owned(),
+                    sdf::FieldKey::Specifier.as_str().to_owned(),
+                ),
+                value.into_owned(),
+            );
+        }
+    }
+    Ok(snapshot)
+}
+
 /// Called only after canonical save succeeds, before releasing the authoring
 /// lease. Include generated timeline notices emitted during save. The new
 /// snapshot must match the saved live root and the original non-root closure.
 /// A changed stage context uses full rebuild (including generated time-range
-/// changes which may not have a precise sparse notice).
+/// changes which may not have a precise sparse notice), while still
+/// precomputing sealed post-save revision identities whenever the non-root
+/// closure and root dependency fields remain invariant.
 pub(crate) fn complete_scene_delta_save(
     project_root: &Path,
     scene_id: SceneId,
     live: &usd_bevy::LiveStage,
     base: Option<SceneDeltaBase>,
-) -> Option<SceneDeltaHint> {
+) -> SavedSceneCacheQualification {
     let changes = live.snapshot_persisted_changes();
-    let result = (|| -> Result<(Option<SceneDeltaHint>, openusd::ar::SharedBuffer)> {
-        let base = base.context("no qualified pre-save endpoint")?;
-        ensure!(live.persisted_source_root_bytes().is_some(), "notice baseline invalidated during save");
-        let path = crate::project::scene::authoring::scene_path(project_root, scene_id);
-        let snapshot = usd_bevy::LiveStage::open_document(&path)?;
-        ensure!(matches_opened_dependencies(live, &snapshot)?, "saved dependency closure changed");
-        ensure!(usd_bevy::authoring::export_stage_string(&live.stage)?
-            == usd_bevy::authoring::export_stage_string(&snapshot.stage)?,
-            "saved canonical root differs from live authored root");
-        let result_context = compute_stage_composition_context(&snapshot.stage)?;
-        ensure!(result_context == compute_stage_composition_context(&live.stage)?,
-            "saved canonical stage context differs from live stage");
-        let target = managed_scene_revision(project_root, scene_id, &snapshot)?;
-        let root = snapshot.opened_root_bytes().context("missing saved root bytes")?;
-        let hint = SceneDeltaHint::from_persisted(
-            Some(base.revision.digest()), Some(target.digest()), changes,
+    let result = (|| -> Result<(
+        SavedSceneCacheQualification,
+        Option<openusd::ar::SharedBuffer>,
+    )> {
+        ensure!(
+            !stage_has_dirty_non_root_layers(&live.stage)
+                && !stage_root_layer_has_sublayers(&live.stage),
+            "dirty non-root or sublayered stage requires full reopening"
         );
-        Ok(((base.stage_context == result_context && hint.has_complete_interval()).then_some(hint), root))
+        let path = crate::project::scene::authoring::scene_path(project_root, scene_id);
+        let saved_bytes = fs::read(&path).context("read canonical root bytes after save")?;
+        live.opened_source_proof()?
+            .validate_non_root_and_bindings(&path)?;
+        let saved_root_stage = open_root_layer_only_stage_from_bytes("delta-saved", &saved_bytes)?
+            .context("sublayered saved Scene root requires full cache rebuild")?;
+        ensure!(
+            usd_bevy::authoring::export_stage_string(&live.stage)?
+                == usd_bevy::authoring::export_stage_string(&saved_root_stage)?,
+            "saved canonical root differs from live authored root"
+        );
+
+        let delta_changes_valid = base.as_ref().is_some_and(|base| {
+            live.persisted_source_root_bytes().is_some()
+                && changes_preserve_sealed_closure_and_variants(
+                    live,
+                    Some(&base.base_root_stage),
+                    &changes,
+                )
+        });
+        if !delta_changes_valid {
+            let opened_root_bytes = live
+                .opened_root_bytes()
+                .context("live stage has no sealed opened root bytes")?;
+            let opened_root_stage = open_root_layer_only_stage_from_bytes(
+                "sealed-opened",
+                opened_root_bytes.as_ref(),
+            )?
+            .context("sublayered opened Scene root requires full reopening")?;
+            ensure!(
+                collect_root_dependency_fields(&opened_root_stage)?
+                    == collect_root_dependency_fields(&saved_root_stage)?,
+                "saved root layer changed external dependencies or composition arcs"
+            );
+        }
+
+        let variants = match base.as_ref() {
+            Some(base) if delta_changes_valid => base.variants.clone(),
+            _ => collect_stage_variant_selections(&live.stage)?,
+        };
+        let stage_composition =
+            compute_stage_composition_context_from_parts(&saved_root_stage, &variants)?;
+        ensure!(
+            stage_composition
+                == compute_stage_composition_context_from_parts(&live.stage, &variants)?,
+            "saved canonical stage context differs from live stage"
+        );
+
+        let complete = super::generic::source_identity_from_opened_stage_with_root(
+            live,
+            Some(&saved_bytes),
+            stage_composition,
+        )?;
+        let config_hash = super::hydration::default_project_cache_config_hash();
+        let target = scene_revision_identity_from_sealed_source_and_root(
+            project_root,
+            scene_id,
+            RuntimeProfile::NativeMedium,
+            config_hash,
+            &complete,
+            &saved_root_stage,
+            &variants,
+        )?;
+
+        let mut precomputed_identities = HashMap::new();
+        precomputed_identities.insert(
+            ProjectCacheTarget::Scene {
+                id: scene_id.to_string(),
+            }
+            .key(),
+            PrecomputedAdvanceIdentity::Scene(target.clone()),
+        );
+
+        if let Ok(manifest) =
+            crate::project::catalog::manifest_store::ManifestStore::read_validated(project_root)
+            && manifest.raw().root == usd_project::ProjectRoot::Scene(scene_id)
+            && let Ok(project_identity) = ProjectCacheIdentity::for_project(
+                project_root,
+                ProjectCacheTarget::ProjectRoot,
+                RuntimeProfile::NativeMedium,
+                config_hash,
+            )
+            && let Ok(revision_digest) = project_identity
+                .revision_digest_from_sealed_source_identity(project_root, &complete)
+        {
+            precomputed_identities.insert(
+                ProjectCacheTarget::ProjectRoot.key(),
+                PrecomputedAdvanceIdentity::Project {
+                    config_hash,
+                    target_content_hash: project_identity.target_content_hash,
+                    revision_digest,
+                },
+            );
+        }
+
+        let (delta_hint, next_root) = if delta_changes_valid {
+            let base = base.expect("delta_changes_valid requires Some(base)");
+            let hint = SceneDeltaHint::from_persisted(
+                Some(base.revision.digest()),
+                Some(target.digest()),
+                changes,
+            );
+            let qualified_hint = (base.stage_context == stage_composition
+                && hint.has_complete_interval())
+            .then_some(hint);
+            (
+                qualified_hint,
+                Some(openusd::ar::SharedBuffer::new(saved_bytes)),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok((
+            SavedSceneCacheQualification {
+                delta_hint,
+                precomputed_identities,
+            },
+            next_root,
+        ))
     })();
     match result {
-        Ok((hint, root)) => {
-            live.complete_persisted_save(Some(root));
-            hint
+        Ok((qualification, root)) => {
+            live.complete_persisted_save(root);
+            qualification
         }
         Err(error) => {
-            log::debug!("Scene delta result unavailable; using full cache rebuild: {error:#}");
+            log::debug!(
+                "Scene save cache qualification unavailable; falling back to reopen: {error:#}"
+            );
             live.complete_persisted_save(None);
-            None
+            SavedSceneCacheQualification::default()
         }
     }
 }
@@ -233,9 +602,7 @@ pub(crate) enum FullRebuildReason {
 /// Deterministic incremental update plan derived from persisted USD notices.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum IncrementalUpdatePlan {
-    FullRebuild {
-        reason: FullRebuildReason,
-    },
+    FullRebuild { reason: FullRebuildReason },
     Incremental(IncrementalWorkSet),
 }
 

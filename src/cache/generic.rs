@@ -161,29 +161,65 @@ pub(crate) fn compute_standalone_source_identity(entry_path: &Path) -> Result<So
 /// Hash exactly the sealed inputs of the stage that will consume the cache or
 /// produce its payloads. Package-entry buffers are covered by their outer archive.
 /// Never reopen a mutable dependency merely to label an already opened stage.
-pub(crate) fn source_identity_from_opened_stage(live: &usd_bevy::LiveStage) -> Result<SourceIdentity> {
-    let entry_path = live.opened_source_path().context("USD stage has no sealed file source")?;
-    let files = live.opened_source_files().context("USD stage has no sealed dependency bytes")?;
-    ensure!(files.contains_key(&entry_path), "sealed USD source is missing its entry");
+pub(crate) fn source_identity_from_opened_stage(
+    live: &usd_bevy::LiveStage,
+) -> Result<SourceIdentity> {
     let composition = super::identity::compute_stage_composition_context(&live.stage)?;
+    source_identity_from_opened_stage_with_root(live, None, composition)
+}
+
+/// Hash the sealed dependency closure of `live`, substituting `entry_root_bytes`
+/// for the entry file when provided and using `composition` for the stage
+/// composition context digest. Produces a digest bit-for-bit identical to
+/// [`source_identity_from_opened_stage`] on an equivalent freshly opened stage.
+pub(in crate::cache) fn source_identity_from_opened_stage_with_root(
+    live: &usd_bevy::LiveStage,
+    entry_root_bytes: Option<&[u8]>,
+    composition: HashDigest,
+) -> Result<SourceIdentity> {
+    let entry_path = live
+        .opened_source_path()
+        .context("USD stage has no sealed file source")?;
+    let files = live
+        .opened_source_files()
+        .context("USD stage has no sealed dependency bytes")?;
+    ensure!(
+        files.contains_key(&entry_path),
+        "sealed USD source is missing its entry"
+    );
     let mut closure_hasher = blake3::Hasher::new();
     closure_hasher.update(b"nemeton.standalone-sealed-closure.v3\0");
     closure_hasher.update(composition.as_bytes());
     for (path, bytes) in files {
-        let key = path.to_str().context("sealed USD dependency path must be UTF-8")?;
-        let bytes: &[u8] = bytes.as_ref();
+        let key = path
+            .to_str()
+            .context("sealed USD dependency path must be UTF-8")?;
+        let bytes: &[u8] = if path == entry_path {
+            entry_root_bytes.unwrap_or_else(|| bytes.as_ref())
+        } else {
+            bytes.as_ref()
+        };
         closure_hasher.update(&(key.len() as u64).to_le_bytes());
         closure_hasher.update(key.as_bytes());
         closure_hasher.update(&(bytes.len() as u64).to_le_bytes());
         closure_hasher.update(bytes);
     }
-    let base_dir = entry_path.parent().context("sealed USD source has no parent")?;
+    let base_dir = entry_path
+        .parent()
+        .context("sealed USD source has no parent")?;
     let mut resolver_hasher = blake3::Hasher::new();
     resolver_hasher.update(b"nemeton.sealed-resolver.v4\0");
-    let bindings = live.opened_resolver_bindings()?.context("USD stage has no sealed resolver bindings")?;
+    let bindings = live
+        .opened_resolver_bindings()?
+        .context("USD stage has no sealed resolver bindings")?;
     resolver_hasher.update(&(bindings.len() as u64).to_le_bytes());
     resolver_hasher.update(&bindings);
-    resolver_hasher.update(base_dir.to_str().context("USD resolver root must be UTF-8")?.as_bytes());
+    resolver_hasher.update(
+        base_dir
+            .to_str()
+            .context("USD resolver root must be UTF-8")?
+            .as_bytes(),
+    );
     Ok(SourceIdentity {
         entry_path,
         closure_digest: HashDigest::new(*closure_hasher.finalize().as_bytes()),
@@ -255,15 +291,14 @@ impl StandaloneCacheStore {
         entries.sort_by(|left, right| left.prim_path.cmp(&right.prim_path));
 
         let descriptor_path = self.descriptor_path(identity);
-        let temp_path =
-            descriptor_path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+        let temp_path = descriptor_path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
         let record = GenericCacheDescriptorRecord {
             format_version: identity.format_version,
             identity: identity.clone(),
             meshes: entries.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&record)
-            .context("serialize generic cache descriptor")?;
+        let bytes =
+            serde_json::to_vec_pretty(&record).context("serialize generic cache descriptor")?;
         write_bytes_atomic(&temp_path, &descriptor_path, &bytes)?;
         Ok(CacheHandle {
             entry_path: identity.source.entry_path.clone(),

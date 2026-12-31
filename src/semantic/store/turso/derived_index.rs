@@ -1,14 +1,28 @@
 //! Turso persistence, provenance lookup, and relational integrity verification
 //! for derived semantic indices.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use usd_model::{
     DERIVED_EXTRACTION_RECIPE_VERSION, DERIVED_INDEX_SCHEMA_VERSION, DerivedSemanticIndex,
-    EngineeringEntityKey, HashDigest, OccurrenceEngineeringBinding, SemanticIndexProvenance,
-    TechnicalSpecKey,
+    EngineeringEntityKey, HashDigest, OccurrenceEngineeringBinding, RuntimeOccurrenceRef,
+    SemanticIndexProvenance, TechnicalSpecKey,
 };
+
+const DERIVED_INSERT_CHUNK_SIZE: usize = 4_096;
+const WAL_PASSIVE_CHECKPOINT_INTERVAL_CHUNKS: usize = 4;
+const CANCEL_CHECK_ROW_STRIDE: usize = 512;
+
+const DERIVED_RELATIONAL_TABLES: [&str; 6] = [
+    "derived_dependencies",
+    "derived_runtime_occurrence_map",
+    "derived_occurrences",
+    "derived_engineering_specs",
+    "derived_type_instances",
+    "derived_engineering_entities",
+];
 
 const DERIVED_INDEX_TABLES: [&str; 7] = [
     "derived_dependencies",
@@ -20,8 +34,16 @@ const DERIVED_INDEX_TABLES: [&str; 7] = [
     "derived_indices",
 ];
 
+/// Outcome of a cancellable derived semantic index persistence call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PutDerivedOutcome {
+    Persisted,
+    Cancelled,
+}
+
 use super::TursoSemanticStore;
 use super::entity::optional_text;
+use super::payload_codec::{decode_derived_index_payload, encode_derived_index_payload};
 use super::snapshot::unix_time_ms;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,17 +58,38 @@ struct ExpectedRelationalCounts {
 
 struct EngineeringRow<'a> {
     key: &'a EngineeringEntityKey,
-    encoded_key: String,
     display_name: Option<&'a str>,
-    type_key: Option<String>,
-    signature_hex: String,
+    type_key: Option<&'a EngineeringEntityKey>,
+    signature: HashDigest,
+}
+
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+async fn checkpoint_wal(connection: &turso::Connection, mode: &str) {
+    if let Ok(mut rows) = connection
+        .query(&format!("PRAGMA wal_checkpoint({mode})"), ())
+        .await
+    {
+        while rows.next().await.ok().flatten().is_some() {}
+    }
 }
 
 impl TursoSemanticStore {
+    /// Persists `index` using bounded chunked relational transactions and a
+    /// final atomic `derived_indices` visibility header commit.
+    ///
+    /// Existing committed rows are verified before serializing `index_json`.
+    /// Partial relational rows left by an earlier cancelled or crashed write
+    /// for an uncommitted `index_id` are cleaned before inserting. Returns
+    /// [`PutDerivedOutcome::Cancelled`] cleanly if `cancelled` becomes `true`
+    /// at any chunk or stride boundary without publishing a partial header row.
     pub(super) async fn put_derived_index_impl(
         &mut self,
         index: &DerivedSemanticIndex,
-    ) -> Result<()> {
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<PutDerivedOutcome> {
         ensure!(
             index.provenance.schema_version == DERIVED_INDEX_SCHEMA_VERSION,
             "unsupported derived semantic index schema version {}",
@@ -58,32 +101,198 @@ impl TursoSemanticStore {
             index.provenance.extraction_recipe_version
         );
 
+        if is_cancelled(cancelled) {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+
         let index_id = index.index_id.to_hex();
-        let payload =
-            serde_json::to_string(index).context("serializing derived semantic index payload")?;
-        let expected_counts = expected_relational_counts(index);
 
-        let transaction = self
-            .connection
-            .transaction()
-            .await
-            .context("starting derived semantic index transaction")?;
-
-        if let Some(existing_payload) = existing_derived_index_json(&transaction, &index_id).await?
+        if let Some(existing_payload) =
+            existing_derived_index_json(&self.connection, &index_id).await?
         {
-            if existing_payload != payload {
-                bail!("derived semantic index {index_id} already exists with conflicting payload");
+            verify_existing_derived_payload(&self.connection, &index_id, index, existing_payload)
+                .await?;
+            return Ok(PutDerivedOutcome::Persisted);
+        }
+
+        if is_cancelled(cancelled) {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+
+        // Remove orphaned partial relational rows from a prior cancelled or
+        // interrupted write only after re-confirming inside the transaction
+        // that `index_id` has not been committed in `derived_indices`.
+        let committed_concurrently = {
+            let cleanup_tx = self
+                .connection
+                .transaction()
+                .await
+                .context("starting orphaned derived relational cleanup transaction")?;
+            let exists = derived_index_header_exists(&cleanup_tx, &index_id).await?;
+            if !exists {
+                for table in DERIVED_RELATIONAL_TABLES {
+                    cleanup_tx
+                        .execute(
+                            &format!("DELETE FROM {table} WHERE index_id = ?1"),
+                            turso::params![index_id.clone()],
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "cleaning uncommitted rows from {table} for derived index {index_id}"
+                            )
+                        })?;
+                }
             }
-            verify_relational_counts(&transaction, &index_id, expected_counts).await?;
-            transaction
+            cleanup_tx
                 .commit()
                 .await
-                .context("committing idempotent derived semantic index transaction")?;
-            return Ok(());
+                .context("committing orphaned derived relational cleanup transaction")?;
+            exists
+        };
+
+        if committed_concurrently
+            && let Some(existing_payload) =
+                existing_derived_index_json(&self.connection, &index_id).await?
+        {
+            verify_existing_derived_payload(&self.connection, &index_id, index, existing_payload)
+                .await?;
+            return Ok(PutDerivedOutcome::Persisted);
+        }
+
+        let mut chunks_committed = 0usize;
+        if insert_engineering_entities_chunked(
+            &mut self.connection,
+            &index_id,
+            index,
+            cancelled,
+            &mut chunks_committed,
+        )
+        .await?
+            == PutDerivedOutcome::Cancelled
+        {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+        if insert_type_instances_chunked(
+            &mut self.connection,
+            &index_id,
+            index,
+            cancelled,
+            &mut chunks_committed,
+        )
+        .await?
+            == PutDerivedOutcome::Cancelled
+        {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+        if insert_engineering_specs_chunked(
+            &mut self.connection,
+            &index_id,
+            index,
+            cancelled,
+            &mut chunks_committed,
+        )
+        .await?
+            == PutDerivedOutcome::Cancelled
+        {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+        if insert_occurrences_chunked(
+            &mut self.connection,
+            &index_id,
+            index,
+            cancelled,
+            &mut chunks_committed,
+        )
+        .await?
+            == PutDerivedOutcome::Cancelled
+        {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+        if insert_runtime_occurrence_map_chunked(
+            &mut self.connection,
+            &index_id,
+            index,
+            cancelled,
+            &mut chunks_committed,
+        )
+        .await?
+            == PutDerivedOutcome::Cancelled
+        {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+        if insert_dependencies_chunked(
+            &mut self.connection,
+            &index_id,
+            index,
+            cancelled,
+            &mut chunks_committed,
+        )
+        .await?
+            == PutDerivedOutcome::Cancelled
+        {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+
+        if is_cancelled(cancelled) {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+
+        let expected_counts = expected_relational_counts(index);
+        verify_relational_counts(&self.connection, &index_id, expected_counts).await?;
+
+        // Serialize and LZ4-compress the payload only after all 6 relational
+        // tables succeed and verify, dropping the raw JSON buffer before
+        // opening the final visibility transaction.
+        let encoded_payload = {
+            let payload = serde_json::to_string(index)
+                .context("serializing derived semantic index payload")?;
+            encode_derived_index_payload(&payload)
+        };
+
+        if is_cancelled(cancelled) {
+            return Ok(PutDerivedOutcome::Cancelled);
         }
 
         let provenance = &index.provenance;
-        transaction
+        let final_tx = self
+            .connection
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await
+            .context("starting final derived_indices visibility transaction")?;
+        let header_exists = match derived_index_header_exists(&final_tx, &index_id).await {
+            Ok(exists) => exists,
+            Err(err) => {
+                let _ = final_tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if header_exists {
+            let _ = final_tx.rollback().await;
+            drop(encoded_payload);
+            if let Some(existing_payload) =
+                existing_derived_index_json(&self.connection, &index_id).await?
+            {
+                verify_existing_derived_payload(
+                    &self.connection,
+                    &index_id,
+                    index,
+                    existing_payload,
+                )
+                .await?;
+                return Ok(PutDerivedOutcome::Persisted);
+            }
+            bail!(
+                "derived_indices header {index_id} disappeared during concurrent commit verification"
+            );
+        }
+        if let Err(err) =
+            verify_relational_counts_in_tx(&final_tx, &index_id, expected_counts).await
+        {
+            let _ = final_tx.rollback().await;
+            return Err(err);
+        }
+        if let Err(err) = final_tx
             .execute(
                 "INSERT INTO derived_indices
                     (index_id, source_proof_hash, revision_id, is_dirty_working,
@@ -102,23 +311,24 @@ impl TursoSemanticStore {
                     turso::Value::Integer(i64::from(provenance.extraction_recipe_version)),
                     turso::Value::Integer(i64::from(provenance.schema_version)),
                     unix_time_ms(),
-                    payload,
+                    encoded_payload,
                 ],
             )
             .await
-            .with_context(|| format!("inserting derived_indices row {index_id}"))?;
-
-        insert_engineering_entities(&transaction, &index_id, index).await?;
-        insert_type_instances(&transaction, &index_id, index).await?;
-        insert_engineering_specs(&transaction, &index_id, index).await?;
-        insert_occurrences_and_runtime_map(&transaction, &index_id, index).await?;
-        insert_dependencies(&transaction, &index_id, index).await?;
-
-        transaction
+            .with_context(|| format!("inserting derived_indices row {index_id}"))
+        {
+            let _ = final_tx.rollback().await;
+            return Err(err);
+        }
+        final_tx
             .commit()
             .await
             .with_context(|| format!("committing derived semantic index {index_id}"))?;
-        Ok(())
+
+        // Best-effort WAL truncation after bulk derived-index persistence so
+        // steady-state `-wal` size returns to zero bytes on disk.
+        checkpoint_wal(&self.connection, "TRUNCATE").await;
+        Ok(PutDerivedOutcome::Persisted)
     }
 
     pub(super) async fn get_derived_index_impl(
@@ -150,9 +360,11 @@ impl TursoSemanticStore {
         let index_id: String = row
             .get(0)
             .context("decoding derived semantic index_id column")?;
-        let index_json: String = row
-            .get(1)
+        let raw_payload = row
+            .get_value(1)
             .context("decoding derived semantic index_json column")?;
+        let index_json = decode_derived_index_payload(raw_payload)
+            .with_context(|| format!("decoding derived semantic index {index_id} payload"))?;
 
         let index: DerivedSemanticIndex = serde_json::from_str(&index_json)
             .with_context(|| format!("deserializing derived semantic index {index_id}"))?;
@@ -447,10 +659,10 @@ fn append_nullable_text_filter(
 }
 
 async fn existing_derived_index_json(
-    transaction: &turso::transaction::Transaction<'_>,
+    connection: &turso::Connection,
     index_id: &str,
 ) -> Result<Option<String>> {
-    let mut rows = transaction
+    let mut rows = connection
         .query(
             "SELECT index_json FROM derived_indices WHERE index_id = ?1",
             turso::params![index_id.to_owned()],
@@ -461,268 +673,460 @@ async fn existing_derived_index_json(
         .await
         .with_context(|| format!("reading existing derived semantic index {index_id}"))?
         .map(|row| {
-            row.get(0)
+            let value = row
+                .get_value(0)
+                .with_context(|| format!("decoding existing derived semantic index {index_id}"))?;
+            decode_derived_index_payload(value)
                 .with_context(|| format!("decoding existing derived semantic index {index_id}"))
         })
         .transpose()
 }
 
-fn collect_engineering_rows(index: &DerivedSemanticIndex) -> Vec<EngineeringRow<'_>> {
-    let mut by_key: BTreeMap<String, EngineeringRow<'_>> = BTreeMap::new();
-    for (key, record) in &index.engineering_entities {
-        let encoded = key.to_entity_key().0;
-        by_key.insert(
-            encoded.clone(),
-            EngineeringRow {
-                key,
-                encoded_key: encoded,
-                display_name: record.display_name.as_deref(),
-                type_key: record
-                    .type_key
-                    .as_ref()
-                    .map(|type_key| type_key.to_entity_key().0),
-                signature_hex: record.signature.to_hex(),
-            },
-        );
-    }
-    for (key, record) in &index.engineering_types {
-        let encoded = key.to_entity_key().0;
-        by_key.entry(encoded.clone()).or_insert(EngineeringRow {
-            key,
-            encoded_key: encoded,
-            display_name: record.type_name.as_deref(),
-            type_key: None,
-            signature_hex: record.signature.to_hex(),
-        });
-    }
-    by_key.into_values().collect()
+async fn derived_index_header_exists(
+    transaction: &turso::transaction::Transaction<'_>,
+    index_id: &str,
+) -> Result<bool> {
+    let mut rows = transaction
+        .query(
+            "SELECT 1 FROM derived_indices WHERE index_id = ?1 LIMIT 1",
+            turso::params![index_id.to_owned()],
+        )
+        .await
+        .with_context(|| format!("checking derived_indices header existence for {index_id}"))?;
+    Ok(rows
+        .next()
+        .await
+        .with_context(|| format!("reading derived_indices header existence for {index_id}"))?
+        .is_some())
 }
 
-fn collect_type_instance_pairs(index: &DerivedSemanticIndex) -> BTreeSet<(String, String)> {
-    let mut pairs = BTreeSet::new();
-    for (type_key, record) in &index.engineering_types {
-        let encoded_type = type_key.to_entity_key().0;
-        for instance_key in &record.instance_keys {
-            pairs.insert((encoded_type.clone(), instance_key.to_entity_key().0));
-        }
-    }
-    pairs
-}
-
-fn collect_engineering_specs(
+async fn verify_existing_derived_payload(
+    connection: &turso::Connection,
+    index_id: &str,
     index: &DerivedSemanticIndex,
-) -> BTreeMap<(String, String), &TechnicalSpecKey> {
-    let mut specs = BTreeMap::new();
-    for (key, record) in &index.engineering_entities {
-        let encoded_key = key.to_entity_key().0;
-        for spec_key in &record.owned_technical_specs {
-            specs.insert((encoded_key.clone(), spec_key.to_canonical_key()), spec_key);
-        }
+    existing_payload: String,
+) -> Result<()> {
+    let payload =
+        serde_json::to_string(index).context("serializing derived semantic index payload")?;
+    if existing_payload != payload {
+        bail!("derived semantic index {index_id} already exists with conflicting payload");
     }
-    for (key, record) in &index.engineering_types {
-        let encoded_key = key.to_entity_key().0;
-        for spec_key in &record.owned_technical_specs {
-            specs.insert((encoded_key.clone(), spec_key.to_canonical_key()), spec_key);
-        }
-    }
-    specs
-}
-
-fn collect_runtime_occurrence_pairs(index: &DerivedSemanticIndex) -> BTreeSet<(String, String)> {
-    let mut pairs = BTreeSet::new();
-    for (occ_key, record) in &index.physical_occurrences {
-        let encoded_occ = occ_key.to_canonical_key();
-        for runtime_ref in &record.runtime_occurrences {
-            pairs.insert((encoded_occ.clone(), runtime_ref.to_canonical_key()));
-        }
-    }
-    pairs
+    drop(payload);
+    drop(existing_payload);
+    verify_relational_counts(connection, index_id, expected_relational_counts(index)).await
 }
 
 fn expected_relational_counts(index: &DerivedSemanticIndex) -> ExpectedRelationalCounts {
+    let engineering_entities = index.engineering_entities.len()
+        + index
+            .engineering_types
+            .keys()
+            .filter(|key| !index.engineering_entities.contains_key(*key))
+            .count();
+
+    let mut type_instances = 0usize;
+    for record in index.engineering_types.values() {
+        let mut seen = HashSet::with_capacity(record.instance_keys.len());
+        for instance_key in &record.instance_keys {
+            if seen.insert(instance_key) {
+                type_instances += 1;
+            }
+        }
+    }
+
+    let mut engineering_specs = 0usize;
+    for record in index.engineering_entities.values() {
+        let mut seen = HashSet::with_capacity(record.owned_technical_specs.len());
+        for spec_key in &record.owned_technical_specs {
+            if seen.insert(spec_key) {
+                engineering_specs += 1;
+            }
+        }
+    }
+    for (key, record) in &index.engineering_types {
+        let mut seen: HashSet<&TechnicalSpecKey> = index
+            .engineering_entities
+            .get(key)
+            .map(|entity| entity.owned_technical_specs.iter().collect())
+            .unwrap_or_default();
+        for spec_key in &record.owned_technical_specs {
+            if seen.insert(spec_key) {
+                engineering_specs += 1;
+            }
+        }
+    }
+
+    let mut runtime_occurrence_map = 0usize;
+    for record in index.physical_occurrences.values() {
+        let mut seen = HashSet::with_capacity(record.runtime_occurrences.len());
+        for runtime_ref in &record.runtime_occurrences {
+            if seen.insert(runtime_ref) {
+                runtime_occurrence_map += 1;
+            }
+        }
+    }
+
     ExpectedRelationalCounts {
-        engineering_entities: collect_engineering_rows(index).len(),
-        type_instances: collect_type_instance_pairs(index).len(),
-        engineering_specs: collect_engineering_specs(index).len(),
+        engineering_entities,
+        type_instances,
+        engineering_specs,
         occurrences: index.physical_occurrences.len(),
-        runtime_occurrence_map: collect_runtime_occurrence_pairs(index).len(),
+        runtime_occurrence_map,
         dependencies: index.dependencies.len(),
     }
 }
 
-async fn insert_engineering_entities(
-    transaction: &turso::transaction::Transaction<'_>,
+#[allow(clippy::too_many_arguments)]
+async fn stream_chunked_inserts<I, F>(
+    connection: &mut turso::Connection,
+    table_name: &str,
     index_id: &str,
-    index: &DerivedSemanticIndex,
-) -> Result<()> {
-    for row in collect_engineering_rows(index) {
-        transaction
-            .execute(
-                "INSERT INTO derived_engineering_entities
-                    (index_id, engineering_key, source_scope, source_system, role,
-                     native_id, display_name, type_key, signature)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                turso::params![
-                    index_id.to_owned(),
-                    row.encoded_key,
-                    row.key.source_scope().as_str().to_owned(),
-                    row.key.source_system().to_owned(),
-                    row.key.role().as_str().to_owned(),
-                    row.key.native_id().to_owned(),
-                    optional_text(row.display_name),
-                    optional_text(row.type_key.as_deref()),
-                    row.signature_hex,
-                ],
-            )
+    sql: &str,
+    rows: I,
+    cancelled: Option<&AtomicBool>,
+    chunks_committed: &mut usize,
+    mut bind_row: F,
+) -> Result<PutDerivedOutcome>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Result<Vec<turso::Value>>,
+{
+    let mut iter = rows.into_iter().peekable();
+    while iter.peek().is_some() {
+        if is_cancelled(cancelled) {
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+        let transaction = connection.transaction().await.with_context(|| {
+            format!("starting chunked {table_name} insert transaction for index {index_id}")
+        })?;
+        let mut stmt = transaction
+            .prepare(sql)
             .await
-            .with_context(|| {
-                format!("inserting derived_engineering_entities row for index {index_id}")
-            })?;
+            .with_context(|| format!("preparing {table_name} insert for index {index_id}"))?;
+
+        let mut in_chunk = 0usize;
+        while in_chunk < DERIVED_INSERT_CHUNK_SIZE {
+            if in_chunk > 0
+                && in_chunk.is_multiple_of(CANCEL_CHECK_ROW_STRIDE)
+                && is_cancelled(cancelled)
+            {
+                drop(stmt);
+                let _ = transaction.rollback().await;
+                return Ok(PutDerivedOutcome::Cancelled);
+            }
+            let Some(item) = iter.next() else {
+                break;
+            };
+            let params = bind_row(item)?;
+            stmt.execute(turso::params_from_iter(params))
+                .await
+                .with_context(|| format!("inserting {table_name} row for index {index_id}"))?;
+            in_chunk += 1;
+        }
+        drop(stmt);
+
+        if is_cancelled(cancelled) {
+            let _ = transaction.rollback().await;
+            return Ok(PutDerivedOutcome::Cancelled);
+        }
+
+        transaction.commit().await.with_context(|| {
+            format!("committing chunked {table_name} insert transaction for index {index_id}")
+        })?;
+        *chunks_committed += 1;
+        if (*chunks_committed).is_multiple_of(WAL_PASSIVE_CHECKPOINT_INTERVAL_CHUNKS) {
+            checkpoint_wal(connection, "PASSIVE").await;
+        }
     }
-    Ok(())
+    Ok(PutDerivedOutcome::Persisted)
 }
 
-async fn insert_type_instances(
-    transaction: &turso::transaction::Transaction<'_>,
+async fn insert_engineering_entities_chunked(
+    connection: &mut turso::Connection,
     index_id: &str,
     index: &DerivedSemanticIndex,
-) -> Result<()> {
-    for (type_key, instance_key) in collect_type_instance_pairs(index) {
-        transaction
-            .execute(
-                "INSERT INTO derived_type_instances (index_id, type_key, instance_key)
-                 VALUES (?1, ?2, ?3)",
-                turso::params![index_id.to_owned(), type_key, instance_key],
-            )
-            .await
-            .with_context(|| {
-                format!("inserting derived_type_instances row for index {index_id}")
-            })?;
-    }
-    Ok(())
+    cancelled: Option<&AtomicBool>,
+    chunks_committed: &mut usize,
+) -> Result<PutDerivedOutcome> {
+    let entity_rows = index
+        .engineering_entities
+        .iter()
+        .map(|(key, record)| EngineeringRow {
+            key,
+            display_name: record.display_name.as_deref(),
+            type_key: record.type_key.as_ref(),
+            signature: record.signature,
+        });
+    let type_only_rows = index
+        .engineering_types
+        .iter()
+        .filter(|(key, _)| !index.engineering_entities.contains_key(*key))
+        .map(|(key, record)| EngineeringRow {
+            key,
+            display_name: record.type_name.as_deref(),
+            type_key: None,
+            signature: record.signature,
+        });
+
+    stream_chunked_inserts(
+        connection,
+        "derived_engineering_entities",
+        index_id,
+        "INSERT INTO derived_engineering_entities
+            (index_id, engineering_key, source_scope, source_system, role,
+             native_id, display_name, type_key, signature)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        entity_rows.chain(type_only_rows),
+        cancelled,
+        chunks_committed,
+        |row| {
+            let encoded_type = row.type_key.map(|type_key| type_key.to_entity_key().0);
+            Ok(vec![
+                turso::Value::Text(index_id.to_owned()),
+                turso::Value::Text(row.key.to_entity_key().0),
+                turso::Value::Text(row.key.source_scope().as_str().to_owned()),
+                turso::Value::Text(row.key.source_system().to_owned()),
+                turso::Value::Text(row.key.role().as_str().to_owned()),
+                turso::Value::Text(row.key.native_id().to_owned()),
+                optional_text(row.display_name),
+                optional_text(encoded_type.as_deref()),
+                turso::Value::Text(row.signature.to_hex()),
+            ])
+        },
+    )
+    .await
 }
 
-async fn insert_engineering_specs(
-    transaction: &turso::transaction::Transaction<'_>,
+async fn insert_type_instances_chunked(
+    connection: &mut turso::Connection,
     index_id: &str,
     index: &DerivedSemanticIndex,
-) -> Result<()> {
-    for ((engineering_key, encoded_spec_key), spec_key) in collect_engineering_specs(index) {
-        transaction
-            .execute(
-                "INSERT INTO derived_engineering_specs
-                    (index_id, engineering_key, technical_spec_key, layer_id, spec_path, spec_kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                turso::params![
-                    index_id.to_owned(),
-                    engineering_key,
-                    encoded_spec_key,
-                    spec_key.logical_layer_id().to_owned(),
-                    spec_key.spec_path().to_owned(),
-                    spec_key.spec_kind().as_str().to_owned(),
-                ],
-            )
-            .await
-            .with_context(|| {
-                format!("inserting derived_engineering_specs row for index {index_id}")
-            })?;
-    }
-    Ok(())
+    cancelled: Option<&AtomicBool>,
+    chunks_committed: &mut usize,
+) -> Result<PutDerivedOutcome> {
+    let rows = index
+        .engineering_types
+        .iter()
+        .flat_map(|(type_key, record)| {
+            let mut seen = HashSet::with_capacity(record.instance_keys.len());
+            let unique: Vec<&EngineeringEntityKey> = record
+                .instance_keys
+                .iter()
+                .filter(|instance_key| seen.insert(*instance_key))
+                .collect();
+            let encoded_type = type_key.to_entity_key().0;
+            unique
+                .into_iter()
+                .map(move |instance_key| (encoded_type.clone(), instance_key))
+        });
+
+    stream_chunked_inserts(
+        connection,
+        "derived_type_instances",
+        index_id,
+        "INSERT INTO derived_type_instances (index_id, type_key, instance_key)
+         VALUES (?1, ?2, ?3)",
+        rows,
+        cancelled,
+        chunks_committed,
+        |(encoded_type, instance_key)| {
+            Ok(vec![
+                turso::Value::Text(index_id.to_owned()),
+                turso::Value::Text(encoded_type),
+                turso::Value::Text(instance_key.to_entity_key().0),
+            ])
+        },
+    )
+    .await
 }
 
-async fn insert_occurrences_and_runtime_map(
-    transaction: &turso::transaction::Transaction<'_>,
+async fn insert_engineering_specs_chunked(
+    connection: &mut turso::Connection,
     index_id: &str,
     index: &DerivedSemanticIndex,
-) -> Result<()> {
-    for (occ_key, record) in &index.physical_occurrences {
-        let encoded_occ = occ_key.to_canonical_key();
-        let binding_engineering_key = match &record.binding {
-            OccurrenceEngineeringBinding::VerifiedInstance { key }
-            | OccurrenceEngineeringBinding::VerifiedType { key } => Some(key.to_entity_key().0),
-            OccurrenceEngineeringBinding::UnresolvedCollision {
-                conflicting_key, ..
-            } => Some(conflicting_key.to_entity_key().0),
-            OccurrenceEngineeringBinding::GenericTechnical => None,
-        };
-        let owning_engineering_key = record
-            .owning_engineering_key
-            .as_ref()
-            .map(|key| key.to_entity_key().0);
-        let type_key = record.type_key.as_ref().map(|key| key.to_entity_key().0);
+    cancelled: Option<&AtomicBool>,
+    chunks_committed: &mut usize,
+) -> Result<PutDerivedOutcome> {
+    let entity_specs = index.engineering_entities.iter().flat_map(|(key, record)| {
+        let mut seen = HashSet::with_capacity(record.owned_technical_specs.len());
+        let unique: Vec<&TechnicalSpecKey> = record
+            .owned_technical_specs
+            .iter()
+            .filter(|spec_key| seen.insert(*spec_key))
+            .collect();
+        let encoded_key = key.to_entity_key().0;
+        unique
+            .into_iter()
+            .map(move |spec_key| (encoded_key.clone(), spec_key))
+    });
+    let type_specs = index.engineering_types.iter().flat_map(|(key, record)| {
+        let mut seen: HashSet<&TechnicalSpecKey> = index
+            .engineering_entities
+            .get(key)
+            .map(|entity| entity.owned_technical_specs.iter().collect())
+            .unwrap_or_default();
+        let unique: Vec<&TechnicalSpecKey> = record
+            .owned_technical_specs
+            .iter()
+            .filter(|spec_key| seen.insert(*spec_key))
+            .collect();
+        let encoded_key = key.to_entity_key().0;
+        unique
+            .into_iter()
+            .map(move |spec_key| (encoded_key.clone(), spec_key))
+    });
 
-        transaction
-            .execute(
-                "INSERT INTO derived_occurrences
-                    (index_id, occurrence_key, prim_path, binding_kind,
-                     engineering_key, owning_engineering_key, type_key, signature)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                turso::params![
-                    index_id.to_owned(),
-                    encoded_occ,
-                    record.prim_path.clone(),
-                    record.binding.kind_str().to_owned(),
-                    optional_text(binding_engineering_key.as_deref()),
-                    optional_text(owning_engineering_key.as_deref()),
-                    optional_text(type_key.as_deref()),
-                    record.signature.to_hex(),
-                ],
-            )
-            .await
-            .with_context(|| format!("inserting derived_occurrences row for index {index_id}"))?;
-    }
-
-    for (encoded_occ, runtime_ref_key) in collect_runtime_occurrence_pairs(index) {
-        transaction
-            .execute(
-                "INSERT INTO derived_runtime_occurrence_map
-                    (index_id, occurrence_key, runtime_ref_key)
-                 VALUES (?1, ?2, ?3)",
-                turso::params![index_id.to_owned(), encoded_occ, runtime_ref_key],
-            )
-            .await
-            .with_context(|| {
-                format!("inserting derived_runtime_occurrence_map row for index {index_id}")
-            })?;
-    }
-
-    Ok(())
+    stream_chunked_inserts(
+        connection,
+        "derived_engineering_specs",
+        index_id,
+        "INSERT INTO derived_engineering_specs
+            (index_id, engineering_key, technical_spec_key, layer_id, spec_path, spec_kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        entity_specs.chain(type_specs),
+        cancelled,
+        chunks_committed,
+        |(engineering_key, spec_key)| {
+            Ok(vec![
+                turso::Value::Text(index_id.to_owned()),
+                turso::Value::Text(engineering_key),
+                turso::Value::Text(spec_key.to_canonical_key()),
+                turso::Value::Text(spec_key.logical_layer_id().to_owned()),
+                turso::Value::Text(spec_key.spec_path().to_owned()),
+                turso::Value::Text(spec_key.spec_kind().as_str().to_owned()),
+            ])
+        },
+    )
+    .await
 }
 
-async fn insert_dependencies(
-    transaction: &turso::transaction::Transaction<'_>,
+async fn insert_occurrences_chunked(
+    connection: &mut turso::Connection,
     index_id: &str,
     index: &DerivedSemanticIndex,
-) -> Result<()> {
-    for (ordinal, edge) in index.dependencies.iter().enumerate() {
-        let ordinal = i64::try_from(ordinal)
-            .context("derived dependency edge ordinal exceeds SQLite integer range")?;
-        transaction
-            .execute(
-                "INSERT INTO derived_dependencies
-                    (index_id, edge_ordinal, source_ref, target_ref, edge_kind, provenance_kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                turso::params![
-                    index_id.to_owned(),
-                    ordinal,
-                    edge.source.to_canonical_key(),
-                    edge.target.to_canonical_key(),
-                    edge.kind.kind_str().to_owned(),
-                    edge.provenance.kind_str().to_owned(),
-                ],
-            )
-            .await
-            .with_context(|| format!("inserting derived_dependencies row for index {index_id}"))?;
-    }
-    Ok(())
+    cancelled: Option<&AtomicBool>,
+    chunks_committed: &mut usize,
+) -> Result<PutDerivedOutcome> {
+    stream_chunked_inserts(
+        connection,
+        "derived_occurrences",
+        index_id,
+        "INSERT INTO derived_occurrences
+            (index_id, occurrence_key, prim_path, binding_kind,
+             engineering_key, owning_engineering_key, type_key, signature)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        index.physical_occurrences.iter(),
+        cancelled,
+        chunks_committed,
+        |(occ_key, record)| {
+            let binding_engineering_key = match &record.binding {
+                OccurrenceEngineeringBinding::VerifiedInstance { key }
+                | OccurrenceEngineeringBinding::VerifiedType { key } => Some(key.to_entity_key().0),
+                OccurrenceEngineeringBinding::UnresolvedCollision {
+                    conflicting_key, ..
+                } => Some(conflicting_key.to_entity_key().0),
+                OccurrenceEngineeringBinding::GenericTechnical => None,
+            };
+            let owning_engineering_key = record
+                .owning_engineering_key
+                .as_ref()
+                .map(|key| key.to_entity_key().0);
+            let type_key = record.type_key.as_ref().map(|key| key.to_entity_key().0);
+
+            Ok(vec![
+                turso::Value::Text(index_id.to_owned()),
+                turso::Value::Text(occ_key.to_canonical_key()),
+                turso::Value::Text(record.prim_path.clone()),
+                turso::Value::Text(record.binding.kind_str().to_owned()),
+                optional_text(binding_engineering_key.as_deref()),
+                optional_text(owning_engineering_key.as_deref()),
+                optional_text(type_key.as_deref()),
+                turso::Value::Text(record.signature.to_hex()),
+            ])
+        },
+    )
+    .await
 }
 
-async fn verify_relational_counts(
-    connection: &turso::Connection,
+async fn insert_runtime_occurrence_map_chunked(
+    connection: &mut turso::Connection,
     index_id: &str,
-    expected: ExpectedRelationalCounts,
-) -> Result<()> {
-    let checks = [
+    index: &DerivedSemanticIndex,
+    cancelled: Option<&AtomicBool>,
+    chunks_committed: &mut usize,
+) -> Result<PutDerivedOutcome> {
+    let rows = index
+        .physical_occurrences
+        .iter()
+        .flat_map(|(occ_key, record)| {
+            let mut seen = HashSet::with_capacity(record.runtime_occurrences.len());
+            let unique: Vec<&RuntimeOccurrenceRef> = record
+                .runtime_occurrences
+                .iter()
+                .filter(|runtime_ref| seen.insert(*runtime_ref))
+                .collect();
+            let encoded_occ = occ_key.to_canonical_key();
+            unique
+                .into_iter()
+                .map(move |runtime_ref| (encoded_occ.clone(), runtime_ref))
+        });
+
+    stream_chunked_inserts(
+        connection,
+        "derived_runtime_occurrence_map",
+        index_id,
+        "INSERT INTO derived_runtime_occurrence_map
+            (index_id, occurrence_key, runtime_ref_key)
+         VALUES (?1, ?2, ?3)",
+        rows,
+        cancelled,
+        chunks_committed,
+        |(encoded_occ, runtime_ref)| {
+            Ok(vec![
+                turso::Value::Text(index_id.to_owned()),
+                turso::Value::Text(encoded_occ),
+                turso::Value::Text(runtime_ref.to_canonical_key()),
+            ])
+        },
+    )
+    .await
+}
+
+async fn insert_dependencies_chunked(
+    connection: &mut turso::Connection,
+    index_id: &str,
+    index: &DerivedSemanticIndex,
+    cancelled: Option<&AtomicBool>,
+    chunks_committed: &mut usize,
+) -> Result<PutDerivedOutcome> {
+    stream_chunked_inserts(
+        connection,
+        "derived_dependencies",
+        index_id,
+        "INSERT INTO derived_dependencies
+            (index_id, edge_ordinal, source_ref, target_ref, edge_kind, provenance_kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        index.dependencies.iter().enumerate(),
+        cancelled,
+        chunks_committed,
+        |(ordinal, edge)| {
+            let ordinal = i64::try_from(ordinal)
+                .context("derived dependency edge ordinal exceeds SQLite integer range")?;
+            Ok(vec![
+                turso::Value::Text(index_id.to_owned()),
+                turso::Value::Integer(ordinal),
+                turso::Value::Text(edge.source.to_canonical_key()),
+                turso::Value::Text(edge.target.to_canonical_key()),
+                turso::Value::Text(edge.kind.kind_str().to_owned()),
+                turso::Value::Text(edge.provenance.kind_str().to_owned()),
+            ])
+        },
+    )
+    .await
+}
+
+fn relational_count_checks(expected: ExpectedRelationalCounts) -> [(&'static str, usize); 6] {
+    [
         (
             "derived_engineering_entities",
             expected.engineering_entities,
@@ -735,8 +1139,15 @@ async fn verify_relational_counts(
             expected.runtime_occurrence_map,
         ),
         ("derived_dependencies", expected.dependencies),
-    ];
-    for (table, expected_count) in checks {
+    ]
+}
+
+async fn verify_relational_counts(
+    connection: &turso::Connection,
+    index_id: &str,
+    expected: ExpectedRelationalCounts,
+) -> Result<()> {
+    for (table, expected_count) in relational_count_checks(expected) {
         let mut rows = connection
             .query(
                 &format!("SELECT COUNT(*) FROM {table} WHERE index_id = ?1"),
@@ -760,4 +1171,12 @@ async fn verify_relational_counts(
         );
     }
     Ok(())
+}
+
+async fn verify_relational_counts_in_tx(
+    transaction: &turso::transaction::Transaction<'_>,
+    index_id: &str,
+    expected: ExpectedRelationalCounts,
+) -> Result<()> {
+    verify_relational_counts(transaction, index_id, expected).await
 }

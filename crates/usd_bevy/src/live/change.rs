@@ -64,6 +64,11 @@ impl PendingStageChanges {
     pub fn batch(&self) -> Option<&StageChangeBatch> {
         self.batch.as_ref()
     }
+
+    /// Projection change batch drained for the current frame.
+    pub(super) fn projection_batch(&self) -> Option<&StageChangeBatch> {
+        self.projection.as_ref()
+    }
 }
 
 impl StageChange {

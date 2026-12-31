@@ -4,8 +4,8 @@ use bevy::mesh::{Mesh, Mesh3d};
 use bevy::pbr::StandardMaterial;
 use bevy::prelude::{App, Transform, Vec3};
 use openusd::gf::Vec3f;
-use openusd::vt::Value;
 use openusd::usd::Stage;
+use openusd::vt::Value;
 
 use crate::live::{
     LiveStage, LiveStagePlugin, NativeInstanceDependencyIndex, PathStore, PendingStageChanges,

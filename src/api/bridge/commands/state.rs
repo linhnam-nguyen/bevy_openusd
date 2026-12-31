@@ -2,6 +2,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use usd_bevy::LiveStage;
 
+use super::super::bim::properties_lifecycle::PendingBimCatalogueRequests;
 use super::super::state::{EditorHistories, RuntimeMutationCoordinator};
 use crate::animation::UsdStageTime;
 use crate::api::{
@@ -33,12 +34,25 @@ use crate::viewport::stage::{
 /// limit as command responsibilities grow.
 #[derive(SystemParam)]
 pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
+    pub commands: Commands<'w, 's>,
     pub reload: ResMut<'w, ReloadRequest>,
     pub selected_prim: ResMut<'w, SelectedPrim>,
     pub crop: Option<ResMut<'w, crate::viewport::navigation::section_box::crop::ViewportCrop>>,
     pub crop_fit: crate::viewport::navigation::section_box::crop::CropFitSources<'w, 's>,
     pub selected_targets: ResMut<'w, SelectedTargets>,
     pub interaction: Option<ResMut<'w, crate::viewport::navigation::interaction::InteractionState>>,
+    pub import_reposition:
+        Option<ResMut<'w, crate::viewport::navigation::import_reposition::ImportRepositionState>>,
+    pub preview_transforms: Query<
+        'w,
+        's,
+        (
+            &'static Transform,
+            Option<&'static usd_bevy::route::xform::UsdResidualAffine>,
+            Option<&'static usd_bevy::route::xform::UsdFullLocalAffine>,
+        ),
+        Without<Camera3d>,
+    >,
     pub section_box: Option<ResMut<'w, crate::viewport::navigation::section_box::SectionBoxState>>,
     pub candidate: Option<ResMut<'w, crate::viewport::stage::CandidateReadModel>>,
     pub timeline_interaction: crate::viewport::navigation::input::ViewerInteractionGate<'w>,
@@ -54,6 +68,9 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub dlss: Res<'w, DlssCapability>,
     pub dlss_camera: ResMut<'w, DlssCameraActivation>,
     pub scene_index: Res<'w, SceneAnchorIndex>,
+    pub prim_entities: Option<Res<'w, usd_bevy::PrimEntities>>,
+    pub path_store: Option<Res<'w, usd_bevy::PathStore>>,
+    pub stage_time: Option<Res<'w, usd_bevy::route::StageTime>>,
     pub current_projection: Option<Res<'w, CurrentHierarchyProjection>>,
     pub tree_commands: ResMut<'w, ViewportTreeCommandInbox>,
     pub camera_mount: ResMut<'w, CameraMount>,
@@ -88,6 +105,7 @@ pub(in crate::api::bridge) struct ApplyViewportCommandState<'w, 's> {
     pub cache_warm: Local<'s, ProjectCacheWarmQueue>,
     pub semantic: Option<Res<'w, SemanticSyncState>>,
     pub bim_field_catalogue: Option<Res<'w, BimClassificationFieldCatalogueState>>,
+    pub pending_bim_catalogue: Option<ResMut<'w, PendingBimCatalogueRequests>>,
     pub spawned: Res<'w, Spawned>,
 }
 

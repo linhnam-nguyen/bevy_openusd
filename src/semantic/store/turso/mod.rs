@@ -4,11 +4,16 @@ mod comparison;
 mod connection;
 mod derived_index;
 mod entity;
+mod payload_codec;
 mod query;
 mod snapshot;
 
-pub(super) use connection::is_transient_or_access_error;
+pub(super) use comparison::PutComparisonOutcome;
 pub(crate) use connection::{DerivedStoreOpenStatus, TursoSemanticStore};
+pub(super) use connection::{is_database_corruption_error, is_transient_or_access_error};
+pub(crate) use derived_index::PutDerivedOutcome;
+
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use usd_model::{
@@ -48,8 +53,12 @@ impl SemanticStore for TursoSemanticStore {
         self.query_impl(snapshot, query).await
     }
 
-    async fn put_derived_index(&mut self, index: &DerivedSemanticIndex) -> Result<()> {
-        self.put_derived_index_impl(index).await
+    async fn put_derived_index(
+        &mut self,
+        index: &DerivedSemanticIndex,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<PutDerivedOutcome> {
+        self.put_derived_index_impl(index, cancelled).await
     }
 
     async fn get_derived_index(

@@ -222,6 +222,7 @@ fn scoped_visibility_publishes_hierarchy_visibility_events_for_bim_classificatio
             display_name: None,
             visible: true,
             has_children: true,
+            movable_import_root: false,
         },
         viewport_protocol::PrimNodeReadModel {
             anchor: first_anchor.clone(),
@@ -230,6 +231,7 @@ fn scoped_visibility_publishes_hierarchy_visibility_events_for_bim_classificatio
             display_name: None,
             visible: true,
             has_children: false,
+            movable_import_root: false,
         },
         viewport_protocol::PrimNodeReadModel {
             anchor: second_anchor.clone(),
@@ -238,6 +240,7 @@ fn scoped_visibility_publishes_hierarchy_visibility_events_for_bim_classificatio
             display_name: None,
             visible: true,
             has_children: false,
+            movable_import_root: false,
         },
     ];
     *app.world_mut().resource_mut::<SceneAnchorIndex>() =
@@ -450,6 +453,7 @@ fn scoped_and_subtree_visibility_publish_mixed_ancestors_in_prim_mode() {
             display_name: None,
             visible: true,
             has_children: true,
+            movable_import_root: false,
         },
         viewport_protocol::PrimNodeReadModel {
             anchor: group_anchor.clone(),
@@ -458,6 +462,7 @@ fn scoped_and_subtree_visibility_publish_mixed_ancestors_in_prim_mode() {
             display_name: None,
             visible: true,
             has_children: true,
+            movable_import_root: false,
         },
         viewport_protocol::PrimNodeReadModel {
             anchor: child_a_anchor.clone(),
@@ -466,6 +471,7 @@ fn scoped_and_subtree_visibility_publish_mixed_ancestors_in_prim_mode() {
             display_name: None,
             visible: true,
             has_children: false,
+            movable_import_root: false,
         },
         viewport_protocol::PrimNodeReadModel {
             anchor: child_b_anchor.clone(),
@@ -474,6 +480,7 @@ fn scoped_and_subtree_visibility_publish_mixed_ancestors_in_prim_mode() {
             display_name: None,
             visible: true,
             has_children: false,
+            movable_import_root: false,
         },
     ];
     let projection = CurrentHierarchyProjection::from_prim_nodes(&prim_nodes, 1);
@@ -604,6 +611,7 @@ fn single_child_isolate_in_prim_mode_reconciles_parent_back_to_visible() {
             display_name: None,
             visible: true,
             has_children: true,
+            movable_import_root: false,
         },
         viewport_protocol::PrimNodeReadModel {
             anchor: only_anchor.clone(),
@@ -612,6 +620,7 @@ fn single_child_isolate_in_prim_mode_reconciles_parent_back_to_visible() {
             display_name: None,
             visible: true,
             has_children: false,
+            movable_import_root: false,
         },
     ];
     *app.world_mut().resource_mut::<CurrentHierarchyProjection>() =

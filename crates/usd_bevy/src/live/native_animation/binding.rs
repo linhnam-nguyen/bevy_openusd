@@ -114,48 +114,51 @@ pub(super) fn collect_bindings(stage: &Stage) -> HashMap<String, Vec<DiscoveredB
     output
 }
 
+pub(super) fn collect_transform_binding_for_prim(
+    stage: &Stage,
+    path: &str,
+    entity: Entity,
+) -> Option<TransformBinding> {
+    let path = openusd::sdf::path(path).ok()?;
+    let animated = stage
+        .prim(path.clone())
+        .ok()
+        .and_then(|prim| openusd_schemas::geom::XformQuery::for_prim(&prim).ok())
+        .and_then(|q| q.transform_might_be_time_varying().ok())
+        .unwrap_or(false)
+        || stage
+            .prim(path.clone())
+            .ok()
+            .and_then(|prim| prim.attributes().ok())
+            .map(|attrs| {
+                attrs.iter().any(|attribute| {
+                    attribute
+                        .path()
+                        .as_str()
+                        .rsplit_once('.')
+                        .map(|(_, name)| name.starts_with("xformOp"))
+                        .unwrap_or(false)
+                        && (attribute.might_be_time_varying().unwrap_or(false)
+                            || attribute.num_time_samples().is_ok_and(|count| count != 0))
+                })
+            })
+            .unwrap_or(false);
+    if !animated {
+        return None;
+    }
+    let xform = crate::read::xform::bind_transform(stage, &path).ok()??;
+    Some(TransformBinding { entity, xform })
+}
+
 pub(super) fn collect_transform_bindings(
     world: &World,
     stage: &Stage,
     map: &PrimEntities,
 ) -> Vec<TransformBinding> {
     let paths = world.resource::<PathStore>();
-    let mut transforms = Vec::new();
-    for (path, entity) in map.iter(paths) {
-        let Ok(path) = openusd::sdf::path(path) else {
-            continue;
-        };
-        let animated = stage
-            .prim(path.clone())
-            .ok()
-            .and_then(|prim| openusd_schemas::geom::XformQuery::for_prim(&prim).ok())
-            .and_then(|q| q.transform_might_be_time_varying().ok())
-            .unwrap_or(false)
-            || stage
-                .prim(path.clone())
-                .ok()
-                .and_then(|prim| prim.attributes().ok())
-                .map(|attrs| {
-                    attrs.iter().any(|attribute| {
-                        attribute
-                            .path()
-                            .as_str()
-                            .rsplit_once('.')
-                            .map(|(_, name)| name.starts_with("xformOp"))
-                            .unwrap_or(false)
-                            && (attribute.might_be_time_varying().unwrap_or(false)
-                                || attribute.num_time_samples().is_ok_and(|count| count != 0))
-                    })
-                })
-                .unwrap_or(false);
-        if animated {
-            let Ok(Some(xform)) = crate::read::xform::bind_transform(stage, &path) else {
-                continue;
-            };
-            transforms.push(TransformBinding { entity, xform });
-        }
-    }
-    transforms
+    map.iter(paths)
+        .filter_map(|(path, entity)| collect_transform_binding_for_prim(stage, path, entity))
+        .collect()
 }
 
 pub(super) fn collect_visibility_bindings(

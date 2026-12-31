@@ -149,9 +149,10 @@ pub(crate) fn refresh_scene_anchor_index(
     presentation: Option<Res<StagePresentationContext>>,
     stage_info: Option<Res<StageInfo>>,
     scene_cache: Option<Res<SceneCachePresentation>>,
-    (progressive, live_stage): (
+    (progressive, live_stage, pending_changes): (
         Option<Res<usd_bevy::ProgressiveProjectionState>>,
         Option<NonSend<usd_bevy::LiveStage>>,
+        Option<Res<usd_bevy::PendingStageChanges>>,
     ),
     mut selection: Option<ResMut<crate::viewport::rendering::scene::SelectedTargets>>,
     mut selected_prim: Option<ResMut<crate::viewport::rendering::scene::SelectedPrim>>,
@@ -171,13 +172,22 @@ pub(crate) fn refresh_scene_anchor_index(
     if let Some(live) = live_stage.as_deref()
         && let Some(generation) = active_generation
     {
-        if !index
+        let stamp_current = index
             .canonical_hierarchy_stamp
             .as_ref()
             .is_some_and(|stamp| stamp.matches(live, generation, presentation.as_deref()))
-        {
+            || index.try_advance_canonical_hierarchy_for_transform_batch(
+                live,
+                generation,
+                presentation.as_deref(),
+                pending_changes
+                    .as_deref()
+                    .and_then(usd_bevy::PendingStageChanges::batch),
+            );
+        if !stamp_current {
             match crate::cache::scene::hierarchy::build_logical_hierarchy_from_stage(
-                &live.stage, presentation.as_deref(),
+                &live.stage,
+                presentation.as_deref(),
             ) {
                 Ok(records) => {
                     let changed = index.logical_candidate_changed(&records);
@@ -189,8 +199,10 @@ pub(crate) fn refresh_scene_anchor_index(
                     );
                     if provider.as_ref().is_none_or(|provider| {
                         provider.source() == viewport_protocol::HierarchySource::Prim
-                    }) && (changed || current_projection.source() != projection.source()
-                        || current_projection.revision() != projection.revision()) {
+                    }) && (changed
+                        || current_projection.source() != projection.source()
+                        || current_projection.revision() != projection.revision())
+                    {
                         *current_projection = projection;
                     }
                     if changed {
@@ -214,7 +226,8 @@ pub(crate) fn refresh_scene_anchor_index(
                         provider.source() == viewport_protocol::HierarchySource::Prim
                     }) {
                         *current_projection = CurrentHierarchyProjection::empty(
-                            viewport_protocol::HierarchySource::Prim, 0,
+                            viewport_protocol::HierarchySource::Prim,
+                            0,
                         );
                     }
                     return;
@@ -231,11 +244,18 @@ pub(crate) fn refresh_scene_anchor_index(
             }
             if let Some(selection) = selection.as_deref_mut() {
                 let mut next = selection.0.clone();
-                next.targets.retain(|target| index.retains_logical_selection(target));
-                if next.primary.as_ref().is_some_and(|primary| !next.targets.contains(primary)) {
+                next.targets
+                    .retain(|target| index.retains_logical_selection(target));
+                if next
+                    .primary
+                    .as_ref()
+                    .is_some_and(|primary| !next.targets.contains(primary))
+                {
                     next.primary = next.targets.first().cloned();
                 }
-                if next != selection.0 && let Err(error) = selection.replace(next) {
+                if next != selection.0
+                    && let Err(error) = selection.replace(next)
+                {
                     warn!("could not reconcile logical selection: {error}");
                 }
             }
@@ -255,14 +275,22 @@ pub(crate) fn refresh_scene_anchor_index(
             let Ok((_, prim, _, _, _, current_visibility, _)) = prims.get(entity) else {
                 continue;
             };
-            if index.by_entity.get(&entity).is_none_or(|anchor| anchor.prim_path != prim.path) {
+            if index
+                .by_entity
+                .get(&entity)
+                .is_none_or(|anchor| anchor.prim_path != prim.path)
+            {
                 if index.queued_additions.insert(entity) {
                     index.pending_additions.push_back(entity);
                 }
             } else if let Some(anchor) = index.by_entity.get(&entity)
                 && let Some(visible) = index.visibility_override(anchor)
             {
-                let expected = if visible { Visibility::Visible } else { Visibility::Hidden };
+                let expected = if visible {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
                 if current_visibility != Some(&expected) {
                     commands.entity(entity).insert(expected);
                 }
@@ -271,12 +299,18 @@ pub(crate) fn refresh_scene_anchor_index(
         if let (Some(selection), Some(selected_prim)) =
             (selection.as_deref(), selected_prim.as_deref_mut())
         {
-            let resolved = selection.0.primary.as_ref().and_then(|primary| index.resolve(primary));
+            let resolved = selection
+                .0
+                .primary
+                .as_ref()
+                .and_then(|primary| index.resolve(primary));
             if selected_prim.0 != resolved {
                 selected_prim.0 = resolved;
             }
         }
-    } else if presentation.as_ref().is_some_and(|current| current.is_changed())
+    } else if presentation
+        .as_ref()
+        .is_some_and(|current| current.is_changed())
         || changed_prims.iter().next().is_some()
         || hierarchy_changed.iter().next().is_some()
     {
@@ -343,13 +377,21 @@ pub(crate) fn refresh_scene_anchor_index(
         }
 
         if index.has_logical_authority() {
-            let mapped_entities = batch.iter().filter_map(|&entity| {
-                let (_, prim, _, _, transparent, _, _) = prims.get(entity).ok()?;
-                (prim.path != "/").then(|| (entity, prim.path.clone(), transparent.is_some()))
-            }).collect::<Vec<_>>();
-            let (pending_visibility, unmapped) = index.bind_resident_entities_to_logical(mapped_entities);
+            let mapped_entities = batch
+                .iter()
+                .filter_map(|&entity| {
+                    let (_, prim, _, _, transparent, _, _) = prims.get(entity).ok()?;
+                    (prim.path != "/").then(|| (entity, prim.path.clone(), transparent.is_some()))
+                })
+                .collect::<Vec<_>>();
+            let (pending_visibility, unmapped) =
+                index.bind_resident_entities_to_logical(mapped_entities);
             for (entity, visible) in pending_visibility {
-                commands.entity(entity).insert(if visible { Visibility::Visible } else { Visibility::Hidden });
+                commands.entity(entity).insert(if visible {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                });
             }
             for &entity in &batch {
                 // An unresolved or obsolete renderer entity cannot create a

@@ -8,6 +8,7 @@ mod turso;
 
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use usd_git::GitRepository;
@@ -20,13 +21,14 @@ use usd_semantic::{SemanticConfig, SemanticExtractor};
 pub(crate) use crate::semantic::query::{SemanticQuery, SemanticQueryResult};
 pub(crate) use derived::{
     ComparisonLoadSource, DerivedIndexLoadSource, DerivedIndexMissGuard, DerivedIndexProbeOutcome,
-    compute_portable_stage_source_proof_hash, get_or_compute_comparison_result,
+    PersistDerivedOutcome, compute_portable_stage_source_proof_hash,
+    compute_portable_stage_source_proof_hash_from_stage, get_or_compute_comparison_result,
     get_or_rebuild_derived_index, load_cached_comparison_by_key, match_stage_engineering_profile,
-    persist_rebuilt_derived_index, probe_derived_index_cache,
-    purge_stale_profile_derived_entries_blocking, resolve_project_layer_source_scopes,
-    resolve_project_prior_profile_hash,
+    normalize_sealed_path_key, persist_rebuilt_derived_index, persist_rebuilt_derived_index_shared,
+    probe_derived_index_cache, purge_stale_profile_derived_entries_blocking,
+    resolve_project_layer_source_scopes, resolve_project_prior_profile_hash,
 };
-pub(crate) use turso::{DerivedStoreOpenStatus, TursoSemanticStore};
+pub(crate) use turso::{DerivedStoreOpenStatus, PutDerivedOutcome, TursoSemanticStore};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/project/semantic_store/test_support.rs"]
@@ -51,7 +53,11 @@ pub(crate) trait SemanticStore {
         snapshot: &SnapshotId,
         request: &SemanticQuery,
     ) -> Result<SemanticQueryResult>;
-    async fn put_derived_index(&mut self, _index: &DerivedSemanticIndex) -> Result<()> {
+    async fn put_derived_index(
+        &mut self,
+        _index: &DerivedSemanticIndex,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<PutDerivedOutcome> {
         bail!("derived semantic index storage is not supported by this SemanticStore")
     }
     async fn get_derived_index(

@@ -88,6 +88,37 @@ impl SemanticDiffState {
         self.typed_diff_error = None;
     }
 
+    /// Temporarily detach the working derived index handle when it matches
+    /// `expected` so an incremental in-place updater can avoid cloning when no
+    /// comparison baseline retains a reference to the same `Arc`.
+    pub(super) fn take_matching_working_derived(
+        &mut self,
+        expected: &Arc<DerivedSemanticIndex>,
+    ) -> Option<Arc<DerivedSemanticIndex>> {
+        if self
+            .working_derived
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            self.working_derived.take()
+        } else {
+            None
+        }
+    }
+
+    /// Reinstall a previously detached working derived index without triggering
+    /// a comparison recompute (used when an incremental update falls back).
+    pub(super) fn restore_working_derived_slot(&mut self, derived: Arc<DerivedSemanticIndex>) {
+        self.working_derived = Some(derived);
+    }
+
+    /// Flushes any deferred pure-transform derived-index updates on demand and
+    /// captures the current working snapshot and derived index as the baseline.
+    pub(crate) fn capture_baseline_from_world(world: &mut bevy::prelude::World) -> bool {
+        super::sync::try_flush_deferred_derived_transforms(world, true);
+        world.resource_mut::<Self>().capture_baseline()
+    }
+
     pub(crate) fn capture_baseline(&mut self) -> bool {
         if self.working.is_none() && self.working_derived.is_none() {
             return false;
@@ -136,6 +167,10 @@ impl SemanticDiffState {
 
     pub(crate) fn has_baseline(&self) -> bool {
         self.baseline.is_some() || self.baseline_derived.is_some()
+    }
+
+    pub(super) fn has_derived_baseline(&self) -> bool {
+        self.baseline_derived.is_some()
     }
 
     pub(crate) fn summary(&self) -> Option<DiffSummary> {

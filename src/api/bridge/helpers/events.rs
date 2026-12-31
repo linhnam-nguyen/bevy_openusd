@@ -89,7 +89,7 @@ pub(in crate::api::bridge) fn emit_classification_field_catalogue(
     request_id: String,
     catalogue: Option<&BimClassificationFieldCatalogueState>,
 ) {
-    let Some(catalogue) = catalogue else {
+    let Some(catalogue) = catalogue.filter(|state| state.is_ready()) else {
         return;
     };
     outbox.push(ViewportEventEnvelope::new(

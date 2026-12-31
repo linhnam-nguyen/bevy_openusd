@@ -25,7 +25,10 @@ mod system;
 pub(crate) mod visual_stage;
 
 pub use animation::AnimatedPrims;
-pub use author::{TransformHistory, author_transform, current_transform};
+pub use author::{
+    TransformHistory, author_transform, author_transform_matrix, current_transform,
+    current_transform_matrix,
+};
 pub use binary_backing::{
     BINARY_BACKING_RECIPE_ID, BinaryBackingAdmission, DEFAULT_MAX_BINARY_LAYER_BYTES,
     LAYER_MIRROR_CONTEXT_ID, QualifiedBinaryBacking, QualifiedBinaryLayer, RegistryBinaryAdmission,
@@ -50,7 +53,8 @@ pub use progressive_state::{
 pub use project_readiness::{ProjectOpenReadiness, ProjectOpenReadinessState};
 pub use projection::{
     ProjectionStats, TargetedRenderPayload, collect_stage_subtree_paths,
-    extract_render_payloads_for_paths, project_paths, project_stage, stage_root_transform,
+    extract_render_payloads_for_paths, project_paths, project_stage, stage_meters_per_unit_f64,
+    stage_root_transform, stage_root_transform_f64, stage_up_axis_label,
 };
 pub use projection_plan::{ProjectionPlan, ProjectionPlanBuilder, ProjectionPlanEntry};
 pub use reconcile::{apply_change_batch, apply_changes};

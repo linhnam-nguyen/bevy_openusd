@@ -1,13 +1,23 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use openusd::{vt, sdf, vt::Value, usd::Stage};
-use usd_project::{SceneMember, SceneMemberTarget};
+use openusd::{sdf, usd::Stage, vt::Value};
+use usd_project::{SceneMember, SceneMemberTarget, ScenePlacementTransform};
 
 use super::super::authoring::{
     REFERENCES_FIELD, SCENE_ROOT_PRIM, member_custom_data, scene_member_path, scene_path,
 };
 use crate::project::storage::authored_relative_project_asset_path;
+
+/// Controls how `usdhub:originalPlacement` is written when authoring a member.
+pub(super) enum OriginalPlacementPolicy {
+    /// Preserve an existing root-layer baseline, author `member.transform` for
+    /// a newly created member, and leave legacy members without a baseline
+    /// unauthored.
+    PreserveExistingOrAuthorInitial,
+    /// Explicitly write the supplied verified baseline, or omit it when `None`.
+    Explicit(Option<ScenePlacementTransform>),
+}
 
 /// Author one composition placement in the canonical form used by persisted
 /// parent Scenes, migration, and the active LiveStage.
@@ -27,6 +37,24 @@ pub(crate) fn author_scene_member_at_path(
     member: &SceneMember,
     target_path: Option<&Path>,
 ) -> Result<()> {
+    author_scene_member_with_policy(
+        stage,
+        project_root,
+        authoring_layer_path,
+        member,
+        target_path,
+        OriginalPlacementPolicy::PreserveExistingOrAuthorInitial,
+    )
+}
+
+pub(super) fn author_scene_member_with_policy(
+    stage: &Stage,
+    project_root: &Path,
+    authoring_layer_path: &Path,
+    member: &SceneMember,
+    target_path: Option<&Path>,
+    original_placement_policy: OriginalPlacementPolicy,
+) -> Result<()> {
     let (asset_path, referenced_prim) = match member.target {
         SceneMemberTarget::Scene(scene_id) => (
             target_path
@@ -43,6 +71,21 @@ pub(crate) fn author_scene_member_at_path(
     };
     let asset_path =
         authored_relative_project_asset_path(project_root, authoring_layer_path, &asset_path)?;
+    let member_path = scene_member_path(member.id);
+    let original_placement = match original_placement_policy {
+        OriginalPlacementPolicy::PreserveExistingOrAuthorInitial => {
+            let existed_in_root_layer = stage
+                .root_layer()
+                .prim(sdf::path(member_path.as_str())?)?
+                .is_some();
+            if existed_in_root_layer {
+                super::placement::read_root_layer_original_placement(stage, &member_path)?
+            } else {
+                Some(member.transform)
+            }
+        }
+        OriginalPlacementPolicy::Explicit(placement) => placement,
+    };
     let existing_offset =
         crate::project::scene::timeline::existing_member_reference_offset(stage, member.id)?;
     let reference = sdf::Reference {
@@ -52,7 +95,7 @@ pub(crate) fn author_scene_member_at_path(
         ..Default::default()
     };
     let member_prim = stage
-        .define_prim(scene_member_path(member.id).as_str())?
+        .define_prim(member_path.as_str())?
         .set_type_name("Xform")?
         .set_metadata(
             "customData",
@@ -67,6 +110,9 @@ pub(crate) fn author_scene_member_at_path(
         None => member_prim,
     };
     super::placement::author_scene_member_transform(&member_prim, member.transform)?;
+    if let Some(original) = original_placement {
+        super::placement::author_scene_member_original_placement(&member_prim, original)?;
+    }
     Ok(())
 }
 

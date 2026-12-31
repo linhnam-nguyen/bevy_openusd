@@ -183,6 +183,8 @@ pub struct HierarchyNodeReadModel {
     pub visible: bool,
     pub visibility: HierarchyVisibilityState,
     pub has_children: bool,
+    #[serde(default)]
+    pub movable_import_root: bool,
 }
 
 impl HierarchyNodeReadModel {
@@ -209,6 +211,7 @@ impl HierarchyNodeReadModel {
             visible,
             visibility: HierarchyVisibilityState::from_visible(visible),
             has_children,
+            movable_import_root: false,
         }
     }
 
@@ -231,6 +234,7 @@ impl HierarchyNodeReadModel {
             visible: true,
             visibility: HierarchyVisibilityState::Visible,
             has_children,
+            movable_import_root: false,
         }
     }
 
@@ -258,6 +262,7 @@ impl HierarchyNodeReadModel {
             visible: true,
             visibility: HierarchyVisibilityState::Visible,
             has_children,
+            movable_import_root: false,
         }
     }
 
@@ -338,5 +343,7 @@ pub struct HierarchySearchMatch {
     pub visible: bool,
     pub visibility: HierarchyVisibilityState,
     pub has_children: bool,
+    #[serde(default)]
+    pub movable_import_root: bool,
     pub reveal_pages: Vec<HierarchyPageReference>,
 }

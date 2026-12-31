@@ -40,10 +40,24 @@ pub fn read_authored_hierarchy_metadata(
     hierarchy::read_authored_hierarchy_metadata(stage, prim_path)
 }
 
-/// Invalidate Stage-owned hierarchy metadata once at the live change-batch
-/// boundary. The next prim projection rebuilds the shared index once.
-pub(crate) fn note_hierarchy_metadata_revision(world: &mut World, revision: u64) {
-    hierarchy::note_metadata_revision(world, revision);
+/// Invalidate Stage-owned hierarchy metadata once at a live change-batch
+/// boundary using a globally monotonic revision token. The next prim
+/// projection rebuilds the shared index once.
+pub(crate) fn invalidate_hierarchy_metadata(world: &mut World) {
+    hierarchy::invalidate_metadata_index(world);
+}
+
+/// Remove the cached hierarchy metadata index and advance its monotonic
+/// revision token on stage teardown or fresh stage projection.
+pub fn clear_hierarchy_metadata(world: &mut World) {
+    hierarchy::clear_metadata_index(world);
+}
+
+/// Ensure the cached hierarchy metadata index belongs to `stage_identity`,
+/// clearing and invalidating it whenever a different `LiveStage` or stage
+/// generation becomes active in `world`.
+pub(crate) fn sync_hierarchy_metadata_stage(world: &mut World, stage_identity: (u64, u64)) {
+    hierarchy::sync_metadata_stage_identity(world, stage_identity);
 }
 
 use std::collections::HashMap;

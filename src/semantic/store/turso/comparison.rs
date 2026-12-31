@@ -1,6 +1,8 @@
 //! Turso persistence, identity lookup, and surgical purging for derived
 //! semantic comparison results.
 
+use std::io;
+
 use anyhow::{Context, Result, bail, ensure};
 use usd_model::{
     COMPARISON_ENGINE_RECIPE_VERSION, COMPARISON_RESULT_SCHEMA_VERSION, ComparisonIdentity,
@@ -11,15 +13,26 @@ use super::TursoSemanticStore;
 use super::snapshot::unix_time_ms;
 
 const COMPARISON_ID_DOMAIN: &[u8] = b"nemeton.derived-comparison-id.v1\0";
+/// Maximum serialized JSON payload persisted into `derived_comparisons.result_json`.
+const MAX_PERSISTED_COMPARISON_JSON_BYTES: usize = 32 * 1024 * 1024;
+
+/// Result of attempting to persist a derived semantic comparison into Turso.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::semantic::store) enum PutComparisonOutcome {
+    Persisted,
+    SkippedOversized { max_bytes: usize },
+}
 
 impl TursoSemanticStore {
     /// Persists a derived [`SemanticComparisonResult`] keyed by its canonical
     /// [`ComparisonIdentity`]. Re-inserting an identical payload is idempotent;
     /// a conflicting payload under the same comparison ID fails closed.
+    /// Payloads exceeding [`MAX_PERSISTED_COMPARISON_JSON_BYTES`] are skipped
+    /// cleanly without writing to Turso.
     pub(in crate::semantic::store) async fn put_comparison_result(
         &mut self,
         result: &SemanticComparisonResult,
-    ) -> Result<()> {
+    ) -> Result<PutComparisonOutcome> {
         ensure!(
             result.identity.recipe.schema_version == COMPARISON_RESULT_SCHEMA_VERSION,
             "unsupported derived comparison schema version {}",
@@ -31,9 +44,14 @@ impl TursoSemanticStore {
             result.identity.recipe.engine_recipe_version
         );
 
+        let Some(payload) = serialize_bounded_json(result, MAX_PERSISTED_COMPARISON_JSON_BYTES)
+            .context("serializing derived semantic comparison result")?
+        else {
+            return Ok(PutComparisonOutcome::SkippedOversized {
+                max_bytes: MAX_PERSISTED_COMPARISON_JSON_BYTES,
+            });
+        };
         let comparison_id = comparison_id_hex(&result.identity);
-        let payload = serde_json::to_string(result)
-            .context("serializing derived semantic comparison result")?;
 
         let transaction = self
             .connection
@@ -51,7 +69,7 @@ impl TursoSemanticStore {
                 .commit()
                 .await
                 .context("committing idempotent derived semantic comparison transaction")?;
-            return Ok(());
+            return Ok(PutComparisonOutcome::Persisted);
         }
 
         let identity = &result.identity;
@@ -83,7 +101,7 @@ impl TursoSemanticStore {
             .commit()
             .await
             .with_context(|| format!("committing derived semantic comparison {comparison_id}"))?;
-        Ok(())
+        Ok(PutComparisonOutcome::Persisted)
     }
 
     /// Looks up a cached [`SemanticComparisonResult`] by its canonical
@@ -252,6 +270,47 @@ impl TursoSemanticStore {
 
 fn comparison_id_hex(identity: &ComparisonIdentity) -> String {
     comparison_id_hex_from_key(&identity.to_canonical_key())
+}
+
+struct BoundedJsonBuffer {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedJsonBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.max_bytes {
+            self.exceeded = true;
+            return Err(io::Error::other("comparison JSON payload exceeded limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_bounded_json(
+    result: &SemanticComparisonResult,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut writer = BoundedJsonBuffer {
+        bytes: Vec::new(),
+        max_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, result) {
+        Ok(()) => {
+            let payload = String::from_utf8(writer.bytes)
+                .context("serialized comparison JSON is not valid UTF-8")?;
+            Ok(Some(payload))
+        }
+        Err(_) if writer.exceeded => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn comparison_id_hex_from_key(canonical_key: &str) -> String {

@@ -9,6 +9,25 @@ use super::types::{
     MAX_PENDING_MESSAGES, RenderServerPortError, SemanticSyncRequest, SemanticSyncRequestKind,
 };
 
+const ASYNC_DROP_BLOB_THRESHOLD: usize = 64;
+
+fn drop_runtime_delivery_payload(
+    manifest: Option<RuntimeManifest>,
+    blobs: HashMap<String, Vec<u8>>,
+) {
+    if blobs.len() >= ASYNC_DROP_BLOB_THRESHOLD {
+        let _ = std::thread::Builder::new()
+            .name("runtime-delivery-drop".to_owned())
+            .spawn(move || {
+                drop(manifest);
+                drop(blobs);
+            });
+    } else {
+        drop(manifest);
+        drop(blobs);
+    }
+}
+
 impl RenderServerInterface {
     pub fn submit_semantic_sync_request(
         &self,
@@ -25,7 +44,10 @@ impl RenderServerInterface {
             .pending
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
-        if pending.handoff_sealed || pending.target_restoration.is_some() || pending.closed_sessions.contains(&request.session_id) {
+        if pending.handoff_sealed
+            || pending.target_restoration.is_some()
+            || pending.closed_sessions.contains(&request.session_id)
+        {
             return Err(RenderServerPortError::SessionClosed);
         }
         if pending.semantic_sync_requests.len() >= MAX_PENDING_MESSAGES {
@@ -62,7 +84,9 @@ impl RenderServerInterface {
             .lock()
             .map_err(|_| RenderServerPortError::QueueClosed)?;
 
-        if pending.handoff_sealed || pending.target_restoration.is_some() { return Err(RenderServerPortError::SessionClosed); }
+        if pending.handoff_sealed || pending.target_restoration.is_some() {
+            return Err(RenderServerPortError::SessionClosed);
+        }
         let session_id = request.session_id.clone();
         if matches!(
             request.kind,
@@ -211,19 +235,29 @@ impl RenderServerInterface {
             return Err(RenderServerPortError::InvalidPayload);
         }
 
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| RenderServerPortError::QueueClosed)?;
-        pending.runtime_manifest = Some(manifest);
-        pending.runtime_blobs = blob_map;
+        let previous = {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| RenderServerPortError::QueueClosed)?;
+            (
+                pending.runtime_manifest.replace(manifest),
+                std::mem::replace(&mut pending.runtime_blobs, blob_map),
+            )
+        };
+        drop_runtime_delivery_payload(previous.0, previous.1);
         Ok(())
     }
 
     pub fn clear_runtime_delivery(&self) {
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.runtime_manifest = None;
-            pending.runtime_blobs.clear();
+        let removed = self.pending.lock().ok().map(|mut pending| {
+            (
+                pending.runtime_manifest.take(),
+                std::mem::take(&mut pending.runtime_blobs),
+            )
+        });
+        if let Some((manifest, blobs)) = removed {
+            drop_runtime_delivery_payload(manifest, blobs);
         }
     }
 

@@ -18,8 +18,16 @@ use super::super::state::SemanticSyncState;
 use super::action::SemanticSyncAction;
 use super::delivery_worker::{
     DeliveryCacheProvenance, PendingRuntimeDelivery, RuntimeDeliveryIdentity,
-    RuntimeDeliveryRuntime,
+    RuntimeDeliveryRuntime, RuntimePayloadCacheKey,
 };
+
+/// Controls whether runtime material/texture payloads may reuse the cached
+/// immutable payload bundle for the current `(session_id, projection_generation)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::semantic::viewport) enum RuntimePayloadPolicy {
+    Rebuild,
+    ReuseIfCached,
+}
 
 pub(in crate::semantic::viewport) fn queue_runtime_delivery(
     world: &mut World,
@@ -27,7 +35,7 @@ pub(in crate::semantic::viewport) fn queue_runtime_delivery(
     live_revision: LiveRevision,
     snapshot: &Arc<SemanticSnapshot>,
     prepared_blobs: Vec<PreparedMeshBlob>,
-    prepared_runtime_payloads: crate::document::runtime::payload::PreparedRuntimePayloads,
+    prepared_runtime_payloads: Arc<crate::document::runtime::payload::PreparedRuntimePayloads>,
 ) {
     if world.get_resource::<RenderServerInterface>().is_none() {
         return;
@@ -216,6 +224,7 @@ pub(in crate::semantic::viewport) fn attach_render_blobs_to_action(
     action: &mut SemanticSyncAction,
     live_revision: LiveRevision,
     root_count: usize,
+    runtime_policy: RuntimePayloadPolicy,
 ) -> PreparedRenderPayloads {
     let meshes = match action {
         SemanticSyncAction::Replace(snapshot) => {
@@ -241,7 +250,11 @@ pub(in crate::semantic::viewport) fn attach_render_blobs_to_action(
                 }
                 return PreparedRenderPayloads {
                     meshes: prepared,
-                    runtime: prepare_runtime_payloads_if_server(world, &update.snapshot),
+                    runtime: prepare_runtime_payloads_if_server(
+                        world,
+                        &update.snapshot,
+                        RuntimePayloadPolicy::Rebuild,
+                    ),
                 };
             };
 
@@ -270,17 +283,28 @@ pub(in crate::semantic::viewport) fn attach_render_blobs_to_action(
                 }
                 return PreparedRenderPayloads {
                     meshes: prepared,
-                    runtime: prepare_runtime_payloads_if_server(world, &update.snapshot),
+                    runtime: prepare_runtime_payloads_if_server(
+                        world,
+                        &update.snapshot,
+                        RuntimePayloadPolicy::Rebuild,
+                    ),
                 };
             }
 
-            // Enrich only affected upserted semantic entities
+            // Enrich only affected upserted semantic entities.
             let prepared = prepare_render_blobs_for_entities(world, &mut update.request.upserts);
-            // Copy enriched upserts back into update.snapshot.entities
-            let snapshot = Arc::make_mut(&mut update.snapshot);
-            for upsert in &update.request.upserts {
-                if let Some(entity) = snapshot.entities.get_mut(&upsert.key) {
-                    entity.geometry = upsert.geometry.clone();
+            let any_geometry_enriched = update.request.upserts.iter().any(|upsert| {
+                upsert
+                    .geometry
+                    .as_ref()
+                    .is_some_and(|g| g.render_blob.is_some())
+            });
+            if any_geometry_enriched {
+                let snapshot = Arc::make_mut(&mut update.snapshot);
+                for upsert in &update.request.upserts {
+                    if let Some(entity) = snapshot.entities.get_mut(&upsert.key) {
+                        entity.geometry = upsert.geometry.clone();
+                    }
                 }
             }
             prepared
@@ -288,10 +312,10 @@ pub(in crate::semantic::viewport) fn attach_render_blobs_to_action(
     };
     let runtime = match action {
         SemanticSyncAction::Replace(snapshot) => {
-            prepare_runtime_payloads_if_server(world, snapshot)
+            prepare_runtime_payloads_if_server(world, snapshot, RuntimePayloadPolicy::Rebuild)
         }
         SemanticSyncAction::Delta(update) => {
-            prepare_runtime_payloads_if_server(world, &update.snapshot)
+            prepare_runtime_payloads_if_server(world, &update.snapshot, runtime_policy)
         }
     };
     PreparedRenderPayloads { meshes, runtime }
@@ -300,9 +324,48 @@ pub(in crate::semantic::viewport) fn attach_render_blobs_to_action(
 fn prepare_runtime_payloads_if_server(
     world: &mut World,
     snapshot: &SemanticSnapshot,
-) -> crate::document::runtime::payload::PreparedRuntimePayloads {
+    policy: RuntimePayloadPolicy,
+) -> Arc<crate::document::runtime::payload::PreparedRuntimePayloads> {
     if world.get_resource::<RenderServerInterface>().is_none() {
-        return Default::default();
+        return Arc::default();
     }
-    crate::cache::historical_geometry::prepare_runtime_payloads(world, snapshot)
+    let stage_identity = world
+        .get_non_send::<LiveStage>()
+        .map_or((0, 0), LiveStage::stage_identity);
+    let (projection_ready, projection_generation, resident_revision) = world
+        .get_resource::<ProgressiveProjectionState>()
+        .map_or((true, 0, 0), |state| {
+            (
+                state.readiness() == ProjectionReadiness::Ready
+                    && (stage_identity.0 == 0 || state.session_id() == Some(stage_identity.0)),
+                state.generation(),
+                state.resident_revision(),
+            )
+        });
+    let key = RuntimePayloadCacheKey {
+        stage_identity,
+        projection_generation,
+        resident_revision,
+    };
+    if projection_ready
+        && policy == RuntimePayloadPolicy::ReuseIfCached
+        && let Some(runtime) = world.get_resource::<RuntimeDeliveryRuntime>()
+        && let Some(cached) = runtime.cached_runtime_payloads(key)
+    {
+        return cached;
+    }
+    let payloads = Arc::new(crate::cache::historical_geometry::prepare_runtime_payloads(
+        world, snapshot,
+    ));
+    if world.get_resource::<RuntimeDeliveryRuntime>().is_none() {
+        world.init_resource::<RuntimeDeliveryRuntime>();
+    }
+    if let Some(mut runtime) = world.get_resource_mut::<RuntimeDeliveryRuntime>() {
+        if projection_ready {
+            runtime.cache_runtime_payloads(key, Arc::clone(&payloads));
+        } else {
+            runtime.clear_cached_runtime_payloads();
+        }
+    }
+    payloads
 }

@@ -30,6 +30,7 @@ impl DenseSceneIndex {
                 display_name: node.display_name.clone(),
                 visible: node.visible,
                 has_children: node.has_children,
+                movable_import_root: node.movable_import_root,
             })
             .collect::<Vec<_>>();
 
@@ -67,8 +68,7 @@ impl DenseSceneIndex {
                 let parent = parent_slot - 1;
                 dense_nodes[parent].first_child = start;
                 dense_nodes[parent].child_count = end - start;
-                dense_nodes[parent].has_children =
-                    dense_nodes[parent].has_children || end > start;
+                dense_nodes[parent].has_children = dense_nodes[parent].has_children || end > start;
             }
             child_ranges.push(start..end);
         }
@@ -110,6 +110,7 @@ impl DenseSceneIndex {
             display_name: node.display_name.clone(),
             visible: node.visible,
             has_children: node.has_children,
+            movable_import_root: node.movable_import_root,
         })
     }
 

@@ -5,10 +5,13 @@ mod authored;
 mod authored_edges;
 mod composed;
 mod engineering;
+mod incremental;
 mod profile_reconcile;
 mod signature;
 mod value;
 mod value_json;
+
+pub use incremental::{IncrementalDerivedOutcome, try_update_derived_index_for_transforms};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path as FsPath, PathBuf};

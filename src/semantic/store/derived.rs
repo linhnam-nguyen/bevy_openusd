@@ -5,10 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use openusd::ar::{DefaultResolver, Resolver, SharedBuffer, is_package_relative_path};
 use openusd::sdf::{FieldKey, LayerHandle, Path as SdfPath};
 use openusd::usd::{PrimPredicate, Stage};
+use openusd::usd_utils::all_dependencies;
 use openusd::vt::Value;
 use usd_diff::TypedDiffConfig;
 use usd_model::{
@@ -22,7 +25,10 @@ use usd_semantic::{
 };
 
 use super::SemanticStore;
-use super::turso::{DerivedStoreOpenStatus, TursoSemanticStore, is_transient_or_access_error};
+use super::turso::{
+    DerivedStoreOpenStatus, PutComparisonOutcome, PutDerivedOutcome, TursoSemanticStore,
+    is_database_corruption_error, is_transient_or_access_error,
+};
 use crate::project::catalog::manifest_store::ManifestStore;
 
 const MODEL_ROOT_SPEC_PATH: &str = "/ModelRoot";
@@ -135,12 +141,20 @@ pub(crate) async fn probe_derived_index_cache(
                     ),
                 };
             }
-            Err(integrity_error) => {
+            Err(integrity_error) if is_database_corruption_error(&integrity_error) => {
                 log::warn!(
                     "[semantic-store] derived Turso database file failed integrity verification at {} (read={read_error:#}; integrity={integrity_error:#}); rebuilding corrupt database file",
                     database_path.display()
                 );
                 DerivedRepairMode::RebuildCorruptFile
+            }
+            Err(integrity_error) => {
+                return DerivedIndexProbeOutcome::Fallback {
+                    reason: format!(
+                        "verifying derived Turso store integrity at {} failed with non-corruption error: {integrity_error:#}",
+                        database_path.display()
+                    ),
+                };
             }
         },
     };
@@ -148,19 +162,31 @@ pub(crate) async fn probe_derived_index_cache(
     DerivedIndexProbeOutcome::Miss(DerivedIndexMissGuard { store, repair_mode })
 }
 
+/// Result of persisting a borrowed rebuilt [`DerivedSemanticIndex`] into Turso
+/// with optional cooperative cancellation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PersistDerivedOutcome {
+    Persisted(DerivedIndexLoadSource),
+    Cancelled,
+}
+
 /// Applies any pending corruption repair and persists a provenance-verified
-/// rebuilt [`DerivedSemanticIndex`] into the Turso store, falling back cleanly
-/// to the canonical index if persistence fails.
-pub(crate) async fn persist_rebuilt_derived_index(
+/// borrowed [`DerivedSemanticIndex`] into the Turso store without cloning it,
+/// checking `cancelled` cooperatively between bounded relational chunks.
+pub(crate) async fn persist_rebuilt_derived_index_shared(
     database_path: &Path,
     miss: DerivedIndexMissGuard,
     expected: &SemanticIndexProvenance,
-    rebuilt: DerivedSemanticIndex,
-) -> Result<DerivedIndexLoadOutcome> {
+    rebuilt: &DerivedSemanticIndex,
+    cancelled: Option<&AtomicBool>,
+) -> Result<PersistDerivedOutcome> {
     ensure!(
         rebuilt.matches_provenance(expected),
         "rebuilt derived semantic index provenance does not match expected provenance"
     );
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(PersistDerivedOutcome::Cancelled);
+    }
 
     let DerivedIndexMissGuard {
         mut store,
@@ -175,10 +201,9 @@ pub(crate) async fn persist_rebuilt_derived_index(
                     "purging corrupt derived semantic index rows at {} failed: {purge_error:#}",
                     database_path.display()
                 );
-                return Ok(DerivedIndexLoadOutcome {
-                    index: rebuilt,
-                    source: DerivedIndexLoadSource::CanonicalFallback { reason },
-                });
+                return Ok(PersistDerivedOutcome::Persisted(
+                    DerivedIndexLoadSource::CanonicalFallback { reason },
+                ));
             }
         }
         DerivedRepairMode::RebuildCorruptFile => {
@@ -192,50 +217,86 @@ pub(crate) async fn persist_rebuilt_derived_index(
                         "rebuilding corrupt derived Turso store at {} failed: {rebuild_error:#}",
                         database_path.display()
                     );
-                    return Ok(DerivedIndexLoadOutcome {
-                        index: rebuilt,
-                        source: DerivedIndexLoadSource::CanonicalFallback { reason },
-                    });
+                    return Ok(PersistDerivedOutcome::Persisted(
+                        DerivedIndexLoadSource::CanonicalFallback { reason },
+                    ));
                 }
             }
         }
     }
 
-    match store.put_derived_index(&rebuilt).await {
-        Ok(()) => Ok(DerivedIndexLoadOutcome {
-            index: rebuilt,
-            source: DerivedIndexLoadSource::RebuiltIntoTurso,
-        }),
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(PersistDerivedOutcome::Cancelled);
+    }
+
+    match store.put_derived_index(rebuilt, cancelled).await {
+        Ok(PutDerivedOutcome::Persisted) => Ok(PersistDerivedOutcome::Persisted(
+            DerivedIndexLoadSource::RebuiltIntoTurso,
+        )),
+        Ok(PutDerivedOutcome::Cancelled) => Ok(PersistDerivedOutcome::Cancelled),
         Err(first_write_error) => {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Ok(PersistDerivedOutcome::Cancelled);
+            }
             let is_conflict = first_write_error
                 .to_string()
                 .contains("conflicting payload");
             if !is_conflict
                 && !is_transient_or_access_error(&first_write_error)
                 && let Err(integrity_error) = store.verify_integrity().await
-                && !is_transient_or_access_error(&integrity_error)
+                && is_database_corruption_error(&integrity_error)
             {
                 drop(store);
-                if let Ok(mut fresh_store) =
-                    TursoSemanticStore::rebuild_corrupt_database(database_path).await
-                    && fresh_store.put_derived_index(&rebuilt).await.is_ok()
+                if !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+                    && let Ok(mut fresh_store) =
+                        TursoSemanticStore::rebuild_corrupt_database(database_path).await
                 {
-                    return Ok(DerivedIndexLoadOutcome {
-                        index: rebuilt,
-                        source: DerivedIndexLoadSource::RebuiltIntoTurso,
-                    });
+                    match fresh_store.put_derived_index(rebuilt, cancelled).await {
+                        Ok(PutDerivedOutcome::Persisted) => {
+                            return Ok(PersistDerivedOutcome::Persisted(
+                                DerivedIndexLoadSource::RebuiltIntoTurso,
+                            ));
+                        }
+                        Ok(PutDerivedOutcome::Cancelled) => {
+                            return Ok(PersistDerivedOutcome::Cancelled);
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
             let reason = format!(
                 "persisting rebuilt derived semantic index at {} failed: {first_write_error:#}",
                 database_path.display()
             );
-            Ok(DerivedIndexLoadOutcome {
-                index: rebuilt,
-                source: DerivedIndexLoadSource::CanonicalFallback { reason },
-            })
+            Ok(PersistDerivedOutcome::Persisted(
+                DerivedIndexLoadSource::CanonicalFallback { reason },
+            ))
         }
     }
+}
+
+/// Applies any pending corruption repair and persists a provenance-verified
+/// rebuilt [`DerivedSemanticIndex`] into the Turso store, falling back cleanly
+/// to the canonical index if persistence fails.
+pub(crate) async fn persist_rebuilt_derived_index(
+    database_path: &Path,
+    miss: DerivedIndexMissGuard,
+    expected: &SemanticIndexProvenance,
+    rebuilt: DerivedSemanticIndex,
+) -> Result<DerivedIndexLoadOutcome> {
+    let source =
+        match persist_rebuilt_derived_index_shared(database_path, miss, expected, &rebuilt, None)
+            .await?
+        {
+            PersistDerivedOutcome::Persisted(source) => source,
+            PersistDerivedOutcome::Cancelled => DerivedIndexLoadSource::CanonicalFallback {
+                reason: "derived semantic index persistence was cancelled".to_owned(),
+            },
+        };
+    Ok(DerivedIndexLoadOutcome {
+        index: rebuilt,
+        source,
+    })
 }
 
 /// Loads a provenance-fenced [`DerivedSemanticIndex`] from the rebuildable Turso
@@ -498,12 +559,24 @@ pub(crate) async fn get_or_compute_comparison_result(
                     source: ComparisonLoadSource::CanonicalFallback { reason },
                 });
             }
-            Err(integrity_error) => {
+            Err(integrity_error) if is_database_corruption_error(&integrity_error) => {
                 log::warn!(
                     "[semantic-store] derived Turso database file failed integrity verification at {} (read={read_error:#}; integrity={integrity_error:#}); rebuilding corrupt database file",
                     database_path.display()
                 );
                 DerivedRepairMode::RebuildCorruptFile
+            }
+            Err(integrity_error) => {
+                let reason = format!(
+                    "verifying derived Turso store integrity at {} failed with non-corruption error: {integrity_error:#}",
+                    database_path.display()
+                );
+                let computed = usd_diff::compare_derived_indices(baseline, target, config)
+                    .context("computing canonical derived comparison")?;
+                return Ok(ComparisonLoadOutcome {
+                    result: computed,
+                    source: ComparisonLoadSource::CanonicalFallback { reason },
+                });
             }
         },
     };
@@ -553,10 +626,20 @@ pub(crate) async fn get_or_compute_comparison_result(
     }
 
     match store.put_comparison_result(&computed).await {
-        Ok(()) => Ok(ComparisonLoadOutcome {
+        Ok(PutComparisonOutcome::Persisted) => Ok(ComparisonLoadOutcome {
             result: computed,
             source: ComparisonLoadSource::ComputedIntoTurso,
         }),
+        Ok(PutComparisonOutcome::SkippedOversized { max_bytes }) => {
+            let reason = format!(
+                "derived comparison JSON payload exceeded persistence ceiling of {max_bytes} bytes; skipping Turso cache write"
+            );
+            log::debug!("[semantic-store] {reason}");
+            Ok(ComparisonLoadOutcome {
+                result: computed,
+                source: ComparisonLoadSource::CanonicalFallback { reason },
+            })
+        }
         Err(first_write_error) => {
             let is_conflict = first_write_error
                 .to_string()
@@ -564,12 +647,15 @@ pub(crate) async fn get_or_compute_comparison_result(
             if !is_conflict
                 && !is_transient_or_access_error(&first_write_error)
                 && let Err(integrity_error) = store.verify_integrity().await
-                && !is_transient_or_access_error(&integrity_error)
+                && is_database_corruption_error(&integrity_error)
             {
                 drop(store);
                 if let Ok(mut fresh_store) =
                     TursoSemanticStore::rebuild_corrupt_database(database_path).await
-                    && fresh_store.put_comparison_result(&computed).await.is_ok()
+                    && matches!(
+                        fresh_store.put_comparison_result(&computed).await,
+                        Ok(PutComparisonOutcome::Persisted)
+                    )
                 {
                     return Ok(ComparisonLoadOutcome {
                         result: computed,
@@ -940,6 +1026,276 @@ pub(crate) fn compute_portable_stage_source_proof_hash(
         crate::project::assets::closure::source_closure_files(stage_path).with_context(|| {
             format!("discovering portable closure for {}", stage_path.display())
         })?;
+    hash_portable_source_closure(&root_asset, logical_root_dir, closure_entries, None)
+}
+
+/// Computes the exact same portable BLAKE3 source proof hash as
+/// [`compute_portable_stage_source_proof_hash`] using an already-composed clean
+/// `Stage` and optional sealed in-memory source buffers, avoiding redundant
+/// multi-stage `.usda` re-parsing and disk reads.
+///
+/// Fails closed (returning `Err`) on any dirty layer, composition error,
+/// packaged `.usdz` input, clip dictionary, or unverified external asset so
+/// callers transparently fall back to [`compute_portable_stage_source_proof_hash`].
+pub(crate) fn compute_portable_stage_source_proof_hash_from_stage(
+    stage: &Stage,
+    stage_path: &Path,
+    logical_root_dir: Option<&Path>,
+    sealed_files: Option<&BTreeMap<PathBuf, SharedBuffer>>,
+) -> Result<HashDigest> {
+    let root_asset = crate::project::assets::closure::regular_file(stage_path)?;
+    ensure!(
+        !is_usdz_file(&root_asset),
+        "packaged USDZ sources use full closure discovery"
+    );
+    ensure!(
+        stage.composition_errors().is_empty(),
+        "stage has composition errors"
+    );
+
+    let root_parent = root_asset
+        .parent()
+        .context("USD source has no parent directory")?;
+    let resolver = DefaultResolver::with_search_paths([root_parent]);
+
+    let mut handles_by_id: BTreeMap<String, LayerHandle> = BTreeMap::new();
+    let root_layer = stage.root_layer();
+    handles_by_id.insert(root_layer.identifier().to_owned(), root_layer);
+    for identifier in stage.layer_identifiers() {
+        if let Some(handle) = stage.layer(&identifier)? {
+            handles_by_id
+                .entry(handle.identifier().to_owned())
+                .or_insert(handle);
+        }
+    }
+
+    let mut loaded_layers: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut handle_paths: Vec<(LayerHandle, PathBuf)> = Vec::with_capacity(handles_by_id.len());
+    for (identifier, handle) in handles_by_id {
+        ensure!(
+            !handle.is_anonymous() && !is_package_relative_path(&identifier),
+            "anonymous or package-relative layer requires full closure discovery"
+        );
+        let guard = handle
+            .try_borrow()
+            .with_context(|| format!("borrowing stage layer '{identifier}'"))?;
+        ensure!(
+            !guard.is_dirty(),
+            "dirty stage layer requires live dirty hashing"
+        );
+        drop(guard);
+
+        let raw_path = handle.resolved_path().unwrap_or(&identifier);
+        ensure!(
+            !is_package_relative_path(raw_path),
+            "package-relative resolved layer requires full closure discovery"
+        );
+        let canonical = crate::project::assets::closure::regular_file(Path::new(raw_path))?;
+        ensure!(
+            !is_usdz_file(&canonical),
+            "packaged USDZ layer requires full closure discovery"
+        );
+        loaded_layers.insert(canonical.clone());
+        handle_paths.push((handle, canonical));
+    }
+    ensure!(
+        loaded_layers.contains(&root_asset),
+        "stage root layer does not match canonical stage path"
+    );
+
+    let root_str = root_asset
+        .to_str()
+        .context("canonical USD root path must be valid UTF-8")?;
+    let native_deps = all_dependencies(stage, root_str)
+        .context("inspecting native dependencies of loaded stage")?;
+    ensure!(
+        native_deps.unresolved.is_empty(),
+        "stage reports unresolved dependencies"
+    );
+
+    let mut closure_paths = loaded_layers.clone();
+    for dep_layer in &native_deps.layers {
+        ensure!(
+            !is_package_relative_path(dep_layer) && !is_usdz_file(Path::new(dep_layer)),
+            "packaged dependency layer requires full closure discovery"
+        );
+        let resolved = resolve_filesystem_dependency(dep_layer, &resolver)
+            .with_context(|| format!("resolving dependency layer '{dep_layer}'"))?;
+        let canonical = crate::project::assets::closure::regular_file(&resolved)?;
+        ensure!(
+            loaded_layers.contains(&canonical),
+            "unloaded dependency layer '{}' requires full closure discovery",
+            canonical.display()
+        );
+    }
+    for dep_asset in &native_deps.assets {
+        ensure!(
+            !is_package_relative_path(dep_asset) && !is_usdz_file(Path::new(dep_asset)),
+            "packaged dependency asset requires full closure discovery"
+        );
+        if let Some(resolved) = resolve_filesystem_dependency(dep_asset, &resolver)
+            && let Ok(canonical) = crate::project::assets::closure::regular_file(&resolved)
+        {
+            closure_paths.insert(canonical);
+        }
+    }
+
+    for (handle, layer_path) in &handle_paths {
+        let guard = handle.try_borrow().with_context(|| {
+            format!("borrowing layer '{}' for asset scan", layer_path.display())
+        })?;
+        let data = guard.data();
+        for spec_path in data.spec_paths() {
+            for field in data.list_fields(&spec_path).into_iter().flatten() {
+                if field.as_str() == "clips" {
+                    bail!("clip dictionary requires full closure discovery");
+                }
+                let Some(value) = data.try_field(&spec_path, &field)? else {
+                    continue;
+                };
+                collect_loaded_layer_assets(&value, layer_path, &resolver, &mut closure_paths)?;
+            }
+        }
+    }
+
+    let entries: Vec<(PathBuf, String)> = closure_paths
+        .into_iter()
+        .map(|path| (path, String::new()))
+        .collect();
+    hash_portable_source_closure(&root_asset, logical_root_dir, entries, sealed_files)
+}
+
+fn is_usdz_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("usdz"))
+}
+
+fn resolve_filesystem_dependency(authored: &str, resolver: &DefaultResolver) -> Option<PathBuf> {
+    if authored.is_empty() {
+        return None;
+    }
+    let path = Path::new(authored);
+    if path.is_absolute() && path.exists() {
+        return Some(path.to_path_buf());
+    }
+    resolver
+        .resolve(authored)
+        .map(|resolved| resolved.as_ref().to_path_buf())
+}
+
+fn collect_loaded_layer_assets(
+    value: &Value,
+    layer_path: &Path,
+    resolver: &DefaultResolver,
+    closure_paths: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    match value {
+        Value::AssetPath(asset) => {
+            record_loaded_asset_path(asset.as_str(), layer_path, resolver, closure_paths)
+        }
+        Value::AssetPathVec(assets) => {
+            for asset in assets {
+                record_loaded_asset_path(asset.as_str(), layer_path, resolver, closure_paths)?;
+            }
+            Ok(())
+        }
+        Value::ReferenceListOp(references) => {
+            for reference in references.iter() {
+                for nested in reference.custom_data.values() {
+                    collect_loaded_layer_assets(nested, layer_path, resolver, closure_paths)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Dictionary(values) => {
+            for (key, nested) in values {
+                if key == "clips" {
+                    bail!("nested clip dictionary requires full closure discovery");
+                }
+                collect_loaded_layer_assets(nested, layer_path, resolver, closure_paths)?;
+            }
+            Ok(())
+        }
+        Value::ValueVec(values) => {
+            for nested in values {
+                collect_loaded_layer_assets(nested, layer_path, resolver, closure_paths)?;
+            }
+            Ok(())
+        }
+        Value::TimeSamples(samples) => {
+            for (_, nested) in samples {
+                collect_loaded_layer_assets(nested, layer_path, resolver, closure_paths)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn record_loaded_asset_path(
+    authored: &str,
+    layer_path: &Path,
+    resolver: &DefaultResolver,
+    closure_paths: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    if authored.is_empty() {
+        return Ok(());
+    }
+    if authored.contains("<UDIM>")
+        || authored.contains("###")
+        || is_package_relative_path(authored)
+        || is_usdz_file(Path::new(authored))
+    {
+        bail!("patterned or packaged asset '{authored}' requires full closure discovery");
+    }
+    let anchor = openusd::ar::ResolvedPath::new(layer_path.to_path_buf());
+    let identifier = resolver.create_identifier(authored, Some(&anchor));
+    if let Some(resolved) = resolver
+        .resolve(&identifier)
+        .or_else(|| resolver.resolve(authored))
+    {
+        let canonical = crate::project::assets::closure::regular_file(resolved.as_ref())?;
+        ensure!(
+            !is_usdz_file(&canonical),
+            "packaged asset '{}' requires full closure discovery",
+            canonical.display()
+        );
+        closure_paths.insert(canonical);
+        Ok(())
+    } else if crate::project::assets::closure::is_optional_render_asset(authored) {
+        Ok(())
+    } else {
+        bail!(
+            "unresolved non-optional asset '{authored}' in '{}' requires full closure discovery",
+            layer_path.display()
+        );
+    }
+}
+
+pub(crate) fn normalize_sealed_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw
+        .strip_prefix("//?/UNC/")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| raw.strip_prefix("//?/").map(str::to_owned))
+        .unwrap_or(raw);
+    #[cfg(windows)]
+    {
+        stripped.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
+fn hash_portable_source_closure(
+    root_asset: &Path,
+    logical_root_dir: Option<&Path>,
+    closure_entries: Vec<(PathBuf, String)>,
+    sealed_files: Option<&BTreeMap<PathBuf, SharedBuffer>>,
+) -> Result<HashDigest> {
     let root_anchor = root_asset.parent();
     let mut normalized: Vec<(String, PathBuf)> = closure_entries
         .into_iter()
@@ -952,19 +1308,41 @@ pub(crate) fn compute_portable_stage_source_proof_hash(
     normalized.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     normalized.dedup_by(|left, right| left.0 == right.0);
 
+    let sealed_by_norm: BTreeMap<String, &SharedBuffer> = sealed_files
+        .map(|files| {
+            files
+                .iter()
+                .map(|(path, bytes)| (normalize_sealed_path_key(path), bytes))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"USDHub portable derived source closure v1\0");
     for (portable_key, physical_path) in normalized {
-        let bytes = fs::read(&physical_path).with_context(|| {
-            format!(
-                "reading portable source closure file {}",
-                physical_path.display()
-            )
-        })?;
         hasher.update(&(portable_key.len() as u64).to_le_bytes());
         hasher.update(portable_key.as_bytes());
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        if let Some(sealed) = sealed_files
+            .and_then(|files| files.get(&physical_path))
+            .or_else(|| {
+                sealed_by_norm
+                    .get(&normalize_sealed_path_key(&physical_path))
+                    .copied()
+            })
+        {
+            let bytes = sealed.as_ref();
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        } else {
+            let bytes = fs::read(&physical_path).with_context(|| {
+                format!(
+                    "reading portable source closure file {}",
+                    physical_path.display()
+                )
+            })?;
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
     }
     Ok(HashDigest::new(*hasher.finalize().as_bytes()))
 }

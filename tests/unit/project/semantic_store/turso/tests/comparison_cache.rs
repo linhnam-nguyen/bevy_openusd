@@ -618,7 +618,7 @@ fn corrupt_comparison_row_purges_surgically_and_readonly_db_falls_back_non_destr
                 .await
                 .expect("historical snapshot persists");
             store
-                .put_derived_index(&baseline)
+                .put_derived_index(&baseline, None)
                 .await
                 .expect("baseline derived index persists");
         }
@@ -2143,5 +2143,98 @@ def Xform "Root"
             .expect("impact comparison hits cache");
         assert_eq!(hit.source, ComparisonLoadSource::CachedTurso);
         assert_eq!(hit.result, miss.result);
+    });
+}
+
+#[test]
+fn oversized_comparison_result_exceeding_persistence_ceiling_falls_back_without_writing_turso() {
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let db_path = dir.path().join("cache").join("semantic-snapshots.db");
+        let config = SemanticConfig::default();
+
+        let (baseline, _) = extract_stage_usda(
+            dir.path(),
+            "oversized_base",
+            PUMP_BASELINE_USDA,
+            "rev:base",
+            &config,
+        );
+        let (mut target, _) = extract_stage_usda(
+            dir.path(),
+            "oversized_target",
+            PUMP_TARGET_USDA,
+            "rev:target",
+            &config,
+        );
+
+        // Inflate target engineering entity display names so the serialized
+        // SemanticComparisonResult JSON cleanly exceeds the 32 MiB ceiling.
+        let scope = SourceDocumentScope::try_new("model:plant-a").expect("valid scope");
+        let template_record = target
+            .engineering_entities
+            .values()
+            .next()
+            .expect("target has at least one engineering entity")
+            .clone();
+        let large_name = "X".repeat(1024 * 1024);
+        for idx in 0..34_u32 {
+            let key = usd_model::EngineeringEntityKey::try_new(
+                scope.clone(),
+                "revit",
+                usd_model::EngineeringRole::Instance,
+                format!("bulk-entity-{idx:03}"),
+            )
+            .expect("valid engineering key");
+            let mut record = template_record.clone();
+            record.key = key.clone();
+            record.display_name = Some(large_name.clone());
+            target.engineering_entities.insert(key, record);
+        }
+
+        let diff_config = TypedDiffConfig::default();
+        let outcome = get_or_compute_comparison_result(&db_path, &baseline, &target, &diff_config)
+            .await
+            .expect("oversized comparison computes cleanly via canonical fallback");
+        assert!(
+            matches!(
+                &outcome.source,
+                ComparisonLoadSource::CanonicalFallback { reason }
+                    if reason.contains("exceeded")
+            ),
+            "expected CanonicalFallback due to size ceiling, got {:?}",
+            outcome.source
+        );
+        assert!(
+            outcome.result.summary.instances.created >= 34,
+            "canonical comparison result must still be complete and accurate"
+        );
+
+        // Turso must NOT contain any persisted oversized row and DB size must stay small.
+        let store = TursoSemanticStore::open(&db_path)
+            .await
+            .expect("store opens after oversized comparison fallback");
+        let row_count: i64 = store
+            .connection()
+            .query("SELECT COUNT(*) FROM derived_comparisons", ())
+            .await
+            .expect("count query succeeds")
+            .next()
+            .await
+            .expect("count row reads")
+            .expect("count row exists")
+            .get(0)
+            .expect("count decodes");
+        assert_eq!(
+            row_count, 0,
+            "oversized comparison must never be inserted into derived_comparisons"
+        );
+        drop(store);
+
+        let db_len = fs::metadata(&db_path).expect("db metadata").len();
+        assert!(
+            db_len < 4 * 1024 * 1024,
+            "Turso DB must stay compact instead of bloating on oversized comparison (len={db_len})"
+        );
     });
 }

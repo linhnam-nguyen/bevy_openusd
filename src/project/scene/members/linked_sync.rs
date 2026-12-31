@@ -53,8 +53,10 @@ impl LinkedSceneSyncPublication {
     pub(crate) fn finalize(mut self) -> Result<()> {
         self.complete = true;
         if let Err(error) = fs::remove_dir_all(&self.transaction_directory) {
-            log::warn!("linked Scene committed; cleanup pending at {}: {error}",
-                self.transaction_directory.display());
+            log::warn!(
+                "linked Scene committed; cleanup pending at {}: {error}",
+                self.transaction_directory.display()
+            );
         }
         Ok(())
     }
@@ -95,15 +97,22 @@ impl LinkedSceneSyncPublication {
                 first_error.get_or_insert(error);
             }
         }
-        let ancestors_restored = crate::project::scene::timeline::restore_ancestor_preimages(&self.ancestor_preimages);
+        let ancestors_restored =
+            crate::project::scene::timeline::restore_ancestor_preimages(&self.ancestor_preimages);
         // Never discard preimages if any part of rollback failed. Mark this
         // handle complete to prevent a destructive second rollback attempt.
         self.complete = true;
         if let Some(error) = first_error {
-            return Err(error).with_context(|| format!("linked Scene recovery required at {}", self.transaction_directory.display()));
+            return Err(error).with_context(|| {
+                format!(
+                    "linked Scene recovery required at {}",
+                    self.transaction_directory.display()
+                )
+            });
         }
         ancestors_restored?;
-        fs::remove_dir_all(&self.transaction_directory).context("remove rolled-back linked Scene transaction")
+        fs::remove_dir_all(&self.transaction_directory)
+            .context("remove rolled-back linked Scene transaction")
     }
 }
 
@@ -170,7 +179,9 @@ pub(crate) fn sync_linked_scene_atomic(
     )?;
 
     let ancestor_preimages = crate::project::scene::timeline::capture_ancestor_preimages(
-        request.project_root, request.base_manifest, &[request.scene_id],
+        request.project_root,
+        request.base_manifest,
+        &[request.scene_id],
         &transaction_directory.join("timeline-preimages"),
     )?;
     let result = (|| {
@@ -200,12 +211,20 @@ pub(crate) fn sync_linked_scene_atomic(
         )?;
 
         crate::project::scene::timeline::preserve_linked_scene_timeline(
-            &final_scene_path, &temporary_scene_path, request.scene_id,
+            &final_scene_path,
+            &temporary_scene_path,
+            request.scene_id,
         )?;
-        let mut timeline_overrides = crate::project::scene::timeline::TimelineStageOverrides::default();
-        timeline_overrides.scenes.insert(request.scene_id, temporary_scene_path.clone());
+        let mut timeline_overrides =
+            crate::project::scene::timeline::TimelineStageOverrides::default();
+        timeline_overrides
+            .scenes
+            .insert(request.scene_id, temporary_scene_path.clone());
         let prepared_timelines = crate::project::scene::timeline::prepare_ancestor_timelines(
-            request.project_root, request.base_manifest, &[request.scene_id], timeline_overrides,
+            request.project_root,
+            request.base_manifest,
+            &[request.scene_id],
+            timeline_overrides,
             &transaction_directory.join("staged-ancestor-timelines"),
         )?;
         fs::rename(&final_scene_path, &old_scene_path).context("stage old linked Scene layer")?;
@@ -231,7 +250,8 @@ pub(crate) fn sync_linked_scene_atomic(
         manifest_candidate
             .validate()
             .context("validate refreshed Scene manifest")?;
-        let updated_ancestors = prepared_timelines.publish()
+        let updated_ancestors = prepared_timelines
+            .publish()
             .context("publish prepared linked Scene ancestor timeline metadata")?;
         Ok(adoption::AdoptedScene {
             scene_id: request.scene_id,
@@ -247,22 +267,42 @@ pub(crate) fn sync_linked_scene_atomic(
         Err(error) => {
             let mut failures = Vec::new();
             let mut record = |result: std::io::Result<()>| {
-                if let Err(error) = result { failures.push(error.to_string()); }
+                if let Err(error) = result {
+                    failures.push(error.to_string());
+                }
             };
-            if new_binding_published { record(fs::remove_file(&final_binding_path)); }
-            if new_scene_published { record(fs::remove_file(&final_scene_path)); }
-            if new_source_published { record(fs::remove_dir_all(&final_source_directory)); }
-            if old_scene_staged { record(fs::rename(&old_scene_path, &final_scene_path)); }
-            if old_source_staged { record(fs::rename(&old_source_directory, &final_source_directory)); }
-            if old_binding_staged { record(fs::rename(&old_binding_path, &final_binding_path)); }
-            if let Err(failure) = crate::project::scene::timeline::restore_ancestor_preimages(&ancestor_preimages) {
+            if new_binding_published {
+                record(fs::remove_file(&final_binding_path));
+            }
+            if new_scene_published {
+                record(fs::remove_file(&final_scene_path));
+            }
+            if new_source_published {
+                record(fs::remove_dir_all(&final_source_directory));
+            }
+            if old_scene_staged {
+                record(fs::rename(&old_scene_path, &final_scene_path));
+            }
+            if old_source_staged {
+                record(fs::rename(&old_source_directory, &final_source_directory));
+            }
+            if old_binding_staged {
+                record(fs::rename(&old_binding_path, &final_binding_path));
+            }
+            if let Err(failure) =
+                crate::project::scene::timeline::restore_ancestor_preimages(&ancestor_preimages)
+            {
                 failures.push(format!("{failure:#}"));
             }
             if failures.is_empty() {
                 let _ = fs::remove_dir_all(&transaction_directory);
                 return Err(error);
             }
-            return Err(error.context(format!("linked Scene recovery required at {}: {}", transaction_directory.display(), failures.join("; "))));
+            return Err(error.context(format!(
+                "linked Scene recovery required at {}: {}",
+                transaction_directory.display(),
+                failures.join("; ")
+            )));
         }
     };
     Ok((

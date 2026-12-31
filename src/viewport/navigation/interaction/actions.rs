@@ -19,6 +19,7 @@ pub(crate) struct ActionContext<'a> {
     pub(crate) contextual: bool,
     pub(crate) surface_ready: bool,
     pub(crate) alignment_active: bool,
+    pub(crate) reposition_active: bool,
     pub(crate) eligibility: ScopeEligibility,
 }
 
@@ -97,6 +98,9 @@ impl ActionContext<'_> {
                         && self.surface_ready
                         && self.camera_free
                         && action == Action::AlignToSurface);
+            }
+            if self.reposition_active {
+                return action == Action::CancelTool;
             }
             return (!self.contextual && action == Action::Uncrop && self.crop.pose.is_some())
                 || action == Action::CancelTool

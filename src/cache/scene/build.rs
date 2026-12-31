@@ -58,6 +58,10 @@ pub(super) fn extract_owned_prim_hierarchy(
         },
         authored_visible: authored.authored_visible,
         transparent: authored.transparent,
+        movable_import_root:
+            crate::project::scene::members::placement::is_eligible_movable_import_root(
+                stage, prim_path,
+            ),
         target_kind: authored.target.as_ref().map(|target| target.kind.clone()),
         target_id: authored.target.as_ref().map(|target| target.id.clone()),
         composed_descendants: None,
@@ -122,7 +126,10 @@ pub(super) fn extract_owned_prim_full(
     })
 }
 
-pub(super) fn eligible_lod_paths(stage: &Stage, payload_paths: &[String]) -> Option<HashSet<String>> {
+pub(super) fn eligible_lod_paths(
+    stage: &Stage,
+    payload_paths: &[String],
+) -> Option<HashSet<String>> {
     super::super::derived_lod::enabled().then(|| {
         payload_paths
             .iter()
@@ -142,7 +149,8 @@ pub(crate) fn build_scene_cache_index(
     generation: u64,
 ) -> Result<(SceneCacheIndex, SceneSpatialIndex)> {
     let path = crate::project::scene::authoring::scene_path(project_root, scene_id);
-    let live = usd_bevy::LiveStage::open_document(&path).context("capture Scene-owned cache source")?;
+    let live =
+        usd_bevy::LiveStage::open_document(&path).context("capture Scene-owned cache source")?;
     build_scene_cache_index_from_snapshot(project_root, scene_id, generation, &live)
 }
 
@@ -176,7 +184,8 @@ pub(crate) fn build_scene_cache_index_from_snapshot(
     let prepared = prepare_scene_payloads(live, &payload_paths)?;
     // A late texture read that cannot be resolved from the frozen input map
     // makes the snapshot ineligible for persistent Ready, not a new disk read.
-    live.opened_resolver_bindings()?.context("Scene extraction has no sealed resolver bindings")?;
+    live.opened_resolver_bindings()?
+        .context("Scene extraction has no sealed resolver bindings")?;
     let store = SceneCacheStore::new(project_root);
     let object_store = store.object_store(scene_id)?;
     let geometry_refs = persist_owned_meshes_parallel(&object_store, &mut extracted)?;
@@ -258,7 +267,10 @@ pub(super) fn prepare_scene_materials(
     let requested = owned_paths.iter().map(String::as_str).collect::<Vec<_>>();
     usd_bevy::project_paths(app.world_mut(), live, &mut entities, &requested)
         .context("project Scene-owned material payloads")?;
-    Ok(prepare_runtime_payloads_for_paths(app.world_mut(), owned_paths))
+    Ok(prepare_runtime_payloads_for_paths(
+        app.world_mut(),
+        owned_paths,
+    ))
 }
 
 pub(super) fn prepare_scene_animations(
@@ -413,17 +425,28 @@ pub(super) fn member_entries(
                 && hierarchy.child_count != HierarchyChildCount::Unknown;
             hierarchy.child_count = HierarchyChildCount::Unknown;
             if root_loaded && let Ok(paths) = composed_paths.as_ref() {
-                match super::hierarchy::collect_composed_member_descendants(stage, paths, &member_path) {
+                match super::hierarchy::collect_composed_member_descendants(
+                    stage,
+                    paths,
+                    &member_path,
+                ) {
                     Ok(descendants) => {
-                        let count = descendants.iter().filter(|row| {
-                            row.prim_path.rsplit_once('/').is_some_and(|(parent, _)| parent == member_path)
-                        }).count();
+                        let count = descendants
+                            .iter()
+                            .filter(|row| {
+                                row.prim_path
+                                    .rsplit_once('/')
+                                    .is_some_and(|(parent, _)| parent == member_path)
+                            })
+                            .count();
                         if let Ok(count) = u32::try_from(count) {
                             hierarchy.child_count = HierarchyChildCount::Known(count);
                             hierarchy.composed_descendants = Some(descendants);
                         }
                     }
-                    Err(error) => log::warn!("incomplete member hierarchy {member_path}: {error:#}"),
+                    Err(error) => {
+                        log::warn!("incomplete member hierarchy {member_path}: {error:#}")
+                    }
                 }
             }
             if hierarchy.target_kind.is_none() {

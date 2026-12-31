@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
     use bevy::prelude::*;
-    use openusd::vt::Value;
     use openusd::usd::Stage;
+    use openusd::vt::Value;
     use viewport_protocol::*;
 
     use crate::api::bridge::state::{EditorHistories, EditorHistoryDomain};

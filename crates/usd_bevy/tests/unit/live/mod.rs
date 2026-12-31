@@ -1,4 +1,5 @@
 mod animation;
+mod author_tests;
 mod changed_info;
 mod fallback;
 mod indexes;

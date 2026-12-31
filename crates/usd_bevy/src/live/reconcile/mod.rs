@@ -475,7 +475,10 @@ pub(super) fn apply_change_batch_with_executor(
         return;
     }
     live.install_texture_snapshot(world);
-    crate::route::geom::note_hierarchy_metadata_revision(world, batch.revision.0);
+    crate::route::geom::sync_hierarchy_metadata_stage(world, live.stage_identity());
+    if batch_may_affect_hierarchy_metadata(batch) {
+        crate::route::geom::invalidate_hierarchy_metadata(world);
+    }
     if batch.has_resync() {
         let all_resynced: Vec<&str> = batch
             .changes
@@ -583,6 +586,30 @@ pub(super) fn apply_change_batch_with_executor(
         executor,
     );
     cleanup_retired_materials(world);
+}
+
+/// Returns `true` when a change batch could alter display names or hierarchy
+/// metadata indexed in [`crate::route::geom`], and `false` for pure transform
+/// property updates (`xformOp:*` / `xformOpOrder`) that cannot affect it.
+fn batch_may_affect_hierarchy_metadata(batch: &StageChangeBatch) -> bool {
+    if batch.has_resync() {
+        return true;
+    }
+    let mut saw_changed_info = false;
+    for path in batch
+        .changes
+        .iter()
+        .flat_map(|change| change.changed_info.iter())
+    {
+        saw_changed_info = true;
+        let Some((_, prop)) = path.split_once('.') else {
+            return true;
+        };
+        if prop != "xformOpOrder" && !prop.starts_with("xformOp:") {
+            return true;
+        }
+    }
+    !saw_changed_info
 }
 
 #[cfg(test)]

@@ -320,21 +320,28 @@ fn persist_with_owned_timelines(
     verify_canonical_file_preimage(&readable_scene_path, expected_preimage_digest)?;
     let delta_base =
         crate::cache::changes::capture_scene_delta_base(&project_root, scene.id, stage);
-    let updated = crate::project::scene::timeline::save_scene_with_timelines_atomic(
-        &stage.stage,
+    let closure_verification = if delta_base.is_some() {
+        crate::project::scene::timeline::LiveClosureVerification::NonRootVerified
+    } else {
+        crate::project::scene::timeline::LiveClosureVerification::Unverified
+    };
+    let updated = crate::project::scene::timeline::save_scene_with_timelines_atomic_with_live(
+        stage,
         &project_root,
         manifest.raw(),
         scene.id,
         &readable_scene_path,
         expected_preimage_digest,
+        closure_verification,
     )?;
     // Refresh the cache-independent canonical root baseline ONLY after
     // verified canonical persistence succeeds.
     let new_digest = capture_canonical_file_digest(&canonical_destination)?;
     stage.record_canonical_root_baseline(canonical_destination, new_digest);
     // A failed canonical save returns above without clearing the notice chain.
-    // Capture the actual persisted result, including generated timeline changes.
-    let delta_hint = crate::cache::changes::complete_scene_delta_save(
+    // Capture the actual persisted result, including generated timeline changes
+    // and precomputed post-save revision identities.
+    let qualification = crate::cache::changes::complete_scene_delta_save(
         &project_root,
         scene.id,
         stage,
@@ -353,11 +360,16 @@ fn persist_with_owned_timelines(
     let saved_target = ProjectCacheTarget::Scene {
         id: scene.id.to_string(),
     };
-    if let Some(hint) = delta_hint {
+    if let Some(hint) = qualification.delta_hint {
         delta_hints.insert(saved_target.key(), hint);
     }
     if !cache_warm
-        .enqueue_targets_for_mutation_with_hints(&project_root, cache_targets, delta_hints)
+        .enqueue_targets_for_mutation_with_hints_and_identities(
+            &project_root,
+            cache_targets,
+            delta_hints,
+            qualification.precomputed_identities,
+        )
         .unwrap_or_else(|error| {
             log::warn!("canonical Scene saved but cache admission failed: {error:#}");
             false

@@ -57,9 +57,80 @@ impl CanonicalHierarchyStamp {
             && self.authoring_generation == live.authoring_generation()
             && self.presentation.as_ref() == presentation
     }
+
+    /// Advances the canonical hierarchy stamp without re-traversing the stage
+    /// when the exact consecutive drained batch contains only non-structural
+    /// transform attribute edits (`xformOp:*` / `xformOpOrder`), which cannot
+    /// change logical hierarchy rows, visibility, display names, or membership.
+    pub(super) fn try_advance_for_transform_batch(
+        &mut self,
+        live: &usd_bevy::LiveStage,
+        activation_generation: u64,
+        presentation: Option<&StagePresentationContext>,
+        batch: Option<&usd_bevy::StageChangeBatch>,
+    ) -> bool {
+        let Some(batch) = batch else {
+            return false;
+        };
+        if self.activation_generation != activation_generation
+            || self.stage_identity != live.stage_identity()
+            || self.presentation.as_ref() != presentation
+            || live.has_changes()
+            || batch.has_resync()
+            || batch.changes.is_empty()
+            || batch.revision != live.current_revision()
+            || self.revision.0.checked_add(1) != Some(live.current_revision().0)
+            || self
+                .authoring_generation
+                .0
+                .checked_add(batch.changes.len() as u64)
+                != Some(live.authoring_generation().0)
+        {
+            return false;
+        }
+        let pure_transform_only = batch.changes.iter().all(|change| {
+            change.resynced.is_empty()
+                && !change.changed_info.is_empty()
+                && change.changed_info.iter().all(|raw| {
+                    let Some(prop_name) = usd_bevy::property_of(raw) else {
+                        return false;
+                    };
+                    let prim = usd_bevy::prim_of(raw);
+                    prim != "/"
+                        && !prim.is_empty()
+                        && (prop_name == "xformOpOrder" || prop_name.starts_with("xformOp:"))
+                })
+        });
+        if !pure_transform_only {
+            return false;
+        }
+        self.revision = live.current_revision();
+        self.authoring_generation = live.authoring_generation();
+        true
+    }
 }
 
 impl SceneAnchorIndex {
+    pub(super) fn try_advance_canonical_hierarchy_for_transform_batch(
+        &mut self,
+        live: &usd_bevy::LiveStage,
+        activation_generation: u64,
+        presentation: Option<&StagePresentationContext>,
+        batch: Option<&usd_bevy::StageChangeBatch>,
+    ) -> bool {
+        self.logical_hierarchy_available()
+            && self
+                .canonical_hierarchy_stamp
+                .as_mut()
+                .is_some_and(|stamp| {
+                    stamp.try_advance_for_transform_batch(
+                        live,
+                        activation_generation,
+                        presentation,
+                        batch,
+                    )
+                })
+    }
     pub(crate) fn install_canonical_logical_hierarchy(
         &mut self,
         candidate: LogicalHierarchyCandidate,
@@ -803,6 +874,7 @@ impl SceneAnchorIndex {
             breadcrumb: node.anchor.prim_path.clone(),
             visible: node.visible,
             has_children: node.has_children,
+            movable_import_root: node.movable_import_root,
             reveal_pages,
         })
     }

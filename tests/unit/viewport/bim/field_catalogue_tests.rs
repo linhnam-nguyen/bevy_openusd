@@ -34,3 +34,45 @@ fn identical_catalogue_revision_is_published_only_once() {
     assert!(!state.replace(catalogue));
     assert_eq!(state.current().semantic_revision, 1);
 }
+
+#[test]
+fn empty_revision_zero_catalogue_publishes_once_after_default_and_clear() {
+    let mut state = BimClassificationFieldCatalogueState::default();
+    assert!(
+        !state.is_ready(),
+        "default catalogue state must start unready"
+    );
+    let empty_catalogue = BimClassificationFieldCatalogue {
+        semantic_revision: 0,
+        fields: Vec::new(),
+    };
+
+    assert!(
+        state.replace(empty_catalogue.clone()),
+        "initial authoritative empty catalogue must publish once on a fresh state"
+    );
+    assert!(state.is_ready(), "replace must mark catalogue state ready");
+    assert!(
+        !state.replace(empty_catalogue.clone()),
+        "duplicate authoritative empty catalogue must not republish"
+    );
+    assert!(state.is_ready());
+    assert!(
+        state.clear(),
+        "clearing a ready empty catalogue must report a state transition"
+    );
+    assert!(
+        !state.is_ready(),
+        "clear must reset catalogue state to unready"
+    );
+    assert!(
+        !state.clear(),
+        "clearing an already unready catalogue must report no change"
+    );
+    assert!(!state.is_ready());
+    assert!(
+        state.replace(empty_catalogue),
+        "re-publishing an authoritative empty catalogue after clear must succeed"
+    );
+    assert!(state.is_ready());
+}

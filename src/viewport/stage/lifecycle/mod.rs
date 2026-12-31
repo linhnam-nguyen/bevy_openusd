@@ -18,9 +18,7 @@ mod project_activation;
 pub(super) mod scene_cache;
 pub(super) mod scene_presentation;
 
-pub(crate) use invalidation::{
-    PendingActivationPresentation, rehydrate_activation_presentation,
-};
+pub(crate) use invalidation::{PendingActivationPresentation, rehydrate_activation_presentation};
 pub(crate) use open::publish_standalone_cache_when_ready;
 pub(crate) use project_activation::{
     StageInstallMode, activate_open_stage_with_cache_context_for_generation,
@@ -247,6 +245,7 @@ pub(super) fn clear_live_stage_projection(world: &mut World) {
     if let Some(mut stage_time) = world.get_resource_mut::<usd_bevy::StageTime>() {
         stage_time.clear_stage();
     }
+    usd_bevy::route::geom::clear_hierarchy_metadata(world);
     world.remove_non_send::<LiveStage>();
     world.remove_resource::<StageMetadataState>();
     world.remove_resource::<super::PendingSceneCacheRevalidation>();

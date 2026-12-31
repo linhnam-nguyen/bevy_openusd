@@ -105,6 +105,7 @@ impl Plugin for OverlaysPlugin {
             .init_resource::<HoveredOverlayPick>()
             .init_resource::<ClickedOverlayPick>()
             .init_resource::<crate::viewport::navigation::interaction::InteractionState>()
+            .init_resource::<crate::viewport::navigation::import_reposition::ImportRepositionState>()
             .init_resource::<crate::viewport::navigation::section_box::clipping::InspectionTransparency>()
             .init_resource::<bevy_glacial::gizmo::mouse_interact::ExternalGizmoInput>()
             .init_resource::<crate::viewport::navigation::section_box::crop::ViewportCrop>()
@@ -159,7 +160,9 @@ impl Plugin for OverlaysPlugin {
                     compute_extent,
                     sync_section_box_state,
                     sync_section_box_gizmo_target,
+                    crate::viewport::navigation::import_reposition::sync_import_reposition_gizmo,
                     draw_section_box,
+                    crate::viewport::navigation::import_reposition::draw_import_reposition_markers,
                     draw_coarse_selection_proxy,
                 )
                     .chain()

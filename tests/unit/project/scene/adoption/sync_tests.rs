@@ -1,6 +1,6 @@
 use std::fs;
 
-use openusd::{vt, vt::Value, usd::PrimPredicate};
+use openusd::{usd::PrimPredicate, vt, vt::Value};
 use project_protocol::{PlacementSpec, ProjectWriteTarget};
 use tempfile::tempdir;
 
@@ -9,8 +9,7 @@ use crate::cache::{
     SceneCacheDescriptorV3, SceneCacheStore, hydration::default_project_cache_config_hash,
 };
 use crate::project::{
-    scene::inspection::inspect_composition,
-    service::ProjectStageMutationQueue,
+    scene::inspection::inspect_composition, service::ProjectStageMutationQueue,
     storage::ProjectStorageLayout,
 };
 

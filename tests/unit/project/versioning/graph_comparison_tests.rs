@@ -1165,3 +1165,110 @@ fn commit_graph_all_branches_includes_unmerged_sibling_while_branch_filter_scope
         "branch-scoped query must exclude unmerged sibling branch commits"
     );
 }
+
+#[test]
+fn large_unborn_project_skips_eager_working_tree_summary_but_allows_on_demand_compare() {
+    let proj = create_test_project("Large Unborn Project");
+    fs::write(
+        &proj.scene_path,
+        render_engineering_scene(proj.scene_id, 10.0, 1.0, false),
+    )
+    .expect("write small root scene");
+
+    // Excluded cache/git directories exceeding 16 MiB must NOT suppress small unborn summaries.
+    let cache_dir = proj.project_root.join(".usdhub").join("cache");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    let ignored_blob = cache_dir.join("ignored_cache_blob.usdc");
+    fs::write(&ignored_blob, vec![0u8; 16 * 1024 * 1024 + 128]).expect("write ignored cache blob");
+
+    let cancelled = AtomicBool::new(false);
+    let small_unborn = proj
+        .service
+        .commit_graph(graph_req(proj.project_id, None, None, 0, 1), &cancelled)
+        .expect("small unborn commit graph succeeds");
+    let small_wt = small_unborn
+        .working_tree
+        .as_ref()
+        .expect("working tree row present");
+    assert_eq!(
+        small_wt.comparison_availability,
+        ComparisonAvailability::Ready,
+        "files under .usdhub must not trip the unborn authored-USD size guard"
+    );
+    assert_eq!(
+        small_wt
+            .comparison_summary
+            .as_ref()
+            .expect("small unborn summary present")
+            .instances
+            .created,
+        1
+    );
+
+    // Add > 16 MiB of authored USD under imports/models/ to simulate a large unborn project.
+    let imports_dir = proj.project_root.join("imports").join("models");
+    fs::create_dir_all(&imports_dir).expect("create imports dir");
+    let large_asset = imports_dir.join("bulk_model.usdc");
+    fs::write(&large_asset, vec![0u8; 16 * 1024 * 1024 + 128]).expect("write large authored asset");
+
+    let large_unborn = proj
+        .service
+        .commit_graph(graph_req(proj.project_id, None, None, 0, 2), &cancelled)
+        .expect("large unborn commit graph succeeds without eager comparison");
+    assert!(large_unborn.entries.is_empty() && large_unborn.head_commit_id.is_none());
+    let large_wt = large_unborn
+        .working_tree
+        .as_ref()
+        .expect("working tree row present for large unborn project");
+    assert!(
+        large_wt.comparison_summary.is_none(),
+        "large unborn project must skip eager working-tree summary"
+    );
+    assert!(
+        matches!(
+            &large_wt.comparison_availability,
+            ComparisonAvailability::Unavailable { reason }
+                if reason.contains("Initial commit required")
+        ),
+        "expected Unavailable with initial-commit reason, got {:?}",
+        large_wt.comparison_availability
+    );
+
+    // Explicit on-demand comparison remains fully functional for large unborn projects.
+    let on_demand = proj
+        .service
+        .compare_revisions(
+            compare_req(
+                proj.project_id,
+                RevisionComparisonTarget::Empty,
+                RevisionComparisonTarget::WorkingTree {
+                    project_id: proj.project_id,
+                    head_commit_id: None,
+                },
+                3,
+            ),
+            &cancelled,
+        )
+        .expect("on-demand compare_revisions succeeds for large unborn project");
+    assert_eq!(on_demand.result.summary.instances.created, 1);
+
+    // Once committed, HEAD is no longer unborn and committed-history DAG summaries stay Ready.
+    let _c1 = git_commit_all(&proj.project_root, "Initial large import", 1_700_007_000);
+    let committed = proj
+        .service
+        .commit_graph(graph_req(proj.project_id, None, None, 10, 4), &cancelled)
+        .expect("committed graph succeeds");
+    assert_eq!(committed.entries.len(), 1);
+    assert_eq!(
+        committed.entries[0].comparison_availability,
+        ComparisonAvailability::Ready
+    );
+    assert_eq!(
+        committed
+            .working_tree
+            .as_ref()
+            .expect("committed working tree row present")
+            .comparison_availability,
+        ComparisonAvailability::Ready
+    );
+}

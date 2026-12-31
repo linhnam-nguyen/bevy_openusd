@@ -12,7 +12,7 @@ use usd_model::{
 };
 
 use crate::config::SemanticConfig;
-use crate::derived::DerivedExtractionInput;
+use crate::derived::{DerivedExtractionInput, IncrementalDerivedOutcome};
 use crate::geometry::extract_geometry;
 use crate::identity::resolve_identity;
 use crate::metadata::extract_metadata;
@@ -49,6 +49,29 @@ impl SemanticExtractor {
         input: &DerivedExtractionInput<'_>,
     ) -> Result<DerivedSemanticIndex> {
         crate::derived::extract_derived_index(stage, input, &self.config)
+    }
+
+    /// Attempt a bit-for-bit equivalent incremental update of an existing
+    /// [`DerivedSemanticIndex`] for a pure root-layer transform edit batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when stage reads, layer borrows, or transform
+    /// evaluation fail unexpectedly.
+    pub fn try_update_derived_index_for_transforms(
+        &self,
+        stage: &Stage,
+        existing: DerivedSemanticIndex,
+        changed_property_paths: &[String],
+        input: &DerivedExtractionInput<'_>,
+    ) -> Result<IncrementalDerivedOutcome> {
+        crate::derived::try_update_derived_index_for_transforms(
+            stage,
+            existing,
+            changed_property_paths,
+            input,
+            &self.config,
+        )
     }
 
     /// Extract one prim using the same configuration as a full snapshot.

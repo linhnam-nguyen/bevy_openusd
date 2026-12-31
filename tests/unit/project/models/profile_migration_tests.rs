@@ -351,7 +351,7 @@ def Xform "World"
             })
             .await
             .unwrap();
-        store.put_derived_index(&v1_derived).await.unwrap();
+        store.put_derived_index(&v1_derived, None).await.unwrap();
         drop(store);
         get_or_compute_comparison_result(
             &db_path,

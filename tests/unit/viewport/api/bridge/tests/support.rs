@@ -1,22 +1,22 @@
 use bevy::prelude::*;
 
-use crate::document::stages::recovery::RecoverySettings;
-use crate::document::stages::recovery::worker::{RecoveryRuntime, drain_recovery_results};
 use crate::animation::UsdStageTime;
 use crate::api::bridge::commands::{apply_viewport_commands, reject_locked_viewport_commands};
 use crate::api::bridge::plugin::checkpoint_recovery;
 use crate::api::bridge::state::{EditorHistories, RuntimeMutationCoordinator};
 use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox};
-use crate::viewport::navigation::camera::{CameraMount, CameraOrientationState, FlyTo};
+use crate::document::stages::recovery::RecoverySettings;
+use crate::document::stages::recovery::worker::{RecoveryRuntime, drain_recovery_results};
 use crate::physics::PhysicsActive;
+use crate::semantic::viewport::synchronize_live_stage;
+use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState, SemanticWorkingStore};
+use crate::viewport::navigation::camera::{CameraMount, CameraOrientationState, FlyTo};
 use crate::viewport::rendering::sampling::{
     DlssCameraActivation, DlssCapability, SamplingCoordinatorState,
 };
 use crate::viewport::rendering::scene::visualization::DisplayToggles;
 use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
 use crate::viewport::rendering::scene::{SelectedPrim, SelectedTargets};
-use crate::semantic::viewport::synchronize_live_stage;
-use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState, SemanticWorkingStore};
 use crate::viewport::stage::{LoaderTuning, ReloadRequest, Spawned, StageInfo};
 
 use super::super::ViewerSettingsState;

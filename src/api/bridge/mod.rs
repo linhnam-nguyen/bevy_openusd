@@ -44,6 +44,16 @@ pub(crate) fn reset_document_edit_state(world: &mut bevy::prelude::World) {
     if let Some(mut mutations) = world.get_resource_mut::<state::RuntimeMutationCoordinator>() {
         mutations.reset();
     }
+    if let Some(mut reposition) = world
+        .get_resource_mut::<crate::viewport::navigation::import_reposition::ImportRepositionState>()
+    {
+        let _ = reposition.take_session();
+    }
+    if let Some(mut interaction) =
+        world.get_resource_mut::<crate::viewport::navigation::interaction::InteractionState>()
+    {
+        interaction.end_import_reposition(None);
+    }
 }
 
 pub(crate) use plugin::product_stage_lifecycle_hooks;

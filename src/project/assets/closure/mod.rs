@@ -19,7 +19,8 @@ pub(crate) mod scene_service;
 
 pub(crate) use confined::ConfinedResolver;
 pub(crate) use discovery::{
-    LocalizedDependencyReport, discover, discover_with_resolver, open_stage_with_resolver,
+    LocalizedDependencyReport, discover, discover_with_resolver, is_optional_render_asset,
+    open_stage_with_resolver, regular_file,
 };
 pub(crate) use localization::{
     collect_owned_usda_layers, materialize_canonical_source_closure,

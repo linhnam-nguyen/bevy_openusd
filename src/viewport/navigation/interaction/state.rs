@@ -64,6 +64,15 @@ struct AlignmentTool {
     input_epoch: Option<u64>,
 }
 
+struct ImportRepositionLease {
+    identity: viewport_protocol::viewport::interaction::ActiveInteractionTool,
+    origin: CommandOrigin,
+    stage: u64,
+    stream: u64,
+    input_epoch: Option<u64>,
+    drag: Option<AdmittedDrag>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AvailabilityKey {
     ready: bool,
@@ -76,6 +85,7 @@ struct AvailabilityKey {
     tool_active: bool,
     tool_dragging: bool,
     alignment_active: bool,
+    reposition_active: bool,
     eligibility: super::actions::ScopeEligibility,
     selection_revision: u64,
 }
@@ -88,6 +98,7 @@ pub(crate) struct InteractionState {
     context: Option<PendingContext>,
     tool: Option<SectionTool>,
     alignment: Option<AlignmentTool>,
+    reposition: Option<ImportRepositionLease>,
     blocked_gesture: Option<u64>,
     retire_on_reconcile: bool,
     reset_gizmo: bool,
@@ -180,6 +191,10 @@ impl InteractionState {
         self.reset_gizmo
     }
 
+    pub(super) fn request_gizmo_reset(&mut self) {
+        self.reset_gizmo = true;
+    }
+
     pub(crate) fn take_gizmo_reset(&mut self) -> bool {
         std::mem::take(&mut self.reset_gizmo)
     }
@@ -190,27 +205,133 @@ impl InteractionState {
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.tool.is_some() || self.alignment.is_some()
+        self.tool.is_some() || self.alignment.is_some() || self.reposition.is_some()
     }
 
     pub(crate) fn alignment_active(&self) -> bool {
         self.alignment.is_some()
     }
 
+    pub(crate) fn import_reposition_active(&self) -> bool {
+        self.reposition.is_some()
+    }
+
     fn active_identity(
         &self,
     ) -> Option<viewport_protocol::viewport::interaction::ActiveInteractionTool> {
-        self.alignment
+        self.reposition
             .as_ref()
-            .map(|alignment| alignment.identity)
+            .map(|lease| lease.identity)
+            .or_else(|| self.alignment.as_ref().map(|alignment| alignment.identity))
             .or_else(|| self.tool.as_ref().map(|tool| tool.identity))
     }
 
     pub(crate) fn tool_origin(&self) -> Option<&CommandOrigin> {
-        self.alignment
+        self.reposition
             .as_ref()
-            .map(|alignment| &alignment.origin)
+            .map(|lease| &lease.origin)
+            .or_else(|| self.alignment.as_ref().map(|alignment| &alignment.origin))
             .or_else(|| self.tool.as_ref().map(|tool| &tool.origin))
+    }
+
+    pub(crate) fn begin_import_reposition(
+        &mut self,
+        input: Option<&ViewportNavigationInput>,
+        origin: &CommandOrigin,
+        stage: u64,
+        stream: u64,
+    ) -> Option<u64> {
+        if self.owns_pointer() {
+            return None;
+        }
+        if input.is_some_and(|input| input.surface_pick_active() || input.has_selection_owner()) {
+            self.retire_on_reconcile = true;
+        }
+        let token = self.next_token();
+        let input_epoch = (!self.retire_on_reconcile)
+            .then(|| {
+                input
+                    .filter(|input| origin == input.command_origin())
+                    .map(ViewportNavigationInput::primary_epoch)
+            })
+            .flatten();
+        self.reposition = Some(ImportRepositionLease {
+            identity: viewport_protocol::viewport::interaction::ActiveInteractionTool {
+                token,
+                kind:
+                    viewport_protocol::viewport::interaction::InteractionToolKind::ImportReposition,
+            },
+            origin: origin.clone(),
+            stage,
+            stream,
+            input_epoch,
+            drag: None,
+        });
+        self.invalidate();
+        Some(token)
+    }
+
+    pub(super) fn take_retire_on_reconcile(&mut self) -> bool {
+        std::mem::take(&mut self.retire_on_reconcile)
+    }
+
+    pub(crate) fn end_import_reposition(&mut self, input: Option<&ViewportNavigationInput>) {
+        if self.reposition.take().is_some() {
+            self.blocked_gesture = input.and_then(ViewportNavigationInput::held_gesture_id);
+            self.reset_gizmo = true;
+            self.invalidate();
+        }
+    }
+
+    pub(crate) fn reconcile_import_reposition(
+        &mut self,
+        input: &ViewportNavigationInput,
+        locked: bool,
+        stage: u64,
+        stream: u64,
+    ) -> bool {
+        if self.blocked_gesture != input.held_gesture_id() {
+            self.blocked_gesture = None;
+        }
+        let cancel = self.reposition.as_mut().is_some_and(|lease| {
+            if &lease.origin != input.command_origin() {
+                return false;
+            }
+            if lease.input_epoch.is_none() {
+                lease.input_epoch = Some(input.primary_epoch());
+                lease.stream = stream;
+            }
+            locked
+                || lease.stage != stage
+                || lease.stream != stream
+                || lease.input_epoch != Some(input.primary_epoch())
+        });
+        if cancel {
+            self.end_import_reposition(Some(input));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn reposition_drag(&self) -> Option<AdmittedDrag> {
+        self.reposition.as_ref().and_then(|lease| lease.drag)
+    }
+
+    pub(super) fn reposition_drag_for_gesture(&self, gesture_id: u64) -> Option<AdmittedDrag> {
+        self.reposition_drag()
+            .filter(|drag| drag.gesture_revision == gesture_id)
+    }
+
+    pub(super) fn start_reposition_drag(&mut self, drag: AdmittedDrag) {
+        if let Some(lease) = self.reposition.as_mut() {
+            lease.drag = Some(drag);
+        }
+    }
+
+    pub(super) fn clear_reposition_drag(&mut self) {
+        if let Some(lease) = self.reposition.as_mut() {
+            lease.drag = None;
+        }
     }
 
     pub(crate) fn begin_alignment(
@@ -309,6 +430,7 @@ impl InteractionState {
         input: &ViewportNavigationInput,
     ) {
         self.end_alignment(input);
+        self.end_import_reposition(Some(input));
         if self.active() {
             self.retire_on_reconcile = true;
             self.end_tool_with_held_gesture(cancel, section, input.held_gesture_id(), true);
@@ -323,6 +445,7 @@ impl InteractionState {
         input: &ViewportNavigationInput,
     ) {
         self.end_alignment(input);
+        self.end_import_reposition(Some(input));
         self.end_tool_with_held_gesture(cancel, section, input.held_gesture_id(), true);
     }
 
@@ -340,6 +463,11 @@ impl InteractionState {
                 .flatten();
             if self.alignment.take().is_some() {
                 self.blocked_gesture = held;
+                self.invalidate();
+            }
+            if self.reposition.take().is_some() {
+                self.blocked_gesture = held;
+                self.reset_gizmo = true;
                 self.invalidate();
             }
             self.end_tool_with_held_gesture(true, section, held, true);
@@ -465,7 +593,7 @@ impl InteractionState {
     }
 
     pub(crate) fn dragging(&self) -> bool {
-        self.drag().is_some()
+        self.drag().is_some() || self.reposition_drag().is_some()
     }
 
     pub(crate) fn accept_context(
@@ -741,23 +869,15 @@ impl InteractionState {
         actions.eligibility.context_bounds = qualified;
     }
 
-    pub(crate) fn refresh(
-        &mut self,
-        stamp: InteractionStamp,
-        raw_hit: Option<&GeometricHit>,
-        resolved_hover: Option<&viewport_protocol::SceneAnchor>,
-        actions: ActionContext<'_>,
-    ) -> Option<InteractionReadModel> {
-        self.refresh_with_logical_hover(stamp, raw_hit, resolved_hover, None, None, actions)
-    }
-
-    pub(super) fn refresh_with_logical_hover(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refresh_with_reposition(
         &mut self,
         stamp: InteractionStamp,
         raw_hit: Option<&GeometricHit>,
         resolved_hover: Option<&viewport_protocol::SceneAnchor>,
         logical_hover: Option<&viewport_protocol::HierarchyGroupHover>,
         group_coverage: Option<&viewport_protocol::HierarchyGroupCoverageSnapshot>,
+        import_reposition: Option<viewport_protocol::ImportRepositionReadModel>,
         actions: ActionContext<'_>,
     ) -> Option<InteractionReadModel> {
         let logical_hover = raw_hit.and(logical_hover);
@@ -786,6 +906,7 @@ impl InteractionState {
             tool_active: actions.tool_active,
             tool_dragging: actions.tool_dragging,
             alignment_active: actions.alignment_active,
+            reposition_active: self.reposition.is_some(),
             eligibility: actions.eligibility,
             selection_revision: stamp.selection_revision,
         };
@@ -793,6 +914,7 @@ impl InteractionState {
             previous.stamp == stamp
                 && previous.active_tool == active_tool
                 && previous.crop == actions.crop
+                && previous.import_reposition == import_reposition
                 && previous.raw_hit.as_ref() == raw_hit
                 && previous.resolved_hover.as_ref() == resolved_hover
                 && previous.logical_hover.as_ref() == logical_hover
@@ -844,6 +966,7 @@ impl InteractionState {
                 if previous.stamp == stamp
                     && previous.active_tool == active_tool
                     && previous.crop == actions.crop
+                    && previous.import_reposition == import_reposition
                     && previous.available_actions == available_actions
                     && previous.context == context =>
             {
@@ -863,6 +986,7 @@ impl InteractionState {
             available_actions,
             context,
             crop: actions.crop,
+            import_reposition,
         };
         let changed = self.published.as_ref() != Some(&model) || self.force_publish;
         self.force_publish = false;

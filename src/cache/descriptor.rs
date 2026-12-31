@@ -71,11 +71,6 @@ impl ProjectCacheIdentity {
             target_content_hash(project_root, &self.target)? == self.target_content_hash,
             "Project cache source identity changed"
         );
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"nemeton.managed-project-revision.v1\0");
-        hasher.update(&serde_json::to_vec(self)?);
-        hasher.update(super::identity::current_cache_schema_digest().as_bytes());
-        hasher.update(&PROJECT_CACHE_DESCRIPTOR_SCHEMA_VERSION.to_le_bytes());
         match (
             super::warming::target_stage_path(project_root, &self.target)?,
             live,
@@ -86,14 +81,52 @@ impl ProjectCacheIdentity {
                     complete.entry_path == path,
                     "captured USD source is not the current managed target"
                 );
+                self.finalize_revision_digest(Some(&complete))
+            }
+            (None, None) => self.finalize_revision_digest(None),
+            _ => anyhow::bail!("managed target source changed while capturing its revision"),
+        }
+    }
+
+    /// Bind the managed target identity to an already-computed sealed
+    /// [`super::generic::SourceIdentity`] without reopening the composed USD
+    /// stage.
+    pub(crate) fn revision_digest_from_sealed_source_identity(
+        &self,
+        project_root: &Path,
+        complete: &super::generic::SourceIdentity,
+    ) -> Result<HashDigest> {
+        ensure!(
+            target_content_hash(project_root, &self.target)? == self.target_content_hash,
+            "Project cache source identity changed"
+        );
+        let path = super::warming::target_stage_path(project_root, &self.target)?
+            .context("managed target has no USD stage path")?;
+        ensure!(
+            complete.entry_path == path,
+            "captured USD source is not the current managed target"
+        );
+        self.finalize_revision_digest(Some(complete))
+    }
+
+    fn finalize_revision_digest(
+        &self,
+        complete: Option<&super::generic::SourceIdentity>,
+    ) -> Result<HashDigest> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"nemeton.managed-project-revision.v1\0");
+        hasher.update(&serde_json::to_vec(self)?);
+        hasher.update(super::identity::current_cache_schema_digest().as_bytes());
+        hasher.update(&PROJECT_CACHE_DESCRIPTOR_SCHEMA_VERSION.to_le_bytes());
+        match complete {
+            Some(complete) => {
                 hasher.update(&[1]);
                 hasher.update(complete.closure_digest.as_bytes());
                 hasher.update(complete.resolver_digest.as_bytes());
             }
-            (None, None) => {
+            None => {
                 hasher.update(&[0]);
             }
-            _ => anyhow::bail!("managed target source changed while capturing its revision"),
         }
         Ok(HashDigest::new(*hasher.finalize().as_bytes()))
     }
@@ -207,6 +240,18 @@ impl ProjectCacheStore {
         target: &ProjectCacheTarget,
         config_hash: HashDigest,
     ) -> Result<u64> {
+        self.advance_generation_with_identity(target, config_hash, None)
+    }
+
+    /// Prepare a managed non-Scene desired generation before queue admission,
+    /// reusing a caller-verified `(target_content_hash, revision_digest)` when
+    /// available instead of reopening the composed USD stage.
+    pub(crate) fn advance_generation_with_identity(
+        &self,
+        target: &ProjectCacheTarget,
+        config_hash: HashDigest,
+        precomputed: Option<(HashDigest, HashDigest)>,
+    ) -> Result<u64> {
         with_cache_lock(&self.project_root, "desired", || {
             // Resolution checks membership even if the source cannot be hashed.
             let manifest = crate::project::catalog::manifest_store::ManifestStore::read_validated(
@@ -224,18 +269,21 @@ impl ProjectCacheStore {
                 .max(floor)
                 .checked_add(1)
                 .context("Project cache generation overflow")?;
-            let qualified = ProjectCacheIdentity::for_project(
-                &self.project_root,
-                target.clone(),
-                RuntimeProfile::NativeMedium,
-                config_hash,
-            )
-            .and_then(|identity| {
-                Ok((
-                    identity.target_content_hash,
-                    identity.revision_digest(&self.project_root)?,
-                ))
-            });
+            let qualified = match precomputed {
+                Some(values) => Ok(values),
+                None => ProjectCacheIdentity::for_project(
+                    &self.project_root,
+                    target.clone(),
+                    RuntimeProfile::NativeMedium,
+                    config_hash,
+                )
+                .and_then(|identity| {
+                    Ok((
+                        identity.target_content_hash,
+                        identity.revision_digest(&self.project_root)?,
+                    ))
+                }),
+            };
             let mut intent = PendingCacheIntent::new(
                 target.clone(),
                 generation,

@@ -176,6 +176,7 @@ pub(super) fn build_snapshot(
                     .copied()
                     .unwrap_or_default()
                     > 0,
+                movable_import_root: false,
             })
         })
         .collect::<Vec<_>>();

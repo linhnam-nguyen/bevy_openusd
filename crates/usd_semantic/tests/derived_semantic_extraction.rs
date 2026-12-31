@@ -14,10 +14,11 @@ use usd_model::{
     TypeAttributionStatus,
 };
 use usd_semantic::{
-    DerivedExtractionInput, NvidiaRevitConfig, NvidiaRevitMeasurementMapping, SemanticConfig,
-    SemanticExtractor, ValidatedEngineeringProfile, build_empty_derived_index,
-    compute_derived_provenance, extract_derived_index, normalize_layer_logical_id,
-    normalize_portable_relative_path,
+    DerivedExtractionInput, IncrementalDerivedOutcome, NvidiaRevitConfig,
+    NvidiaRevitMeasurementMapping, SemanticConfig, SemanticExtractor, ValidatedEngineeringProfile,
+    build_empty_derived_index, compute_derived_provenance, extract_derived_index,
+    normalize_layer_logical_id, normalize_portable_relative_path,
+    try_update_derived_index_for_transforms,
 };
 
 const REVIT_PROFILE_JSON: &str = r#"{
@@ -2087,4 +2088,624 @@ fn build_empty_derived_index_is_deterministic_and_honors_unit_override() {
     let different_rev =
         build_empty_derived_index("git:abc123".to_owned(), false, None, &config, None);
     assert_ne!(different_rev.index_id, default_a.index_id);
+}
+
+#[test]
+fn incremental_transform_update_matches_full_extraction_across_apply_undo_redo_and_fallback()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let model_path = dir.path().join("model.usda");
+    fs::write(
+        &model_path,
+        r#"#usda 1.0
+(
+    defaultPrim = "ModelRoot"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+def Xform "ModelRoot"
+{
+    def Xform "Pump" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "PUMP-INC-01"
+                string name = "Booster Pump"
+            }
+        }
+    )
+    {
+        string BIM:Type:Id = "TYPE-PUMP-INC"
+        string BIM:Type:Name = "Booster Type"
+        string BIM:Instance:Comment = "initial-comment"
+        def Mesh "Body"
+        {
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+        }
+        def PointInstancer "Bolts"
+        {
+            int[] protoIndices = [0, 0]
+            int64[] ids = [101, 102]
+            point3f[] positions = [(0, 0, 0), (0.5, 0, 0)]
+        }
+    }
+}
+"#,
+    )?;
+
+    let root_path = dir.path().join("scene.usda");
+    fs::write(
+        &root_path,
+        r#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+def Xform "SceneRoot"
+{
+    def Xform "Member_Authored" (
+        references = @./model.usda@
+    )
+    {
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (10, 2, 0, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+
+    def Xform "Member_Unauthored" (
+        references = @./model.usda@
+    )
+    {
+    }
+
+    def Xform "RootOwnedEquip" (
+        customData = {
+            dictionary nemeton = {
+                string source = "revit"
+                string role = "instance"
+                string id = "ROOT-EQUIP-01"
+                string name = "Root Equipment"
+            }
+        }
+    )
+    {
+        string BIM:Type:Id = "TYPE-ROOT-01"
+        def Mesh "Plate"
+        {
+            point3f[] points = [(0, 0, 0), (2, 0, 0), (0, 2, 0)]
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+        }
+    }
+}
+"#,
+    )?;
+
+    let stage = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .open(root_path.to_str().expect("utf8 root path"))?;
+    let profile = validated_profile();
+    let config = SemanticConfig::default();
+
+    let make_input = |rev: &str, dirty: bool, seed: &[u8]| DerivedExtractionInput {
+        source_scope: scope("scene:inc-test"),
+        source_proof_hash: proof_hash(seed),
+        revision_id: rev.to_owned(),
+        is_dirty_working: dirty,
+        profile: Some(&profile),
+        prior_profile_hash: None,
+        logical_root_dir: Some(dir.path().to_path_buf()),
+        layer_source_scopes: BTreeMap::new(),
+        placement_prefix: Vec::new(),
+        scene_member_paths: vec![
+            (
+                "m-authored".to_owned(),
+                "/SceneRoot/Member_Authored".to_owned(),
+            ),
+            (
+                "m-unauthored".to_owned(),
+                "/SceneRoot/Member_Unauthored".to_owned(),
+            ),
+        ],
+        runtime_occurrence_bindings: BTreeMap::new(),
+    };
+
+    let set_mat = |prim_path: &str, tx: f64, ty: f64, tz: f64| -> Result<()> {
+        let p = SdfPath::new(prim_path)?;
+        let mat = openusd::gf::Mat4d([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, tz, 1.0,
+        ]);
+        stage.edit(|edit| {
+            edit.attribute_builder(p.append_property("xformOp:transform")?, "matrix4d")
+                .set(Value::Matrix4d(mat))
+                .build()?;
+            edit.attribute_builder(p.append_property("xformOpOrder")?, "token[]")
+                .set(Value::TokenVec(vec!["xformOp:transform".into()]))
+                .build()?;
+            Ok::<_, openusd::usd::StageAuthoringError>(())
+        })?;
+        Ok(())
+    };
+
+    let clear_mat = |prim_path: &str| -> Result<()> {
+        let p = SdfPath::new(prim_path)?;
+        let _ = stage.remove_property(p.append_property("xformOp:transform")?);
+        let _ = stage.remove_property(p.append_property("xformOpOrder")?);
+        Ok(())
+    };
+
+    let input_0 = make_input("clean:0", false, b"seed-0");
+    let mut current = extract_derived_index(&stage, &input_0, &config)?;
+
+    // 1. Apply on Member_Authored (modifies existing xformOp:transform).
+    set_mat("/SceneRoot/Member_Authored", 24.5, -3.25, 1.5)?;
+    let input_1 = make_input("working:1", true, b"seed-1");
+    let props_a = vec![
+        "/SceneRoot/Member_Authored.xformOp:transform".to_owned(),
+        "/SceneRoot/Member_Authored.xformOpOrder".to_owned(),
+    ];
+    let IncrementalDerivedOutcome::Updated(inc_1) =
+        try_update_derived_index_for_transforms(&stage, current, &props_a, &input_1, &config)?
+    else {
+        panic!("expected incremental update on Member_Authored Apply");
+    };
+    let full_1 = extract_derived_index(&stage, &input_1, &config)?;
+    assert_eq!(
+        inc_1, full_1,
+        "Apply on Member_Authored must match full extraction bit-for-bit"
+    );
+    current = inc_1;
+
+    // 2. Undo on Member_Authored (restores original authored matrix).
+    set_mat("/SceneRoot/Member_Authored", 10.0, 2.0, 0.0)?;
+    let input_2 = make_input("working:2", true, b"seed-2");
+    let IncrementalDerivedOutcome::Updated(inc_2) =
+        try_update_derived_index_for_transforms(&stage, current, &props_a, &input_2, &config)?
+    else {
+        panic!("expected incremental update on Member_Authored Undo");
+    };
+    let full_2 = extract_derived_index(&stage, &input_2, &config)?;
+    assert_eq!(
+        inc_2, full_2,
+        "Undo on Member_Authored must match full extraction bit-for-bit"
+    );
+    current = inc_2;
+
+    // 3. Apply on Member_Unauthored (authors brand-new xformOp:transform + xformOpOrder).
+    set_mat("/SceneRoot/Member_Unauthored", -5.0, 8.0, 2.0)?;
+    let input_3 = make_input("working:3", true, b"seed-3");
+    let props_b = vec![
+        "/SceneRoot/Member_Unauthored.xformOp:transform".to_owned(),
+        "/SceneRoot/Member_Unauthored.xformOpOrder".to_owned(),
+    ];
+    let IncrementalDerivedOutcome::Updated(inc_3) =
+        try_update_derived_index_for_transforms(&stage, current, &props_b, &input_3, &config)?
+    else {
+        panic!("expected incremental update on Member_Unauthored Apply");
+    };
+    let full_3 = extract_derived_index(&stage, &input_3, &config)?;
+    assert_eq!(
+        inc_3, full_3,
+        "Apply on Member_Unauthored must match full extraction bit-for-bit"
+    );
+    current = inc_3;
+
+    // 4. Undo on Member_Unauthored (removes xformOp:transform + xformOpOrder via remove_property).
+    clear_mat("/SceneRoot/Member_Unauthored")?;
+    let input_4 = make_input("working:4", true, b"seed-4");
+    let IncrementalDerivedOutcome::Updated(inc_4) =
+        try_update_derived_index_for_transforms(&stage, current, &props_b, &input_4, &config)?
+    else {
+        panic!("expected incremental update on Member_Unauthored Undo clear");
+    };
+    let full_4 = extract_derived_index(&stage, &input_4, &config)?;
+    assert_eq!(
+        inc_4, full_4,
+        "Undo clear on Member_Unauthored must match full extraction bit-for-bit"
+    );
+    current = inc_4;
+
+    // 5. Redo on Member_Unauthored.
+    set_mat("/SceneRoot/Member_Unauthored", -5.0, 8.0, 2.0)?;
+    let input_5 = make_input("working:5", true, b"seed-5");
+    let IncrementalDerivedOutcome::Updated(inc_5) =
+        try_update_derived_index_for_transforms(&stage, current, &props_b, &input_5, &config)?
+    else {
+        panic!("expected incremental update on Member_Unauthored Redo");
+    };
+    let full_5 = extract_derived_index(&stage, &input_5, &config)?;
+    assert_eq!(
+        inc_5, full_5,
+        "Redo on Member_Unauthored must match full extraction bit-for-bit"
+    );
+    current = inc_5;
+
+    // 6. Add and then remove xformOp:transform on an engineering-owned root-layer prim.
+    let props_root = vec![
+        "/SceneRoot/RootOwnedEquip.xformOp:transform".to_owned(),
+        "/SceneRoot/RootOwnedEquip.xformOpOrder".to_owned(),
+    ];
+    set_mat("/SceneRoot/RootOwnedEquip", 3.0, 4.0, 5.0)?;
+    let input_6 = make_input("working:6", true, b"seed-6");
+    let IncrementalDerivedOutcome::Updated(inc_6) =
+        try_update_derived_index_for_transforms(&stage, current, &props_root, &input_6, &config)?
+    else {
+        panic!("expected incremental update on engineering-owned root prim Apply");
+    };
+    let full_6 = extract_derived_index(&stage, &input_6, &config)?;
+    assert_eq!(
+        inc_6, full_6,
+        "engineering-owned root prim transform add must match full extraction bit-for-bit"
+    );
+    clear_mat("/SceneRoot/RootOwnedEquip")?;
+    let input_7 = make_input("working:7", true, b"seed-7");
+    let IncrementalDerivedOutcome::Updated(inc_7) =
+        try_update_derived_index_for_transforms(&stage, inc_6, &props_root, &input_7, &config)?
+    else {
+        panic!("expected incremental update on engineering-owned root prim Undo clear");
+    };
+    let full_7 = extract_derived_index(&stage, &input_7, &config)?;
+    assert_eq!(
+        inc_7, full_7,
+        "engineering-owned root prim transform clear must match full extraction bit-for-bit"
+    );
+    current = inc_7;
+
+    // 7a. Explicit fallback proof: non-transform BIM property edit leaves existing index unmodified.
+    let snapshot_before_fallback = current.clone();
+    let input_fb1 = make_input("working:fb1", true, b"seed-fb1");
+    let IncrementalDerivedOutcome::Fallback(returned_fb1) =
+        try_update_derived_index_for_transforms(
+            &stage,
+            current,
+            &["/SceneRoot/Member_Authored/Pump.BIM:Instance:Comment".to_owned()],
+            &input_fb1,
+            &config,
+        )?
+    else {
+        panic!("non-transform BIM property must fall back to full extraction");
+    };
+    assert_eq!(returned_fb1, snapshot_before_fallback);
+    current = returned_fb1;
+
+    // 7b. Explicit fallback proof: structural prim addition must fall back cleanly.
+    stage
+        .define_prim("/SceneRoot/ExtraPrim")?
+        .set_type_name("Xform")?;
+    set_mat("/SceneRoot/ExtraPrim", 1.0, 2.0, 3.0)?;
+    let input_fb2 = make_input("working:fb2", true, b"seed-fb2");
+    let IncrementalDerivedOutcome::Fallback(returned_fb2) =
+        try_update_derived_index_for_transforms(
+            &stage,
+            current,
+            &[
+                "/SceneRoot/ExtraPrim.xformOp:transform".to_owned(),
+                "/SceneRoot/ExtraPrim.xformOpOrder".to_owned(),
+            ],
+            &input_fb2,
+            &config,
+        )?
+    else {
+        panic!("structural prim addition must fall back to full extraction");
+    };
+    assert_eq!(returned_fb2, snapshot_before_fallback);
+    stage.remove_prim("/SceneRoot/ExtraPrim")?;
+    current = returned_fb2;
+
+    // 7c. Explicit fallback proof: dirty sublayer/referenced layer edit MUST bypass fast path.
+    let model_layer_id = stage
+        .layer_identifiers()
+        .into_iter()
+        .find(|id| id.ends_with("model.usda"))
+        .expect("referenced model.usda layer loaded");
+    let prev_target = stage.edit_target();
+    stage.set_edit_target(openusd::usd::EditTarget::for_layer(model_layer_id))?;
+    stage
+        .prim("/SceneRoot/Member_Authored/Pump")?
+        .attribute("BIM:Instance:Comment")
+        .set(Value::String("sublayer-dirty".to_owned()))?;
+    stage.set_edit_target(prev_target)?;
+    let input_fb3 = make_input("working:fb3", true, b"seed-fb3");
+    let IncrementalDerivedOutcome::Fallback(returned_fb3) =
+        try_update_derived_index_for_transforms(&stage, current, &props_a, &input_fb3, &config)?
+    else {
+        panic!("dirty non-root layer must force full extraction fallback");
+    };
+    assert_eq!(returned_fb3, snapshot_before_fallback);
+    Ok(())
+}
+
+#[test]
+fn buffered_derived_signatures_match_unbuffered_blake3_across_multi_chunk_payloads() -> Result<()> {
+    // Construct a stage whose framed signature input spans multiple 16 KiB
+    // buffer flushes, including a single > 20 KiB string field and hundreds
+    // of specs/occurrences/dependencies.
+    let stage = new_stage("buffered-signature-parity.usda")?;
+    stage.define_prim("/World")?.set_type_name("Xform")?;
+    let huge_comment = "A_B_C_0123456789_".repeat(1_500);
+    assert!(huge_comment.len() > 20_000);
+
+    for idx in 0..48 {
+        let prim_path = format!("/World/Unit_{idx:03}");
+        let prim = stage
+            .define_prim(&prim_path)?
+            .set_type_name("Xform")?
+            .set_metadata(
+                "customData",
+                nemeton_custom_data(
+                    &format!("UNIT-{idx:03}"),
+                    "revit",
+                    "instance",
+                    Some(&format!("Unit {idx:03}")),
+                ),
+            )?;
+        if idx == 0 {
+            prim.create_attribute("BIM:Instance:LargeNotes", "string")?
+                .set(Value::String(huge_comment.clone()))?;
+        }
+        prim.create_attribute("BIM:Instance:Category", "string")?
+            .set(Value::String("Mechanical Equipment".to_owned()))?;
+        prim.create_attribute("xformOp:translate", "double3")?
+            .set(Value::Vec3d(Vec3d::from([idx as f64, 1.5, -2.25])))?;
+        prim.create_attribute("xformOpOrder", "token[]")?
+            .set(Value::TokenVec(vec!["xformOp:translate".into()]))?;
+    }
+
+    let config = SemanticConfig::default();
+    let input = base_input(scope("model:buffered-parity"), None);
+    let extractor = SemanticExtractor::new(config.clone());
+    let extracted = extractor.extract_derived_index(&stage, &input)?;
+
+    // Independent unbuffered reference calculation of the root derived index
+    // signature (and one technical spec with > 16 KiB string payload).
+    fn ref_u64(h: &mut blake3::Hasher, v: u64) {
+        h.update(&v.to_le_bytes());
+    }
+    fn ref_u32(h: &mut blake3::Hasher, v: u32) {
+        h.update(&v.to_le_bytes());
+    }
+    fn ref_i64(h: &mut blake3::Hasher, v: i64) {
+        h.update(&v.to_le_bytes());
+    }
+    fn ref_f64(h: &mut blake3::Hasher, v: f64) {
+        let bits = if v.is_nan() {
+            0x7ff8_0000_0000_0000_u64
+        } else if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        };
+        h.update(&bits.to_le_bytes());
+    }
+    fn ref_str(h: &mut blake3::Hasher, s: &str) {
+        ref_u64(h, s.len() as u64);
+        h.update(s.as_bytes());
+    }
+    fn ref_opt_str(h: &mut blake3::Hasher, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                h.update(&[1]);
+                ref_str(h, v);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    fn ref_opt_f64(h: &mut blake3::Hasher, v: Option<f64>) {
+        match v {
+            Some(n) => {
+                h.update(&[1]);
+                ref_f64(h, n);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    fn ref_opt_i64(h: &mut blake3::Hasher, v: Option<i64>) {
+        match v {
+            Some(n) => {
+                h.update(&[1]);
+                ref_i64(h, n);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    fn ref_opt_digest(h: &mut blake3::Hasher, d: Option<HashDigest>) {
+        match d {
+            Some(v) => {
+                h.update(&[1]);
+                h.update(v.as_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    fn ref_spec_key(h: &mut blake3::Hasher, key: &usd_model::TechnicalSpecKey) {
+        ref_str(h, key.logical_layer_id());
+        ref_str(h, key.spec_path());
+        h.update(&[match key.spec_kind() {
+            TechnicalSpecKind::PseudoRoot => 0,
+            TechnicalSpecKind::Prim => 1,
+            TechnicalSpecKind::Attribute => 2,
+            TechnicalSpecKind::Relationship => 3,
+            TechnicalSpecKind::Variant => 4,
+            TechnicalSpecKind::VariantSet => 5,
+        }]);
+    }
+    fn ref_eng_key(h: &mut blake3::Hasher, key: &EngineeringEntityKey) {
+        ref_str(h, key.source_scope().as_str());
+        ref_str(h, key.source_system());
+        h.update(&[match key.role() {
+            EngineeringRole::Instance => 0,
+            EngineeringRole::Type => 1,
+        }]);
+        ref_str(h, key.native_id());
+    }
+    fn ref_occ_key(h: &mut blake3::Hasher, key: &usd_model::PhysicalOccurrenceKey) {
+        ref_u64(h, key.placement_chain().len() as u64);
+        for seg in key.placement_chain() {
+            ref_str(h, seg);
+        }
+        ref_str(h, key.anchor_prim_path());
+        ref_opt_i64(h, key.point_instance_id());
+    }
+    fn ref_dep_node(h: &mut blake3::Hasher, node: &DependencyNodeRef) {
+        match node {
+            DependencyNodeRef::Engineering { key } => {
+                h.update(&[0]);
+                ref_eng_key(h, key);
+            }
+            DependencyNodeRef::TechnicalSpec { key } => {
+                h.update(&[1]);
+                ref_spec_key(h, key);
+            }
+            DependencyNodeRef::PhysicalOccurrence { key } => {
+                h.update(&[2]);
+                ref_occ_key(h, key);
+            }
+            DependencyNodeRef::StagePrim { prim_path } => {
+                h.update(&[3]);
+                ref_str(h, prim_path);
+            }
+            DependencyNodeRef::Asset { identifier } => {
+                h.update(&[4]);
+                ref_str(h, identifier);
+            }
+        }
+    }
+
+    let mut unbuffered = blake3::Hasher::new();
+    unbuffered.update(b"nemeton.derived-semantic-index.v1\0");
+    unbuffered.update(extracted.provenance.source_proof_hash.as_bytes());
+    ref_str(&mut unbuffered, &extracted.provenance.revision_id);
+    unbuffered.update(&[u8::from(extracted.provenance.is_dirty_working)]);
+    ref_opt_str(&mut unbuffered, extracted.provenance.profile_id.as_deref());
+    ref_opt_str(
+        &mut unbuffered,
+        extracted.provenance.profile_version.as_deref(),
+    );
+    ref_opt_digest(&mut unbuffered, extracted.provenance.profile_hash);
+    unbuffered.update(extracted.provenance.config_hash.as_bytes());
+    ref_u32(
+        &mut unbuffered,
+        extracted.provenance.extraction_recipe_version,
+    );
+    ref_u32(&mut unbuffered, extracted.provenance.schema_version);
+    ref_f64(&mut unbuffered, extracted.stage_units.meters_per_unit);
+    ref_str(&mut unbuffered, &extracted.stage_units.up_axis);
+    ref_opt_f64(&mut unbuffered, extracted.stage_units.time_codes_per_second);
+    ref_opt_f64(&mut unbuffered, extracted.stage_units.frames_per_second);
+    ref_opt_f64(&mut unbuffered, extracted.stage_units.start_time_code);
+    ref_opt_f64(&mut unbuffered, extracted.stage_units.end_time_code);
+
+    ref_u64(&mut unbuffered, extracted.technical_specs.len() as u64);
+    for (key, rec) in &extracted.technical_specs {
+        ref_spec_key(&mut unbuffered, key);
+        unbuffered.update(rec.signature.as_bytes());
+    }
+    ref_u64(&mut unbuffered, extracted.engineering_entities.len() as u64);
+    for (key, rec) in &extracted.engineering_entities {
+        ref_eng_key(&mut unbuffered, key);
+        unbuffered.update(rec.signature.as_bytes());
+    }
+    ref_u64(&mut unbuffered, extracted.engineering_types.len() as u64);
+    for (key, rec) in &extracted.engineering_types {
+        ref_eng_key(&mut unbuffered, key);
+        unbuffered.update(rec.signature.as_bytes());
+    }
+    ref_u64(&mut unbuffered, extracted.physical_occurrences.len() as u64);
+    for (key, rec) in &extracted.physical_occurrences {
+        ref_occ_key(&mut unbuffered, key);
+        unbuffered.update(rec.signature.as_bytes());
+    }
+    ref_u64(&mut unbuffered, extracted.dependencies.len() as u64);
+    for edge in &extracted.dependencies {
+        ref_dep_node(&mut unbuffered, &edge.source);
+        ref_dep_node(&mut unbuffered, &edge.target);
+        match &edge.kind {
+            DependencyEdgeKind::EngineeringOwnsSpec => unbuffered.update(&[0]),
+            DependencyEdgeKind::TypeToInstance => unbuffered.update(&[1]),
+            DependencyEdgeKind::InstanceToOccurrence => unbuffered.update(&[2]),
+            DependencyEdgeKind::ParentChild => unbuffered.update(&[3]),
+            other => panic!("unexpected dependency edge kind in fixture: {other:?}"),
+        };
+        match &edge.provenance {
+            EdgeProvenance::Authored {
+                layer_id,
+                spec_path,
+            } => {
+                unbuffered.update(&[0]);
+                ref_str(&mut unbuffered, layer_id);
+                ref_str(&mut unbuffered, spec_path);
+            }
+            EdgeProvenance::Composed { stage_path } => {
+                unbuffered.update(&[1]);
+                ref_str(&mut unbuffered, stage_path);
+            }
+            EdgeProvenance::Derived { rule } => {
+                unbuffered.update(&[2]);
+                ref_str(&mut unbuffered, rule);
+            }
+            EdgeProvenance::Uncertain { reason } => {
+                unbuffered.update(&[3]);
+                ref_str(&mut unbuffered, reason);
+            }
+        }
+    }
+    ref_u64(&mut unbuffered, extracted.diagnostics.len() as u64);
+    for diagnostic in &extracted.diagnostics {
+        match diagnostic {
+            ExtractionDiagnostic::UnknownTypeAttribution {
+                instance_key,
+                prim_path,
+                reason,
+            } => {
+                unbuffered.update(&[2]);
+                ref_eng_key(&mut unbuffered, instance_key);
+                ref_str(&mut unbuffered, prim_path);
+                ref_str(&mut unbuffered, reason);
+            }
+            other => panic!("unexpected diagnostic variant in fixture: {other:?}"),
+        }
+    }
+    ref_u64(&mut unbuffered, extracted.migration_entries.len() as u64);
+    assert!(extracted.migration_entries.is_empty());
+    ref_opt_digest(&mut unbuffered, extracted.prior_profile_hash);
+
+    let expected_root = HashDigest::new(*unbuffered.finalize().as_bytes());
+    assert_eq!(
+        extracted.index_id, expected_root,
+        "buffered FrameHasher root index_id must match unbuffered BLAKE3 bit-for-bit"
+    );
+
+    // Also verify incremental transform update matches full extraction bit-for-bit.
+    stage
+        .prim("/World/Unit_000")?
+        .attribute("xformOp:translate")
+        .set(Value::Vec3d(Vec3d::from([99.0, -12.5, 4.75])))?;
+    let mut dirty_input = base_input(scope("model:buffered-parity"), None);
+    dirty_input.revision_id = "rev-0002".to_owned();
+    dirty_input.is_dirty_working = true;
+    dirty_input.source_proof_hash = proof_hash(b"source-proof-v2");
+    let full_after = extractor.extract_derived_index(&stage, &dirty_input)?;
+    let IncrementalDerivedOutcome::Updated(inc_after) = try_update_derived_index_for_transforms(
+        &stage,
+        extracted,
+        &["/World/Unit_000.xformOp:translate".to_owned()],
+        &dirty_input,
+        &config,
+    )?
+    else {
+        panic!("expected incremental transform update to hit");
+    };
+    assert_eq!(inc_after, full_after);
+    Ok(())
 }

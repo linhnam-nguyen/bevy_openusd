@@ -13,6 +13,7 @@ fn node(
         display_name: Some(path.rsplit('/').next().unwrap_or(path).to_owned()),
         visible,
         has_children,
+        movable_import_root: false,
     }
 }
 
@@ -135,6 +136,7 @@ fn paged_tree_search_and_visibility_reduce_without_ecs_state() {
                 breadcrumb: door.anchor.prim_path.clone(),
                 visible: false,
                 has_children: false,
+                movable_import_root: false,
                 reveal_pages: vec![],
             }],
             has_more: false,

@@ -1,7 +1,7 @@
 use std::fs;
 
 use anyhow::Result;
-use openusd::{vt, gf::Vec3f, vt::Value, usd::Stage};
+use openusd::{gf::Vec3f, usd::Stage, vt, vt::Value};
 use tempfile::tempdir;
 use usd_project::ScenePlacementTransform;
 
@@ -312,6 +312,193 @@ fn self_scene_placement_is_rejected_before_publication() {
         author_scene_atomic_with_members(project_directory.path(), scene_id, &[member]).is_err()
     );
     assert!(!scene_path(project_directory.path(), scene_id).exists());
+}
+
+#[test]
+fn new_member_authors_durable_original_placement_and_preserves_across_move_replace_and_reopen()
+-> Result<()> {
+    use crate::project::scene::members::placement::{
+        ORIGINAL_PLACEMENT_ATTR, read_root_layer_original_placement,
+    };
+
+    let project_directory = tempdir()?;
+    let scene_id = SceneId::new_v4();
+    let model_a = ModelId::new_v4();
+    let model_b = ModelId::new_v4();
+    write_minimal_model_wrapper(project_directory.path(), model_a)?;
+    write_minimal_model_wrapper(project_directory.path(), model_b)?;
+
+    let identity_member = SceneMember {
+        id: SceneMemberId::new_v4(),
+        target: SceneMemberTarget::Model(model_a),
+        name: Some("Identity Import".to_owned()),
+        transform: ScenePlacementTransform::IDENTITY,
+    };
+    let offset_transform = ScenePlacementTransform::from_trs(
+        [123.456789, -45.25, 18.125],
+        [0.0, 0.3826834323650898, 0.0, 0.9238795325112867],
+        [1.0, 1.0, 1.0],
+    );
+    let offset_member = SceneMember {
+        id: SceneMemberId::new_v4(),
+        target: SceneMemberTarget::Model(model_b),
+        name: Some("Offset Import".to_owned()),
+        transform: offset_transform,
+    };
+
+    let path = author_scene_atomic_with_members(
+        project_directory.path(),
+        scene_id,
+        &[identity_member.clone(), offset_member.clone()],
+    )?;
+    let stage = Stage::open(path.to_string_lossy().as_ref())?;
+    let id_path = scene_member_path(identity_member.id);
+    let off_path = scene_member_path(offset_member.id);
+
+    assert_eq!(
+        read_root_layer_original_placement(&stage, &id_path)?,
+        Some(ScenePlacementTransform::IDENTITY)
+    );
+    assert_eq!(
+        read_root_layer_original_placement(&stage, &off_path)?,
+        Some(offset_transform)
+    );
+
+    // Move both placements and re-author through replace_scene_members_atomic.
+    let mut moved_identity = identity_member.clone();
+    moved_identity.transform = ScenePlacementTransform::from_translation([50.0, 0.0, -25.0]);
+    let mut moved_offset = offset_member.clone();
+    moved_offset.transform = ScenePlacementTransform::from_translation([999.0, 12.0, -88.0]);
+    replace_scene_members_atomic(
+        &path,
+        project_directory.path(),
+        scene_id,
+        &[moved_identity.clone(), moved_offset.clone()],
+    )?;
+
+    let reopened = Stage::open(path.to_string_lossy().as_ref())?;
+    // Original placement baselines MUST survive move + replace + reopen untouched.
+    assert_eq!(
+        read_root_layer_original_placement(&reopened, &id_path)?,
+        Some(ScenePlacementTransform::IDENTITY)
+    );
+    assert_eq!(
+        read_root_layer_original_placement(&reopened, &off_path)?,
+        Some(offset_transform)
+    );
+    // Current authored placements reflect the moved transforms.
+    assert_eq!(
+        read_scene_member(&reopened, moved_identity.id)?.transform,
+        moved_identity.transform
+    );
+    assert_eq!(
+        read_scene_member(&reopened, moved_offset.id)?.transform,
+        moved_offset.transform
+    );
+    // Ensure semantic custom-property extraction filters out internal baseline attr.
+    for member_path in [&id_path, &off_path] {
+        let (_, properties) = usd_semantic::extract_metadata(
+            &reopened,
+            &sdf::path(member_path.as_str())?,
+            &usd_semantic::SemanticConfig::default(),
+        )?;
+        assert!(
+            properties
+                .iter()
+                .all(|prop| prop.name != ORIGINAL_PLACEMENT_ATTR),
+            "internal original placement attribute must not leak into semantic BIM properties"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_member_without_original_placement_never_fabricates_identity_baseline() -> Result<()> {
+    use crate::project::scene::members::placement::read_root_layer_original_placement;
+
+    let project_directory = tempdir()?;
+    let scene_id = SceneId::new_v4();
+    let model_id = ModelId::new_v4();
+    write_minimal_model_wrapper(project_directory.path(), model_id)?;
+    let member = SceneMember {
+        id: SceneMemberId::new_v4(),
+        target: SceneMemberTarget::Model(model_id),
+        name: Some("Legacy Import".to_owned()),
+        transform: ScenePlacementTransform::from_translation([12.0, 0.0, -7.0]),
+    };
+
+    let path =
+        author_scene_atomic_with_members(project_directory.path(), scene_id, &[member.clone()])?;
+    // Strip usdhub:originalPlacement to simulate a pre-existing legacy Scene file.
+    let stage = Stage::open(path.to_string_lossy().as_ref())?;
+    let member_path = scene_member_path(member.id);
+    let attr_path = sdf::path(member_path.as_str())?
+        .append_property(crate::project::scene::members::placement::ORIGINAL_PLACEMENT_ATTR)?;
+    assert!(stage.remove_property(attr_path)?);
+    stage.root_layer().export(path.to_string_lossy().as_ref())?;
+
+    let legacy_stage = Stage::open(path.to_string_lossy().as_ref())?;
+    assert_eq!(
+        read_root_layer_original_placement(&legacy_stage, &member_path)?,
+        None,
+        "legacy member without usdhub:originalPlacement must report None"
+    );
+
+    // Replacing/moving the legacy member must still NOT fabricate a false baseline.
+    let mut moved = member.clone();
+    moved.transform = ScenePlacementTransform::from_translation([20.0, 0.0, -3.0]);
+    replace_scene_members_atomic(&path, project_directory.path(), scene_id, &[moved])?;
+
+    let reopened = Stage::open(path.to_string_lossy().as_ref())?;
+    assert_eq!(
+        read_root_layer_original_placement(&reopened, &member_path)?,
+        None,
+        "re-authoring a legacy member must not fabricate usdhub:originalPlacement"
+    );
+    Ok(())
+}
+
+#[test]
+fn eligible_movable_import_root_matches_only_direct_root_layer_members() -> Result<()> {
+    use crate::project::scene::members::placement::is_eligible_movable_import_root;
+
+    let project_directory = tempdir()?;
+    let scene_id = SceneId::new_v4();
+    let model_id = ModelId::new_v4();
+    let wrapper =
+        crate::project::models::wrapper::model_wrapper_path(project_directory.path(), model_id);
+    fs::create_dir_all(wrapper.parent().expect("model wrapper dir"))?;
+    fs::write(
+        &wrapper,
+        format!(
+            "#usda 1.0\n(\n    defaultPrim = \"ModelRoot\"\n)\ndef Xform \"ModelRoot\" (\n    customData = {{\n        string \"usdhub:modelId\" = \"{model_id}\"\n    }}\n)\n{{\n    def Xform \"Source\"\n    {{\n        def Cube \"Body\" {{}}\n    }}\n}}\n"
+        ),
+    )?;
+    let member = SceneMember {
+        id: SceneMemberId::new_v4(),
+        target: SceneMemberTarget::Model(model_id),
+        name: Some("Model A".to_owned()),
+        transform: ScenePlacementTransform::IDENTITY,
+    };
+    let path =
+        author_scene_atomic_with_members(project_directory.path(), scene_id, &[member.clone()])?;
+    let stage = Stage::open(path.to_string_lossy().as_ref())?;
+    let member_path = scene_member_path(member.id);
+
+    assert!(is_eligible_movable_import_root(&stage, &member_path));
+    assert!(!is_eligible_movable_import_root(&stage, "/SceneRoot"));
+    assert!(!is_eligible_movable_import_root(
+        &stage,
+        &format!("{member_path}/Source")
+    ));
+    assert!(!is_eligible_movable_import_root(
+        &stage,
+        &format!("{member_path}/Source/Body")
+    ));
+
+    let standalone = Stage::open(wrapper.to_string_lossy().as_ref())?;
+    assert!(!is_eligible_movable_import_root(&standalone, "/ModelRoot"));
+    Ok(())
 }
 
 mod timeline_publication_tests;

@@ -25,9 +25,10 @@ pub(crate) use domain::{
     recompute_scene_stage_timeline, root_layer_authored_time_sample_range,
 };
 pub(crate) use propagation::{
-    PreparedAncestorTimelines, affected_ancestors_child_first, prepare_ancestor_timelines,
-    prepare_scene_member_timelines, propagate_ancestor_timelines_atomic,
-    retime_scene_member_atomic, save_scene_with_timelines_atomic,
+    LiveClosureVerification, PreparedAncestorTimelines, affected_ancestors_child_first,
+    prepare_ancestor_timelines, prepare_scene_member_timelines,
+    propagate_ancestor_timelines_atomic, retime_scene_member_atomic,
+    save_scene_with_timelines_atomic, save_scene_with_timelines_atomic_with_live,
 };
 pub(crate) use publication::{
     CanonicalPreimageConflict, capture_ancestor_preimages, capture_canonical_file_digest,

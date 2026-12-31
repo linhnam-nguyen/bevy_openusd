@@ -36,9 +36,7 @@ def Xform "World"
     app.insert_resource(crate::document::stages::recovery::RecoverySettings {
         project_root: temp_dir.path().to_path_buf(),
     });
-    app.insert_resource(
-        crate::cache::historical_geometry::HistoricalGeometryCache::default(),
-    );
+    app.insert_resource(crate::cache::historical_geometry::HistoricalGeometryCache::default());
     app.insert_resource(SemanticWorkingStore::default());
     app.insert_resource(SemanticSyncState::default());
     app.insert_resource(SemanticDiffState::default());
@@ -65,9 +63,7 @@ def Xform "World"
         let new_prim = live_ref.stage.define_prim("/World/A/NewPrim").unwrap();
         new_prim.set_type_name("Xform").unwrap();
         let _ = live_ref.drain_change_batch();
-        live_ref
-            .load_payload("/World/A")
-            .expect("load payload A");
+        live_ref.load_payload("/World/A").expect("load payload A");
     }
 
     // Frame 2: Subtree delta

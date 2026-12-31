@@ -23,26 +23,30 @@ pub(super) fn to_bevy_transform(t: crate::read::xform::Transform3) -> Transform 
     }
 }
 
+/// Authored stage up-axis token (`"Z"` when explicitly Z-up, otherwise `"Y"`).
+pub fn stage_up_axis_label(stage: &Stage) -> &'static str {
+    let is_z = matches!(
+        stage.stage_metadata("upAxis").ok().flatten(),
+        Some(openusd::vt::Value::Token(t)) if t.as_str() == "Z"
+    );
+    if is_z { "Z" } else { "Y" }
+}
+
 /// Rotation mapping the stage's authored up-axis onto Bevy's Y-up world. USD
 /// defaults to Y-up; Z-up content (common for robotics / CAD assets) is rotated
 /// -90° about X so +Z becomes +Y. Applied once on the stage-root entity so the
 /// whole composed scene stands upright on the ground grid.
 fn stage_up_axis(stage: &Stage) -> Quat {
-    let is_z = matches!(
-        stage.stage_metadata("upAxis").ok().flatten(),
-        Some(openusd::vt::Value::Token(t)) if t.as_str() == "Z"
-    );
-    if is_z {
+    if stage_up_axis_label(stage) == "Z" {
         Quat::from_rotation_x(-core::f32::consts::FRAC_PI_2)
     } else {
         Quat::IDENTITY
     }
 }
 
-/// Linear unit scale mapping authored stage units onto Bevy metres without
-/// mutating authored USD layers. Unauthored stages stay at `1.0` metres/unit
-/// so unit-less fixtures keep their authored coordinates directly.
-fn stage_meters_per_unit(stage: &Stage) -> f32 {
+/// Exact `f64` linear unit scale mapping authored stage units onto Bevy metres
+/// without mutating authored USD layers. Unauthored stages stay at `1.0`.
+pub fn stage_meters_per_unit_f64(stage: &Stage) -> f64 {
     let authored = stage.layer_stack().into_iter().any(|identifier| {
         stage
             .layer(&identifier)
@@ -64,12 +68,33 @@ fn stage_meters_per_unit(stage: &Stage) -> f32 {
         _ => return 1.0,
     };
     if raw.is_finite() && raw > 0.0 {
-        let scale = raw as f32;
-        if scale.is_finite() && scale > 0.0 {
-            return scale;
-        }
+        return raw;
     }
     1.0
+}
+
+/// Linear unit scale mapping authored stage units onto Bevy metres without
+/// mutating authored USD layers. Unauthored stages stay at `1.0` metres/unit
+/// so unit-less fixtures keep their authored coordinates directly.
+fn stage_meters_per_unit(stage: &Stage) -> f32 {
+    let scale = stage_meters_per_unit_f64(stage) as f32;
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Exact `f64` combined stage-root basis transform (`upAxis` rotation and
+/// `metersPerUnit` uniform scale) applied once on the synthetic `/` entity.
+pub fn stage_root_transform_f64(stage: &Stage) -> bevy::math::DMat4 {
+    let rot = if stage_up_axis_label(stage) == "Z" {
+        bevy::math::DQuat::from_rotation_x(-core::f64::consts::FRAC_PI_2)
+    } else {
+        bevy::math::DQuat::IDENTITY
+    };
+    let scale = bevy::math::DVec3::splat(stage_meters_per_unit_f64(stage));
+    bevy::math::DMat4::from_scale_rotation_translation(scale, rot, bevy::math::DVec3::ZERO)
 }
 
 /// Combined stage-root basis transform (`upAxis` rotation and `metersPerUnit`
@@ -281,6 +306,8 @@ pub struct ProjectionStats {
 }
 
 pub fn project_stage(world: &mut World, live: &LiveStage, map: &mut PrimEntities) {
+    crate::route::geom::clear_hierarchy_metadata(world);
+    crate::route::geom::sync_hierarchy_metadata_stage(world, live.stage_identity());
     live.install_texture_snapshot(world);
     let start = std::time::Instant::now();
     let stage = &live.projection_stage();

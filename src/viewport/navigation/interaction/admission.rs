@@ -126,7 +126,14 @@ pub(crate) fn command_admission(command: &ViewportCommand, tool_active: bool) ->
         | SetGroundGridOrigin { .. }
         | SetEnvironmentSettings { .. }
         | SetLightIntensity { .. }
-        | SetPrimMarkerBias { .. } => Allow,
+        | SetPrimMarkerBias { .. }
+        | SetImportRepositionTransform { .. }
+        | SetImportRepositionPivotMode { .. }
+        | SetImportRepositionSubMode { .. }
+        | SetImportRepositionSnapIncrements { .. }
+        | ResetImportReposition
+        | ApplyImportReposition
+        | CancelImportReposition => Allow,
         SetOverlay { overlay, .. }
             if !matches!(overlay, viewport_protocol::OverlayKind::Wireframe) =>
         {
@@ -134,7 +141,10 @@ pub(crate) fn command_admission(command: &ViewportCommand, tool_active: bool) ->
         }
         // Selection presentation includes gizmo size, and wireframe changes
         // geometry presentation; both stay fenced while the lease is active.
-        ReloadSession | SetSectionBox { enabled: false } => CancelTool,
+        ReloadSession
+        | SetSectionBox { enabled: false }
+        | BeginImportReposition { .. }
+        | SetHierarchySource { .. } => CancelTool,
         // New commands default to reject during a lease until explicitly
         // classified. Do not bypass the tool through a legacy presenter.
         _ => Reject,

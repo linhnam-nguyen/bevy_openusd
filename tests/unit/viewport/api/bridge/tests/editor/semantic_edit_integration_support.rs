@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bevy::prelude::*;
-use openusd::vt::Value;
 use openusd::usd::Stage;
+use openusd::vt::Value;
 use usd_model::{CanonicalValue, SemanticSnapshot, SnapshotSource};
 use viewport_protocol::{SceneAnchor, SelectionReadModel, ViewportEventEnvelope};
 
 use crate::api::ViewportEventOutbox;
-use crate::viewport::rendering::scene::SelectedTargets;
 use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState};
+use crate::viewport::rendering::scene::SelectedTargets;
 
 pub(super) fn stage_with_widths() -> Stage {
     let stage = Stage::builder()

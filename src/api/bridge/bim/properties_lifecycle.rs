@@ -1,10 +1,14 @@
-use crate::api::CommandOrigin;
+use std::mem;
+
 use bevy::prelude::*;
+use viewport_protocol::{ViewportEvent, ViewportEventEnvelope};
 
 use super::properties;
-use crate::api::ViewportEventOutbox;
+use crate::api::{CommandOrigin, ViewportEventOutbox};
+use crate::bim::BimClassificationFieldCatalogueState;
 use crate::semantic::viewport::{SemanticDiffState, SemanticSyncState};
 use crate::viewport::rendering::scene::{SceneAnchorIndex, SelectedTargets};
+use crate::viewport::stage::{CandidateReadModel, StageInfo};
 
 /// One property request retained until the current generation is readable.
 /// The latest request replaces an older one because the frontend read model is
@@ -40,6 +44,52 @@ impl PendingBimProperties {
         if self.generation < generation {
             self.request = None;
         }
+    }
+}
+
+/// Classification field catalogue requests retained until the active stage
+/// publishes an authoritative catalogue for the current activation generation.
+/// At most one latest request is kept per command origin session.
+#[derive(Resource, Debug, Default, Clone, PartialEq, Eq)]
+pub(in crate::api::bridge) struct PendingBimCatalogueRequests {
+    requests: Vec<(String, CommandOrigin)>,
+    generation: u64,
+}
+
+impl PendingBimCatalogueRequests {
+    pub(in crate::api::bridge) fn replace(
+        &mut self,
+        request_id: String,
+        origin: CommandOrigin,
+        generation: u64,
+    ) {
+        if self.generation != generation {
+            self.requests.clear();
+            self.generation = generation;
+        }
+        self.requests
+            .retain(|(_, existing)| existing.session() != origin.session());
+        self.requests.push((request_id, origin));
+    }
+
+    pub(in crate::api::bridge) fn take_for(
+        &mut self,
+        generation: u64,
+    ) -> Vec<(String, CommandOrigin)> {
+        if self.generation != generation {
+            return Vec::new();
+        }
+        mem::take(&mut self.requests)
+    }
+
+    pub(in crate::api::bridge) fn discard_stale(&mut self, generation: u64) {
+        if self.generation < generation {
+            self.requests.clear();
+        }
+    }
+
+    pub(in crate::api::bridge) fn clear(&mut self) {
+        self.requests.clear();
     }
 }
 
@@ -112,6 +162,33 @@ pub(in crate::api::bridge) fn replay_pending_bim_properties(
         scene_index.as_deref(),
         &mut outbox,
     );
+}
+
+pub(in crate::api::bridge) fn replay_pending_bim_catalogue(
+    mut pending: ResMut<PendingBimCatalogueRequests>,
+    stage_info: Res<StageInfo>,
+    catalogue: Option<Res<BimClassificationFieldCatalogueState>>,
+    candidate: Option<Res<CandidateReadModel>>,
+    mut outbox: ResMut<ViewportEventOutbox>,
+) {
+    if candidate.is_some() {
+        return;
+    }
+    pending.discard_stale(stage_info.activation_generation);
+    let Some(catalogue) = catalogue.filter(|state| state.is_ready()) else {
+        return;
+    };
+    for (request_id, origin) in pending.take_for(stage_info.activation_generation) {
+        outbox.push(
+            ViewportEventEnvelope::new(
+                Some(request_id),
+                ViewportEvent::BimClassificationFieldCatalogueChanged {
+                    catalogue: catalogue.current().clone(),
+                },
+            )
+            .for_session_only(origin.session()),
+        );
+    }
 }
 
 #[cfg(test)]

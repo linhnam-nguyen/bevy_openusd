@@ -257,6 +257,25 @@ impl ViewportCommand {
                 finite("editor.rotation", rotation)?;
                 finite("editor.scale", scale)?;
             }
+            Self::BeginImportReposition { target } => target.validate()?,
+            Self::SetImportRepositionTransform {
+                delta_project,
+                rotation_z_deg,
+            } => {
+                if !delta_project.iter().all(|value| value.is_finite())
+                    || !rotation_z_deg.is_finite()
+                {
+                    return Err(ProtocolValidationError::InvalidInput {
+                        field: "import_reposition.transform",
+                    });
+                }
+            }
+            Self::SetImportRepositionPivotMode { .. }
+            | Self::SetImportRepositionSubMode { .. }
+            | Self::SetImportRepositionSnapIncrements { .. }
+            | Self::ResetImportReposition
+            | Self::ApplyImportReposition
+            | Self::CancelImportReposition => {}
             Self::ApplyRuntimeMutationBatch { batch } => batch.validate()?,
             Self::SetRendererConfiguration { configuration } => configuration.validate()?,
             Self::SaveStageAs { filename } => text("editor.filename", filename)?,

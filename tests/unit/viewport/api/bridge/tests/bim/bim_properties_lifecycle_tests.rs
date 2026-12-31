@@ -12,9 +12,9 @@ mod tests {
     use crate::api::query::SceneQueryService;
     use crate::api::{ViewportCommandInbox, ViewportEventOutbox};
     use crate::bim::test_fixtures;
+    use crate::semantic::viewport::SemanticSyncState;
     use crate::viewport::rendering::scene::SelectedTargets;
     use crate::viewport::rendering::scene::{CurrentHierarchyProjection, SceneAnchorIndex};
-    use crate::semantic::viewport::SemanticSyncState;
     use crate::viewport::stage::StageInfo;
 
     #[test]

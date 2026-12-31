@@ -27,7 +27,7 @@ fn work(revision: u64) -> DeliveryWork {
         }
         .into(),
         prepared_blobs: Vec::new(),
-        prepared_runtime_payloads: PreparedRuntimePayloads::default(),
+        prepared_runtime_payloads: Arc::new(PreparedRuntimePayloads::default()),
         profile: RuntimeProfile::NativeMedium,
         cache_context: None,
         cache_provenance: None,
@@ -80,7 +80,7 @@ fn delivery_result_backpressure_preserves_latest_completion() {
                     worker_ms: 0.0,
                     blob_reads: 0,
                     bytes: 0,
-                    prepared_runtime_payloads: PreparedRuntimePayloads::default(),
+                    prepared_runtime_payloads: Arc::new(PreparedRuntimePayloads::default()),
                     cache_context: None,
                     cache_provenance: None,
                 },

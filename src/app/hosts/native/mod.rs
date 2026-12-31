@@ -670,6 +670,35 @@ impl RendererState {
                 }
             }
         }
+        let mut flush_adapter = PresenterFlushAdapter {
+            presenter: &mut *self.presenter,
+            gpu: &self.gpu_context,
+        };
+        let flush_result = run_pre_update_flush_step(
+            StepPresentationContext {
+                world: self.app.world_mut(),
+                control: &self.control,
+                config: &config,
+                diagnostic_mode: self.diagnostic_mode,
+                last_presented_activation: &mut self.last_presented_activation,
+                preflight_generation: &mut self.preflight_generation,
+                profile: &mut self.profile,
+            },
+            prepared,
+            retired_at_start,
+            &mut flush_adapter,
+        );
+        let flush_state = match flush_result {
+            Ok(state) => state,
+            Err(error) => {
+                if error.kind() == NativeErrorKind::TerminalDeviceLoss {
+                    self.block_terminal_gpu(&error);
+                }
+                return Err(error);
+            }
+        };
+        prepared = flush_state.prepared;
+
         // Continue processing already admitted authoring work on its owner
         // even after frontend retirement. The host decides when it is safe to
         // destroy the renderer; retirement alone must not drop a LiveStage.
@@ -799,80 +828,26 @@ impl RendererState {
                 )
             })?;
         } else if let Some(frame) = frame {
-            match self.presenter.present(&self.gpu_context, &frame, &config) {
-                Ok(NativePresentOutcome::Submitted) if self.control.presented(&config) => {
-                    self.last_presented_activation = Some(activation);
-                    self.profile.count("accepted_present_submissions", 1);
-                    if let Some(mut delivery) =
-                        self.app
-                            .world_mut()
-                            .get_resource_mut::<delivery_metrics::NativeDeliveryMetrics>()
-                    {
-                        delivery.record_submitted(config.metrics.generation, activation);
-                        if self.profile.enabled() {
-                            let snapshot = delivery.snapshot();
-                            if snapshot.submitted_frames == 1 {
-                                eprintln!(
-                                    "[native-profile] ack_gen={:?} ack_activation={:?} deferred={} first_ack_ms={:?}",
-                                    snapshot.displayed_ack_generation,
-                                    snapshot.displayed_ack_activation,
-                                    snapshot.deferred_frames,
-                                    snapshot.first_presented_ack_ms,
-                                );
-                            }
-                        }
-                    }
+            let outcome = self.presenter.present(&self.gpu_context, &frame, &config);
+            if let Err(error) = apply_post_update_present_outcome(
+                StepPresentationContext {
+                    world: self.app.world_mut(),
+                    control: &self.control,
+                    config: &config,
+                    diagnostic_mode: self.diagnostic_mode,
+                    last_presented_activation: &mut self.last_presented_activation,
+                    preflight_generation: &mut self.preflight_generation,
+                    profile: &mut self.profile,
+                },
+                activation,
+                flush_state,
+                outcome,
+                || self.presenter.hide(),
+            ) {
+                if error.kind() == NativeErrorKind::TerminalDeviceLoss {
+                    self.block_terminal_gpu(&error);
                 }
-                Ok(NativePresentOutcome::Submitted) => {
-                    retirement::hide_checked(self)?;
-                    self.last_presented_activation = None;
-                }
-                Ok(NativePresentOutcome::Deferred) => {
-                    self.profile.count("deferred_presentation", 1);
-                    if let Some(mut delivery) =
-                        self.app
-                            .world_mut()
-                            .get_resource_mut::<delivery_metrics::NativeDeliveryMetrics>()
-                    {
-                        delivery.record_deferred();
-                    }
-                    if self.diagnostic_mode != NativeDiagnosticMode::Full {
-                        self.control.unavailable_for(
-                            &config,
-                            NativeConfigurationPhase::Diagnostic,
-                            format!(
-                                "Native diagnostic {:?}: no displayed frame",
-                                self.diagnostic_mode
-                            ),
-                        );
-                        retirement::hide_checked(self)?;
-                        self.last_presented_activation = None;
-                    } else if self.last_presented_activation != Some(activation)
-                        || self.control.current_applied().as_ref() != Some(&config)
-                    {
-                        self.control.unavailable_for(
-                            &config,
-                            NativeConfigurationPhase::Preparing,
-                            "Waiting for native presentation".into(),
-                        );
-                        retirement::hide_checked(self)?;
-                        self.last_presented_activation = None;
-                    }
-                }
-                Err(error) => {
-                    self.preflight_generation = None;
-                    if error.kind() == NativeErrorKind::TerminalDeviceLoss {
-                        self.block_terminal_gpu(&error);
-                        return Err(error);
-                    }
-                    self.control.unavailable_for(
-                        &config,
-                        NativeConfigurationPhase::Failed,
-                        error.to_string(),
-                    );
-                    retirement::hide_checked(self)?;
-                    self.last_presented_activation = None;
-                }
+                return Err(error);
             }
         } else if self.last_presented_activation != Some(activation)
             || self.control.current_applied().as_ref() != Some(&config)
@@ -988,6 +963,216 @@ impl retirement::RetiredOwner for RendererState {
     fn record_terminal_loss(&mut self, error: &NativeError) {
         self.block_terminal_gpu(error);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreUpdateFlushState {
+    flushed: bool,
+    activation: u64,
+    prepared: bool,
+}
+
+struct StepPresentationContext<'a> {
+    world: &'a mut World,
+    control: &'a NativeControl,
+    config: &'a NativeViewportConfiguration,
+    diagnostic_mode: NativeDiagnosticMode,
+    last_presented_activation: &'a mut Option<u64>,
+    preflight_generation: &'a mut Option<u64>,
+    profile: &'a mut NativeProfile,
+}
+
+fn record_delivery_submitted(
+    world: &mut World,
+    profile: &NativeProfile,
+    generation: u64,
+    activation: u64,
+) {
+    if let Some(mut delivery) = world.get_resource_mut::<delivery_metrics::NativeDeliveryMetrics>()
+    {
+        delivery.record_submitted(generation, activation);
+        if profile.enabled() {
+            let snapshot = delivery.snapshot();
+            if snapshot.submitted_frames == 1 {
+                eprintln!(
+                    "[native-profile] ack_gen={:?} ack_activation={:?} deferred={} first_ack_ms={:?}",
+                    snapshot.displayed_ack_generation,
+                    snapshot.displayed_ack_activation,
+                    snapshot.deferred_frames,
+                    snapshot.first_presented_ack_ms,
+                );
+            }
+        }
+    }
+}
+
+trait StepSurfaceFlush {
+    fn flush_completed(
+        &mut self,
+        config: &NativeViewportConfiguration,
+        activation: u64,
+    ) -> Result<NativePresentOutcome, NativeError>;
+    fn hide_surface(&mut self) -> Result<(), NativeError>;
+}
+
+struct PresenterFlushAdapter<'a> {
+    presenter: &'a mut dyn NativeGpuPresenter,
+    gpu: &'a NativeGpuContext,
+}
+
+impl StepSurfaceFlush for PresenterFlushAdapter<'_> {
+    fn flush_completed(
+        &mut self,
+        config: &NativeViewportConfiguration,
+        activation: u64,
+    ) -> Result<NativePresentOutcome, NativeError> {
+        self.presenter.flush_completed(self.gpu, config, activation)
+    }
+
+    fn hide_surface(&mut self) -> Result<(), NativeError> {
+        self.presenter.hide()
+    }
+}
+
+fn run_pre_update_flush_step(
+    ctx: StepPresentationContext<'_>,
+    prepared: bool,
+    retired_at_start: bool,
+    surface: &mut impl StepSurfaceFlush,
+) -> Result<PreUpdateFlushState, NativeError> {
+    let has_pending_stage_sync = ctx
+        .world
+        .get_non_send::<usd_bevy::LiveStage>()
+        .is_some_and(usd_bevy::LiveStage::has_changes);
+    let pre_activation = ctx
+        .world
+        .get_resource::<StageInfo>()
+        .map_or(0, |s| s.activation_generation);
+    let mut state = PreUpdateFlushState {
+        flushed: false,
+        activation: pre_activation,
+        prepared,
+    };
+    if has_pending_stage_sync
+        && prepared
+        && !retired_at_start
+        && ctx.config.surface.is_some()
+        && ctx.diagnostic_mode == NativeDiagnosticMode::Full
+        && *ctx.last_presented_activation == Some(pre_activation)
+        && ctx.control.pending()? == *ctx.config
+    {
+        match surface.flush_completed(ctx.config, pre_activation) {
+            Ok(NativePresentOutcome::Submitted) if ctx.control.presented(ctx.config) => {
+                state.flushed = true;
+                *ctx.last_presented_activation = Some(pre_activation);
+                ctx.profile.count("accepted_present_submissions", 1);
+                record_delivery_submitted(
+                    ctx.world,
+                    ctx.profile,
+                    ctx.config.metrics.generation,
+                    pre_activation,
+                );
+            }
+            Ok(NativePresentOutcome::Submitted) => {
+                surface.hide_surface()?;
+                *ctx.last_presented_activation = None;
+            }
+            Ok(NativePresentOutcome::Deferred) => {}
+            Err(error) => {
+                *ctx.preflight_generation = None;
+                if error.kind() == NativeErrorKind::TerminalDeviceLoss {
+                    return Err(error);
+                }
+                ctx.control.unavailable_for(
+                    ctx.config,
+                    NativeConfigurationPhase::Failed,
+                    error.to_string(),
+                );
+                surface.hide_surface()?;
+                *ctx.last_presented_activation = None;
+                state.prepared = false;
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn apply_post_update_present_outcome<H>(
+    ctx: StepPresentationContext<'_>,
+    activation: u64,
+    flush_state: PreUpdateFlushState,
+    outcome: Result<NativePresentOutcome, NativeError>,
+    mut hide_surface: H,
+) -> Result<(), NativeError>
+where
+    H: FnMut() -> Result<(), NativeError>,
+{
+    match outcome {
+        Ok(NativePresentOutcome::Submitted) if ctx.control.presented(ctx.config) => {
+            *ctx.last_presented_activation = Some(activation);
+            ctx.profile.count("accepted_present_submissions", 1);
+            record_delivery_submitted(
+                ctx.world,
+                ctx.profile,
+                ctx.config.metrics.generation,
+                activation,
+            );
+        }
+        Ok(NativePresentOutcome::Submitted) => {
+            hide_surface()?;
+            *ctx.last_presented_activation = None;
+        }
+        Ok(NativePresentOutcome::Deferred) => {
+            let flushed_current_activation =
+                flush_state.flushed && flush_state.activation == activation;
+            if !flushed_current_activation {
+                ctx.profile.count("deferred_presentation", 1);
+                if let Some(mut delivery) = ctx
+                    .world
+                    .get_resource_mut::<delivery_metrics::NativeDeliveryMetrics>()
+                {
+                    delivery.record_deferred();
+                }
+            }
+            if ctx.diagnostic_mode != NativeDiagnosticMode::Full {
+                ctx.control.unavailable_for(
+                    ctx.config,
+                    NativeConfigurationPhase::Diagnostic,
+                    format!(
+                        "Native diagnostic {:?}: no displayed frame",
+                        ctx.diagnostic_mode
+                    ),
+                );
+                hide_surface()?;
+                *ctx.last_presented_activation = None;
+            } else if !flushed_current_activation
+                && (*ctx.last_presented_activation != Some(activation)
+                    || ctx.control.current_applied().as_ref() != Some(ctx.config))
+            {
+                ctx.control.unavailable_for(
+                    ctx.config,
+                    NativeConfigurationPhase::Preparing,
+                    "Waiting for native presentation".into(),
+                );
+                hide_surface()?;
+                *ctx.last_presented_activation = None;
+            }
+        }
+        Err(error) => {
+            *ctx.preflight_generation = None;
+            if error.kind() == NativeErrorKind::TerminalDeviceLoss {
+                return Err(error);
+            }
+            ctx.control.unavailable_for(
+                ctx.config,
+                NativeConfigurationPhase::Failed,
+                error.to_string(),
+            );
+            hide_surface()?;
+            *ctx.last_presented_activation = None;
+        }
+    }
+    Ok(())
 }
 
 /// Non-Send owner handle. Explicit shutdown is the sole ordinary release path.

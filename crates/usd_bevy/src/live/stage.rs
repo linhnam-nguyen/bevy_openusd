@@ -331,6 +331,35 @@ impl LiveStage {
         Some(self.visual.borrow().as_ref()?.opened_source_files())
     }
 
+    /// Cached BLAKE3 hex digests of the immutable sealed source files captured
+    /// when this document opened. Computed once lazily (or seeded off-thread)
+    /// and reused across edits.
+    pub fn sealed_file_digests(
+        &self,
+    ) -> Option<std::collections::BTreeMap<std::path::PathBuf, String>> {
+        Some(self.visual.borrow().as_ref()?.sealed_file_digests())
+    }
+
+    /// Returns `true` when the immutable sealed source digests are already
+    /// cached in memory for this file-backed stage.
+    pub fn has_sealed_file_digests(&self) -> bool {
+        self.visual
+            .borrow()
+            .as_ref()
+            .is_some_and(VisualStage::has_sealed_file_digests)
+    }
+
+    /// Installs pre-computed BLAKE3 hex digests for the sealed source files
+    /// when computed off-thread, ignoring mismatched or already-populated maps.
+    pub fn seed_sealed_file_digests(
+        &self,
+        digests: std::collections::BTreeMap<std::path::PathBuf, String>,
+    ) {
+        if let Some(visual) = self.visual.borrow().as_ref() {
+            visual.seed_sealed_file_digests(digests);
+        }
+    }
+
     /// Deterministic framed identifier bindings of the sealed source. Returns
     /// an error if required snapshot inputs could not be qualified or read.
     pub fn opened_resolver_bindings(&self) -> anyhow::Result<Option<Vec<u8>>> {
@@ -414,8 +443,27 @@ impl LiveStage {
     }
 
     fn synchronize_visual(&self) -> anyhow::Result<()> {
+        let queued: Vec<StageChange> = {
+            let visual_queue = self.visual_queue.borrow();
+            let canonical_queue = self.queue.borrow();
+            visual_queue
+                .iter()
+                .chain(canonical_queue.iter())
+                .cloned()
+                .collect()
+        };
+        self.synchronize_visual_with_changes(&queued)
+    }
+
+    fn synchronize_visual_with_changes(&self, changes: &[StageChange]) -> anyhow::Result<()> {
         if let Some(visual) = self.visual.borrow_mut().as_mut() {
-            visual.synchronize(&self.stage, self.authoring_generation())?;
+            let authoring = self.authoring_generation();
+            if !changes.is_empty()
+                && visual.try_synchronize_fast_root_properties(&self.stage, authoring, changes)?
+            {
+                return Ok(());
+            }
+            visual.synchronize(&self.stage, authoring)?;
         }
         Ok(())
     }
@@ -548,12 +596,11 @@ impl LiveStage {
             return (canonical.clone(), canonical);
         }
         let authoring = self.authoring_generation();
-        if self.visual_queue.borrow().is_empty()
-            || self.failed_visual_authoring.get() == Some(authoring)
-        {
+        let queued: Vec<StageChange> = self.visual_queue.borrow().clone();
+        if queued.is_empty() || self.failed_visual_authoring.get() == Some(authoring) {
             return (canonical, None);
         }
-        if let Err(error) = self.synchronize_visual() {
+        if let Err(error) = self.synchronize_visual_with_changes(&queued) {
             self.failed_visual_authoring.set(Some(authoring));
             bevy::log::error!("could not synchronize the visual USD revision: {error:#}");
             return (canonical, None);

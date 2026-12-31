@@ -272,6 +272,7 @@ pub(super) struct VisualStage {
     path: PathBuf,
     missing_required_texture: Rc<Cell<bool>>,
     source: Rc<RefCell<LayerBytes>>,
+    sealed_file_digests: RefCell<Option<BTreeMap<PathBuf, String>>>,
     bindings: Rc<RefCell<SourceBindings>>,
     revisions: LayerBytes,
     binary_backing: Option<Rc<VerifiedBinaryBacking>>,
@@ -541,6 +542,21 @@ impl Resolver for SnapshotResolver {
     }
 }
 
+fn compute_sealed_file_digests(source: &LayerBytes) -> BTreeMap<PathBuf, String> {
+    source
+        .iter()
+        .filter(|(path, _)| {
+            ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none()
+        })
+        .map(|(path, bytes)| {
+            (
+                path.clone(),
+                blake3::hash(bytes.as_ref()).to_hex().to_string(),
+            )
+        })
+        .collect()
+}
+
 fn lexical_path(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -572,6 +588,39 @@ impl VisualStage {
             })
             .map(|(path, bytes)| (path.clone(), bytes.clone()))
             .collect()
+    }
+
+    pub(super) fn sealed_file_digests(&self) -> BTreeMap<PathBuf, String> {
+        if let Some(cached) = self.sealed_file_digests.borrow().as_ref() {
+            return cached.clone();
+        }
+        let computed = compute_sealed_file_digests(&self.source.borrow());
+        *self.sealed_file_digests.borrow_mut() = Some(computed.clone());
+        computed
+    }
+
+    pub(super) fn has_sealed_file_digests(&self) -> bool {
+        self.sealed_file_digests.borrow().is_some()
+    }
+
+    pub(super) fn seed_sealed_file_digests(&self, digests: BTreeMap<PathBuf, String>) {
+        if self.sealed_file_digests.borrow().is_some() {
+            return;
+        }
+        let source = self.source.borrow();
+        let expected_count = source
+            .keys()
+            .filter(|path| ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none())
+            .count();
+        if digests.len() != expected_count {
+            return;
+        }
+        if digests.keys().all(|path| {
+            source.contains_key(path)
+                && ar::split_package_relative_path_outer(&path.to_string_lossy()).is_none()
+        }) {
+            *self.sealed_file_digests.borrow_mut() = Some(digests);
+        }
     }
     pub(super) fn opened_resolver_bindings(&self) -> Result<Vec<u8>> {
         ensure!(
@@ -631,7 +680,7 @@ impl VisualStage {
         // Discovery is staged and never installed. The two published stages
         // use independent registries over exactly the same sealed source bytes.
         let captured = capture_source_snapshot(&path)?;
-        Self::compose_pair(path, captured, project_root, None)
+        Self::compose_pair(path, captured, None, project_root, None)
     }
 
     pub(super) fn open_prepared_pair(
@@ -645,6 +694,7 @@ impl VisualStage {
             entry,
             source,
             bindings,
+            sealed_file_digests,
         } = prepared;
         Self::compose_pair(
             entry,
@@ -652,6 +702,7 @@ impl VisualStage {
                 source: Rc::new(RefCell::new(source)),
                 bindings: Rc::new(RefCell::new(bindings)),
             },
+            Some(sealed_file_digests),
             project_root,
             binary_backing,
         )
@@ -660,6 +711,7 @@ impl VisualStage {
     fn compose_pair(
         path: PathBuf,
         captured: CapturedSource,
+        precomputed_digests: Option<BTreeMap<PathBuf, String>>,
         project_root: Option<&Path>,
         binary_backing: Option<QualifiedBinaryBacking>,
     ) -> Result<(Stage, Self)> {
@@ -725,6 +777,7 @@ impl VisualStage {
                 path,
                 missing_required_texture: Rc::new(Cell::new(false)),
                 source,
+                sealed_file_digests: RefCell::new(precomputed_digests),
                 bindings,
                 revisions: HashMap::new(),
                 binary_backing,
@@ -735,6 +788,301 @@ impl VisualStage {
                 authoring_revision: LiveRevision::default(),
             },
         ))
+    }
+
+    /// Mirror pure non-structural root-layer transform property edits onto the
+    /// existing visual stage without reopening all unmodified dependency layers.
+    ///
+    /// Returns `Ok(true)` when the visual stage was updated in place, or
+    /// `Ok(false)` when any precondition is not satisfied so the caller must
+    /// run full [`Self::synchronize`].
+    pub(super) fn try_synchronize_fast_root_properties(
+        &mut self,
+        canonical: &Stage,
+        revision: LiveRevision,
+        changes: &[super::change::StageChange],
+    ) -> Result<bool> {
+        use openusd::sdf::{FieldKey, Path as SdfPath, SpecType, Variability};
+        use openusd::vt::Value;
+
+        if self.authoring_revision == revision {
+            return Ok(true);
+        }
+        if changes.is_empty() || !canonical.composition_errors().is_empty() {
+            return Ok(false);
+        }
+
+        // Collect unique changed property paths; reject any resync or non-xform edit.
+        let mut property_paths: Vec<SdfPath> = Vec::new();
+        let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+        for change in changes {
+            if !change.resynced.is_empty() || change.changed_info.is_empty() {
+                return Ok(false);
+            }
+            for raw in &change.changed_info {
+                let Ok(prop_path) = openusd::sdf::path(raw) else {
+                    return Ok(false);
+                };
+                if !prop_path.is_property() {
+                    return Ok(false);
+                }
+                let Some((prim_path, prop_name)) = prop_path.split_property() else {
+                    return Ok(false);
+                };
+                if prim_path.is_abs_root()
+                    || !(prop_name == "xformOpOrder" || prop_name.starts_with("xformOp:"))
+                {
+                    return Ok(false);
+                }
+                if seen_paths.insert(prop_path.as_str().to_owned()) {
+                    property_paths.push(prop_path);
+                }
+            }
+        }
+        if property_paths.is_empty() {
+            return Ok(false);
+        }
+
+        // Only the canonical root layer may be dirty, and no non-root revision
+        // overrides may be active.
+        let canonical_root = canonical.root_layer();
+        let canonical_root_id = canonical_root.identifier();
+        let root_key = binding_key(&self.path);
+        if self
+            .revisions
+            .keys()
+            .any(|key| binding_key(key) != root_key)
+        {
+            return Ok(false);
+        }
+        let Some(canonical_root_resolved) = canonical_root.resolved_path() else {
+            return Ok(false);
+        };
+        if binding_key(Path::new(canonical_root_resolved)) != root_key {
+            return Ok(false);
+        }
+        if !canonical_root.try_borrow()?.is_dirty() {
+            return Ok(false);
+        }
+        for identifier in canonical.layer_identifiers() {
+            let Some(layer) = canonical.layer(&identifier)? else {
+                continue;
+            };
+            if layer.try_borrow()?.is_dirty() && layer.identifier() != canonical_root_id {
+                return Ok(false);
+            }
+        }
+
+        enum MirrorOp {
+            Remove(SdfPath),
+            Set {
+                path: SdfPath,
+                type_name: String,
+                custom: bool,
+                variability: Variability,
+                default_value: Option<Value>,
+            },
+        }
+
+        let visual_root = self.stage.root_layer();
+        let visual_session = self.stage.session_layer();
+        let mut ops: Vec<MirrorOp> = Vec::with_capacity(property_paths.len());
+
+        {
+            let canonical_guard = canonical_root.try_borrow()?;
+            let canonical_data = canonical_guard.data();
+            let visual_root_guard = visual_root.try_borrow()?;
+            let visual_root_data = visual_root_guard.data();
+            let session_guard = match visual_session.as_ref() {
+                Some(session) => Some(session.try_borrow()?),
+                None => None,
+            };
+
+            for prop_path in &property_paths {
+                let prim_path = prop_path.prim_path();
+                let canonical_prim = canonical.prim(prim_path.clone())?;
+                if !canonical_prim.is_valid()?
+                    || !canonical_prim.is_defined()?
+                    || canonical_prim.is_prototype()?
+                    || canonical_prim.is_in_prototype()?
+                    || canonical_prim.is_instance_proxy()?
+                {
+                    return Ok(false);
+                }
+                let visual_prim = self.stage.prim(prim_path.clone())?;
+                if !visual_prim.is_valid()?
+                    || !visual_prim.is_defined()?
+                    || visual_prim.is_prototype()?
+                    || visual_prim.is_in_prototype()?
+                    || visual_prim.is_instance_proxy()?
+                {
+                    return Ok(false);
+                }
+                if visual_root_data.spec_type(&prim_path) != Some(SpecType::Prim) {
+                    return Ok(false);
+                }
+                if let Some(session) = session_guard.as_ref()
+                    && session.data().spec_type(prop_path).is_some()
+                {
+                    return Ok(false);
+                }
+
+                match canonical_data.spec_type(prop_path) {
+                    None => {
+                        ops.push(MirrorOp::Remove(prop_path.clone()));
+                    }
+                    Some(SpecType::Attribute) => {
+                        let Some(field_names) = canonical_data.list_fields(prop_path) else {
+                            return Ok(false);
+                        };
+                        let allowed = |name: &str| {
+                            name == FieldKey::TypeName.as_str()
+                                || name == FieldKey::Default.as_str()
+                                || name == FieldKey::Custom.as_str()
+                                || name == FieldKey::Variability.as_str()
+                        };
+                        if !field_names.iter().all(|name| allowed(name)) {
+                            return Ok(false);
+                        }
+                        if !matches!(
+                            visual_root_data.spec_type(prop_path),
+                            None | Some(SpecType::Attribute)
+                        ) {
+                            return Ok(false);
+                        }
+                        if let Some(visual_fields) = visual_root_data.list_fields(prop_path)
+                            && !visual_fields.iter().all(|name| allowed(name))
+                        {
+                            return Ok(false);
+                        }
+                        let Some(raw_type) =
+                            canonical_data.try_field(prop_path, FieldKey::TypeName.as_str())?
+                        else {
+                            return Ok(false);
+                        };
+                        let type_name = match raw_type.as_ref() {
+                            Value::Token(token) => token.as_str().to_owned(),
+                            Value::String(text) => text.clone(),
+                            _ => return Ok(false),
+                        };
+                        if type_name.is_empty() {
+                            return Ok(false);
+                        }
+                        let custom = match canonical_data
+                            .try_field(prop_path, FieldKey::Custom.as_str())?
+                            .as_deref()
+                        {
+                            Some(Value::Bool(flag)) => *flag,
+                            None => false,
+                            Some(_) => return Ok(false),
+                        };
+                        let variability = match canonical_data
+                            .try_field(prop_path, FieldKey::Variability.as_str())?
+                            .as_deref()
+                        {
+                            Some(Value::Variability(value)) => *value,
+                            None => Variability::Varying,
+                            Some(_) => return Ok(false),
+                        };
+                        let default_value = match canonical_data
+                            .try_field(prop_path, FieldKey::Default.as_str())?
+                        {
+                            Some(raw) => {
+                                let owned = raw.into_owned();
+                                if matches!(owned, Value::ValueBlock) {
+                                    return Ok(false);
+                                }
+                                Some(owned)
+                            }
+                            None => None,
+                        };
+                        ops.push(MirrorOp::Set {
+                            path: prop_path.clone(),
+                            type_name,
+                            custom,
+                            variability,
+                            default_value,
+                        });
+                    }
+                    Some(_) => return Ok(false),
+                }
+            }
+        }
+
+        // Export only the small dirty canonical root layer so any future full
+        // resync/reopen observes the exact latest root bytes.
+        let root_bytes = SharedBuffer::new(canonical_root.export_to_string()?.into_bytes());
+
+        let original_target = self.stage.edit_target();
+        if self
+            .stage
+            .set_edit_target(self.stage.edit_target_root())
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let mirror_result: Result<(), openusd::usd::StageAuthoringError> = (|| {
+            let mut has_sets = false;
+            for op in &ops {
+                if matches!(op, MirrorOp::Set { .. }) {
+                    has_sets = true;
+                    break;
+                }
+            }
+            if has_sets {
+                self.stage.edit(|edit| {
+                    for op in &ops {
+                        if let MirrorOp::Set {
+                            path,
+                            type_name,
+                            custom,
+                            variability,
+                            default_value,
+                        } = op
+                        {
+                            let mut builder = edit
+                                .attribute_builder(path.clone(), type_name.as_str())
+                                .custom(*custom)
+                                .variability(*variability)
+                                .clear();
+                            if let Some(value) = default_value.clone() {
+                                builder = builder.set(value);
+                            }
+                            builder.build()?;
+                        }
+                    }
+                    Ok::<_, openusd::usd::StageAuthoringError>(())
+                })?;
+            }
+            for op in &ops {
+                if let MirrorOp::Remove(path) = op {
+                    let _ = self.stage.remove_property(path.clone())?;
+                }
+            }
+            Ok(())
+        })();
+        let restore_result = self.stage.set_edit_target(original_target);
+        if mirror_result.is_err()
+            || restore_result.is_err()
+            || !self.stage.composition_errors().is_empty()
+        {
+            return Ok(false);
+        }
+
+        self.revisions
+            .insert(PathBuf::from(canonical_root_resolved), root_bytes);
+        if let (Some(backing), Some(admission)) = (&self.binary_backing, &self.visual_admission)
+            && backing.contains_key(&root_key)
+        {
+            let mut guard = admission.borrow_mut();
+            guard.admitted.remove(&root_key);
+            guard.mapped.remove(&root_key);
+            guard
+                .fallback_reasons
+                .insert(root_key, "dirty_revision_override".to_owned());
+        }
+        self.authoring_revision = revision;
+        Ok(true)
     }
 
     /// Publish a new visual stage only after its full visible composition
@@ -802,6 +1150,7 @@ pub(super) fn open_prepared_read_only(
         entry,
         source,
         bindings,
+        ..
     } = prepared;
     let binary_backing =
         binary_backing.map(|backing| Rc::new(backing.into_verified(&source, None)));
@@ -870,6 +1219,7 @@ pub struct PreparedDocumentSource {
     entry: PathBuf,
     source: LayerBytes,
     bindings: SourceBindings,
+    sealed_file_digests: BTreeMap<PathBuf, String>,
 }
 
 impl PreparedDocumentSource {
@@ -885,10 +1235,12 @@ impl PreparedDocumentSource {
         bindings.borrow().identity_bytes()?;
         let source = std::mem::take(&mut *source.borrow_mut());
         let bindings = std::mem::take(&mut *bindings.borrow_mut());
+        let sealed_file_digests = compute_sealed_file_digests(&source);
         Ok(Self {
             entry,
             source,
             bindings,
+            sealed_file_digests,
         })
     }
 
@@ -899,7 +1251,21 @@ impl PreparedDocumentSource {
 
     /// Computes a detached [`SourceFingerprint`] for the captured source closure.
     pub fn source_fingerprint(&self) -> Result<SourceFingerprint> {
-        Ok(self.opened_source_proof()?.fingerprint())
+        self.bindings.identity_bytes()?;
+        Ok(SourceFingerprint {
+            entry: self.entry.clone(),
+            files: self.sealed_file_digests.clone(),
+            observed: self.bindings.observed.clone(),
+            unresolved: self.bindings.unresolved.clone(),
+            identifiers: self
+                .bindings
+                .identifiers
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            #[cfg(windows)]
+            short_prefixes: self.bindings.short_prefixes.clone(),
+        })
     }
 
     fn opened_source_proof(&self) -> Result<OpenedSourceProof> {
@@ -1051,11 +1417,34 @@ impl OpenedSourceProof {
     ///
     /// Returns an error if an input is unreadable or any observed source decision changed.
     pub fn validate_current(&self, entry: &Path) -> Result<()> {
+        let entry_bytes = self
+            .files
+            .get(&self.entry)
+            .context("sealed source proof missing entry file")?;
+        self.validate_non_root_and_bindings(entry)?;
+        verify_source_bytes(&self.entry, entry_bytes)?;
+        ensure!(
+            entry.canonicalize()? == self.entry,
+            "USD source entry binding changed"
+        );
+        Ok(())
+    }
+
+    /// Rechecks the live entry path, exact disk bytes of every non-root
+    /// dependency, and all observed resolver decisions without opening a stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any non-root input or observed resolver decision changed.
+    pub fn validate_non_root_and_bindings(&self, entry: &Path) -> Result<()> {
         ensure!(
             entry.canonicalize()? == self.entry,
             "USD source entry binding changed"
         );
         for (path, bytes) in &self.files {
+            if path == &self.entry {
+                continue;
+            }
             verify_source_bytes(path, bytes)?;
         }
         let filesystem = DefaultResolver::new();

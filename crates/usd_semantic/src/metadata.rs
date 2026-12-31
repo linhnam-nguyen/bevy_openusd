@@ -212,6 +212,8 @@ fn unescape_usda_string(body: &str) -> String {
     out
 }
 
+const INTERNAL_ORIGINAL_PLACEMENT_ATTR: &str = "usdhub:originalPlacement";
+
 fn extract_custom_properties(stage: &Stage, path: &Path) -> Result<Vec<SemanticProperty>> {
     let prim = stage.prim(path.clone())?;
     let mut properties = Vec::new();
@@ -228,6 +230,9 @@ fn extract_custom_properties(stage: &Stage, path: &Path) -> Result<Vec<SemanticP
             .split_once('.')
             .map(|(_, property)| property.to_owned())
             .unwrap_or_else(|| attribute.path().as_str().to_owned());
+        if name == INTERNAL_ORIGINAL_PLACEMENT_ATTR {
+            continue;
+        }
         let display_name = attribute
             .metadata::<String>("displayName")
             .ok()

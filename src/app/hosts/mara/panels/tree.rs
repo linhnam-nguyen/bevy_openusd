@@ -7,7 +7,9 @@ use mara_core::pane::PaneBody;
 use mara_core::pod::Pod;
 use mara_core::vocab::{Color32 as MaraColor32, Id as MaraId};
 use mara_core::widget::{TreeBody, TreeIconKind, TreeIconSlot};
-use viewport_protocol::{FocusMode, PrimNodeReadModel, SceneAnchor, SceneSearchMatch, ViewportCommand};
+use viewport_protocol::{
+    FocusMode, PrimNodeReadModel, SceneAnchor, SceneSearchMatch, ViewportCommand,
+};
 
 use super::{ActionQueue, PanelAction, push_action};
 use crate::api::ViewportReadModelState;
@@ -102,6 +104,7 @@ pub(super) fn render(
                             display_name: None,
                             visible: m.visible,
                             has_children: m.has_children,
+                            movable_import_root: m.movable_import_root,
                         };
                         draw_tree_row(
                             tree,
@@ -144,11 +147,14 @@ pub(super) fn render(
         );
         if has_more {
             pods.push(
-                Pod::new(MaraId::new(("mara.tree", "search_more"))).with_custom_units(1, move |ui| {
-                    if ui.button("Load more results").clicked() {
-                        push_action(&q_more, PanelAction::TreeLoadMoreSearch);
-                    }
-                }),
+                Pod::new(MaraId::new(("mara.tree", "search_more"))).with_custom_units(
+                    1,
+                    move |ui| {
+                        if ui.button("Load more results").clicked() {
+                            push_action(&q_more, PanelAction::TreeLoadMoreSearch);
+                        }
+                    },
+                ),
             );
         }
     }
@@ -172,9 +178,8 @@ fn draw_tree_row(
     let is_selected = selection == Some(&node.anchor);
     let mut visible = node.visible;
     let visible_before = visible;
-    let mut slots = [
-        TreeIconSlot::new(TreeIconKind::Eye, &mut visible).with_tooltip("Toggle visibility")
-    ];
+    let mut slots =
+        [TreeIconSlot::new(TreeIconKind::Eye, &mut visible).with_tooltip("Toggle visibility")];
     let mut open = if has_children {
         *expanded
             .entry(node.anchor.clone())

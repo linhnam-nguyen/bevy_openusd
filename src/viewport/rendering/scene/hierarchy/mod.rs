@@ -253,7 +253,7 @@ impl CurrentHierarchyProjection {
                     .and_then(|parent| ids.get(parent).cloned());
                 let has_children =
                     node.has_children || parents_with_children.contains(&node.anchor);
-                HierarchyNodeReadModel::scene(
+                let mut hierarchy_node = HierarchyNodeReadModel::scene(
                     ids[&node.anchor].clone(),
                     parent_id,
                     node.display_name
@@ -264,7 +264,9 @@ impl CurrentHierarchyProjection {
                     node.parent.clone(),
                     node.visible,
                     has_children,
-                )
+                );
+                hierarchy_node.movable_import_root = node.movable_import_root;
+                hierarchy_node
             })
             .collect();
 
@@ -408,6 +410,7 @@ impl CurrentHierarchyProjection {
             display_name,
             visible: node.visible,
             has_children: node.has_children,
+            movable_import_root: self.source() == HierarchySource::Prim && node.movable_import_root,
         })
     }
 }

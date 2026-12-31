@@ -7,7 +7,7 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use openusd::{vt, vt::Value, usd::Stage};
+use openusd::{usd::Stage, vt, vt::Value};
 use usd_project::{
     ProjectManifestV1, ProjectRoot, SceneCompositionGraph, SceneId, SceneManifestEntry,
     SceneMember, SceneMemberId, SceneMemberTarget, StorageKey,

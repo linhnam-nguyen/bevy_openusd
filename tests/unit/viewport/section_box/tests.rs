@@ -376,6 +376,7 @@ fn logical_record(
         child_count: HierarchyChildCount::Known(child_count),
         authored_visible: true,
         geometry_ref: None,
+        movable_import_root: false,
     }
 }
 

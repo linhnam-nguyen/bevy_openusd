@@ -40,6 +40,14 @@ pub(crate) struct InteractionView<'w, 's> {
         Option<Res<'w, crate::viewport::navigation::section_box::clipping::caps::CapRuntimeStatus>>,
 }
 
+#[derive(SystemParam)]
+pub(crate) struct PublishInteractionExtras<'w> {
+    settings: Option<Res<'w, ViewerSettingsState>>,
+    mount: Option<Res<'w, CameraMount>>,
+    import_reposition:
+        Option<Res<'w, crate::viewport::navigation::import_reposition::ImportRepositionState>>,
+}
+
 impl InteractionView<'_, '_> {
     pub(crate) fn stamp(
         &self,
@@ -107,8 +115,7 @@ pub(crate) fn publish_interaction(
     section: Res<SectionBoxState>,
     crop: Option<Res<crate::viewport::navigation::section_box::crop::ViewportCrop>>,
     crop_fit: crate::viewport::navigation::section_box::crop::CropFitSources,
-    settings: Option<Res<ViewerSettingsState>>,
-    mount: Option<Res<CameraMount>>,
+    extras: PublishInteractionExtras,
     gate: ViewerInteractionGate,
     mut group_cache: Local<
         Option<(
@@ -153,14 +160,15 @@ pub(crate) fn publish_interaction(
     let mut actions = action_context(
         ready,
         state.has_subscriber(),
-        mount.as_deref(),
+        extras.mount.as_deref(),
         &selection.0,
-        settings.as_deref(),
+        extras.settings.as_deref(),
         Some(&section),
         state.active(),
         state.dragging(),
     );
     actions.alignment_active = state.alignment_active();
+    actions.reposition_active = state.import_reposition_active();
     actions.crop = crop
         .as_ref()
         .map_or_else(Default::default, |crop| crop.read_model());
@@ -210,12 +218,16 @@ pub(crate) fn publish_interaction(
         *group_cache = None;
     }
     let group_coverage = group_cache.as_ref().map(|(_, coverage)| coverage);
-    if let Some(mut model) = state.refresh_with_logical_hover(
+    let import_reposition_model = extras.import_reposition.as_deref().and_then(
+        crate::viewport::navigation::import_reposition::ImportRepositionState::read_model,
+    );
+    if let Some(mut model) = state.refresh_with_reposition(
         stamp,
         raw_hit,
         resolved,
         logical_hover.as_ref(),
         group_coverage,
+        import_reposition_model,
         actions,
     ) {
         let automatic = state.automatic_context_pending(&model);
@@ -292,6 +304,7 @@ pub(crate) fn action_context<'a>(
         contextual: false,
         surface_ready: false,
         alignment_active: false,
+        reposition_active: false,
         eligibility: Default::default(),
     }
 }

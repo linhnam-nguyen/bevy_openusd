@@ -4,6 +4,7 @@ use bevy::prelude::{Entity, World};
 use openusd::usd::PrimPredicate;
 use openusd::vt::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::RouteCtx;
 use super::UsdDisplayName;
@@ -18,6 +19,15 @@ const UI_HINTS_FIELD: &str = "uiHints";
 const TARGET_KIND_FIELD: &str = "usdhub:targetKind";
 const TARGET_ID_FIELD: &str = "usdhub:targetId";
 
+static NEXT_HIERARCHY_METADATA_REVISION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
+struct StageMetadataKey {
+    root_ptr: usize,
+    session_ptr: usize,
+    root_identifier: String,
+}
+
 /// Stage-owned metadata projected into Bevy is indexed once per composed Stage.
 ///
 /// The composed attribute query remains authoritative for ordinary authored
@@ -29,44 +39,90 @@ const TARGET_ID_FIELD: &str = "usdhub:targetId";
 /// O(1), independent of the number of layers.
 #[derive(bevy::ecs::resource::Resource, Debug, Default, Clone)]
 pub(crate) struct HierarchyMetadataIndex {
-    stage_address: usize,
+    stage_key: Option<StageMetadataKey>,
     revision: u64,
     display_names: HashMap<String, String>,
 }
 
-/// Revision of the live Stage represented by the cached metadata index.
+/// Monotonic revision of the live Stage represented by the cached metadata index.
 ///
-/// The live reconciliation boundary updates this resource once per drained
-/// [`crate::live::StageChangeBatch`]. A same-address Stage therefore still invalidates its
-/// metadata cache after in-place authoring, while every prim in that batch
-/// shares one rebuilt index.
+/// Never reuses per-`LiveStage` batch revision numbers across stage lifetimes,
+/// preventing cross-session collisions when a second stage opens in the same
+/// `World`.
 #[derive(bevy::ecs::resource::Resource, Debug, Default, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct HierarchyMetadataRevision(pub(crate) u64);
+
+/// Live stage identity `(session_id, stage_generation)` associated with the
+/// cached metadata index so stage replacement or teardown never suffers ABA
+/// pointer reuse even when OpenUSD layer allocations reuse freed addresses.
+#[derive(bevy::ecs::resource::Resource, Debug, Default, Clone, Copy, Eq, PartialEq)]
+struct HierarchyMetadataStageIdentity(Option<(u64, u64)>);
 
 #[cfg(test)]
 #[path = "../../tests/unit/route/hierarchy_support.rs"]
 mod test_support;
 
 pub(super) fn prepare_metadata_index(stage: &openusd::usd::Stage, world: &mut World) {
-    let stage_address = std::ptr::from_ref(stage) as usize;
+    let stage_key = stage_cache_key(stage);
     let revision = world
         .get_resource::<HierarchyMetadataRevision>()
         .map_or(0, |revision| revision.0);
-    let needs_rebuild = world
-        .get_resource::<HierarchyMetadataIndex>()
-        .is_none_or(|index| index.stage_address != stage_address || index.revision != revision);
+    let needs_rebuild = match (
+        stage_key.as_ref(),
+        world.get_resource::<HierarchyMetadataIndex>(),
+    ) {
+        (Some(key), Some(index)) => {
+            index.stage_key.as_ref() != Some(key) || index.revision != revision
+        }
+        _ => true,
+    };
     if needs_rebuild {
-        world.insert_resource(build_metadata_index(stage, stage_address, revision));
+        world.insert_resource(build_metadata_index(stage, stage_key, revision));
     }
 }
 
-pub(super) fn note_metadata_revision(world: &mut World, revision: u64) {
-    world.insert_resource(HierarchyMetadataRevision(revision));
+fn stage_cache_key(stage: &openusd::usd::Stage) -> Option<StageMetadataKey> {
+    let root_layer = stage.root_layer();
+    let root_guard = root_layer.try_borrow().ok()?;
+    let root_ptr = std::ptr::from_ref(&*root_guard) as usize;
+    let session_ptr = match stage.session_layer() {
+        Some(handle) => {
+            let guard = handle.try_borrow().ok()?;
+            std::ptr::from_ref(&*guard) as usize
+        }
+        None => 0,
+    };
+    Some(StageMetadataKey {
+        root_ptr,
+        session_ptr,
+        root_identifier: root_layer.identifier().to_owned(),
+    })
+}
+
+pub(super) fn invalidate_metadata_index(world: &mut World) {
+    let next = NEXT_HIERARCHY_METADATA_REVISION.fetch_add(1, Ordering::Relaxed);
+    world.insert_resource(HierarchyMetadataRevision(next));
+}
+
+pub(super) fn clear_metadata_index(world: &mut World) {
+    world.remove_resource::<HierarchyMetadataIndex>();
+    world.remove_resource::<HierarchyMetadataStageIdentity>();
+    invalidate_metadata_index(world);
+}
+
+pub(super) fn sync_metadata_stage_identity(world: &mut World, stage_identity: (u64, u64)) {
+    let matches = world
+        .get_resource::<HierarchyMetadataStageIdentity>()
+        .is_some_and(|current| current.0 == Some(stage_identity));
+    if !matches {
+        clear_metadata_index(world);
+        world.insert_resource(HierarchyMetadataStageIdentity(Some(stage_identity)));
+    }
 }
 
 fn build_metadata_index(
     stage: &openusd::usd::Stage,
-    stage_address: usize,
+    stage_key: Option<StageMetadataKey>,
     revision: u64,
 ) -> HierarchyMetadataIndex {
     let mut display_names = HashMap::new();
@@ -76,7 +132,7 @@ fn build_metadata_index(
         }
     });
     HierarchyMetadataIndex {
-        stage_address,
+        stage_key,
         revision,
         display_names,
     }

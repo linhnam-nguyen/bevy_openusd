@@ -13,8 +13,84 @@ use super::mutations::apply_runtime_mutations;
 use super::save;
 use crate::api::ViewportEventOutbox;
 use crate::cache::{hydration::ActiveProjectCacheContext, warming::ProjectCacheWarmQueue};
-use crate::viewport::rendering::scene::SelectedTargets;
+use crate::viewport::rendering::scene::{SceneAnchorIndex, SelectedTargets};
 use crate::viewport::stage::SceneCacheOwnershipContext;
+
+pub(in crate::api::bridge) struct EditorTransformSync<'a, 'w, 's> {
+    pub commands: &'a mut Commands<'w, 's>,
+    pub scene_index: &'a SceneAnchorIndex,
+    pub prim_entities: Option<&'a usd_bevy::PrimEntities>,
+    pub path_store: Option<&'a usd_bevy::PathStore>,
+    pub stage_time: Option<&'a usd_bevy::route::StageTime>,
+}
+
+enum UndoRedoOutcome {
+    Empty,
+    AppliedAuthoring,
+    AppliedTransform(String),
+}
+
+fn sync_restored_transform_to_entity(
+    stage: &LiveStage,
+    prim_path: &str,
+    sync: &mut EditorTransformSync<'_, '_, '_>,
+) {
+    let Ok(sdf_path) = openusd::sdf::path(prim_path) else {
+        return;
+    };
+    let time = sync.stage_time.map(|stage_time| stage_time.current);
+    let eval = match usd_bevy::read::xform::read_local_xform_at(&stage.stage, &sdf_path, time) {
+        Ok(eval) => eval,
+        Err(error) => {
+            log::warn!("skipping same-frame restored transform sync on {prim_path}: {error}");
+            return;
+        }
+    };
+    let restored_transform = eval.map_or(Transform::IDENTITY, |e| Transform {
+        translation: Vec3::from_array(e.trs.translate),
+        rotation: Quat::from_array(e.trs.rotate),
+        scale: Vec3::from_array(e.trs.scale),
+    });
+    let residual = eval.and_then(|e| e.residual_affine);
+    let full_local = eval.and_then(|e| e.full_local_affine);
+    let resets = eval.is_some_and(|e| e.resets_xform_stack);
+
+    let anchor = viewport_protocol::SceneAnchor::active_session(prim_path);
+    let entity = sync.scene_index.resolve(&anchor).or_else(|| {
+        sync.prim_entities
+            .zip(sync.path_store)
+            .and_then(|(map, paths)| map.entity(paths, prim_path))
+    });
+    let Some(entity) = entity else {
+        return;
+    };
+    let Ok(mut ec) = sync.commands.get_entity(entity) else {
+        return;
+    };
+    ec.insert(restored_transform);
+    match residual {
+        Some(affine) => {
+            ec.insert(usd_bevy::route::xform::UsdResidualAffine(affine));
+        }
+        None => {
+            ec.remove::<usd_bevy::route::xform::UsdResidualAffine>();
+        }
+    }
+    match full_local {
+        Some(affine) => {
+            ec.insert(usd_bevy::route::xform::UsdFullLocalAffine(affine));
+        }
+        None => {
+            ec.remove::<usd_bevy::route::xform::UsdFullLocalAffine>();
+        }
+    }
+    if resets {
+        ec.insert(usd_bevy::route::xform::UsdResetXformStack);
+    } else {
+        ec.remove::<usd_bevy::route::xform::UsdResetXformStack>();
+    }
+}
+
 pub(in crate::api::bridge) fn apply_editor_command(
     command: ViewportCommand,
     request_id: String,
@@ -28,6 +104,7 @@ pub(in crate::api::bridge) fn apply_editor_command(
     scene_cache_owner: Option<&SceneCacheOwnershipContext>,
     cache_warm: &ProjectCacheWarmQueue,
     selected_targets: &SelectedTargets,
+    mut transform_sync: EditorTransformSync<'_, '_, '_>,
 ) -> bool {
     let (command, request_id) = match super::super::bim::commands::try_apply_bim_command(
         command,
@@ -296,12 +373,27 @@ pub(in crate::api::bridge) fn apply_editor_command(
                 reject(outbox, request_id, "editor history is empty".to_owned());
                 return true;
             };
-            let result = match domain {
-                EditorHistoryDomain::Authoring => histories.authoring.undo(&stage.stage),
-                EditorHistoryDomain::Transform => histories.transforms.undo(&stage.stage),
-            };
+            let result =
+                match domain {
+                    EditorHistoryDomain::Authoring => {
+                        histories.authoring.undo(&stage.stage).map(|applied| {
+                            if applied {
+                                UndoRedoOutcome::AppliedAuthoring
+                            } else {
+                                UndoRedoOutcome::Empty
+                            }
+                        })
+                    }
+                    EditorHistoryDomain::Transform => histories
+                        .transforms
+                        .undo_prim(&stage.stage)
+                        .map(|prim| match prim {
+                            Some(prim_path) => UndoRedoOutcome::AppliedTransform(prim_path),
+                            None => UndoRedoOutcome::Empty,
+                        }),
+                };
             match result {
-                Ok(true) => {
+                Ok(UndoRedoOutcome::AppliedAuthoring) => {
                     histories.record_undo(domain);
                     emit_editor_completed(
                         outbox,
@@ -311,7 +403,20 @@ pub(in crate::api::bridge) fn apply_editor_command(
                         histories,
                     );
                 }
-                Ok(false) => reject(outbox, request_id, "editor history is empty".to_owned()),
+                Ok(UndoRedoOutcome::AppliedTransform(prim_path)) => {
+                    sync_restored_transform_to_entity(stage, &prim_path, &mut transform_sync);
+                    histories.record_undo(domain);
+                    emit_editor_completed(
+                        outbox,
+                        request_id,
+                        EditorOperation::Undo,
+                        Vec::new(),
+                        histories,
+                    );
+                }
+                Ok(UndoRedoOutcome::Empty) => {
+                    reject(outbox, request_id, "editor history is empty".to_owned())
+                }
                 Err(e) => {
                     histories.undo_domains.push(domain);
                     reject(outbox, request_id, e.to_string());
@@ -328,12 +433,27 @@ pub(in crate::api::bridge) fn apply_editor_command(
                 );
                 return true;
             };
-            let result = match domain {
-                EditorHistoryDomain::Authoring => histories.authoring.redo(&stage.stage),
-                EditorHistoryDomain::Transform => histories.transforms.redo(&stage.stage),
-            };
+            let result =
+                match domain {
+                    EditorHistoryDomain::Authoring => {
+                        histories.authoring.redo(&stage.stage).map(|applied| {
+                            if applied {
+                                UndoRedoOutcome::AppliedAuthoring
+                            } else {
+                                UndoRedoOutcome::Empty
+                            }
+                        })
+                    }
+                    EditorHistoryDomain::Transform => histories
+                        .transforms
+                        .redo_prim(&stage.stage)
+                        .map(|prim| match prim {
+                            Some(prim_path) => UndoRedoOutcome::AppliedTransform(prim_path),
+                            None => UndoRedoOutcome::Empty,
+                        }),
+                };
             match result {
-                Ok(true) => {
+                Ok(UndoRedoOutcome::AppliedAuthoring) => {
                     histories.record_redo(domain);
                     emit_editor_completed(
                         outbox,
@@ -343,7 +463,18 @@ pub(in crate::api::bridge) fn apply_editor_command(
                         histories,
                     );
                 }
-                Ok(false) => reject(
+                Ok(UndoRedoOutcome::AppliedTransform(prim_path)) => {
+                    sync_restored_transform_to_entity(stage, &prim_path, &mut transform_sync);
+                    histories.record_redo(domain);
+                    emit_editor_completed(
+                        outbox,
+                        request_id,
+                        EditorOperation::Redo,
+                        Vec::new(),
+                        histories,
+                    );
+                }
+                Ok(UndoRedoOutcome::Empty) => reject(
                     outbox,
                     request_id,
                     "editor redo history is empty".to_owned(),

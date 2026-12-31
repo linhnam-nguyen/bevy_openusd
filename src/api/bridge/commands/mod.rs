@@ -1,4 +1,4 @@
-use super::editor::apply_editor_command;
+use super::editor::{EditorTransformSync, apply_editor_command};
 use super::helpers::{
     emit_classification_field_catalogue, emit_presentation_changed, emit_snapshot,
     emit_viewer_settings_changed, reject_for_origin,
@@ -6,6 +6,7 @@ use super::helpers::{
 use crate::api::{
     ViewportCommandInbox, ViewportCommandWork, ViewportEventOutbox, ViewportTreeCommand,
 };
+use crate::bim::BimClassificationFieldCatalogueState;
 use crate::viewport::navigation::input::ViewerInteractionGate;
 use crate::viewport::navigation::interaction::{ControllerAuthority, requires_current_controller};
 use crate::viewport::rendering::residency::EditPayloadPins;
@@ -16,6 +17,7 @@ use bevy::prelude::*;
 use viewport_protocol::{PROTOCOL_VERSION, ViewportCommand};
 mod cadence;
 mod camera;
+pub(in crate::api::bridge) mod import_reposition;
 mod interaction;
 mod presentation;
 mod selection;
@@ -523,8 +525,18 @@ pub(super) fn apply_viewport_commands(
                 }
             }
         }
-        let (command, request_id) = match selection_dispatch::apply_selection_command(
+        let (command, request_id) = match import_reposition::try_apply_import_reposition_command(
             envelope.command,
+            request_id,
+            &origin,
+            &mut outbox,
+            &mut state,
+        ) {
+            Ok(()) => continue,
+            Err(unhandled) => unhandled,
+        };
+        let (command, request_id) = match selection_dispatch::apply_selection_command(
+            command,
             request_id,
             &origin,
             &mut outbox,
@@ -594,11 +606,19 @@ pub(super) fn apply_viewport_commands(
                 );
             }
             ViewportCommand::RequestBimClassificationFieldCatalogue { known_revision: _ } => {
-                emit_classification_field_catalogue(
-                    &mut outbox,
-                    request_id,
-                    state.bim_field_catalogue.as_deref(),
-                );
+                if state
+                    .bim_field_catalogue
+                    .as_deref()
+                    .is_some_and(BimClassificationFieldCatalogueState::is_ready)
+                {
+                    emit_classification_field_catalogue(
+                        &mut outbox,
+                        request_id,
+                        state.bim_field_catalogue.as_deref(),
+                    );
+                } else if let Some(pending) = state.pending_bim_catalogue.as_deref_mut() {
+                    pending.replace(request_id, origin, active_generation);
+                }
             }
             ViewportCommand::RequestSceneChildren { .. }
             | ViewportCommand::SearchScene { .. }
@@ -1097,6 +1117,13 @@ pub(super) fn apply_viewport_commands(
                     state.scene_cache_owner.as_deref(),
                     &state.cache_warm,
                     &state.selected_targets,
+                    EditorTransformSync {
+                        commands: &mut state.commands,
+                        scene_index: &state.scene_index,
+                        prim_entities: state.prim_entities.as_deref(),
+                        path_store: state.path_store.as_deref(),
+                        stage_time: state.stage_time.as_deref(),
+                    },
                 );
                 // Capture the post-command revision/Stage identity. This is a
                 // transient visual admission pin, never another USD writer.

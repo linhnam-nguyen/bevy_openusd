@@ -1,12 +1,18 @@
 //! Temporal domain mapping, reference identity verification, wrapper source
 //! resolution, and parent-stage timeline aggregation.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use openusd::{
-    sdf,
-    usd::{InitialLoadSet, Stage},
+    ar,
+    sdf::{self, FieldKey, LayerHandle},
+    usd::Stage,
     vt::Value,
 };
 use usd_project::{SceneId, SceneMember, SceneMemberId, SceneMemberTarget};
@@ -21,8 +27,241 @@ use crate::document::stages::metadata::{
 };
 use crate::project::models::wrapper::model_wrapper_path;
 use crate::project::scene::authoring::{
-    REFERENCES_FIELD, SCENE_ROOT_PRIM, read_scene_members, scene_member_path_for_stage, scene_path,
+    REFERENCES_FIELD, SCENE_ROOT_PRIM, open_root_layer_only_stage, read_scene_members,
+    scene_member_path_for_stage, scene_path, stage_root_layer_has_sublayers,
 };
+
+/// Read-only view of an already-loaded live stage used during save-time
+/// timeline recomputation so unchanged static child layers in memory can be
+/// qualified without re-parsing large child models from disk.
+pub(super) struct LoadedStageTimelineContext<'a> {
+    loaded_stage: &'a Stage,
+    live: Option<&'a usd_bevy::LiveStage>,
+    destination: &'a Path,
+    non_root_verified: Cell<Option<bool>>,
+}
+
+impl<'a> LoadedStageTimelineContext<'a> {
+    pub(super) fn new(
+        loaded_stage: &'a Stage,
+        live: Option<&'a usd_bevy::LiveStage>,
+        destination: &'a Path,
+        already_verified: bool,
+    ) -> Self {
+        Self {
+            loaded_stage,
+            live,
+            destination,
+            non_root_verified: Cell::new(already_verified.then_some(true)),
+        }
+    }
+
+    fn verify_non_root_clean(&self) -> bool {
+        if let Some(verified) = self.non_root_verified.get() {
+            return verified;
+        }
+        let verified = self.live.is_some_and(|live| {
+            live.opened_source_proof()
+                .and_then(|proof| proof.validate_non_root_and_bindings(self.destination))
+                .is_ok()
+        });
+        self.non_root_verified.set(Some(verified));
+        verified
+    }
+
+    /// Prove that `entry_path` and every transitive USD dependency layer it
+    /// references are already loaded in `self.loaded_stage`, clean (unmodified),
+    /// verified byte-for-byte against disk, and completely free of `timeSamples`,
+    /// `clips`, `clipSets`, and `spline` fields. Returns `Ok(Some(root_meta))`
+    /// only when all checks succeed; otherwise returns `Ok(None)` so callers fall
+    /// back conservatively to [`inspect_source_time_metadata`].
+    fn try_inspect_loaded_static_child(
+        &self,
+        entry_path: &Path,
+        root_meta: StageTimeMetadata,
+    ) -> Result<Option<StageTimeMetadata>> {
+        if !self.verify_non_root_clean() {
+            return Ok(None);
+        }
+        let Some(live) = self.live else {
+            return Ok(None);
+        };
+        let Some(sealed_files) = live.opened_source_files() else {
+            return Ok(None);
+        };
+        let Ok(entry_canonical) = fs::canonicalize(entry_path) else {
+            return Ok(None);
+        };
+        if !sealed_files.contains_key(&entry_canonical) {
+            return Ok(None);
+        }
+
+        let loaded_by_canonical = collect_loaded_layers_by_canonical_path(self.loaded_stage);
+        let Some(start_layer) = loaded_by_canonical.get(&entry_canonical).cloned() else {
+            return Ok(None);
+        };
+
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut queue: VecDeque<(PathBuf, LayerHandle)> = VecDeque::new();
+        queue.push_back((entry_canonical, start_layer));
+
+        const TIME_AND_DEP_FIELDS: [&str; 7] = [
+            FieldKey::TimeSamples.as_str(),
+            FieldKey::Clips.as_str(),
+            FieldKey::ClipSets.as_str(),
+            FieldKey::Spline.as_str(),
+            FieldKey::SubLayers.as_str(),
+            FieldKey::References.as_str(),
+            FieldKey::Payload.as_str(),
+        ];
+        const TIME_BITS: u32 = 0b000_1111;
+        const SUBLAYERS_BIT: u32 = 1 << 4;
+        const REFERENCES_BIT: u32 = 1 << 5;
+        const PAYLOAD_BIT: u32 = 1 << 6;
+
+        while let Some((canonical_path, handle)) = queue.pop_front() {
+            if !visited.insert(canonical_path.clone()) {
+                continue;
+            }
+            if handle.is_anonymous() || !sealed_files.contains_key(&canonical_path) {
+                return Ok(None);
+            }
+            if canonical_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("usdz"))
+            {
+                return Ok(None);
+            }
+            let Ok(guard) = handle.try_borrow() else {
+                return Ok(None);
+            };
+            if guard.is_dirty() {
+                return Ok(None);
+            }
+            let data = guard.data();
+            let mut dep_assets: Vec<String> = Vec::new();
+            for spec_path in data.spec_paths() {
+                let mask = data.field_mask(&spec_path, &TIME_AND_DEP_FIELDS);
+                if mask == 0 {
+                    continue;
+                }
+                if mask & TIME_BITS != 0 {
+                    return Ok(None);
+                }
+                if mask & SUBLAYERS_BIT != 0 {
+                    let Ok(Some(value)) = data.try_field(&spec_path, FieldKey::SubLayers.as_str())
+                    else {
+                        return Ok(None);
+                    };
+                    match value.as_ref() {
+                        Value::StringVec(items) => dep_assets.extend(items.iter().cloned()),
+                        Value::StringListOp(op) => dep_assets.extend(op.flatten()),
+                        Value::AssetPathVec(items) => {
+                            dep_assets.extend(items.iter().map(|item| item.as_str().to_owned()));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                if mask & REFERENCES_BIT != 0 {
+                    let Ok(Some(value)) = data.try_field(&spec_path, FieldKey::References.as_str())
+                    else {
+                        return Ok(None);
+                    };
+                    let Value::ReferenceListOp(op) = value.as_ref() else {
+                        return Ok(None);
+                    };
+                    for reference in op.flatten() {
+                        if !reference.asset_path.is_empty() {
+                            dep_assets.push(reference.asset_path);
+                        }
+                    }
+                }
+                if mask & PAYLOAD_BIT != 0 {
+                    let Ok(Some(value)) = data.try_field(&spec_path, FieldKey::Payload.as_str())
+                    else {
+                        return Ok(None);
+                    };
+                    match value.as_ref() {
+                        Value::PayloadListOp(op) => {
+                            for payload in op.flatten() {
+                                if !payload.asset_path.is_empty() {
+                                    dep_assets.push(payload.asset_path);
+                                }
+                            }
+                        }
+                        Value::Payload(payload) => {
+                            if !payload.asset_path.is_empty() {
+                                dep_assets.push(payload.asset_path.clone());
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            drop(guard);
+
+            let Some(anchor_dir) = canonical_path.parent() else {
+                return Ok(None);
+            };
+            for asset in dep_assets {
+                if ar::is_package_relative_path(&asset) {
+                    return Ok(None);
+                }
+                let raw_path = Path::new(&asset);
+                let resolved = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    anchor_dir.join(raw_path)
+                };
+                if !resolved.is_file() {
+                    return Ok(None);
+                }
+                let Ok(dep_canonical) = fs::canonicalize(&resolved) else {
+                    return Ok(None);
+                };
+                if dep_canonical
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("usdz"))
+                {
+                    return Ok(None);
+                }
+                let Some(dep_handle) = loaded_by_canonical.get(&dep_canonical).cloned() else {
+                    return Ok(None);
+                };
+                queue.push_back((dep_canonical, dep_handle));
+            }
+        }
+
+        Ok(Some(root_meta))
+    }
+}
+
+fn collect_loaded_layers_by_canonical_path(stage: &Stage) -> HashMap<PathBuf, LayerHandle> {
+    let mut map = HashMap::new();
+    let mut register = |handle: LayerHandle| {
+        if handle.is_anonymous() {
+            return;
+        }
+        let raw = handle
+            .resolved_path()
+            .unwrap_or_else(|| handle.identifier());
+        if let Ok(canonical) = fs::canonicalize(raw) {
+            map.entry(canonical).or_insert(handle);
+        }
+    };
+    register(stage.root_layer());
+    for id in stage.layer_stack() {
+        if let Ok(Some(handle)) = stage.layer(&id) {
+            register(handle);
+        }
+    }
+    for id in stage.layer_identifiers() {
+        if let Ok(Some(handle)) = stage.layer(&id) {
+            register(handle);
+        }
+    }
+    map
+}
 
 /// Map a child playback interval into a parent stage's time-code domain using
 /// OpenUSD's composed rate ratio (`parent_tcps / child_tcps`) and reference
@@ -86,9 +325,10 @@ pub(crate) fn map_child_domain_to_parent(
 /// generated range). Such intentional user bounds are never overwritten.
 pub(crate) fn has_intentional_authored_range(stage: &Stage) -> Result<bool> {
     if !stage.has_authored_time_code_range() {
-        return Ok(stage
-            .has_authored_stage_metadata(sdf::FieldKey::StartTimeCode.as_str())?
-            || stage.has_authored_stage_metadata(sdf::FieldKey::EndTimeCode.as_str())?);
+        return Ok(
+            stage.has_authored_stage_metadata(sdf::FieldKey::StartTimeCode.as_str())?
+                || stage.has_authored_stage_metadata(sdf::FieldKey::EndTimeCode.as_str())?,
+        );
     }
     let root = stage.prim(format!("/{SCENE_ROOT_PRIM}").as_str())?;
     let Some(Value::Dictionary(custom_data)) = root.metadata::<Value>("customData")? else {
@@ -190,7 +430,9 @@ pub(crate) fn inspect_root_layer_authored_samples(
 
 /// Return the positive playback span of directly authored root-layer
 /// `timeSamples`, if any.
-pub(crate) fn root_layer_authored_time_sample_range(stage: &Stage) -> Result<Option<TimeCodeRange>> {
+pub(crate) fn root_layer_authored_time_sample_range(
+    stage: &Stage,
+) -> Result<Option<TimeCodeRange>> {
     Ok(inspect_root_layer_authored_samples(stage)?.positive_span)
 }
 
@@ -320,6 +562,24 @@ pub(crate) fn recompute_scene_stage_timeline(
     members: &[SceneMember],
     overrides: &TimelineStageOverrides,
 ) -> Result<TimelineUpdateOutcome> {
+    recompute_scene_stage_timeline_with_loaded_stage(
+        stage,
+        project_root,
+        final_layer_path,
+        members,
+        overrides,
+        None,
+    )
+}
+
+pub(super) fn recompute_scene_stage_timeline_with_loaded_stage(
+    stage: &Stage,
+    project_root: &Path,
+    final_layer_path: &Path,
+    members: &[SceneMember],
+    overrides: &TimelineStageOverrides,
+    loaded: Option<&LoadedStageTimelineContext<'_>>,
+) -> Result<TimelineUpdateOutcome> {
     let intentional = has_intentional_authored_range(stage)?;
     let parent_meta = inspect_stage_time_metadata(stage, false)?;
     let parent_tcps = parent_meta.time_codes_per_second;
@@ -328,13 +588,14 @@ pub(crate) fn recompute_scene_stage_timeline(
         "parent Scene timeCodesPerSecond must be finite and positive (got {parent_tcps})"
     );
 
-    let aggregated = aggregate_member_domains(
+    let aggregated = aggregate_member_domains_with_loaded_stage(
         stage,
         project_root,
         final_layer_path,
         members,
         parent_tcps,
         overrides,
+        loaded,
         |member| {
             let staged = match member.target {
                 SceneMemberTarget::Scene(id) => overrides.scenes.get(&id),
@@ -362,14 +623,10 @@ pub(crate) fn recompute_scene_stage_timeline(
             // resolved by their authoring owner. Their asset paths are relative to
             // the final canonical destination, not the transaction directory.
             if staged.is_some() {
-                let child = Stage::builder()
-                    .load(InitialLoadSet::LoadNone)
-                    .open(child_path.to_string_lossy().as_ref())?;
+                let child = open_root_layer_only_stage(&child_path)?;
                 inspect_stage_time_metadata(&child, false)
             } else {
-                let child_stage = Stage::builder()
-                    .load(InitialLoadSet::LoadNone)
-                    .open(child_path.to_string_lossy().as_ref())?;
+                let child_stage = open_root_layer_only_stage(&child_path)?;
                 let child_root_prim = match member.target {
                     SceneMemberTarget::Scene(_) => SCENE_ROOT_PRIM,
                     SceneMemberTarget::Model(_) => MODEL_ROOT_PRIM,
@@ -384,7 +641,7 @@ pub(crate) fn recompute_scene_stage_timeline(
                         source_path.display()
                     );
                 }
-                inspect_source_time_metadata(&child_path)
+                inspect_child_layer_time_metadata(&child_stage, &child_path, loaded)
             }
             .with_context(|| {
                 format!(
@@ -402,6 +659,26 @@ pub(crate) fn recompute_scene_stage_timeline(
     apply_generated_timeline(stage, parent_tcps, aggregated)
 }
 
+fn inspect_child_layer_time_metadata(
+    child_root_stage: &Stage,
+    child_path: &Path,
+    loaded: Option<&LoadedStageTimelineContext<'_>>,
+) -> Result<StageTimeMetadata> {
+    if !stage_root_layer_has_sublayers(child_root_stage) {
+        let root_meta = inspect_stage_time_metadata(child_root_stage, false)?;
+        if root_meta.range.is_some() {
+            return Ok(root_meta);
+        }
+        if let Some(loaded_ctx) = loaded
+            && let Some(static_meta) =
+                loaded_ctx.try_inspect_loaded_static_child(child_path, root_meta)?
+        {
+            return Ok(static_meta);
+        }
+    }
+    inspect_source_time_metadata(child_path)
+}
+
 pub(super) fn aggregate_member_domains(
     stage: &Stage,
     project_root: &Path,
@@ -409,13 +686,40 @@ pub(super) fn aggregate_member_domains(
     members: &[SceneMember],
     parent_tcps: f64,
     overrides: &TimelineStageOverrides,
+    inspect: impl FnMut(&SceneMember) -> Result<StageTimeMetadata>,
+) -> Result<Option<TimeCodeRange>> {
+    aggregate_member_domains_with_loaded_stage(
+        stage,
+        project_root,
+        final_layer_path,
+        members,
+        parent_tcps,
+        overrides,
+        None,
+        inspect,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_member_domains_with_loaded_stage(
+    stage: &Stage,
+    project_root: &Path,
+    final_layer_path: &Path,
+    members: &[SceneMember],
+    parent_tcps: f64,
+    overrides: &TimelineStageOverrides,
+    loaded: Option<&LoadedStageTimelineContext<'_>>,
     mut inspect: impl FnMut(&SceneMember) -> Result<StageTimeMetadata>,
 ) -> Result<Option<TimeCodeRange>> {
     let mut aggregated = root_layer_authored_time_sample_range(stage)?;
     // An adopted Scene owns a source occurrence in addition to managed members.
-    if let Some(source) =
-        wrapper_source_domain(stage, final_layer_path, SCENE_ROOT_PRIM, parent_tcps)?
-    {
+    if let Some(source) = wrapper_source_domain(
+        stage,
+        final_layer_path,
+        SCENE_ROOT_PRIM,
+        parent_tcps,
+        loaded,
+    )? {
         aggregated = union_ranges(aggregated, source);
     }
     for member in members {
@@ -540,8 +844,8 @@ pub(super) fn apply_generated_timeline(
                     .is_some_and(|v| v == range.start)
                 && dictionary_f64(&custom_data, GENERATED_END_METADATA)
                     .is_some_and(|v| v == range.end);
-            let tcps_authored = stage
-                .has_authored_stage_metadata(sdf::FieldKey::TimeCodesPerSecond.as_str())?;
+            let tcps_authored =
+                stage.has_authored_stage_metadata(sdf::FieldKey::TimeCodesPerSecond.as_str())?;
             if same_range && markers_match && tcps_authored {
                 return Ok(TimelineUpdateOutcome::Unchanged(Some(range)));
             }
@@ -668,6 +972,7 @@ fn wrapper_source_domain(
     wrapper_path: &Path,
     root_prim_name: &str,
     parent_rate: f64,
+    loaded: Option<&LoadedStageTimelineContext<'_>>,
 ) -> Result<Option<Option<TimeCodeRange>>> {
     let Some(references) = wrapper_source_references(stage, root_prim_name)? else {
         return Ok(None);
@@ -679,8 +984,23 @@ fn wrapper_source_domain(
         .parent()
         .context("wrapper layer has no parent directory")?;
     let source_path = base.join(&reference.asset_path);
-    let source = inspect_source_time_metadata(&source_path)
-        .with_context(|| format!("inspect wrapper source {}", source_path.display()))?;
+    ensure!(
+        source_path.is_file(),
+        "inspect wrapper source {}: file does not exist",
+        source_path.display()
+    );
+    let source = if source_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("usdz"))
+    {
+        inspect_source_time_metadata(&source_path)
+    } else if let Some(loaded_ctx) = loaded {
+        let source_root_stage = open_root_layer_only_stage(&source_path)?;
+        inspect_child_layer_time_metadata(&source_root_stage, &source_path, Some(loaded_ctx))
+    } else {
+        inspect_source_time_metadata(&source_path)
+    }
+    .with_context(|| format!("inspect wrapper source {}", source_path.display()))?;
     let mut range = None;
     if let Some(source_range) = source.range.filter(|range| range.is_non_empty()) {
         for reference in references {

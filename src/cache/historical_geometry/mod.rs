@@ -6,6 +6,7 @@
 //! The scene overlay can hydrate that blob without opening another `LiveStage`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bevy::asset::{Assets, Handle};
 use bevy::mesh::{Mesh, Mesh3d};
@@ -40,7 +41,7 @@ pub(crate) struct HistoricalGeometryCache {
 #[derive(Debug, Default)]
 pub(crate) struct PreparedRenderPayloads {
     pub(crate) meshes: Vec<PreparedMeshBlob>,
-    pub(crate) runtime: PreparedRuntimePayloads,
+    pub(crate) runtime: Arc<PreparedRuntimePayloads>,
 }
 
 /// Attach persistent render-blob identities to the semantic snapshot's mesh

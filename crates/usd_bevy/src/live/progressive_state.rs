@@ -105,6 +105,7 @@ pub struct ProgressiveProjectionState {
     pub(super) resident_short_circuits: u64,
     pub(super) resident_validation_requested: bool,
     pub(super) resident_paths_changed: bool,
+    pub(super) resident_revision: u64,
 }
 
 impl ProgressiveProjectionState {
@@ -114,7 +115,10 @@ impl ProgressiveProjectionState {
         initial: Option<ProjectionBudget>,
     ) -> ProjectionBudget {
         if self.initial_generation
-            && matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting)
+            && matches!(
+                self.readiness,
+                ProjectionReadiness::Planning | ProjectionReadiness::Projecting
+            )
         {
             initial.unwrap_or(regular)
         } else {
@@ -123,25 +127,37 @@ impl ProgressiveProjectionState {
     }
 
     pub(crate) fn record_mesh_seed_hit(&mut self) {
-        if matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting) {
+        if matches!(
+            self.readiness,
+            ProjectionReadiness::Planning | ProjectionReadiness::Projecting
+        ) {
             self.mesh_seed_hits += 1;
         }
     }
 
     pub(crate) fn record_source_mesh_read(&mut self) {
-        if matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting) {
+        if matches!(
+            self.readiness,
+            ProjectionReadiness::Planning | ProjectionReadiness::Projecting
+        ) {
             self.source_mesh_reads += 1;
         }
     }
 
     pub(crate) fn record_source_mesh_cache_hit(&mut self) {
-        if matches!(self.readiness, ProjectionReadiness::Planning | ProjectionReadiness::Projecting) {
+        if matches!(
+            self.readiness,
+            ProjectionReadiness::Planning | ProjectionReadiness::Projecting
+        ) {
             self.source_mesh_cache_hits += 1;
         }
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+    pub fn resident_revision(&self) -> u64 {
+        self.resident_revision
     }
     pub fn session_id(&self) -> Option<u64> {
         self.session_id

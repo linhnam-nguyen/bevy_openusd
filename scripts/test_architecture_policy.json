@@ -24,6 +24,12 @@
       "target": "tests/integration/comparison_presentation.rs"
     },
     {
+      "owner_file": "src/app/hosts/native/windows_vulkan.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/app/native_vulkan_presentation_tests.rs"
+    },
+    {
       "owner_file": "src/viewport/presentation/lighting.rs",
       "module_path": "",
       "mod_name": "tests",
@@ -34,6 +40,12 @@
       "module_path": "",
       "mod_name": "tests",
       "target": "tests/unit/viewport/rendering/occlusion_tests.rs"
+    },
+    {
+      "owner_file": "src/viewport/navigation/import_reposition/mod.rs",
+      "module_path": "",
+      "mod_name": "tests",
+      "target": "tests/unit/viewport/navigation/import_reposition_tests.rs"
     },
     {
       "owner_file": "src/viewport/navigation/interaction/surface.rs",

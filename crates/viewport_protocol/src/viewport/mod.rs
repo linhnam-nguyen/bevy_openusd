@@ -43,6 +43,9 @@ pub use editor::{
     RuntimeMutationBatch,
 };
 pub use events::{ViewportEvent, ViewportEventEnvelope, ViewportWireMessage};
+pub use interaction::{
+    ImportRepositionPivotMode, ImportRepositionReadModel, ImportRepositionSubMode,
+};
 pub use read_models::{
     AssembledSelection, CameraOrientationReadModel, CameraProjectionMode, CameraSource, ColorRgb8,
     CurveTuning, DEFAULT_FEATURE_EDGE_CREASE_ANGLE_DEG, DEFAULT_GIZMO_SIZE_LEVEL, FocusMode,

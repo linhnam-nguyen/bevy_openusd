@@ -253,6 +253,38 @@ pub enum ViewportCommand {
         rotation: [f32; 4],
         scale: [f32; 3],
     },
+    /// Start a transient rigid repositioning session for an eligible Project
+    /// Scene imported member root (strictly guarded to Prim hierarchy mode).
+    BeginImportReposition {
+        target: SceneAnchor,
+    },
+    /// Update the active repositioning preview in display project units and
+    /// vertical-up yaw degrees without authoring USD until Apply.
+    SetImportRepositionTransform {
+        delta_project: [f64; 3],
+        rotation_z_deg: f64,
+    },
+    /// Switch the active repositioning pivot mode without moving geometry.
+    SetImportRepositionPivotMode {
+        mode: super::interaction::ImportRepositionPivotMode,
+    },
+    /// Switch the active repositioning pointer sub-mode (gizmo manipulation,
+    /// source vertex pivot pick, or target vertex snap).
+    SetImportRepositionSubMode {
+        sub_mode: super::interaction::ImportRepositionSubMode,
+    },
+    /// Toggle incremental snapping for the Move gizmo (`0.50 m` / `15°`).
+    SetImportRepositionSnapIncrements {
+        enabled: bool,
+    },
+    /// Preview restoring the verified original placement (or session start on
+    /// legacy imports lacking a verified baseline) without applying yet.
+    ResetImportReposition,
+    /// Commit the active repositioning preview in one atomic `f64` USD edit
+    /// (or close as a no-op if unchanged within physical tolerance).
+    ApplyImportReposition,
+    /// Discard the active repositioning preview and restore exact session start.
+    CancelImportReposition,
     LoadPayload {
         prim_path: String,
     },

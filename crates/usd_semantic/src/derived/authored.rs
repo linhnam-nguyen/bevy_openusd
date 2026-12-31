@@ -274,7 +274,7 @@ pub(super) fn property_name_from_path(path: &SdfPath) -> String {
         .unwrap_or_else(|| path.as_str().to_owned())
 }
 
-fn read_specifier(data: &dyn AbstractData, path: &SdfPath) -> Result<Option<String>> {
+pub(super) fn read_specifier(data: &dyn AbstractData, path: &SdfPath) -> Result<Option<String>> {
     let Some(value) = data
         .try_field(path, FieldKey::Specifier.as_str())
         .with_context(|| format!("reading specifier at '{}'", path.as_str()))?
@@ -289,7 +289,7 @@ fn read_specifier(data: &dyn AbstractData, path: &SdfPath) -> Result<Option<Stri
     })
 }
 
-fn read_token_or_string_field(
+pub(super) fn read_token_or_string_field(
     data: &dyn AbstractData,
     path: &SdfPath,
     field: &str,
@@ -305,7 +305,7 @@ fn read_token_or_string_field(
         .filter(|text| !text.is_empty()))
 }
 
-fn read_authored_prim_children(
+pub(super) fn read_authored_prim_children(
     data: &dyn AbstractData,
     path: &SdfPath,
     spec_kind: TechnicalSpecKind,
@@ -341,7 +341,7 @@ fn read_bool_field(data: &dyn AbstractData, path: &SdfPath, field: &str) -> Resu
     ))
 }
 
-fn extract_attribute_fields(
+pub(super) fn extract_attribute_fields(
     layer_id: &str,
     path: &SdfPath,
     attr_name: &str,

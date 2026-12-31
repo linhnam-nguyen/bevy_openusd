@@ -240,6 +240,7 @@ pub(crate) struct ViewportNavigationInput {
     travel_start: Option<Vec2>,
     travel_dragged: bool,
     tool_owns_pointer: bool,
+    allow_tool_navigation: bool,
     surface_pick: bool,
     tool_context: Option<GestureEdge>,
     tool_context_release: Option<GestureEdge>,
@@ -284,6 +285,7 @@ impl Default for ViewportNavigationInput {
             travel_start: None,
             travel_dragged: false,
             tool_owns_pointer: false,
+            allow_tool_navigation: false,
             surface_pick: false,
             tool_context: None,
             tool_context_release: None,
@@ -338,7 +340,7 @@ impl ViewportNavigationInput {
     }
 
     pub(crate) fn navigation_motion(&self) -> NavigationMotion {
-        if self.tool_owns_pointer
+        if !self.camera_navigation_admitted()
             || self
                 .held_gesture_id()
                 .is_some_and(|id| self.tool_gesture_id == Some(id))
@@ -351,6 +353,18 @@ impl ViewportNavigationInput {
 
     pub(crate) fn pick_admitted(&self) -> bool {
         !self.tool_owns_pointer || self.surface_pick
+    }
+
+    pub(crate) fn camera_navigation_admitted(&self) -> bool {
+        (!self.tool_owns_pointer || self.allow_tool_navigation) && !self.surface_pick
+    }
+
+    pub(crate) fn set_tool_navigation_allowed(&mut self, allowed: bool) {
+        self.allow_tool_navigation = allowed;
+    }
+
+    pub(crate) fn peek_ordered_edge(&self) -> Option<GestureEdge> {
+        self.primary_edges.front().copied()
     }
 
     /// An idle focus transfer preserves released gestures for resolution.
@@ -412,6 +426,9 @@ impl ViewportNavigationInput {
     }
 
     pub(crate) fn set_tool_ownership(&mut self, owned: bool) {
+        if !owned {
+            self.allow_tool_navigation = false;
+        }
         if self.tool_owns_pointer != owned {
             self.tool_owns_pointer = owned;
             // Per-frame legacy deltas are not authoritative ordered samples.
@@ -517,7 +534,7 @@ impl ViewportNavigationInput {
     /// A navigation sample is admitted only after all older transactions.
     pub(crate) fn authorize_navigation_head(&mut self, camera_free: bool) -> bool {
         if !self.navigation_at_head()
-            || self.tool_owns_pointer
+            || !self.camera_navigation_admitted()
             || self.has_selection_owner()
             || self.primary_edges_overflowed
         {

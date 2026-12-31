@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use openusd::{vt, sdf, vt::Value, usd::Stage};
+use openusd::{sdf, usd::Stage, vt, vt::Value};
 use usd_project::{
     ModelId, SceneCompositionGraph, SceneId, SceneMember, SceneMemberId, SceneMemberTarget,
 };
@@ -18,9 +18,10 @@ pub(crate) use super::members::display_name::{
 };
 pub(crate) use super::members::lifecycle::replace_scene_members_atomic;
 pub(crate) use reader::{
-    legacy_scene_member_path, member_custom_data, prepare_scene_for_direct_members,
-    read_scene_member, read_scene_members, read_scene_members_from_stage, scene_member_path, scene_member_path_for_stage,
-    validate_scene_file,
+    legacy_scene_member_path, member_custom_data, open_root_layer_only_stage,
+    open_root_layer_only_stage_from_bytes, prepare_scene_for_direct_members, read_scene_member,
+    read_scene_members, read_scene_members_from_stage, scene_member_path,
+    scene_member_path_for_stage, stage_root_layer_has_sublayers, validate_scene_file,
 };
 #[path = "publication.rs"]
 mod publication;

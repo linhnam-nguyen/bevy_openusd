@@ -20,7 +20,7 @@ pub(crate) use query::{
     SemanticQuery, SemanticQueryResult,
 };
 pub(crate) use state::SemanticSyncState;
-pub(crate) use sync::RuntimeDeliveryRuntime;
+pub(crate) use sync::{InitialSemanticWorker, RuntimeDeliveryRuntime};
 pub(crate) use sync::{
     SemanticSyncRuntimeResource, convert_semantic_sync_request, process_semantic_sync_requests,
 };

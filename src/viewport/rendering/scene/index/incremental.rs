@@ -138,6 +138,7 @@ impl SceneAnchorIndex {
                 display_name: addition.display_name.clone(),
                 visible: addition.visible,
                 has_children: false,
+                movable_import_root: false,
             });
             self.node_index_by_anchor
                 .insert(addition.anchor.clone(), index);

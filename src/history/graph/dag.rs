@@ -1,6 +1,8 @@
 //! Paginated commit-graph DAG query and synthetic working-tree row summary.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use project_protocol::{
@@ -19,6 +21,11 @@ use super::{
     CommitHistoryError, WorkingTreeInspection, check_cancelled, check_protocol_version,
     inspect_working_tree, map_project_read_error,
 };
+
+/// Maximum total authored USD bytes under an uncommitted (unborn-HEAD) project
+/// for which `commit_graph` computes an eager `Empty -> WorkingTree` summary.
+const MAX_EAGER_UNBORN_WORKING_TREE_USD_BYTES: u64 = 16 * 1024 * 1024;
+const LARGE_UNBORN_PROJECT_COMPARISON_REASON: &str = "Initial commit required before summarizing large uncommitted projects; open a comparison on demand.";
 
 /// Returns one paginated slice of a project's commit DAG plus the page-1
 /// synthetic working-tree summary.
@@ -254,6 +261,19 @@ fn build_working_tree_row(
                     reason: "Live authoring state is currently unavailable.".to_owned(),
                 },
             )
+        } else if head_commit_id.is_none()
+            && authored_usd_bytes_exceeds_limit(
+                ctx.project_root,
+                MAX_EAGER_UNBORN_WORKING_TREE_USD_BYTES,
+                ctx.cancelled,
+            )?
+        {
+            (
+                None,
+                ComparisonAvailability::Unavailable {
+                    reason: LARGE_UNBORN_PROJECT_COMPARISON_REASON.to_owned(),
+                },
+            )
         } else {
             let baseline = match head_commit_id {
                 Some(head) => RevisionComparisonTarget::Commit {
@@ -292,6 +312,66 @@ fn build_working_tree_row(
         comparison_summary,
         comparison_availability,
     })
+}
+
+fn authored_usd_bytes_exceeds_limit(
+    project_root: &Path,
+    max_bytes: u64,
+    cancelled: &AtomicBool,
+) -> Result<bool, CommitHistoryError> {
+    let mut pending_dirs = vec![project_root.to_path_buf()];
+    let mut total_bytes = 0_u64;
+
+    while let Some(dir) = pending_dirs.pop() {
+        check_cancelled(cancelled)?;
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                if name == ".git" || name == ".usdhub" {
+                    continue;
+                }
+                pending_dirs.push(entry.path());
+                continue;
+            }
+            if file_type.is_file() {
+                let path = entry.path();
+                if !is_authored_usd_path(&path) {
+                    continue;
+                }
+                if let Ok(metadata) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(metadata.len());
+                    if total_bytes > max_bytes {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+fn is_authored_usd_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("usd")
+                || ext.eq_ignore_ascii_case("usda")
+                || ext.eq_ignore_ascii_case("usdc")
+                || ext.eq_ignore_ascii_case("usdz")
+        })
 }
 
 fn normalize_page_size(requested: u32) -> u32 {

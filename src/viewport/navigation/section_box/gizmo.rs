@@ -86,6 +86,15 @@ pub(crate) fn sync_section_box_gizmo_target(
     gate: crate::viewport::navigation::input::ViewerInteractionGate,
     mut interaction: Option<ResMut<crate::viewport::navigation::interaction::InteractionState>>,
 ) {
+    if interaction
+        .as_deref()
+        .is_some_and(|interaction| interaction.import_reposition_active())
+    {
+        for (entity, ..) in &mut targets {
+            commands.entity(entity).despawn();
+        }
+        return;
+    }
     let crop_active = interaction
         .as_deref()
         .is_some_and(|interaction| interaction.crop_tool_active());

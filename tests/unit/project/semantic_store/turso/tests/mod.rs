@@ -1,5 +1,6 @@
 mod comparison_cache;
 mod derived_index;
+mod payload_codec;
 mod query;
 mod schema;
 mod snapshot;

@@ -1,13 +1,45 @@
 //! Stage-level metadata copied onto USDHub-owned composition wrappers.
 
-use std::{path::Path, sync::Arc};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use openusd::{
-    ar::DefaultResolver,
-    sdf,
-    usd::{InitialLoadSet, Stage},
-};
+use openusd::ar::DefaultResolver;
+use openusd::sdf;
+use openusd::usd::{InitialLoadSet, Stage};
+
+/// Returns whether a USD property name controls stage-level playback timing.
+pub(crate) fn is_stage_timeline_property(property: &str) -> bool {
+    matches!(
+        property,
+        "startTimeCode" | "endTimeCode" | "timeCodesPerSecond" | "framesPerSecond"
+    )
+}
+
+/// Returns whether any non-root layer in the stage's layer stack or layer set
+/// is dirty, failing closed as `true` if a layer cannot be inspected.
+pub(crate) fn stage_has_dirty_non_root_layers(stage: &Stage) -> bool {
+    let root_id = stage.root_layer().identifier().to_owned();
+    let mut seen = HashSet::new();
+    seen.insert(root_id);
+    for id in stage
+        .layer_stack()
+        .into_iter()
+        .chain(stage.layer_identifiers())
+    {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Ok(Some(handle)) = stage.layer(&id) else {
+            return true;
+        };
+        if handle.is_dirty().unwrap_or(true) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Effective playback range expressed in a stage's own time-code units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,10 +65,15 @@ impl TimeCodeRange {
     /// underflowed positive interval as a static stage.
     pub(crate) fn duration_seconds(self, rate: f64) -> Result<f64> {
         let range = Self::new(self.start, self.end)?;
-        ensure!(rate.is_finite() && rate > 0.0, "invalid playback time rate {rate}");
+        ensure!(
+            rate.is_finite() && rate > 0.0,
+            "invalid playback time rate {rate}"
+        );
         let duration = (range.end - range.start) / rate;
-        ensure!(duration.is_finite() && (!range.is_non_empty() || duration > 0.0),
-            "USD playback duration is not representable");
+        ensure!(
+            duration.is_finite() && (!range.is_non_empty() || duration > 0.0),
+            "USD playback duration is not representable"
+        );
         Ok(duration)
     }
 
@@ -69,46 +106,66 @@ pub(crate) fn inspect_stage_time_metadata(
     stage: &Stage,
     infer_from_samples: bool,
 ) -> Result<StageTimeMetadata> {
+    inspect_stage_time_metadata_with_sources(stage, infer_from_samples)
+        .map(|(metadata, _)| metadata)
+}
+
+/// Read the authored playback domain and timing rates from an open stage,
+/// returning the composed attribute paths with non-empty `timeSamples` when
+/// sample inference ran.
+pub(crate) fn inspect_stage_time_metadata_with_sources(
+    stage: &Stage,
+    infer_from_samples: bool,
+) -> Result<(StageTimeMetadata, Option<HashSet<String>>)> {
     let time_codes_per_second = stage.time_codes_per_second();
     ensure!(
         time_codes_per_second.is_finite() && time_codes_per_second > 0.0,
         "USD stage timeCodesPerSecond must be finite and positive (got {time_codes_per_second})"
     );
-    let frames_per_second = if stage
-        .has_authored_stage_metadata(sdf::FieldKey::FramesPerSecond.as_str())?
-    {
-        let fps = stage.frames_per_second();
-        ensure!(
-            fps.is_finite() && fps > 0.0,
-            "USD stage framesPerSecond must be finite and positive (got {fps})"
-        );
-        Some(fps)
-    } else {
-        None
-    };
+    let frames_per_second =
+        if stage.has_authored_stage_metadata(sdf::FieldKey::FramesPerSecond.as_str())? {
+            let fps = stage.frames_per_second();
+            ensure!(
+                fps.is_finite() && fps > 0.0,
+                "USD stage framesPerSecond must be finite and positive (got {fps})"
+            );
+            Some(fps)
+        } else {
+            None
+        };
 
     let has_start = stage.has_authored_stage_metadata(sdf::FieldKey::StartTimeCode.as_str())?;
     let has_end = stage.has_authored_stage_metadata(sdf::FieldKey::EndTimeCode.as_str())?;
-    ensure!(has_start == has_end, "partially authored USD playback range is unsupported");
-    let range = if stage.has_authored_time_code_range() {
-        Some(TimeCodeRange::new(
-            stage.start_time_code(),
-            stage.end_time_code(),
-        )?)
+    ensure!(
+        has_start == has_end,
+        "partially authored USD playback range is unsupported"
+    );
+    let (range, sampled_attributes) = if stage.has_authored_time_code_range() {
+        (
+            Some(TimeCodeRange::new(
+                stage.start_time_code(),
+                stage.end_time_code(),
+            )?),
+            None,
+        )
     } else if infer_from_samples {
-        infer_composed_time_sample_range(stage)?
+        let (range, sources) = infer_composed_time_sample_range_with_sources(stage)?;
+        (range, Some(sources))
     } else {
-        None
+        (None, None)
     };
 
     if let Some(range) = range {
         range.duration_seconds(time_codes_per_second)?;
     }
-    Ok(StageTimeMetadata {
-        range,
-        time_codes_per_second,
-        frames_per_second,
-    })
+    Ok((
+        StageTimeMetadata {
+            range,
+            time_codes_per_second,
+            frames_per_second,
+        },
+        sampled_attributes,
+    ))
 }
 
 /// Inspect a USD source file for its effective playback domain and timing rates.
@@ -120,9 +177,10 @@ pub(crate) fn inspect_source_time_metadata(source: &Path) -> Result<StageTimeMet
     let source_string = source
         .to_str()
         .context("USD source path must be valid UTF-8")?;
-    let resolver: Arc<dyn openusd::ar::Resolver> = Arc::new(DefaultResolver::with_search_paths([
-        source.parent().unwrap_or(Path::new(".")),
-    ]));
+    let resolver: Arc<dyn openusd::ar::Resolver> =
+        Arc::new(DefaultResolver::with_search_paths([source
+            .parent()
+            .unwrap_or(Path::new("."))]));
     let stage = crate::project::assets::closure::open_stage_with_resolver(
         source,
         Arc::clone(&resolver),
@@ -145,10 +203,7 @@ pub(crate) fn inspect_source_time_metadata(source: &Path) -> Result<StageTimeMet
 
 /// Apply inspected temporal metadata onto a wrapper stage without flattening
 /// or copying source opinions.
-pub(crate) fn apply_stage_time_metadata(
-    stage: &Stage,
-    metadata: StageTimeMetadata,
-) -> Result<()> {
+pub(crate) fn apply_stage_time_metadata(stage: &Stage, metadata: StageTimeMetadata) -> Result<()> {
     ensure!(
         metadata.time_codes_per_second.is_finite() && metadata.time_codes_per_second > 0.0,
         "wrapper timeCodesPerSecond must be finite and positive"
@@ -177,29 +232,46 @@ pub(crate) fn copy_source_time_metadata(source: &Path, wrapper: &Stage) -> Resul
     apply_stage_time_metadata(wrapper, metadata)
 }
 
-/// Conservatively derive a `[min, max]` time-code span from composed attribute
-/// time samples (including value clips) when a stage lacks an authored range.
+/// Conservatively derive a `[min, max]` time-code span and its contributing
+/// attribute paths from composed attribute time samples (including value clips)
+/// when a stage lacks an authored range.
 ///
-/// Returns `None` when no finite samples exist or all samples share one time
-/// code so static stages never receive a fabricated playback duration.
-pub(crate) fn infer_composed_time_sample_range(stage: &Stage) -> Result<Option<TimeCodeRange>> {
+/// Returns `None` for the range when no finite samples exist or all samples
+/// share one time code so static stages never receive a fabricated playback
+/// duration.
+fn infer_composed_time_sample_range_with_sources(
+    stage: &Stage,
+) -> Result<(Option<TimeCodeRange>, HashSet<String>)> {
+    let mut sampled_attributes = HashSet::new();
     let mut min_time = f64::INFINITY;
     let mut max_time = f64::NEG_INFINITY;
     let mut prim_paths = Vec::new();
-    stage.traverse(openusd::usd::PrimPredicate::default(), |path: &sdf::Path| {
-        prim_paths.push(path.clone());
-    }).context("traverse composed playback samples")?;
+    stage
+        .traverse(
+            openusd::usd::PrimPredicate::default(),
+            |path: &sdf::Path| {
+                prim_paths.push(path.clone());
+            },
+        )
+        .context("traverse composed playback samples")?;
     for prim_path in prim_paths {
-        let prim = stage.prim(prim_path.clone())
+        let prim = stage
+            .prim(prim_path.clone())
             .with_context(|| format!("inspect playback prim {prim_path}"))?;
-        let attributes = prim.attributes()
+        let attributes = prim
+            .attributes()
             .with_context(|| format!("inspect playback attributes on {prim_path}"))?;
         for attribute in attributes {
             let path = attribute.path().clone();
-            let Some(times) = stage.time_sample_times(path.clone())
-                .with_context(|| format!("inspect playback samples on {path}"))? else {
+            let Some(times) = stage
+                .time_sample_times(path.clone())
+                .with_context(|| format!("inspect playback samples on {path}"))?
+            else {
                 continue;
             };
+            if !times.is_empty() {
+                sampled_attributes.insert(path.as_str().to_owned());
+            }
             for time in times {
                 ensure!(time.is_finite(), "non-finite time sample on {path}");
                 min_time = min_time.min(time);
@@ -207,11 +279,12 @@ pub(crate) fn infer_composed_time_sample_range(stage: &Stage) -> Result<Option<T
             }
         }
     }
-    if min_time.is_finite() && max_time.is_finite() && max_time > min_time {
-        Ok(Some(TimeCodeRange::new(min_time, max_time)?))
+    let range = if min_time.is_finite() && max_time.is_finite() && max_time > min_time {
+        Some(TimeCodeRange::new(min_time, max_time)?)
     } else {
-        Ok(None)
-    }
+        None
+    };
+    Ok((range, sampled_attributes))
 }
 
 #[cfg(test)]

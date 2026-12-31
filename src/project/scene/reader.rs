@@ -1,7 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, io, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use openusd::{vt, sdf, vt::Value, usd::Stage};
+use openusd::{ar, sdf, usd::Stage, vt, vt::Value};
 use usd_project::{ModelId, SceneId, SceneMember, SceneMemberId, SceneMemberTarget};
 
 use super::{
@@ -10,13 +10,97 @@ use super::{
     SCENE_ROOT_PRIM, SCENE_SCHEMA_VERSION, SCHEMA_VERSION_METADATA,
 };
 
+struct NoExternalResolver;
+
+impl ar::Resolver for NoExternalResolver {
+    fn create_identifier(&self, asset_path: &str, _anchor: Option<&ar::ResolvedPath>) -> String {
+        asset_path.to_owned()
+    }
+
+    fn resolve(&self, _asset_path: &str) -> Option<ar::ResolvedPath> {
+        None
+    }
+
+    fn resolve_for_new_asset(&self, _asset_path: &str) -> Option<ar::ResolvedPath> {
+        None
+    }
+
+    fn open_asset(&self, _resolved_path: &ar::ResolvedPath) -> io::Result<Box<dyn ar::Asset>> {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "external layer resolution disabled for root-layer inspection",
+        ))
+    }
+}
+
+fn layer_has_sublayers(layer: &sdf::Layer) -> bool {
+    let value = match layer
+        .data()
+        .try_field(&sdf::Path::abs_root(), sdf::FieldKey::SubLayers.as_str())
+    {
+        Ok(Some(value)) => value,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    match value.as_ref() {
+        Value::StringVec(items) => !items.is_empty(),
+        Value::StringListOp(op) => !op.flatten().is_empty(),
+        Value::AssetPathVec(items) => !items.is_empty(),
+        _ => true,
+    }
+}
+
+/// Return whether the root layer of `stage` declares any `subLayers` (or
+/// conservatively `true` if the root layer cannot be borrowed or inspected).
+pub(crate) fn stage_root_layer_has_sublayers(stage: &Stage) -> bool {
+    let root = stage.root_layer();
+    let Ok(guard) = root.try_borrow() else {
+        return true;
+    };
+    layer_has_sublayers(&guard)
+}
+
+/// Open only the root layer of a USD file as a [`Stage`] without resolving or
+/// parsing any referenced child models/scenes. Falls back to [`Stage::open`]
+/// when the root layer declares `subLayers`.
+pub(crate) fn open_root_layer_only_stage(path: &Path) -> Result<Stage> {
+    let path_string = path.to_string_lossy().into_owned();
+    let layer = sdf::Layer::open(&path_string)
+        .with_context(|| format!("open root USD layer {}", path.display()))?;
+    if layer_has_sublayers(&layer) {
+        return Stage::open(&path_string)
+            .with_context(|| format!("open sublayered USD stage {}", path.display()));
+    }
+    Stage::builder()
+        .resolver(NoExternalResolver)
+        .open_layer(layer)
+        .with_context(|| format!("compose root-only USD stage {}", path.display()))
+}
+
+/// Decode in-memory root layer bytes as a root-only [`Stage`] without resolving
+/// external references. Returns `Ok(None)` when the layer declares `subLayers`.
+pub(crate) fn open_root_layer_only_stage_from_bytes(
+    tag: &str,
+    bytes: &[u8],
+) -> Result<Option<Stage>> {
+    let layer = sdf::Layer::from_bytes(tag, bytes.to_vec())
+        .with_context(|| format!("decode root USD layer bytes ({tag})"))?;
+    if layer_has_sublayers(&layer) {
+        return Ok(None);
+    }
+    let stage = Stage::builder()
+        .resolver(NoExternalResolver)
+        .open_layer(layer)
+        .with_context(|| format!("compose root-only USD stage from bytes ({tag})"))?;
+    Ok(Some(stage))
+}
+
 pub(crate) fn validate_scene_file(
     path: &Path,
     expected_scene_id: SceneId,
     expected_members: &[SceneMember],
 ) -> Result<()> {
-    let path_string = path.to_string_lossy().into_owned();
-    let stage = Stage::open(&path_string).context("reopen exported Project Scene layer")?;
+    let stage = open_root_layer_only_stage(path).context("reopen exported Project Scene layer")?;
     validate_scene_stage(&stage, expected_scene_id, expected_members)
 }
 
@@ -186,13 +270,16 @@ pub(crate) fn read_scene_members(
     path: &Path,
     expected_scene_id: SceneId,
 ) -> Result<Vec<SceneMember>> {
-    let path_string = path.to_string_lossy().into_owned();
-    let stage = Stage::open(&path_string).context("open Project Scene for read projection")?;
+    let stage =
+        open_root_layer_only_stage(path).context("open Project Scene for read projection")?;
     read_scene_members_from_stage(&stage, expected_scene_id)
 }
 
 /// Read placement records from the same immutable stage used for extraction.
-pub(crate) fn read_scene_members_from_stage(stage: &Stage, expected_scene_id: SceneId) -> Result<Vec<SceneMember>> {
+pub(crate) fn read_scene_members_from_stage(
+    stage: &Stage,
+    expected_scene_id: SceneId,
+) -> Result<Vec<SceneMember>> {
     validate_scene_stage(stage, expected_scene_id, &[])?;
     let Some(Value::Dictionary(root_data)) = stage
         .prim(format!("/{SCENE_ROOT_PRIM}").as_str())?

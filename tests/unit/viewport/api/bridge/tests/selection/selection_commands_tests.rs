@@ -514,6 +514,7 @@ fn classified_hierarchy_group_selection_round_trip_uses_monotonic_authoritative_
                 child_count: HierarchyChildCount::Known(*child_count),
                 authored_visible: *visible,
                 geometry_ref: None,
+                movable_import_root: false,
             }
         })
         .collect();

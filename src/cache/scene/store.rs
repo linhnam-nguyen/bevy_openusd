@@ -87,6 +87,15 @@ impl SceneCacheStore {
         scene_id: SceneId,
         config_hash: HashDigest,
     ) -> Result<u64> {
+        self.advance_generation_with_identity(scene_id, config_hash, None)
+    }
+
+    pub(crate) fn advance_generation_with_identity(
+        &self,
+        scene_id: SceneId,
+        config_hash: HashDigest,
+        precomputed: Option<&super::super::identity::CacheRevisionIdentity>,
+    ) -> Result<u64> {
         self.with_generation_lock(scene_id, || {
             let target = ProjectCacheTarget::Scene {
                 id: scene_id.to_string(),
@@ -121,12 +130,25 @@ impl SceneCacheStore {
                 .max(retired_floor)
                 .checked_add(1)
                 .context("Scene cache generation overflow")?;
-            let identity = super::super::identity::compute_scene_revision_identity(
-                self.layout.root(),
-                scene_id,
+            let expected_recipe = super::super::identity::projection_recipe_digest(
                 viewport_protocol::RuntimeProfile::NativeMedium,
                 config_hash,
             );
+            let expected_schema = super::super::identity::current_cache_schema_digest();
+            let matching_precomputed = precomputed.filter(|identity| {
+                identity.target == target
+                    && identity.projection_recipe_digest == expected_recipe
+                    && identity.schema_digest == expected_schema
+            });
+            let identity = match matching_precomputed {
+                Some(identity) => Ok(identity.clone()),
+                None => super::super::identity::compute_scene_revision_identity(
+                    self.layout.root(),
+                    scene_id,
+                    viewport_protocol::RuntimeProfile::NativeMedium,
+                    config_hash,
+                ),
+            };
             let mut intent = super::super::sync::PendingCacheIntent::new(
                 target,
                 generation,

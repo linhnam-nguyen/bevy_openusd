@@ -7,10 +7,11 @@
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result};
-use openusd::{vt, 
+use openusd::{
     pcp,
-    vt::Value,
     usd::{InitialLoadSet, PrimPredicate, Stage},
+    vt,
+    vt::Value,
 };
 use usd_project::{
     CompositionClassification, CompositionDiagnostic, CompositionInspection,

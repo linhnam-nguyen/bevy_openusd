@@ -1,6 +1,28 @@
 use super::*;
 use viewport_protocol::{SceneAnchor, SelectionReadModel, ViewportCommand};
 
+trait InteractionStateTestExt {
+    fn refresh(
+        &mut self,
+        stamp: InteractionStamp,
+        raw_hit: Option<&GeometricHit>,
+        resolved_hover: Option<&viewport_protocol::SceneAnchor>,
+        actions: ActionContext<'_>,
+    ) -> Option<InteractionReadModel>;
+}
+
+impl InteractionStateTestExt for InteractionState {
+    fn refresh(
+        &mut self,
+        stamp: InteractionStamp,
+        raw_hit: Option<&GeometricHit>,
+        resolved_hover: Option<&viewport_protocol::SceneAnchor>,
+        actions: ActionContext<'_>,
+    ) -> Option<InteractionReadModel> {
+        self.refresh_with_reposition(stamp, raw_hit, resolved_hover, None, None, None, actions)
+    }
+}
+
 fn stamp() -> InteractionStamp {
     InteractionStamp {
         stage_generation: 1,
@@ -29,6 +51,7 @@ fn actions(selection: &SelectionReadModel) -> ActionContext<'_> {
         contextual: false,
         surface_ready: false,
         alignment_active: false,
+        reposition_active: false,
         eligibility: super::super::actions::ScopeEligibility {
             context_target: true,
             context_visibility: true,
@@ -1315,4 +1338,100 @@ fn contextual_frame_and_section_for_unselected_neighbor_preserve_selection() {
         assert_eq!(selection.targets, vec![b.clone(), c.clone()]);
         assert_eq!(selection.primary.as_ref(), Some(&b));
     }
+}
+
+#[test]
+fn import_reposition_advertises_only_cancel_tool_and_rejects_finish_and_uncrop() {
+    let mut state = InteractionState::default();
+    let owner = SessionId::new("controller");
+    state.subscribe(Some(owner.clone()));
+    let selection = SelectionReadModel::default();
+    let input = ViewportNavigationInput::default();
+    let origin = CommandOrigin::Controller(owner.clone());
+    let current_stamp = stamp();
+
+    assert!(
+        state
+            .begin_import_reposition(
+                Some(&input),
+                &origin,
+                current_stamp.stage_generation,
+                current_stamp.stream_generation,
+            )
+            .is_some()
+    );
+    let active_ctx = ActionContext {
+        tool_active: true,
+        reposition_active: true,
+        crop: viewport_protocol::viewport::interaction::CropViewState {
+            pose: Some(viewport_protocol::viewport::interaction::CropBoxPose {
+                center: [0.0; 3],
+                half_extents: [1.0; 3],
+                rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            }),
+            ..Default::default()
+        },
+        ..actions(&selection)
+    };
+    let model = state
+        .refresh(current_stamp, None, None, active_ctx)
+        .expect("reposition interaction model");
+    let tool_token = model
+        .active_tool
+        .as_ref()
+        .expect("active reposition tool")
+        .token;
+
+    assert_eq!(
+        model.available_actions,
+        vec![InteractionActionId::CancelTool.stable_id().to_owned()],
+        "ImportReposition must advertise CancelTool only (never FinishTool or Uncrop)"
+    );
+
+    for forbidden in [InteractionActionId::FinishTool, InteractionActionId::Uncrop] {
+        let request = InteractionRequest::Invoke {
+            action_id: forbidden.stable_id().into(),
+            token: model.token,
+            stamp: current_stamp,
+            context_id: None,
+            tool_token: Some(tool_token),
+        };
+        assert!(
+            state
+                .invoke(Some(&owner), &request, current_stamp, active_ctx)
+                .is_err(),
+            "{forbidden:?} must be rejected while ImportReposition is active"
+        );
+    }
+
+    let cancel_request = InteractionRequest::Invoke {
+        action_id: InteractionActionId::CancelTool.stable_id().into(),
+        token: model.token,
+        stamp: current_stamp,
+        context_id: None,
+        tool_token: Some(tool_token),
+    };
+    assert!(matches!(
+        state
+            .invoke(Some(&owner), &cancel_request, current_stamp, active_ctx)
+            .expect("CancelTool resolves cleanly"),
+        ActionResolution::CancelTool
+    ));
+}
+
+#[test]
+fn import_reposition_aborted_drag_requests_gizmo_reset() {
+    let mut state = InteractionState::default();
+    let input = ViewportNavigationInput::default();
+    let origin = CommandOrigin::TrustedLocal;
+    assert!(
+        state
+            .begin_import_reposition(Some(&input), &origin, 1, 1)
+            .is_some()
+    );
+    assert!(!state.take_gizmo_reset());
+
+    state.request_gizmo_reset();
+    assert!(state.take_gizmo_reset());
+    assert!(!state.take_gizmo_reset());
 }

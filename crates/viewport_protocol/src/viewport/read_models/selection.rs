@@ -486,9 +486,11 @@ impl SelectionChunkAssembler {
                 }))
             }
             SelectionChunkKind::Delta => {
-                let revision = completed.revision.ok_or(ProtocolValidationError::InvalidInput {
-                    field: "selection.chunk.revision",
-                })?;
+                let revision = completed
+                    .revision
+                    .ok_or(ProtocolValidationError::InvalidInput {
+                        field: "selection.chunk.revision",
+                    })?;
                 Ok(Some(AssembledSelection::Delta {
                     revision,
                     added,

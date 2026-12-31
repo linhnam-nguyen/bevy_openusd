@@ -18,6 +18,8 @@ pub struct PrimNodeReadModel {
     pub display_name: Option<String>,
     pub visible: bool,
     pub has_children: bool,
+    #[serde(default)]
+    pub movable_import_root: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,8 @@ pub struct SceneSearchMatch {
     pub breadcrumb: String,
     pub visible: bool,
     pub has_children: bool,
+    #[serde(default)]
+    pub movable_import_root: bool,
     pub reveal_pages: Vec<ScenePageReference>,
 }
 

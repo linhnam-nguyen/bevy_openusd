@@ -1593,6 +1593,28 @@ struct ClipTriangleHit {
     face_normal: Option<Vec3>,
 }
 
+/// Returns `(distance, triangle_index, hit_world_point)` for the nearest mesh
+/// triangle whose ray hit satisfies `keeps_world_point`.
+pub(crate) fn nearest_unclipped_mesh_triangle(
+    ray: Ray3d,
+    mesh: &Mesh,
+    transform: &GlobalTransform,
+    cull_mode: Option<Face>,
+    keeps_world_point: impl Fn(Vec3) -> bool,
+) -> Option<(f32, usize, Vec3)> {
+    let hit = nearest_section_clip_triangle_with_derivatives(
+        ray,
+        mesh,
+        None,
+        transform,
+        cull_mode,
+        keeps_world_point,
+    )
+    .ok()??;
+    let world_point = ray.origin + ray.direction.as_vec3() * hit.distance;
+    Some((hit.distance, hit.canonical_triangle as usize, world_point))
+}
+
 fn nearest_section_clip_triangle(
     ray: Ray3d,
     mesh: &Mesh,

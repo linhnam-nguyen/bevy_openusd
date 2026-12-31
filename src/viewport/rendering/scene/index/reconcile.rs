@@ -244,11 +244,17 @@ impl SceneAnchorIndex {
             .projected_rows
             .saturating_add(row_count);
         if self.has_logical_authority() {
-            self.nodes = self.logical_records.iter().map(|record| {
-                record.to_prim_read_model(self.visibility_override(&record.anchor))
-            }).collect();
-            self.node_index_by_anchor = self.nodes.iter().enumerate()
-                .map(|(index, node)| (node.anchor.clone(), index)).collect();
+            self.nodes = self
+                .logical_records
+                .iter()
+                .map(|record| record.to_prim_read_model(self.visibility_override(&record.anchor)))
+                .collect();
+            self.node_index_by_anchor = self
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (node.anchor.clone(), index))
+                .collect();
             self.visual_unload_rows.clear();
             self.rebuild_logical_dense();
             return self.prim_projection();

@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 use tempfile::TempDir;
-use usd_project::{SceneId, SceneMember, SceneMemberId, SceneMemberTarget, ScenePlacementTransform};
+use usd_project::{
+    SceneId, SceneMember, SceneMemberId, SceneMemberTarget, ScenePlacementTransform,
+};
 use viewport_protocol::{
     HierarchyNodeId, HierarchySource, HierarchyVisibilityState, PROTOCOL_VERSION, SceneAnchor,
     ViewportCommand, ViewportCommandEnvelope, ViewportEvent,
@@ -61,7 +63,8 @@ def Xform "SceneRoot" {
     let records = build_logical_hierarchy_from_stage(&source, Some(&presentation))
         .expect("build logical hierarchy from stage");
 
-    let by_path: HashMap<&str, &LogicalPrimRecord> = records.records
+    let by_path: HashMap<&str, &LogicalPrimRecord> = records
+        .records
         .iter()
         .map(|record| (record.prim_path.as_str(), record))
         .collect();
@@ -75,10 +78,7 @@ def Xform "SceneRoot" {
     assert!(root.authored_visible);
 
     let pump = by_path["/SceneRoot/Wrapper/Pump"];
-    assert_eq!(
-        pump.parent,
-        Some(SceneAnchor::active_session("/SceneRoot"))
-    );
+    assert_eq!(pump.parent, Some(SceneAnchor::active_session("/SceneRoot")));
     assert_eq!(pump.display_name.as_deref(), Some("Main Pump"));
     assert_eq!(pump.type_name.as_deref(), Some("Mesh"));
     assert!(!pump.authored_visible);
@@ -112,7 +112,11 @@ def Xform "SceneRoot" {
             .iter()
             .any(|node| node.name == "Main Pump" && !node.visible)
     );
-    assert!(index.search_match_for_path("/SceneRoot/Wrapper/Pump").is_some());
+    assert!(
+        index
+            .search_match_for_path("/SceneRoot/Wrapper/Pump")
+            .is_some()
+    );
 }
 
 #[test]
@@ -267,8 +271,8 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
         openusd::vt::Value::Token(openusd::tf::Token::new("invisible")),
     )
     .unwrap();
-    let exported = usd_bevy::authoring::export_stage_string(&child_stage)
-        .expect("export child stage string");
+    let exported =
+        usd_bevy::authoring::export_stage_string(&child_stage).expect("export child stage string");
     std::fs::write(&child_path, exported).expect("write child scene");
 
     // Author parent Scene referencing the same child Scene twice under distinct member IDs.
@@ -286,9 +290,10 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
             transform: ScenePlacementTransform::IDENTITY,
         },
     ];
-    let parent_path =
-        crate::project::scene::authoring::author_scene_atomic_with_members(root, parent_id, &members)
-            .expect("author parent scene");
+    let parent_path = crate::project::scene::authoring::author_scene_atomic_with_members(
+        root, parent_id, &members,
+    )
+    .expect("author parent scene");
 
     let member_a_path = crate::project::scene::authoring::scene_member_path(member_a);
     let member_b_path = crate::project::scene::authoring::scene_member_path(member_b);
@@ -298,9 +303,13 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
     // the standalone child cache or from the other repeated occurrence.
     let parent_edit = usd_bevy::LiveStage::open_document(&parent_path).unwrap();
     usd_bevy::authoring::set_attribute(
-        &parent_edit.stage, &valve_a_path, "visibility", "token",
+        &parent_edit.stage,
+        &valve_a_path,
+        "visibility",
+        "token",
         openusd::vt::Value::Token(openusd::tf::Token::new("inherited")),
-    ).unwrap();
+    )
+    .unwrap();
     usd_bevy::authoring::save_stage_as(&parent_edit.stage, parent_path.to_str().unwrap()).unwrap();
     drop(parent_edit);
 
@@ -353,14 +362,17 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
             .expect("build composed logical hierarchy from cache");
 
     let parent_live = usd_bevy::LiveStage::open_document(&parent_path).unwrap();
-    let source_records = build_logical_hierarchy_from_stage(&parent_live.stage, Some(&presentation))
-        .expect("build composed logical hierarchy from source");
+    let source_records =
+        build_logical_hierarchy_from_stage(&parent_live.stage, Some(&presentation))
+            .expect("build composed logical hierarchy from source");
 
-    let cached_map: HashMap<&str, &LogicalPrimRecord> = cached_records.records
+    let cached_map: HashMap<&str, &LogicalPrimRecord> = cached_records
+        .records
         .iter()
         .map(|record| (record.prim_path.as_str(), record))
         .collect();
-    let source_map: HashMap<&str, &LogicalPrimRecord> = source_records.records
+    let source_map: HashMap<&str, &LogicalPrimRecord> = source_records
+        .records
         .iter()
         .map(|record| (record.prim_path.as_str(), record))
         .collect();
@@ -374,7 +386,10 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
         let source = source_map
             .get(path.as_str())
             .unwrap_or_else(|| panic!("missing source node {path}"));
-        assert_eq!(cached.display_name, source.display_name, "display_name for {path}");
+        assert_eq!(
+            cached.display_name, source.display_name,
+            "display_name for {path}"
+        );
         assert_eq!(
             cached.authored_visible, source.authored_visible,
             "authored_visible for {path}"
@@ -402,20 +417,34 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
 
     // Member rows are captured from this parent revision, so no child cache
     // lookup is necessary. A missing branch snapshot still remains Unknown.
-    let without_child_store = build_logical_hierarchy_from_cache(
-        &parent_activation, None, Some(&presentation),
-    ).unwrap();
+    let without_child_store =
+        build_logical_hierarchy_from_cache(&parent_activation, None, Some(&presentation)).unwrap();
     assert_eq!(cached_records, without_child_store);
     let mut incomplete = parent_activation.clone();
     let member = incomplete.index.entries.iter_mut().find(|entry| {
         matches!(&entry.kind, SceneCacheEntryKind::ChildScene { member_id, .. } if *member_id == member_a)
     }).unwrap();
     member.hierarchy.composed_descendants = None;
-    let incomplete_rows = build_logical_hierarchy_from_cache(&incomplete, None, Some(&presentation)).unwrap();
-    let member_row = incomplete_rows.records.iter().find(|record| record.prim_path == member_a_path).unwrap();
+    let incomplete_rows =
+        build_logical_hierarchy_from_cache(&incomplete, None, Some(&presentation)).unwrap();
+    let member_row = incomplete_rows
+        .records
+        .iter()
+        .find(|record| record.prim_path == member_a_path)
+        .unwrap();
     assert_eq!(member_row.child_count, HierarchyChildCount::Unknown);
-    assert!(!incomplete_rows.records.iter().any(|row| row.prim_path == valve_a_path));
-    assert!(incomplete_rows.records.iter().any(|row| row.prim_path == valve_b_path));
+    assert!(
+        !incomplete_rows
+            .records
+            .iter()
+            .any(|row| row.prim_path == valve_a_path)
+    );
+    assert!(
+        incomplete_rows
+            .records
+            .iter()
+            .any(|row| row.prim_path == valve_b_path)
+    );
 
     let mut unavailable = parent_activation.clone();
     let member = unavailable.index.entries.iter_mut().find(|entry| {
@@ -429,11 +458,22 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
         matches!(&entry.kind, SceneCacheEntryKind::ChildScene { member_id, .. } if *member_id == member_a)
     }).unwrap();
     let wrapper_path = format!("{member_a_path}/Wrapper");
-    let wrapper = member.hierarchy.composed_descendants.as_mut().unwrap().iter_mut()
-        .find(|row| row.prim_path == wrapper_path).unwrap();
+    let wrapper = member
+        .hierarchy
+        .composed_descendants
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row.prim_path == wrapper_path)
+        .unwrap();
     wrapper.metadata.child_count = HierarchyChildCount::Unknown;
-    let rows = build_logical_hierarchy_from_cache(&unresolved_wrapper, None, Some(&presentation)).unwrap();
-    let wrapper = rows.records.iter().find(|row| row.prim_path == wrapper_path).unwrap();
+    let rows =
+        build_logical_hierarchy_from_cache(&unresolved_wrapper, None, Some(&presentation)).unwrap();
+    let wrapper = rows
+        .records
+        .iter()
+        .find(|row| row.prim_path == wrapper_path)
+        .unwrap();
     assert_eq!(wrapper.child_count, HierarchyChildCount::Unknown);
     assert!(wrapper.has_children());
 
@@ -462,9 +502,8 @@ fn cache_and_source_hierarchy_match_for_nested_and_repeated_scene_members() {
     assert!(intents.contains(&(valve_entity, false)));
     index.evict_resident_entity(valve_entity);
     let re_admitted = world.spawn_empty().id();
-    let (intents, unmapped) = index.bind_resident_entities_to_logical([
-        (re_admitted, valve_a_path.clone(), false),
-    ]);
+    let (intents, unmapped) =
+        index.bind_resident_entities_to_logical([(re_admitted, valve_a_path.clone(), false)]);
     assert!(unmapped.is_empty());
     assert_eq!(intents, vec![(re_admitted, false)]);
     assert!(index.set_logical_subtree_visibility(&valve_a, true));
@@ -535,21 +574,34 @@ fn cache_index_and_logical_hierarchy_validators_reject_cycles_and_duplicates() {
         child_count: HierarchyChildCount::Known(0),
         authored_visible: true,
         geometry_ref: None,
+        movable_import_root: false,
     };
     assert!(validate_logical_hierarchy(&[duplicate.clone(), duplicate]).is_err());
 }
 
-fn fixture_candidate(records: Vec<LogicalPrimRecord>, canonical: bool) -> LogicalHierarchyCandidate {
-    let occurrences = records.iter().map(|record| {
-        (record.anchor.clone(), LogicalOccurrence {
-            parent: record.parent.clone(),
-            children_unknown: record.child_count == HierarchyChildCount::Unknown,
-            authored_visible: record.authored_visible,
+fn fixture_candidate(
+    records: Vec<LogicalPrimRecord>,
+    canonical: bool,
+) -> LogicalHierarchyCandidate {
+    let occurrences = records
+        .iter()
+        .map(|record| {
+            (
+                record.anchor.clone(),
+                LogicalOccurrence {
+                    parent: record.parent.clone(),
+                    children_unknown: record.child_count == HierarchyChildCount::Unknown,
+                    authored_visible: record.authored_visible,
+                },
+            )
         })
-    }).collect();
+        .collect();
     LogicalHierarchyCandidate {
         records,
-        forest: LogicalOccurrenceForest { occurrences, canonical },
+        forest: LogicalOccurrenceForest {
+            occurrences,
+            canonical,
+        },
     }
 }
 
@@ -571,7 +623,9 @@ fn logical_hierarchy_app() -> App {
     app.init_resource::<crate::viewport::rendering::sampling::DlssCapability>();
     app.init_resource::<crate::viewport::rendering::sampling::SamplingCoordinatorState>();
     app.init_resource::<crate::viewport::rendering::sampling::DlssCameraActivation>();
-    app.world_mut().resource_mut::<StageInfo>().activation_generation = 1;
+    app.world_mut()
+        .resource_mut::<StageInfo>()
+        .activation_generation = 1;
     app
 }
 
@@ -591,6 +645,7 @@ fn logical_selection_visibility_intents_apply_on_admission_and_survive_eviction(
             child_count: HierarchyChildCount::Known(1),
             authored_visible: true,
             geometry_ref: None,
+            movable_import_root: false,
         },
         LogicalPrimRecord {
             anchor: child_anchor.clone(),
@@ -602,6 +657,7 @@ fn logical_selection_visibility_intents_apply_on_admission_and_survive_eviction(
             child_count: HierarchyChildCount::Known(0),
             authored_visible: true,
             geometry_ref: None,
+            movable_import_root: false,
         },
     ];
 
@@ -660,12 +716,17 @@ fn logical_selection_visibility_intents_apply_on_admission_and_survive_eviction(
     // 2. Admit the ECS entity later -> recorded visibility intent and SelectedPrim apply automatically.
     let entity = app
         .world_mut()
-        .spawn((usd_bevy::UsdPrimRef::new("/World/Part"), Visibility::Visible))
+        .spawn((
+            usd_bevy::UsdPrimRef::new("/World/Part"),
+            Visibility::Visible,
+        ))
         .id();
     app.update();
 
     assert_eq!(
-        app.world().resource::<SceneAnchorIndex>().resolve(&child_anchor),
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .resolve(&child_anchor),
         Some(entity)
     );
     assert_eq!(app.world().resource::<SelectedPrim>().0, Some(entity));
@@ -712,7 +773,10 @@ fn logical_selection_visibility_intents_apply_on_admission_and_survive_eviction(
     // 4. Re-admit a new ECS entity for the same occurrence -> hidden intent re-applies.
     let re_admitted = app
         .world_mut()
-        .spawn((usd_bevy::UsdPrimRef::new("/World/Part"), Visibility::Visible))
+        .spawn((
+            usd_bevy::UsdPrimRef::new("/World/Part"),
+            Visibility::Visible,
+        ))
         .id();
     app.update();
     assert_eq!(
@@ -721,7 +785,6 @@ fn logical_selection_visibility_intents_apply_on_admission_and_survive_eviction(
     );
 }
 
-
 #[test]
 fn canonical_replacement_and_mutation_do_not_depend_on_residency() {
     let mut app = logical_hierarchy_app();
@@ -729,23 +792,40 @@ fn canonical_replacement_and_mutation_do_not_depend_on_residency() {
     let removed = SceneAnchor::active_session("/World/Removed");
     let part = SceneAnchor::active_session("/World/Part");
     let provisional = vec![LogicalPrimRecord {
-        anchor: root.clone(), parent: None, prim_path: root.prim_path.clone(),
-        label: "World".to_owned(), display_name: None, type_name: Some("Xform".to_owned()),
-        child_count: HierarchyChildCount::Unknown, authored_visible: true, geometry_ref: None,
+        anchor: root.clone(),
+        parent: None,
+        prim_path: root.prim_path.clone(),
+        label: "World".to_owned(),
+        display_name: None,
+        type_name: Some("Xform".to_owned()),
+        child_count: HierarchyChildCount::Unknown,
+        authored_visible: true,
+        geometry_ref: None,
+        movable_import_root: false,
     }];
-    let projection = app.world_mut().resource_mut::<SceneAnchorIndex>()
+    let projection = app
+        .world_mut()
+        .resource_mut::<SceneAnchorIndex>()
         .install_logical_hierarchy(fixture_candidate(provisional, false), 1);
     *app.world_mut().resource_mut::<CurrentHierarchyProjection>() = projection;
-    assert!(app.world_mut().resource_mut::<SceneAnchorIndex>()
-        .set_logical_subtree_visibility(&root, false));
+    assert!(
+        app.world_mut()
+            .resource_mut::<SceneAnchorIndex>()
+            .set_logical_subtree_visibility(&root, false)
+    );
 
-    let stage = usd_bevy::UsdSnippet::new(r#"#usda 1.0
+    let stage = usd_bevy::UsdSnippet::new(
+        r#"#usda 1.0
  def Xform "World" {
      def Xform "Part" {}
      def Xform "Removed" {}
  }
- "#).open_stage().unwrap();
-    app.world_mut().insert_non_send(usd_bevy::LiveStage::new(stage));
+ "#,
+    )
+    .open_stage()
+    .unwrap();
+    app.world_mut()
+        .insert_non_send(usd_bevy::LiveStage::new(stage));
     app.update();
     {
         let index = app.world().resource::<SceneAnchorIndex>();
@@ -754,11 +834,18 @@ fn canonical_replacement_and_mutation_do_not_depend_on_residency() {
         assert_eq!(index.visibility_override(&part), Some(false));
         assert_eq!(index.logical_visibility(&part), Some(false));
     }
-    app.world_mut().resource_mut::<SelectedTargets>().replace(
-        viewport_protocol::SelectionReadModel { targets: vec![removed.clone()], primary: Some(removed.clone()) }
-    ).unwrap();
-    assert!(app.world_mut().resource_mut::<SceneAnchorIndex>()
-        .set_logical_subtree_visibility(&removed, true));
+    app.world_mut()
+        .resource_mut::<SelectedTargets>()
+        .replace(viewport_protocol::SelectionReadModel {
+            targets: vec![removed.clone()],
+            primary: Some(removed.clone()),
+        })
+        .unwrap();
+    assert!(
+        app.world_mut()
+            .resource_mut::<SceneAnchorIndex>()
+            .set_logical_subtree_visibility(&removed, true)
+    );
     {
         let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
         assert!(usd_bevy::authoring::remove_prim(&live.stage, &removed.prim_path).unwrap());
@@ -774,7 +861,13 @@ fn canonical_replacement_and_mutation_do_not_depend_on_residency() {
         assert_eq!(index.visibility_override(&added), Some(false));
         assert!(index.resolve(&added).is_none());
     }
-    assert!(app.world().resource::<SelectedTargets>().0.targets.is_empty());
+    assert!(
+        app.world()
+            .resource::<SelectedTargets>()
+            .0
+            .targets
+            .is_empty()
+    );
     // Recreating the deleted textual path must not resurrect its newer show
     // scope; only the surviving ancestor's hide applies.
     {
@@ -782,13 +875,31 @@ fn canonical_replacement_and_mutation_do_not_depend_on_residency() {
         usd_bevy::authoring::define_prim(&live.stage, &removed.prim_path, "Xform").unwrap();
     }
     app.update();
-    assert_eq!(app.world().resource::<SceneAnchorIndex>().logical_visibility(&removed), Some(false));
-    let entity = app.world_mut().spawn((usd_bevy::UsdPrimRef::new("/World/Part/New"), Visibility::Visible)).id();
+    assert_eq!(
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .logical_visibility(&removed),
+        Some(false)
+    );
+    let entity = app
+        .world_mut()
+        .spawn((
+            usd_bevy::UsdPrimRef::new("/World/Part/New"),
+            Visibility::Visible,
+        ))
+        .id();
     app.update();
-    assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Hidden));
+    assert_eq!(
+        app.world().get::<Visibility>(entity),
+        Some(&Visibility::Hidden)
+    );
     app.world_mut().despawn(entity);
     app.update();
-    assert!(app.world().resource::<SceneAnchorIndex>().contains_logical_anchor(&added));
+    assert!(
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .contains_logical_anchor(&added)
+    );
 
     // Parent/child ordering survives subsequent canonical replacement.
     let mut index = app.world_mut().resource_mut::<SceneAnchorIndex>();
@@ -808,23 +919,36 @@ fn unresolved_and_failed_candidates_defer_intent_but_confirmed_deletion_clears_i
     let root = SceneAnchor::active_session("/World");
     let child = SceneAnchor::active_session("/World/Part");
     let root_record = LogicalPrimRecord {
-        anchor: root.clone(), parent: None, prim_path: root.prim_path.clone(),
-        label: "World".into(), display_name: None, type_name: Some("Xform".into()),
-        child_count: HierarchyChildCount::Known(1), authored_visible: true, geometry_ref: None,
+        anchor: root.clone(),
+        parent: None,
+        prim_path: root.prim_path.clone(),
+        label: "World".into(),
+        display_name: None,
+        type_name: Some("Xform".into()),
+        child_count: HierarchyChildCount::Known(1),
+        authored_visible: true,
+        geometry_ref: None,
+        movable_import_root: false,
     };
     let child_record = LogicalPrimRecord {
-        anchor: child.clone(), parent: Some(root.clone()), prim_path: child.prim_path.clone(),
-        label: "Part".into(), display_name: None, type_name: Some("Xform".into()),
-        child_count: HierarchyChildCount::Known(0), authored_visible: true, geometry_ref: None,
+        anchor: child.clone(),
+        parent: Some(root.clone()),
+        prim_path: child.prim_path.clone(),
+        label: "Part".into(),
+        display_name: None,
+        type_name: Some("Xform".into()),
+        child_count: HierarchyChildCount::Known(0),
+        authored_visible: true,
+        geometry_ref: None,
+        movable_import_root: false,
     };
     let complete = fixture_candidate(vec![root_record.clone(), child_record.clone()], true);
     index.install_logical_hierarchy(complete.clone(), 1);
     assert!(index.set_logical_subtree_visibility(&child, false));
     let mut world = World::new();
     let resident = world.spawn_empty().id();
-    let (intents, unmapped) = index.bind_resident_entities_to_logical([
-        (resident, child.prim_path.clone(), false),
-    ]);
+    let (intents, unmapped) =
+        index.bind_resident_entities_to_logical([(resident, child.prim_path.clone(), false)]);
     assert!(unmapped.is_empty());
     assert_eq!(intents, vec![(resident, false)]);
     assert_eq!(index.resolve(&child), Some(resident));
@@ -839,9 +963,8 @@ fn unresolved_and_failed_candidates_defer_intent_but_confirmed_deletion_clears_i
     assert!(!index.set_logical_subtree_visibility(&child, true));
     index.install_logical_hierarchy(complete.clone(), 1);
     assert_eq!(index.logical_visibility(&child), Some(false));
-    let (intents, unmapped) = index.bind_resident_entities_to_logical([
-        (resident, child.prim_path.clone(), false),
-    ]);
+    let (intents, unmapped) =
+        index.bind_resident_entities_to_logical([(resident, child.prim_path.clone(), false)]);
     assert!(unmapped.is_empty());
     assert_eq!(intents, vec![(resident, false)]);
     index.mark_logical_hierarchy_unavailable(1);

@@ -2428,3 +2428,259 @@ fn ancestor_recompute_and_repair_reject_indirect_missing_wrapper_source_and_reco
     assert!(service.inspect_timeline_repairs(project.id)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn save_scene_with_timelines_live_matches_full_recompute_across_static_animated_intentional_and_missing_source()
+-> Result<()> {
+    use crate::project::scene::timeline::{
+        LiveClosureVerification, TimelineStageOverrides, capture_canonical_file_digest,
+        recompute_scene_stage_timeline, save_scene_with_timelines_atomic_with_live,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let mut service = ProjectApplicationService::open(&dir.path().join("registry.json"))?;
+    let project = service.create_project(dir.path(), "LiveTimelineParity")?;
+    let project_root = dir.path().join("LiveTimelineParity");
+    let root = root_scene_id(&project_root)?;
+    let root_path = scene_path(&project_root, root);
+
+    // 1. Static composed model scene: live fast path preserves static (None) range identically.
+    let static_source = dir.path().join("static_box.usda");
+    fs::write(
+        &static_source,
+        r#"#usda 1.0
+(
+    defaultPrim = "StaticModel"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "StaticModel"
+{
+    def Cube "Body"
+    {
+        double size = 1.0
+    }
+}
+"#,
+    )?;
+    let prep_static = ProjectModelPreparationQueue::default();
+    let prep_static_result = prep_static.prepare("op-static".to_owned(), 1, static_source.clone());
+    assert!(
+        prep_static_result.inspection.is_ok(),
+        "static model preparation must succeed: {:?}",
+        prep_static_result.inspection
+    );
+    let static_import = service.publish_model(
+        &prep_static,
+        project.id,
+        ProjectWriteTarget::Scene(root),
+        &static_source,
+        "op-static".to_owned(),
+        1,
+        PlacementSpec::default(),
+    )?;
+
+    let live_static = LiveStage::open_document(&root_path)?;
+    let manifest_static = ManifestStore::read_validated(&project_root)?;
+    let preimage_static = capture_canonical_file_digest(&root_path)?;
+    let member_static_path = scene_member_path(static_import.placement_id.expect("placement id"));
+    let shifted = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(3.0, 0.0, 0.0)).to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live_static.stage, &member_static_path, &shifted)?;
+    save_scene_with_timelines_atomic_with_live(
+        &live_static,
+        &project_root,
+        manifest_static.raw(),
+        root,
+        &root_path,
+        preimage_static,
+        LiveClosureVerification::NonRootVerified,
+    )?;
+    let reopened_static = Stage::open(root_path.to_string_lossy().as_ref())?;
+    assert!(
+        !reopened_static.has_authored_time_code_range(),
+        "static composed model scene must remain static after live save"
+    );
+    let baseline_static = Stage::open(root_path.to_string_lossy().as_ref())?;
+    let members_static = crate::project::scene::authoring::read_scene_members(&root_path, root)?;
+    recompute_scene_stage_timeline(
+        &baseline_static,
+        &project_root,
+        &root_path,
+        &members_static,
+        &TimelineStageOverrides::default(),
+    )?;
+    assert_eq!(
+        reopened_static.has_authored_time_code_range(),
+        baseline_static.has_authored_time_code_range()
+    );
+
+    // 2. Externally modified non-root model gains unauthored timeSamples on disk AFTER LiveStage
+    //    opened: Unverified live save must detect non-root byte mismatch and fall back to disk
+    //    inspection, producing the exact animated range [0, 120].
+    let wrapper_path = model_wrapper_path(&project_root, static_import.model_id);
+    let wrapper_stage = Stage::open(wrapper_path.to_string_lossy().as_ref())?;
+    let wrapper_source_spec = wrapper_stage
+        .root_layer()
+        .prim(sdf::path("/ModelRoot/Source")?)?
+        .expect("model wrapper source spec");
+    let Some(Value::ReferenceListOp(wrapper_refs)) = wrapper_source_spec.field("references")?
+    else {
+        anyhow::bail!("missing model wrapper source reference");
+    };
+    let localized_static_source = wrapper_path
+        .parent()
+        .expect("wrapper parent")
+        .join(&wrapper_refs.iter().next().expect("ref").asset_path);
+    let original_static_source_bytes = fs::read(&localized_static_source)?;
+
+    let live_stale_non_root = LiveStage::open_document(&root_path)?;
+    // Mutate the referenced model source on disk to add timeSamples without authoring wrapper range.
+    fs::write(
+        &localized_static_source,
+        r#"#usda 1.0
+(
+    defaultPrim = "StaticModel"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "StaticModel"
+{
+    double3 xformOp:translate.timeSamples = {
+        0: (0, 0, 0),
+        120: (8, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    def Cube "Body"
+    {
+        double size = 1.0
+    }
+}
+"#,
+    )?;
+    let preimage_mutated = capture_canonical_file_digest(&root_path)?;
+    let shifted_2 = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(4.0, 0.0, 0.0)).to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(
+        &live_stale_non_root.stage,
+        &member_static_path,
+        &shifted_2,
+    )?;
+    save_scene_with_timelines_atomic_with_live(
+        &live_stale_non_root,
+        &project_root,
+        manifest_static.raw(),
+        root,
+        &root_path,
+        preimage_mutated,
+        LiveClosureVerification::Unverified,
+    )?;
+    let reopened_mutated = Stage::open(root_path.to_string_lossy().as_ref())?;
+    assert!(
+        reopened_mutated.has_authored_time_code_range(),
+        "external non-root timeSamples edit must trigger fallback timeline computation"
+    );
+    assert_eq!(reopened_mutated.start_time_code(), 0.0);
+    assert_eq!(reopened_mutated.end_time_code(), 120.0);
+    // Restore static model bytes for subsequent sub-scenarios.
+    fs::write(&localized_static_source, &original_static_source_bytes)?;
+
+    // 3. Animated child model with authored wrapper range [0, 240] updates parent timeline cleanly.
+    let anim_source = dir.path().join("animated_crane.usda");
+    write_animated_xform_usda(&anim_source, "Crane", 0.0, 240.0, 24.0, Some(24.0), 15.0)?;
+    let prep_anim = ProjectModelPreparationQueue::default();
+    let prep_anim_result = prep_anim.prepare("op-anim".to_owned(), 2, anim_source.clone());
+    assert!(
+        prep_anim_result.inspection.is_ok(),
+        "animated model preparation must succeed: {:?}",
+        prep_anim_result.inspection
+    );
+    let anim_import = service.publish_model(
+        &prep_anim,
+        project.id,
+        ProjectWriteTarget::Scene(root),
+        &anim_source,
+        "op-anim".to_owned(),
+        2,
+        PlacementSpec::default(),
+    )?;
+    let manifest_anim = ManifestStore::read_validated(&project_root)?;
+    let live_anim = LiveStage::open_document(&root_path)?;
+    let preimage_anim = capture_canonical_file_digest(&root_path)?;
+    let anim_member_path = scene_member_path(anim_import.placement_id.expect("anim placement id"));
+    usd_bevy::live::author_transform_matrix(&live_anim.stage, &anim_member_path, &shifted)?;
+    save_scene_with_timelines_atomic_with_live(
+        &live_anim,
+        &project_root,
+        manifest_anim.raw(),
+        root,
+        &root_path,
+        preimage_anim,
+        LiveClosureVerification::NonRootVerified,
+    )?;
+    let reopened_anim = Stage::open(root_path.to_string_lossy().as_ref())?;
+    assert!(reopened_anim.has_authored_time_code_range());
+    assert_eq!(reopened_anim.start_time_code(), 0.0);
+    assert_eq!(reopened_anim.end_time_code(), 240.0);
+
+    // 4. Intentional user range [10, 50] on parent scene is preserved unchanged on live save.
+    let live_intentional = LiveStage::open_document(&root_path)?;
+    live_intentional.stage.set_start_time_code(10.0)?;
+    live_intentional.stage.set_end_time_code(50.0)?;
+    let preimage_intentional = capture_canonical_file_digest(&root_path)?;
+    save_scene_with_timelines_atomic_with_live(
+        &live_intentional,
+        &project_root,
+        manifest_anim.raw(),
+        root,
+        &root_path,
+        preimage_intentional,
+        LiveClosureVerification::Unverified,
+    )?;
+    let reopened_intentional = Stage::open(root_path.to_string_lossy().as_ref())?;
+    assert_eq!(reopened_intentional.start_time_code(), 10.0);
+    assert_eq!(reopened_intentional.end_time_code(), 50.0);
+
+    // 5. Missing child wrapper source on disk fails cleanly with zero disk or in-memory mutation.
+    let canonical_before_missing = fs::read(&root_path)?;
+    let live_missing = LiveStage::open_document(&root_path)?;
+    // Clear intentional range in memory so save would have mutated edited_stage if not rolled back.
+    live_missing
+        .stage
+        .clear_stage_metadata(sdf::FieldKey::StartTimeCode.as_str())?;
+    live_missing
+        .stage
+        .clear_stage_metadata(sdf::FieldKey::EndTimeCode.as_str())?;
+    let in_memory_before = live_missing.stage.root_layer().export_to_string()?;
+    let preimage_missing = capture_canonical_file_digest(&root_path)?;
+    fs::remove_file(&localized_static_source)?;
+    assert!(
+        save_scene_with_timelines_atomic_with_live(
+            &live_missing,
+            &project_root,
+            manifest_anim.raw(),
+            root,
+            &root_path,
+            preimage_missing,
+            LiveClosureVerification::Unverified,
+        )
+        .is_err(),
+        "live save must reject missing child wrapper source on disk"
+    );
+    assert_eq!(
+        fs::read(&root_path)?,
+        canonical_before_missing,
+        "failed live save must leave canonical Scene file untouched on disk"
+    );
+    assert_eq!(
+        live_missing.stage.root_layer().export_to_string()?,
+        in_memory_before,
+        "failed live save must never mutate edited_stage in memory"
+    );
+    Ok(())
+}

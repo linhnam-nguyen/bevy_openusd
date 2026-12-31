@@ -3,7 +3,10 @@ use usd_bevy::LiveStage;
 use viewport_protocol::{PROTOCOL_VERSION, ViewportEvent, ViewportEventEnvelope};
 
 use super::ViewerSettingsState;
-use super::bim::properties_lifecycle::{PendingBimProperties, replay_pending_bim_properties};
+use super::bim::properties_lifecycle::{
+    PendingBimCatalogueRequests, PendingBimProperties, replay_pending_bim_catalogue,
+    replay_pending_bim_properties,
+};
 use super::commands::{
     apply_pending_renderer_cadence, apply_viewport_commands, reject_locked_viewport_commands,
 };
@@ -25,8 +28,9 @@ use crate::cache::historical_geometry::HistoricalGeometryCache;
 use crate::document::stages::recovery::worker::{RecoveryRuntime, drain_recovery_results};
 use crate::document::stages::recovery::{RecoveryCheckpointWork, RecoverySettings};
 use crate::semantic::viewport::{
-    RuntimeDeliveryRuntime, SemanticDiffState, SemanticSyncState, SemanticWorkingStore,
-    drain_runtime_delivery_results, flush_pending_runtime_delivery, synchronize_live_stage,
+    InitialSemanticWorker, RuntimeDeliveryRuntime, SemanticDiffState, SemanticSyncState,
+    SemanticWorkingStore, drain_runtime_delivery_results, flush_pending_runtime_delivery,
+    synchronize_live_stage,
 };
 use crate::viewport::rendering::scene::SelectedTargets;
 use crate::viewport::rendering::scene::{
@@ -57,12 +61,14 @@ impl Plugin for ViewportBridgePlugin {
             .init_resource::<crate::comparison::presentation::ComparisonPresentationState>()
             .init_resource::<ViewerSettingsState>()
             .init_resource::<SemanticWorkingStore>()
+            .init_resource::<InitialSemanticWorker>()
             .init_resource::<RuntimeDeliveryRuntime>()
             .insert_resource(product_stage_lifecycle_hooks())
             .init_resource::<SemanticSyncState>()
             .init_resource::<SemanticDiffState>()
             .init_resource::<SceneSearchRequests>()
             .init_resource::<PendingBimProperties>()
+            .init_resource::<PendingBimCatalogueRequests>()
             .init_resource::<EditorHistories>()
             .init_resource::<RuntimeMutationCoordinator>()
             .init_resource::<RecoverySettings>()
@@ -94,6 +100,7 @@ impl Plugin for ViewportBridgePlugin {
                 (
                     rehydrate_activation_presentation,
                     replay_pending_bim_properties,
+                    replay_pending_bim_catalogue,
                 )
                     .chain()
                     .after(crate::viewport::rendering::scene::index::refresh_scene_anchor_index)
@@ -108,6 +115,7 @@ impl Plugin for ViewportBridgePlugin {
                     drain_runtime_delivery_results,
                     synchronize_live_stage,
                     replay_pending_bim_properties,
+                    replay_pending_bim_catalogue,
                     refresh_active_hierarchy_projection
                         .before(crate::viewport::navigation::selection::select_point_click),
                     flush_pending_runtime_delivery,
@@ -236,6 +244,11 @@ pub(crate) fn product_stage_lifecycle_hooks() -> crate::viewport::stage::Product
 {
     crate::viewport::stage::ProductStageLifecycleHooks {
         on_reset_derived: |world, activation_generation| {
+            if let Some(worker) =
+                world.get_resource::<crate::semantic::viewport::InitialSemanticWorker>()
+            {
+                worker.cancel_active();
+            }
             if let Some(mut semantic) =
                 world.get_resource_mut::<crate::semantic::viewport::SemanticSyncState>()
             {
@@ -255,9 +268,19 @@ pub(crate) fn product_stage_lifecycle_hooks() -> crate::viewport::stage::Product
                 world.get_resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
             {
                 catalogue.clear();
+            }
+            if let Some(mut pending_catalogue) =
+                world.get_resource_mut::<PendingBimCatalogueRequests>()
+            {
+                pending_catalogue.clear();
             }
         },
         on_reset_source_derived: |world, activation_generation| {
+            if let Some(worker) =
+                world.get_resource::<crate::semantic::viewport::InitialSemanticWorker>()
+            {
+                worker.cancel_active();
+            }
             if let Some(mut semantic) =
                 world.get_resource_mut::<crate::semantic::viewport::SemanticSyncState>()
             {
@@ -277,6 +300,11 @@ pub(crate) fn product_stage_lifecycle_hooks() -> crate::viewport::stage::Product
                 world.get_resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
             {
                 catalogue.clear();
+            }
+            if let Some(mut pending_catalogue) =
+                world.get_resource_mut::<PendingBimCatalogueRequests>()
+            {
+                pending_catalogue.clear();
             }
         },
         is_semantic_ready: |world| {

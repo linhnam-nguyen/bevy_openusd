@@ -24,6 +24,17 @@ use crate::viewport::stage::{StageHandle, StageInfo};
 use bevy::ecs::system::SystemParam;
 
 #[derive(SystemParam)]
+pub(crate) struct SceneQueryToolParams<'w, 's> {
+    commands: Commands<'w, 's>,
+    interaction: Option<ResMut<'w, crate::viewport::navigation::interaction::InteractionState>>,
+    import_reposition:
+        Option<ResMut<'w, crate::viewport::navigation::import_reposition::ImportRepositionState>>,
+    input: Option<Res<'w, crate::viewport::navigation::input::ViewportNavigationInput>>,
+    section_box: Option<ResMut<'w, crate::viewport::navigation::section_box::SectionBoxState>>,
+    crop: Option<ResMut<'w, crate::viewport::navigation::section_box::crop::ViewportCrop>>,
+}
+
+#[derive(SystemParam)]
 pub(crate) struct SceneQuerySemanticParams<'w> {
     semantic: Option<Res<'w, crate::semantic::viewport::SemanticSyncState>>,
     semantic_diff: Option<Res<'w, crate::semantic::viewport::SemanticDiffState>>,
@@ -248,7 +259,7 @@ pub(crate) fn dispatch_scene_query_commands(
     mut outbox: ResMut<ViewportEventOutbox>,
     mut counters: Option<ResMut<RendererCounters>>,
     mut pending_bim_properties: Option<ResMut<PendingBimProperties>>,
-    interaction: Option<Res<crate::viewport::navigation::interaction::InteractionState>>,
+    mut tools: SceneQueryToolParams,
     authority: crate::viewport::navigation::interaction::ControllerAuthority,
 ) {
     let activation_generation = semantic_params
@@ -318,20 +329,38 @@ pub(crate) fn dispatch_scene_query_commands(
             );
             continue;
         }
-        if command_admission(
+        match command_admission(
             &envelope.command,
-            interaction
+            tools
+                .interaction
                 .as_ref()
                 .is_some_and(|state| state.owns_pointer()),
-        ) != CommandAdmission::Allow
-        {
-            reject_for_origin(
-                &mut outbox,
-                &origin,
-                request_id,
-                "Query command conflicts with exclusive viewport tool".to_owned(),
-            );
-            continue;
+        ) {
+            CommandAdmission::Allow => {}
+            CommandAdmission::CancelTool => {
+                crate::api::bridge::commands::import_reposition::cancel_active_import_reposition(
+                    tools.import_reposition.as_deref_mut(),
+                    tools.interaction.as_deref_mut(),
+                    tools.input.as_deref(),
+                    &mut tools.commands,
+                );
+                if let (Some(interaction), Some(section), Some(input)) = (
+                    tools.interaction.as_deref_mut(),
+                    tools.section_box.as_deref_mut(),
+                    tools.input.as_deref(),
+                ) {
+                    interaction.end_current_tool(true, section, tools.crop.as_deref_mut(), input);
+                }
+            }
+            CommandAdmission::Reject => {
+                reject_for_origin(
+                    &mut outbox,
+                    &origin,
+                    request_id,
+                    "Query command conflicts with exclusive viewport tool".to_owned(),
+                );
+                continue;
+            }
         }
         if let Some(candidate) = semantic_params.candidate.as_deref() {
             dispatch_candidate_query(

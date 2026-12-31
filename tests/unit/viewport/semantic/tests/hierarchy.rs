@@ -54,9 +54,7 @@ def Xform "World"
     app.insert_resource(crate::document::stages::recovery::RecoverySettings {
         project_root: temp_dir.path().to_path_buf(),
     });
-    app.insert_resource(
-        crate::cache::historical_geometry::HistoricalGeometryCache::default(),
-    );
+    app.insert_resource(crate::cache::historical_geometry::HistoricalGeometryCache::default());
     app.insert_resource(SemanticWorkingStore::default());
     app.insert_resource(SemanticSyncState::default());
     app.world_mut().insert_non_send(live);
@@ -156,9 +154,7 @@ def Xform "World"
     app.insert_resource(crate::document::stages::recovery::RecoverySettings {
         project_root: temp_dir.path().to_path_buf(),
     });
-    app.insert_resource(
-        crate::cache::historical_geometry::HistoricalGeometryCache::default(),
-    );
+    app.insert_resource(crate::cache::historical_geometry::HistoricalGeometryCache::default());
     app.insert_resource(SemanticWorkingStore::default());
     app.insert_resource(SemanticSyncState::default());
     app.world_mut().insert_non_send(live);
@@ -248,9 +244,7 @@ def Xform "World"
     app.insert_resource(crate::document::stages::recovery::RecoverySettings {
         project_root: temp_dir.path().to_path_buf(),
     });
-    app.insert_resource(
-        crate::cache::historical_geometry::HistoricalGeometryCache::default(),
-    );
+    app.insert_resource(crate::cache::historical_geometry::HistoricalGeometryCache::default());
     app.insert_resource(SemanticWorkingStore::default());
     app.insert_resource(SemanticSyncState::default());
     app.world_mut().insert_non_send(live);

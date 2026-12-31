@@ -95,6 +95,7 @@ mod tests {
                     display_name: None,
                     visible: true,
                     has_children: false,
+                    movable_import_root: false,
                 },
                 PrimNodeReadModel {
                     anchor: proxy_mesh.clone(),
@@ -103,6 +104,7 @@ mod tests {
                     display_name: None,
                     visible: true,
                     has_children: false,
+                    movable_import_root: false,
                 },
             ]));
 
@@ -154,6 +156,7 @@ mod tests {
                 display_name: None,
                 visible: true,
                 has_children: false,
+                movable_import_root: false,
             }]));
 
         for targets in [vec![missing.clone()], vec![semantic_wall, missing]] {

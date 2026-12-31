@@ -117,12 +117,7 @@ fn save_with_qualified_delta(
 ) -> Result<Option<SceneDeltaHint>> {
     let base = capture_scene_delta_base(project_root, scene_id, live);
     usd_bevy::authoring::save_stage_as(&live.stage, path.to_str().expect("utf8 path"))?;
-    Ok(complete_scene_delta_save(
-        project_root,
-        scene_id,
-        live,
-        base,
-    ))
+    Ok(complete_scene_delta_save(project_root, scene_id, live, base).delta_hint)
 }
 
 fn assert_equivalent_to_full_build(
@@ -1025,7 +1020,7 @@ fn removed_shared_material_subtree_cannot_reuse_old_consumer_payload() -> Result
     usd_bevy::authoring::remove_prim(&live.stage, "/SceneRoot/Looks/MatA")?;
     let base = capture_scene_delta_base(dir.path(), scene_id, &live);
     usd_bevy::authoring::save_stage_as(&live.stage, path.to_str().expect("utf8 path"))?;
-    let _hint = complete_scene_delta_save(dir.path(), scene_id, &live, base);
+    let _hint = complete_scene_delta_save(dir.path(), scene_id, &live, base).delta_hint;
     // Isolate structural classification even if composition changes already
     // made the production hint unavailable.
     let structural = SceneDeltaHint {
@@ -1081,7 +1076,7 @@ fn managed_timeline_save_qualifies_persisted_metadata_interval() -> Result<()> {
     );
     // The production helper is deliberately called only after canonical success.
     let hint = match result {
-        Ok(_) => complete_scene_delta_save(dir.path(), scene_id, &live, base),
+        Ok(_) => complete_scene_delta_save(dir.path(), scene_id, &live, base).delta_hint,
         Err(error) => {
             live.unfreeze_authoring();
             return Err(error);
@@ -1134,4 +1129,907 @@ fn incompatible_or_missing_interval_is_never_used_for_sparse_build() -> Result<(
         Some(FullRebuildReason::UnqualifiedChangeChain)
     );
     assert_equivalent_to_full_build(dir.path(), scene_id, b.generation, &index)
+}
+
+fn build_four_model_composed_scene_project(
+    prims_per_model: usize,
+) -> Result<(
+    tempfile::TempDir,
+    SceneId,
+    std::path::PathBuf,
+    Vec<SceneMember>,
+    Vec<std::path::PathBuf>,
+)> {
+    use crate::project::models::wrapper::model_wrapper_path;
+    use crate::project::storage::ProjectStorageLayout;
+    use usd_project::{ModelId, ModelManifestEntry, ModelSourceKind};
+
+    let dir = tempdir()?;
+    usd_git::Repository::init(dir.path())?;
+    let scene_id = SceneId::new_v4();
+    let mut model_entries = Vec::new();
+    let mut members = Vec::new();
+    let mut model_sources = Vec::new();
+
+    for index in 0..4 {
+        let model_id = ModelId::new_v4();
+        let key = StorageKey::new(format!("model-{index}")).expect("valid storage key");
+        model_entries.push(ModelManifestEntry {
+            id: model_id,
+            source_kind: ModelSourceKind::Usd,
+            storage_key: key,
+            display_name: format!("Model {index}"),
+            engineering_profile: None,
+            source_baseline: None,
+        });
+        members.push(SceneMember {
+            id: SceneMemberId::new_v4(),
+            target: SceneMemberTarget::Model(model_id),
+            name: Some(format!("Model {index}")),
+            transform: ScenePlacementTransform::identity(),
+        });
+    }
+
+    let manifest = ProjectManifestV1::new(
+        ProjectId::new_v4(),
+        "Four Model Parity Project",
+        ProjectRoot::Scene(scene_id),
+        vec![SceneManifestEntry {
+            id: scene_id,
+            storage_key: StorageKey::new("federated-scene").expect("valid storage key"),
+            display_name: "Federated Scene".to_owned(),
+        }],
+        model_entries,
+    );
+    ManifestStore::write_manifest_atomic(dir.path(), &manifest)?;
+    let layout = ProjectStorageLayout::new(dir.path());
+
+    for (index, model) in manifest.models.iter().enumerate() {
+        let source_dir = layout.canonical_model_import_dir(model.id);
+        fs::create_dir_all(&source_dir)?;
+        let source_path = source_dir.join("model.usda");
+        let mut usda = String::from(
+            "#usda 1.0\n(\n    defaultPrim = \"Root\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\ndef Xform \"Root\"\n{\n",
+        );
+        for p in 0..prims_per_model {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                usda,
+                "    def Cube \"Part_{index}_{p}\" {{\n        double size = 1\n        custom string bim:tag = \"M{index}-P{p}\"\n    }}"
+            );
+        }
+        usda.push_str("}\n");
+        fs::write(&source_path, usda)?;
+        model_sources.push(source_path.clone());
+
+        let wrapper_path = model_wrapper_path(dir.path(), model.id);
+        if let Some(parent) = wrapper_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let rel_source = crate::project::storage::authored_relative_project_asset_path(
+            dir.path(),
+            &wrapper_path,
+            &source_path,
+        )?;
+        let wrapper_usda = format!(
+            r#"#usda 1.0
+(
+    defaultPrim = "ModelRoot"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "ModelRoot" (
+    customData = {{
+        string "usdhub:modelId" = "{model_id}"
+        int "usdhub:schemaVersion" = 1
+    }}
+)
+{{
+    def Xform "Source" (
+        customData = {{
+            string "usdhub:hierarchyRole" = "transparentSource"
+        }}
+        prepend references = @{rel_source}@</Root>
+    )
+    {{
+    }}
+}}
+"#,
+            model_id = model.id
+        );
+        fs::write(&wrapper_path, wrapper_usda)?;
+    }
+
+    let scene_file = author_scene_atomic(dir.path(), scene_id)?;
+    replace_scene_members_atomic(&scene_file, dir.path(), scene_id, &members)?;
+    Ok((dir, scene_id, scene_file, members, model_sources))
+}
+
+#[test]
+fn sealed_delta_hint_and_save_avoid_full_reopen_and_match_open_document_identity() -> Result<()> {
+    use crate::cache::identity::scene_revision_identity_from_snapshot;
+
+    let (dir, scene_id, scene_file, members, model_sources) =
+        build_four_model_composed_scene_project(400)?;
+    let manifest = ManifestStore::read_validated(dir.path())?;
+    let member0_path = crate::project::scene::authoring::scene_member_path(members[0].id);
+
+    // Measure a single LiveStage::open_document baseline and capture ground-truth pre-save identity.
+    let open_started = std::time::Instant::now();
+    let live = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let open_elapsed = open_started.elapsed();
+    let ground_truth_pre = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &live,
+    )?;
+
+    // Author a transform edit on Member 0 (same operation as ApplyImportReposition).
+    let moved_1 = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(10.0, 2.0, -5.0))
+            .to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live.stage, &member0_path, &moved_1)?;
+
+    let preimage_1 = live
+        .canonical_root_baseline()
+        .expect("opened stage has canonical baseline")
+        .1;
+    let save_started = std::time::Instant::now();
+    let base_1 = capture_scene_delta_base(dir.path(), scene_id, &live);
+    let verification_1 = if base_1.is_some() {
+        crate::project::scene::timeline::LiveClosureVerification::NonRootVerified
+    } else {
+        crate::project::scene::timeline::LiveClosureVerification::Unverified
+    };
+    let _updated = crate::project::scene::timeline::save_scene_with_timelines_atomic_with_live(
+        &live,
+        dir.path(),
+        manifest.raw(),
+        scene_id,
+        &scene_file,
+        preimage_1,
+        verification_1,
+    )?;
+    let hint_1 = complete_scene_delta_save(dir.path(), scene_id, &live, base_1)
+        .delta_hint
+        .expect("transform save on 4-model composed scene must qualify delta hint");
+    let save_elapsed = save_started.elapsed();
+
+    // Ground-truth post-save identity via independent LiveStage::open_document.
+    let reopened_1 = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let ground_truth_post_1 = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &reopened_1,
+    )?;
+    assert_eq!(
+        hint_1.base_revision_identity,
+        Some(ground_truth_pre.digest()),
+        "fast delta base CacheRevisionIdentity must match LiveStage::open_document bit-for-bit"
+    );
+    assert_eq!(
+        hint_1.result_revision_identity,
+        Some(ground_truth_post_1.digest()),
+        "fast delta target CacheRevisionIdentity must match LiveStage::open_document bit-for-bit"
+    );
+    assert!(
+        save_elapsed < open_elapsed,
+        "saving a 4-model composed scene must avoid full re-parses (save={save_elapsed:?} must be < open={open_elapsed:?})"
+    );
+
+    // Consecutive save #2 on the SAME live stage must match ground-truth revision identity bit-for-bit.
+    let new_digest_1 = crate::project::scene::timeline::capture_canonical_file_digest(&scene_file)?;
+    live.record_canonical_root_baseline(fs::canonicalize(&scene_file)?, new_digest_1);
+    let moved_2 = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(-4.0, 7.5, 3.0)).to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live.stage, &member0_path, &moved_2)?;
+    let hint_2 = save_with_qualified_delta(dir.path(), scene_id, &scene_file, &live)?
+        .expect("consecutive save on 4-model scene must qualify");
+    let reopened_2 = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let ground_truth_post_2 = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &reopened_2,
+    )?;
+    assert_eq!(
+        hint_2.base_revision_identity, hint_1.result_revision_identity,
+        "consecutive save base must match previous save target bit-for-bit"
+    );
+    assert_eq!(
+        hint_2.result_revision_identity,
+        Some(ground_truth_post_2.digest()),
+        "consecutive save target must match LiveStage::open_document bit-for-bit"
+    );
+
+    // External root edit MUST invalidate capture_scene_delta_base.
+    let saved_root_bytes = fs::read(&scene_file)?;
+    let mut mutated_root = String::from_utf8(saved_root_bytes.clone())?;
+    mutated_root.push_str("\n# external root disk edit\n");
+    fs::write(&scene_file, &mutated_root)?;
+    let moved_root_check = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(9.0, 1.0, 1.0)).to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live.stage, &member0_path, &moved_root_check)?;
+    assert!(
+        capture_scene_delta_base(dir.path(), scene_id, &live).is_none(),
+        "external edit to the canonical root Scene file must invalidate capture_scene_delta_base"
+    );
+    fs::write(&scene_file, &saved_root_bytes)?;
+
+    // External non-root model edit MUST invalidate capture_scene_delta_base.
+    let original_model_bytes = fs::read(&model_sources[1])?;
+    let mut mutated_model = String::from_utf8(original_model_bytes.clone())?;
+    mutated_model.push_str("\n# external non-root disk edit\n");
+    fs::write(&model_sources[1], &mutated_model)?;
+    let moved_3 = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(1.0, 2.0, 3.0)).to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live.stage, &member0_path, &moved_3)?;
+    assert!(
+        capture_scene_delta_base(dir.path(), scene_id, &live).is_none(),
+        "external edit to a referenced non-root model must invalidate capture_scene_delta_base"
+    );
+
+    // Restore non-root model, capture base cleanly, then mutate non-root model BETWEEN capture and complete.
+    fs::write(&model_sources[1], &original_model_bytes)?;
+    let live_mid = usd_bevy::LiveStage::open_document(&scene_file)?;
+    usd_bevy::live::author_transform_matrix(&live_mid.stage, &member0_path, &moved_3)?;
+    let base_mid = capture_scene_delta_base(dir.path(), scene_id, &live_mid)
+        .expect("restored non-root model must qualify capture_scene_delta_base");
+    usd_bevy::authoring::save_stage_as(&live_mid.stage, scene_file.to_str().expect("utf8 path"))?;
+    fs::write(&model_sources[1], &mutated_model)?;
+    let mid_qualification =
+        complete_scene_delta_save(dir.path(), scene_id, &live_mid, Some(base_mid));
+    assert!(
+        mid_qualification.delta_hint.is_none(),
+        "external non-root edit between capture and complete must invalidate SceneDeltaHint"
+    );
+    assert!(
+        mid_qualification.precomputed_identities.is_empty(),
+        "external non-root edit between capture and complete must fail closed on precomputed identities"
+    );
+    assert!(
+        live_mid.persisted_source_root_bytes().is_none(),
+        "failed complete_scene_delta_save must clear persisted notice baseline"
+    );
+
+    // Variant-bearing scene parity: CacheRevisionIdentity must still match LiveStage::open_document bit-for-bit.
+    let variant_usda = r#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "SceneRoot" (
+    customData = {
+        string "usdhub:sceneId" = "__SCENE_ID__"
+        int "usdhub:schemaVersion" = 1
+    }
+)
+{
+    def Xform "VariantNode" (
+        variants = {
+            string lod = "high"
+        }
+        prepend variantSets = "lod"
+    )
+    {
+        custom string bim:fireRating = "60min"
+        variantSet "lod" = {
+            "high" {
+                def Cube "Box" { double size = 2 }
+            }
+            "low" {
+                def Cube "Box" { double size = 1 }
+            }
+        }
+    }
+}
+"#;
+    let (vdir, vscene_id, vpath) = init_managed_scene_project(variant_usda)?;
+    let vlive = usd_bevy::LiveStage::open_document(&vpath)?;
+    let v_pre = scene_revision_identity_from_snapshot(
+        vdir.path(),
+        vscene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &vlive,
+    )?;
+    usd_bevy::authoring::set_attribute(
+        &vlive.stage,
+        "/SceneRoot/VariantNode",
+        "bim:fireRating",
+        "string",
+        Value::String("120min".to_owned()),
+    )?;
+    let vhint = save_with_qualified_delta(vdir.path(), vscene_id, &vpath, &vlive)?
+        .expect("variant-bearing scene metadata edit must qualify");
+    let vreopened = usd_bevy::LiveStage::open_document(&vpath)?;
+    let v_post = scene_revision_identity_from_snapshot(
+        vdir.path(),
+        vscene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &vreopened,
+    )?;
+    assert_eq!(vhint.base_revision_identity, Some(v_pre.digest()));
+    assert_eq!(vhint.result_revision_identity, Some(v_post.digest()));
+    Ok(())
+}
+
+#[test]
+fn clearing_root_asset_attribute_invalidates_delta_hint_and_matches_reopened_identity() -> Result<()>
+{
+    use crate::cache::identity::scene_revision_identity_from_snapshot;
+
+    let asset_usda = r#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "SceneRoot" (
+    customData = {
+        string "usdhub:sceneId" = "__SCENE_ID__"
+        int "usdhub:schemaVersion" = 1
+    }
+)
+{
+    def Scope "Looks"
+    {
+        def Material "MatA"
+        {
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./tex.png@
+            }
+        }
+    }
+}
+"#;
+    let (dir, scene_id, path) = init_managed_scene_project(asset_usda)?;
+    let tex_path = path.parent().expect("scene parent dir").join("tex.png");
+    fs::write(&tex_path, b"fake-png-bytes")?;
+    let tex_canonical = fs::canonicalize(&tex_path)?;
+
+    let live = usd_bevy::LiveStage::open_document(&path)?;
+    assert!(
+        live.opened_source_files()
+            .is_some_and(|files| files.contains_key(&tex_canonical)),
+        "opened stage closure must include referenced root-layer asset file"
+    );
+    let pre_identity = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &live,
+    )?;
+
+    let cleared = usd_bevy::authoring::clear_attribute(
+        &live.stage,
+        "/SceneRoot/Looks/MatA/Shader",
+        "inputs:file",
+    )?;
+    assert!(
+        cleared,
+        "clearing existing root-layer asset attribute must report true"
+    );
+
+    assert!(
+        capture_scene_delta_base(dir.path(), scene_id, &live).is_none(),
+        "clearing an existing root-layer asset attribute must invalidate capture_scene_delta_base"
+    );
+    let hint = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?;
+    assert!(
+        hint.is_none(),
+        "clearing an existing root-layer asset attribute must fall back to full cache rebuild"
+    );
+    assert!(
+        live.persisted_source_root_bytes().is_none(),
+        "unqualified asset removal save must clear persisted notice baseline"
+    );
+
+    let reopened = usd_bevy::LiveStage::open_document(&path)?;
+    assert!(
+        reopened
+            .opened_source_files()
+            .is_some_and(|files| !files.contains_key(&tex_canonical)),
+        "reopened stage closure must drop the cleared asset file"
+    );
+    let reopened_identity = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &reopened,
+    )?;
+    assert_ne!(
+        reopened_identity.digest(),
+        pre_identity.digest(),
+        "reopened CacheRevisionIdentity must reflect dropped asset dependency"
+    );
+    Ok(())
+}
+
+#[test]
+fn editing_asset_time_samples_and_nested_asset_dictionary_invalidate_delta_hint() -> Result<()> {
+    use crate::cache::identity::scene_revision_identity_from_snapshot;
+
+    let time_samples_usda = r#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "SceneRoot" (
+    customData = {
+        string "usdhub:sceneId" = "__SCENE_ID__"
+        int "usdhub:schemaVersion" = 1
+    }
+)
+{
+    def Scope "Looks"
+    {
+        def Material "MatA"
+        {
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file.timeSamples = {
+                    0: @./frame0.png@,
+                }
+            }
+        }
+    }
+}
+"#;
+    let (dir, scene_id, path) = init_managed_scene_project(time_samples_usda)?;
+    let parent = path.parent().expect("scene parent dir");
+    let frame0 = parent.join("frame0.png");
+    let frame1 = parent.join("frame1.png");
+    fs::write(&frame0, b"frame-0")?;
+    fs::write(&frame1, b"frame-1")?;
+    let frame0_canonical = fs::canonicalize(&frame0)?;
+    let frame1_canonical = fs::canonicalize(&frame1)?;
+
+    let live = usd_bevy::LiveStage::open_document(&path)?;
+    assert!(
+        live.opened_source_files().is_some_and(|files| {
+            files.contains_key(&frame0_canonical) && !files.contains_key(&frame1_canonical)
+        }),
+        "opened stage closure must track initial timeSample asset"
+    );
+    let pre_identity = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &live,
+    )?;
+
+    let attr = live
+        .stage
+        .attribute(sdf::path("/SceneRoot/Looks/MatA/Shader.inputs:file")?)?;
+    attr.set_at(
+        Value::AssetPath(sdf::AssetPath::new("./frame1.png")),
+        TimeCode::new(10.0),
+    )?;
+
+    assert!(
+        capture_scene_delta_base(dir.path(), scene_id, &live).is_none(),
+        "editing an asset-typed timeSamples attribute must invalidate capture_scene_delta_base"
+    );
+    let hint = save_with_qualified_delta(dir.path(), scene_id, &path, &live)?;
+    assert!(
+        hint.is_none(),
+        "editing an asset-typed timeSamples attribute must fall back to full cache rebuild"
+    );
+    let reopened = usd_bevy::LiveStage::open_document(&path)?;
+    assert!(
+        reopened
+            .opened_source_files()
+            .is_some_and(|files| files.contains_key(&frame1_canonical)),
+        "reopened stage closure must include newly authored timeSample asset"
+    );
+    let reopened_identity = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        default_config_hash(),
+        &reopened,
+    )?;
+    assert_ne!(
+        reopened_identity.digest(),
+        pre_identity.digest(),
+        "reopened CacheRevisionIdentity must reflect newly authored timeSample asset"
+    );
+
+    // Nested Dictionary holding an AssetPath inside attribute customData:
+    // both removing a baseline nested asset and authoring a live nested asset
+    // must invalidate the fast delta hint.
+    let nested_dict_usda = r#"#usda 1.0
+(
+    defaultPrim = "SceneRoot"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "SceneRoot" (
+    customData = {
+        string "usdhub:sceneId" = "__SCENE_ID__"
+        int "usdhub:schemaVersion" = 1
+    }
+)
+{
+    def Scope "Looks"
+    {
+        def Material "MatA"
+        {
+            def Shader "Shader"
+            {
+                custom string custom:meta = "v1" (
+                    customData = {
+                        dictionary nested = {
+                            asset refTex = @./nested.png@
+                        }
+                    }
+                )
+                custom string custom:label = "plain"
+            }
+        }
+    }
+}
+"#;
+    let (ndir, nscene_id, npath) = init_managed_scene_project(nested_dict_usda)?;
+    let nparent = npath.parent().expect("scene parent dir");
+    let nested_tex = nparent.join("nested.png");
+    let added_tex = nparent.join("added.png");
+    fs::write(&nested_tex, b"nested-bytes")?;
+    fs::write(&added_tex, b"added-bytes")?;
+    let nested_canonical = fs::canonicalize(&nested_tex)?;
+    let added_canonical = fs::canonicalize(&added_tex)?;
+
+    let nlive = usd_bevy::LiveStage::open_document(&npath)?;
+    assert!(
+        nlive
+            .opened_source_files()
+            .is_some_and(|files| files.contains_key(&nested_canonical)),
+        "opened stage closure must discover nested dictionary AssetPath inside attribute customData"
+    );
+    assert!(
+        usd_bevy::authoring::clear_attribute(
+            &nlive.stage,
+            "/SceneRoot/Looks/MatA/Shader",
+            "custom:meta",
+        )?,
+        "clearing attribute with nested customData AssetPath must report true"
+    );
+    assert!(
+        capture_scene_delta_base(ndir.path(), nscene_id, &nlive).is_none(),
+        "clearing an attribute whose baseline customData held a nested AssetPath must invalidate delta base"
+    );
+    assert!(
+        save_with_qualified_delta(ndir.path(), nscene_id, &npath, &nlive)?.is_none(),
+        "saving cleared nested-asset attribute must fall back to full rebuild"
+    );
+
+    let nlive_add = usd_bevy::LiveStage::open_document(&npath)?;
+    assert!(
+        nlive_add
+            .opened_source_files()
+            .is_some_and(|files| !files.contains_key(&nested_canonical)),
+        "reopened stage must drop removed nested dictionary asset"
+    );
+    nlive_add
+        .stage
+        .attribute(sdf::path("/SceneRoot/Looks/MatA/Shader.custom:label")?)?
+        .update_metadata("customData", |_| {
+            let mut inner = openusd::vt::Dictionary::new();
+            inner.insert(
+                "addedTex".to_owned(),
+                Value::AssetPath(sdf::AssetPath::new("./added.png")),
+            );
+            let mut outer = openusd::vt::Dictionary::new();
+            outer.insert("nested".to_owned(), Value::Dictionary(inner));
+            Some(Value::Dictionary(outer))
+        })?;
+    assert!(
+        capture_scene_delta_base(ndir.path(), nscene_id, &nlive_add).is_none(),
+        "authoring a nested Dictionary AssetPath in attribute customData must invalidate delta base"
+    );
+    assert!(
+        save_with_qualified_delta(ndir.path(), nscene_id, &npath, &nlive_add)?.is_none(),
+        "saving newly authored nested-asset customData must fall back to full rebuild"
+    );
+    let nreopened = usd_bevy::LiveStage::open_document(&npath)?;
+    assert!(
+        nreopened
+            .opened_source_files()
+            .is_some_and(|files| files.contains_key(&added_canonical)),
+        "reopened stage must discover newly authored nested dictionary asset"
+    );
+    Ok(())
+}
+
+#[test]
+fn save_owner_document_avoids_double_reopen_during_cache_invalidation() -> Result<()> {
+    use crate::cache::ProjectCacheIdentity;
+    use crate::cache::changes::PrecomputedAdvanceIdentity;
+    use crate::cache::identity::scene_revision_identity_from_snapshot;
+    use crate::cache::sync::PendingIntentStore;
+
+    let (dir, scene_id, scene_file, members, model_sources) =
+        build_four_model_composed_scene_project(400)?;
+    assert_eq!(
+        scene_file,
+        dir.path().join("federated-scene.usda"),
+        "root-named scene layout must place the root scene directly at <project_root>/<storage_key>.usda"
+    );
+    let member0_path = crate::project::scene::authoring::scene_member_path(members[0].id);
+
+    let open_started = std::time::Instant::now();
+    let live = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let open_elapsed = open_started.elapsed();
+
+    let moved = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(15.0, -2.0, 7.0))
+            .to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live.stage, &member0_path, &moved)?;
+
+    let mut world = bevy::prelude::World::new();
+    world.insert_non_send(live);
+    world.insert_resource(crate::viewport::stage::StageHandle {
+        path: scene_file.clone(),
+        error: None,
+    });
+    world.insert_resource(crate::viewport::stage::SceneCacheOwnershipContext {
+        project_root: dir.path().to_path_buf(),
+        scene_id,
+        config_hash: default_config_hash(),
+    });
+
+    let warm_queue = crate::cache::warming::ProjectCacheWarmQueue::default();
+    warm_queue.shutdown_without_waiting();
+
+    let save_started = std::time::Instant::now();
+    crate::api::save_owner_document(&mut world, &warm_queue)?;
+    let save_elapsed = save_started.elapsed();
+
+    assert!(
+        save_elapsed < open_elapsed,
+        "managed Scene save + cache invalidation must avoid synchronous LiveStage::open_document (save={save_elapsed:?}, single_open={open_elapsed:?})"
+    );
+
+    // Independent ground-truth digests via LiveStage::open_document for BOTH Scene and ProjectRoot.
+    let config_hash = default_config_hash();
+    let reopened = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let expected_scene_identity = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        config_hash,
+        &reopened,
+    )?;
+    let expected_project_identity = ProjectCacheIdentity::for_project(
+        dir.path(),
+        ProjectCacheTarget::ProjectRoot,
+        RuntimeProfile::NativeMedium,
+        config_hash,
+    )?;
+    let expected_project_revision =
+        expected_project_identity.revision_digest_from_snapshot(dir.path(), Some(&reopened))?;
+
+    // Verify exact persisted pending/project.json, pending/scene_*.json, and Scene descriptor.json.
+    let pending = PendingIntentStore::new(dir.path());
+    let scene_target = ProjectCacheTarget::Scene {
+        id: scene_id.to_string(),
+    };
+    let project_intent = pending
+        .load_record(&ProjectCacheTarget::ProjectRoot)?
+        .expect("pending/project.json must be recorded after save");
+    assert_eq!(
+        project_intent.desired_source_hash,
+        Some(expected_project_identity.target_content_hash),
+        "pending/project.json desired_source_hash must match LiveStage::open_document bit-for-bit"
+    );
+    assert_eq!(
+        project_intent.desired_revision_identity,
+        Some(expected_project_revision),
+        "pending/project.json desired_revision_identity must match LiveStage::open_document bit-for-bit"
+    );
+
+    let scene_intent = pending
+        .load_record(&scene_target)?
+        .expect("pending/scene_*.json must be recorded after save");
+    assert_eq!(
+        scene_intent.desired_source_hash,
+        Some(expected_scene_identity.source_closure_digest),
+        "pending/scene_*.json desired_source_hash must match LiveStage::open_document bit-for-bit"
+    );
+    assert_eq!(
+        scene_intent.desired_revision_identity,
+        Some(expected_scene_identity.digest()),
+        "pending/scene_*.json desired_revision_identity must match LiveStage::open_document bit-for-bit"
+    );
+
+    let scene_store = SceneCacheStore::new(dir.path());
+    let invalidated_descriptor = scene_store
+        .load_descriptor(scene_id)?
+        .expect("descriptor.json must exist after save invalidation");
+    assert_eq!(invalidated_descriptor.generation, scene_intent.generation);
+    assert_eq!(invalidated_descriptor.state, SceneCacheState::Building);
+    assert_eq!(invalidated_descriptor.config_hash, config_hash);
+
+    // Building and publishing that exact generation must commit descriptor.json with the exact digest.
+    let mut ready_descriptor = invalidated_descriptor.clone();
+    ready_descriptor.state = SceneCacheState::Ready;
+    let _ = build_and_publish_managed_scene_cache_generation_with_delta(
+        dir.path(),
+        &ready_descriptor,
+        None,
+        &crate::cache::layer_mirror::active_binary_backing_qualification(),
+    )?
+    .expect("precomputed generation must match fresh open_document and commit cleanly");
+    let committed_descriptor = scene_store
+        .load_descriptor(scene_id)?
+        .expect("committed descriptor.json must exist");
+    assert_eq!(committed_descriptor.state, SceneCacheState::Ready);
+    assert_eq!(
+        committed_descriptor.revision_identity,
+        Some(expected_scene_identity.digest())
+    );
+    assert_eq!(
+        committed_descriptor.source_content_hash,
+        Some(expected_scene_identity.source_closure_digest)
+    );
+
+    // Precomputed Scene + ProjectRoot identities must ALSO be produced when delta_base is None.
+    let live_no_base = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let moved_no_base = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(-9.0, 4.0, 2.5)).to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live_no_base.stage, &member0_path, &moved_no_base)?;
+    usd_bevy::authoring::save_stage_as(
+        &live_no_base.stage,
+        scene_file.to_str().expect("utf8 path"),
+    )?;
+    let no_base_qualification =
+        complete_scene_delta_save(dir.path(), scene_id, &live_no_base, None);
+    assert!(
+        no_base_qualification.delta_hint.is_none(),
+        "delta_base == None must not fabricate a delta hint"
+    );
+    let reopened_no_base = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let expected_scene_no_base = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        config_hash,
+        &reopened_no_base,
+    )?;
+    let expected_project_no_base_id = ProjectCacheIdentity::for_project(
+        dir.path(),
+        ProjectCacheTarget::ProjectRoot,
+        RuntimeProfile::NativeMedium,
+        config_hash,
+    )?;
+    let expected_project_no_base_rev = expected_project_no_base_id
+        .revision_digest_from_snapshot(dir.path(), Some(&reopened_no_base))?;
+    assert_eq!(
+        no_base_qualification
+            .precomputed_identities
+            .get(&scene_target.key()),
+        Some(&PrecomputedAdvanceIdentity::Scene(
+            expected_scene_no_base.clone()
+        )),
+        "delta_base == None must still precompute exact Scene CacheRevisionIdentity"
+    );
+    assert_eq!(
+        no_base_qualification
+            .precomputed_identities
+            .get(&ProjectCacheTarget::ProjectRoot.key()),
+        Some(&PrecomputedAdvanceIdentity::Project {
+            config_hash,
+            target_content_hash: expected_project_no_base_id.target_content_hash,
+            revision_digest: expected_project_no_base_rev,
+        }),
+        "delta_base == None must still precompute exact ProjectRoot revision digest"
+    );
+
+    // Enqueueing with those precomputed identities updates pending/project.json and pending/scene_*.json.
+    let _ = warm_queue.enqueue_targets_for_mutation_with_hints_and_identities(
+        dir.path(),
+        vec![scene_target.clone(), ProjectCacheTarget::ProjectRoot],
+        std::collections::HashMap::new(),
+        no_base_qualification.precomputed_identities,
+    )?;
+    assert_eq!(
+        pending
+            .load_record(&scene_target)?
+            .expect("updated pending scene")
+            .desired_revision_identity,
+        Some(expected_scene_no_base.digest())
+    );
+    assert_eq!(
+        pending
+            .load_record(&ProjectCacheTarget::ProjectRoot)?
+            .expect("updated pending project")
+            .desired_revision_identity,
+        Some(expected_project_no_base_rev)
+    );
+
+    // Fail-closed: an external non-root model change forces empty precomputed_identities
+    // and safe fallback to LiveStage::open_document during enqueue.
+    let live_external = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let moved_ext = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(3.0, 6.0, -1.0)).to_cols_array(),
+    );
+    usd_bevy::live::author_transform_matrix(&live_external.stage, &member0_path, &moved_ext)?;
+    usd_bevy::authoring::save_stage_as(
+        &live_external.stage,
+        scene_file.to_str().expect("utf8 path"),
+    )?;
+    let mut mutated_model = fs::read_to_string(&model_sources[0])?;
+    mutated_model.push_str("\n# external non-root edit before qualification\n");
+    fs::write(&model_sources[0], mutated_model)?;
+
+    let failed_qualification =
+        complete_scene_delta_save(dir.path(), scene_id, &live_external, None);
+    assert!(
+        failed_qualification.precomputed_identities.is_empty(),
+        "external non-root change must fail closed to empty precomputed_identities"
+    );
+    let _ = warm_queue.enqueue_targets_for_mutation_with_hints_and_identities(
+        dir.path(),
+        vec![scene_target.clone(), ProjectCacheTarget::ProjectRoot],
+        std::collections::HashMap::new(),
+        failed_qualification.precomputed_identities,
+    )?;
+    let reopened_ext = usd_bevy::LiveStage::open_document(&scene_file)?;
+    let expected_scene_ext = scene_revision_identity_from_snapshot(
+        dir.path(),
+        scene_id,
+        RuntimeProfile::NativeMedium,
+        config_hash,
+        &reopened_ext,
+    )?;
+    let expected_project_ext = ProjectCacheIdentity::for_project(
+        dir.path(),
+        ProjectCacheTarget::ProjectRoot,
+        RuntimeProfile::NativeMedium,
+        config_hash,
+    )?
+    .revision_digest_from_snapshot(dir.path(), Some(&reopened_ext))?;
+    assert_eq!(
+        pending
+            .load_record(&scene_target)?
+            .expect("fallback pending scene")
+            .desired_revision_identity,
+        Some(expected_scene_ext.digest()),
+        "fail-closed fallback must recompute exact Scene digest via open_document"
+    );
+    assert_eq!(
+        pending
+            .load_record(&ProjectCacheTarget::ProjectRoot)?
+            .expect("fallback pending project")
+            .desired_revision_identity,
+        Some(expected_project_ext),
+        "fail-closed fallback must recompute exact ProjectRoot digest via open_document"
+    );
+    Ok(())
 }

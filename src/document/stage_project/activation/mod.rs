@@ -350,6 +350,7 @@ fn resolve_project_activation_with_cache(
 
 // Only activation-triggered recovery is deferred; existing independent cache
 // jobs continue to follow their own scheduling and retention rules.
+#[allow(clippy::too_many_arguments)]
 fn recover_cache_after_projection(
     runtime: bevy::prelude::Res<ProjectStageActivationRuntime>,
     stage: Option<bevy::prelude::NonSend<usd_bevy::LiveStage>>,
@@ -358,6 +359,8 @@ fn recover_cache_after_projection(
     owner: Option<bevy::prelude::Res<crate::viewport::stage::SceneCacheOwnershipContext>>,
     presentation: Option<bevy::prelude::Res<crate::viewport::stage::SceneCachePresentation>>,
     input_lock: Option<bevy::prelude::Res<crate::viewport::stage::StageActivationInputLock>>,
+    semantic_sync: Option<bevy::prelude::Res<crate::semantic::viewport::SemanticSyncState>>,
+    initial_worker: Option<bevy::prelude::Res<crate::semantic::viewport::InitialSemanticWorker>>,
     mut observed: bevy::prelude::Local<Option<(u64, u64)>>,
 ) {
     let (Some(stage), Some(info), Some(projection), Some(owner)) = (stage, info, projection, owner)
@@ -372,6 +375,14 @@ fn recover_cache_after_projection(
         || !projection.native_instance_dependencies_ready()
         || info.initial_gpu_projection.as_ref().is_some_and(|status| {
             !matches!(status, viewport_protocol::InitialGpuProjection::Complete)
+        })
+        || semantic_sync.as_deref().is_some_and(|state| {
+            state.is_background_initial_semantic_busy(
+                identity.0,
+                identity.1,
+                &stage,
+                initial_worker.is_some(),
+            )
         })
     {
         return;

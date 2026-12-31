@@ -229,6 +229,7 @@ fn lazy_scene_queries_round_trip_with_request_correlation() {
         display_name: Some("Door".to_owned()),
         visible: true,
         has_children: false,
+        movable_import_root: false,
     };
     let event = ServerEventEnvelope::for_request(
         SessionId::new("session-1"),
@@ -245,6 +246,7 @@ fn lazy_scene_queries_round_trip_with_request_correlation() {
                 breadcrumb: node.anchor.prim_path.clone(),
                 visible: node.visible,
                 has_children: node.has_children,
+                movable_import_root: false,
                 reveal_pages: vec![ScenePageReference {
                     parent: Some(world.clone()),
                     page: 0,

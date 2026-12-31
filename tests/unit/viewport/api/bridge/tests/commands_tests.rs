@@ -5,9 +5,15 @@ mod tests {
 
     use crate::animation::UsdStageTime;
     use crate::api::bridge::ViewerSettingsState;
+    use crate::api::bridge::bim::properties_lifecycle::{
+        PendingBimCatalogueRequests, replay_pending_bim_catalogue,
+    };
     use crate::api::bridge::commands::apply_viewport_commands;
+    use crate::api::bridge::product_stage_lifecycle_hooks;
     use crate::api::bridge::state::{EditorHistories, RuntimeMutationCoordinator};
-    use crate::api::{ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox};
+    use crate::api::{
+        CommandOrigin, ViewportCommandInbox, ViewportEventOutbox, ViewportTreeCommandInbox,
+    };
     use crate::physics::PhysicsActive;
     use crate::viewport::navigation::camera::{
         ArcballCamera, CameraMount, CameraOrientationState, CameraProjectionMemory, FlyTo,
@@ -50,6 +56,16 @@ mod tests {
                 ..default()
             })
             .add_systems(Update, apply_viewport_commands);
+        app
+    }
+
+    fn catalogue_replay_test_app() -> App {
+        let mut app = command_test_app();
+        app.init_resource::<PendingBimCatalogueRequests>()
+            .add_systems(
+                Update,
+                replay_pending_bim_catalogue.after(apply_viewport_commands),
+            );
         app
     }
 
@@ -361,6 +377,263 @@ mod tests {
             event.event,
             ViewportEvent::BimClassificationFieldCatalogueChanged { catalogue }
         );
+    }
+
+    #[test]
+    fn catalogue_request_is_suppressed_while_unready_and_replays_once_populated() {
+        let mut app = catalogue_replay_test_app();
+        let snapshot_req = app
+            .world_mut()
+            .resource_mut::<ViewportCommandInbox>()
+            .send(ViewportCommand::RequestSnapshot);
+        let request_id = app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+            ViewportCommand::RequestBimClassificationFieldCatalogue {
+                known_revision: Some(0),
+            },
+        );
+
+        app.update();
+
+        let tick1_events: Vec<_> =
+            std::iter::from_fn(|| app.world_mut().resource_mut::<ViewportEventOutbox>().pop())
+                .collect();
+        assert_eq!(
+            tick1_events.len(),
+            1,
+            "only the snapshot should be emitted while the catalogue is unready"
+        );
+        assert_eq!(
+            tick1_events[0].request_id.as_deref(),
+            Some(snapshot_req.as_str())
+        );
+        assert!(matches!(
+            tick1_events[0].event,
+            ViewportEvent::Snapshot { .. }
+        ));
+
+        let catalogue = BimClassificationFieldCatalogue {
+            semantic_revision: 0,
+            fields: vec![BimClassificationFieldDescriptor::new(
+                BimFieldKey::Category,
+                "Category",
+                BimPropertyScope::Instance,
+            )],
+        };
+        app.world_mut()
+            .resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
+            .replace(catalogue.clone());
+
+        // Populate without sending a second command; the original deferred request must auto-replay.
+        app.update();
+
+        let tick2_events: Vec<_> =
+            std::iter::from_fn(|| app.world_mut().resource_mut::<ViewportEventOutbox>().pop())
+                .collect();
+        assert_eq!(
+            tick2_events.len(),
+            1,
+            "only the explicit deferred catalogue request should replay, not RequestSnapshot"
+        );
+        assert_eq!(
+            tick2_events[0].request_id.as_deref(),
+            Some(request_id.as_str()),
+            "replayed catalogue must preserve the original unready request_id"
+        );
+        assert_eq!(
+            tick2_events[0].event,
+            ViewportEvent::BimClassificationFieldCatalogueChanged { catalogue }
+        );
+
+        app.world_mut()
+            .resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
+            .clear();
+        app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+            ViewportCommand::RequestBimClassificationFieldCatalogue {
+                known_revision: Some(0),
+            },
+        );
+
+        app.update();
+
+        assert!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .is_none(),
+            "cleared catalogue must suppress replies again until repopulated"
+        );
+    }
+
+    #[test]
+    fn deferred_catalogue_requests_deduplicate_per_origin_and_replay_empty_ready_catalogue() {
+        let mut app = catalogue_replay_test_app();
+        let remote_a = SessionId::new("remote-a");
+        let remote_b = SessionId::new("remote-b");
+
+        let (_local_first, local_latest, _remote_first, remote_latest) = {
+            let mut inbox = app.world_mut().resource_mut::<ViewportCommandInbox>();
+            let local_first = inbox.send(ViewportCommand::RequestBimClassificationFieldCatalogue {
+                known_revision: Some(0),
+            });
+            let local_latest =
+                inbox.send(ViewportCommand::RequestBimClassificationFieldCatalogue {
+                    known_revision: Some(0),
+                });
+            let remote_first = inbox.send_for_origin(
+                CommandOrigin::Controller(remote_a.clone()),
+                ViewportCommand::RequestBimClassificationFieldCatalogue {
+                    known_revision: Some(0),
+                },
+            );
+            let remote_latest = inbox.send_for_origin(
+                CommandOrigin::Controller(remote_a.clone()),
+                ViewportCommand::RequestBimClassificationFieldCatalogue {
+                    known_revision: Some(0),
+                },
+            );
+            (local_first, local_latest, remote_first, remote_latest)
+        };
+
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .is_none(),
+            "unready catalogue must hold deferred requests without premature replies"
+        );
+
+        let empty_catalogue = BimClassificationFieldCatalogue {
+            semantic_revision: 0,
+            fields: Vec::new(),
+        };
+        app.world_mut()
+            .resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
+            .replace(empty_catalogue.clone());
+
+        app.update();
+
+        let events: Vec<_> =
+            std::iter::from_fn(|| app.world_mut().resource_mut::<ViewportEventOutbox>().pop())
+                .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "deduplication must retain only the latest deferred request per origin"
+        );
+        assert_eq!(
+            events[0].request_id.as_deref(),
+            Some(local_latest.as_str()),
+            "local origin must replay only its newest request_id"
+        );
+        assert!(events[0].admits_delivery_to(&remote_a));
+        assert!(events[0].admits_delivery_to(&remote_b));
+        assert_eq!(
+            events[0].event,
+            ViewportEvent::BimClassificationFieldCatalogueChanged {
+                catalogue: empty_catalogue.clone(),
+            }
+        );
+
+        assert_eq!(
+            events[1].request_id.as_deref(),
+            Some(remote_latest.as_str()),
+            "remote origin must replay only its newest request_id"
+        );
+        assert!(
+            events[1].admits_delivery_to(&remote_a),
+            "remote replay must remain deliverable to the requesting session"
+        );
+        assert!(
+            !events[1].admits_delivery_to(&remote_b),
+            "remote replay must be scoped strictly to the requesting session"
+        );
+        assert_eq!(
+            events[1].event,
+            ViewportEvent::BimClassificationFieldCatalogueChanged {
+                catalogue: empty_catalogue,
+            }
+        );
+    }
+
+    #[test]
+    fn deferred_catalogue_request_is_discarded_on_generation_bump_and_stage_reset() {
+        let mut app = catalogue_replay_test_app();
+        app.world_mut()
+            .resource_mut::<StageInfo>()
+            .activation_generation = 1;
+        app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+            ViewportCommand::RequestBimClassificationFieldCatalogue {
+                known_revision: Some(0),
+            },
+        );
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .is_none()
+        );
+
+        // Activation generation bump must discard requests queued for the previous stage.
+        app.world_mut()
+            .resource_mut::<StageInfo>()
+            .activation_generation = 2;
+        let stage2_catalogue = BimClassificationFieldCatalogue {
+            semantic_revision: 0,
+            fields: vec![BimClassificationFieldDescriptor::new(
+                BimFieldKey::Type,
+                "Type",
+                BimPropertyScope::Type,
+            )],
+        };
+        app.world_mut()
+            .resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
+            .replace(stage2_catalogue.clone());
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<ViewportEventOutbox>()
+                .pop()
+                .is_none(),
+            "stale deferred request from generation 1 must never receive generation 2 catalogue"
+        );
+
+        // Same-generation stage resets (derived and source-derived) must also clear pending requests.
+        let hooks = product_stage_lifecycle_hooks();
+        for reset_hook in [hooks.on_reset_derived, hooks.on_reset_source_derived] {
+            app.world_mut()
+                .resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
+                .clear();
+            app.world_mut()
+                .resource_mut::<StageInfo>()
+                .activation_generation = 0;
+            app.world_mut().resource_mut::<ViewportCommandInbox>().send(
+                ViewportCommand::RequestBimClassificationFieldCatalogue {
+                    known_revision: Some(0),
+                },
+            );
+            app.update();
+            assert!(
+                app.world_mut()
+                    .resource_mut::<ViewportEventOutbox>()
+                    .pop()
+                    .is_none()
+            );
+
+            reset_hook(app.world_mut(), 0);
+            app.world_mut()
+                .resource_mut::<crate::bim::BimClassificationFieldCatalogueState>()
+                .replace(stage2_catalogue.clone());
+            app.update();
+            assert!(
+                app.world_mut()
+                    .resource_mut::<ViewportEventOutbox>()
+                    .pop()
+                    .is_none(),
+                "stage lifecycle reset must clear same-generation deferred catalogue requests"
+            );
+        }
     }
 
     #[test]

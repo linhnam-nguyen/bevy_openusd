@@ -14,15 +14,18 @@ use usd_project::{
 };
 use uuid::Uuid;
 
-use super::domain::{apply_generated_timeline, recompute_scene_stage_timeline};
+use super::domain::{
+    LoadedStageTimelineContext, apply_generated_timeline, recompute_scene_stage_timeline,
+    recompute_scene_stage_timeline_with_loaded_stage,
+};
 use super::{
     PROJECT_METADATA_DIRECTORY, StagedLayerWrite, TRANSACTIONS_DIRECTORY, TimelineStageOverrides,
     TimelineUpdateOutcome, capture_canonical_file_digest, publish_staged_layers_atomic,
     verify_canonical_file_preimage,
 };
 use crate::project::scene::authoring::{
-    REFERENCES_FIELD, read_scene_members, scene_member_path_for_stage, scene_path,
-    validate_scene_file,
+    REFERENCES_FIELD, open_root_layer_only_stage, read_scene_members,
+    read_scene_members_from_stage, scene_member_path_for_stage, scene_path, validate_scene_file,
 };
 use crate::project::storage::ProjectStorageLayout;
 
@@ -299,11 +302,66 @@ pub(crate) fn propagate_ancestor_timelines_atomic(
     Ok(updated)
 }
 
+/// Whether the caller already verified that all non-root files in the live
+/// stage's sealed closure match disk bytes immediately before saving.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LiveClosureVerification {
+    NonRootVerified,
+    Unverified,
+}
+
 /// Save a managed Scene and its generated timeline together with all affected
 /// ancestors. The candidate layer must be a sibling of the canonical layer so
 /// existing relative asset paths retain their meaning during inspection.
 pub(crate) fn save_scene_with_timelines_atomic(
     edited_stage: &Stage,
+    project_root: &Path,
+    manifest: &ProjectManifestV1,
+    scene_id: SceneId,
+    destination: &Path,
+    expected_preimage_digest: [u8; 32],
+) -> Result<Vec<SceneId>> {
+    save_scene_with_timelines_atomic_inner(
+        edited_stage,
+        None,
+        LiveClosureVerification::Unverified,
+        project_root,
+        manifest,
+        scene_id,
+        destination,
+        expected_preimage_digest,
+    )
+}
+
+/// Save a managed Scene backed by an already-loaded [`usd_bevy::LiveStage`]
+/// without re-parsing unchanged child models from disk when their on-disk bytes
+/// match the live sealed closure.
+pub(crate) fn save_scene_with_timelines_atomic_with_live(
+    live: &usd_bevy::LiveStage,
+    project_root: &Path,
+    manifest: &ProjectManifestV1,
+    scene_id: SceneId,
+    destination: &Path,
+    expected_preimage_digest: [u8; 32],
+    closure_verification: LiveClosureVerification,
+) -> Result<Vec<SceneId>> {
+    save_scene_with_timelines_atomic_inner(
+        &live.stage,
+        Some(live),
+        closure_verification,
+        project_root,
+        manifest,
+        scene_id,
+        destination,
+        expected_preimage_digest,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_scene_with_timelines_atomic_inner(
+    edited_stage: &Stage,
+    live: Option<&usd_bevy::LiveStage>,
+    closure_verification: LiveClosureVerification,
     project_root: &Path,
     manifest: &ProjectManifestV1,
     scene_id: SceneId,
@@ -323,20 +381,30 @@ pub(crate) fn save_scene_with_timelines_atomic(
         let mut overrides = TimelineStageOverrides::default();
         overrides.populate_manifest_targets(project_root, manifest);
         usd_bevy::authoring::save_stage_as(edited_stage, candidate.to_string_lossy().as_ref())?;
-        let members = read_scene_members(&candidate, scene_id)?;
-        let stage = Stage::open(candidate.to_string_lossy().as_ref())?;
-        seed_outcome = recompute_scene_stage_timeline(
+        let stage = open_root_layer_only_stage(&candidate)?;
+        let members = read_scene_members_from_stage(&stage, scene_id)?;
+        let loaded_context = LoadedStageTimelineContext::new(
+            edited_stage,
+            live,
+            destination,
+            matches!(
+                closure_verification,
+                LiveClosureVerification::NonRootVerified
+            ),
+        );
+        seed_outcome = recompute_scene_stage_timeline_with_loaded_stage(
             &stage,
             project_root,
             destination,
             &members,
             &overrides,
+            Some(&loaded_context),
         )?;
         stage
             .root_layer()
             .export(candidate.to_string_lossy().as_ref())?;
         validate_scene_file(&candidate, scene_id, &members)?;
-        let mut graph = read_all_scene_members(project_root, manifest)?;
+        let mut graph = read_other_scene_members(project_root, manifest, scene_id)?;
         graph.insert(scene_id, members);
         all_scenes_child_first(&graph, manifest)?;
         let ancestors = affected_ancestors_child_first(&graph, &[scene_id])?;
@@ -495,6 +563,30 @@ pub(crate) fn retime_scene_member_atomic(
     publish_staged_layers_atomic(&transaction_dir, &staged_updates)?;
     let _ = fs::remove_dir_all(&transaction_dir);
     Ok(staged_updates.into_iter().map(|layer| layer.key).collect())
+}
+
+fn read_other_scene_members(
+    project_root: &Path,
+    manifest: &ProjectManifestV1,
+    skip_scene_id: SceneId,
+) -> Result<HashMap<SceneId, Vec<SceneMember>>> {
+    let layout = ProjectStorageLayout::new(project_root);
+    let mut map = HashMap::with_capacity(manifest.scenes.len());
+    for scene in &manifest.scenes {
+        if scene.id == skip_scene_id {
+            continue;
+        }
+        let path = layout.readable_scene_path(manifest, scene);
+        ensure!(
+            path.is_file(),
+            "required Scene layer {} is missing: {}",
+            scene.id,
+            path.display()
+        );
+        let members = read_scene_members(&path, scene.id)?;
+        map.insert(scene.id, members);
+    }
+    Ok(map)
 }
 
 pub(super) fn read_all_scene_members(

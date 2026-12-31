@@ -331,7 +331,10 @@ fn cached_presentation_ignores_semantic_key_and_shares_stage_presentation_naming
     let mut project_app = App::new();
     project_app.init_resource::<CurrentHierarchyProjection>();
     let mut target_names = std::collections::HashMap::new();
-    target_names.insert(("scene".to_owned(), child_scene_id.to_string()), "Sc1".to_owned());
+    target_names.insert(
+        ("scene".to_owned(), child_scene_id.to_string()),
+        "Sc1".to_owned(),
+    );
     target_names.insert(
         ("model".to_owned(), child_model_id.to_string()),
         "Turbine".to_owned(),
@@ -350,7 +353,10 @@ fn cached_presentation_ignores_semantic_key_and_shares_stage_presentation_naming
         .expect("root node is published");
     assert_eq!(root_node.name, "Pro3");
     assert_eq!(
-        root_node.anchor.as_ref().map(|anchor| anchor.prim_path.as_str()),
+        root_node
+            .anchor
+            .as_ref()
+            .map(|anchor| anchor.prim_path.as_str()),
         Some("/SceneRoot")
     );
     assert!(root_node.has_children);
@@ -486,8 +492,13 @@ fn resolve_prim_display_name_precedence_covers_explicit_authored_and_fallback() 
     );
     // Non-root prims without explicit overrides preserve authored display names.
     assert_eq!(
-        resolve_prim_display_name(Some(&context), "/SceneRoot/Chair", Some("Office Chair"), None)
-            .as_deref(),
+        resolve_prim_display_name(
+            Some(&context),
+            "/SceneRoot/Chair",
+            Some("Office Chair"),
+            None
+        )
+        .as_deref(),
         Some("Office Chair")
     );
     // Whitespace-only authored display names fall back to None (path segment).

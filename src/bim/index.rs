@@ -18,14 +18,9 @@ pub(super) struct PropertyPosting {
     pub(super) property: usize,
 }
 
-/// Derived BIM data for one immutable semantic snapshot.
-///
-/// The index owns only stable lookup data and entity/property positions. The
-/// semantic snapshot remains the source of truth for values and protocol
-/// projection strings.
+/// Shared immutable BIM lookup tables for a semantic metadata state.
 #[derive(Debug)]
-pub(crate) struct BimReadIndex {
-    pub(crate) snapshot_id: SnapshotId,
+struct BimReadIndexData {
     entity_order: Box<[EntityKey]>,
     by_path: HashMap<String, EntityKey>,
     property_ids: HashMap<String, usize>,
@@ -34,6 +29,17 @@ pub(crate) struct BimReadIndex {
     property_postings: Box<[Box<[PropertyPosting]>]>,
     field_catalogue: BimClassificationFieldCatalogue,
     classification_cache: Mutex<Vec<(ClassificationRecipe, Arc<ClassificationIndex>)>>,
+}
+
+/// Derived BIM data for one immutable semantic snapshot.
+///
+/// The index owns only stable lookup data and entity/property positions. The
+/// semantic snapshot remains the source of truth for values and protocol
+/// projection strings.
+#[derive(Debug)]
+pub(crate) struct BimReadIndex {
+    pub(crate) snapshot_id: SnapshotId,
+    data: Arc<BimReadIndexData>,
 }
 
 impl BimReadIndex {
@@ -107,43 +113,55 @@ impl BimReadIndex {
 
         Self {
             snapshot_id: snapshot.snapshot_id.clone(),
-            entity_order,
-            by_path,
-            property_ids,
-            property_names: property_names.into_boxed_slice(),
-            property_descriptors: property_descriptors
-                .into_iter()
-                .map(|(_, descriptor)| descriptor)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            property_postings: postings
-                .into_iter()
-                .map(Vec::into_boxed_slice)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            field_catalogue: build_field_catalogue(snapshot),
-            classification_cache: Mutex::new(Vec::new()),
+            data: Arc::new(BimReadIndexData {
+                entity_order,
+                by_path,
+                property_ids,
+                property_names: property_names.into_boxed_slice(),
+                property_descriptors: property_descriptors
+                    .into_iter()
+                    .map(|(_, descriptor)| descriptor)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                property_postings: postings
+                    .into_iter()
+                    .map(Vec::into_boxed_slice)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                field_catalogue: build_field_catalogue(snapshot),
+                classification_cache: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Rebind this immutable BIM index to a newer snapshot whose BIM entities,
+    /// paths, identities, and property metadata are identical (e.g., pure
+    /// transform edits), reusing all postings and cached classifications in O(1).
+    pub(crate) fn with_snapshot_id(&self, snapshot_id: SnapshotId) -> Self {
+        Self {
+            snapshot_id,
+            data: Arc::clone(&self.data),
         }
     }
 
     pub(super) fn entity_order(&self) -> &[EntityKey] {
-        &self.entity_order
+        &self.data.entity_order
     }
 
     pub(crate) fn entity_key_for_path(&self, path: &str) -> Option<&EntityKey> {
-        self.by_path.get(path)
+        self.data.by_path.get(path)
     }
 
     pub(super) fn property_id(&self, name: &str) -> Option<usize> {
-        self.property_ids.get(name).copied()
+        self.data.property_ids.get(name).copied()
     }
 
     pub(super) fn property_names(&self) -> &[String] {
-        &self.property_names
+        &self.data.property_names
     }
 
     pub(super) fn property_descriptor(&self, property_id: usize) -> Option<&BimPropertyDescriptor> {
-        self.property_descriptors.get(property_id)
+        self.data.property_descriptors.get(property_id)
     }
 
     pub(super) fn property_descriptor_by_name(&self, name: &str) -> Option<&BimPropertyDescriptor> {
@@ -152,7 +170,8 @@ impl BimReadIndex {
     }
 
     pub(super) fn property_postings(&self, property_id: usize) -> &[PropertyPosting] {
-        self.property_postings
+        self.data
+            .property_postings
             .get(property_id)
             .map_or(&[], AsRef::as_ref)
     }
@@ -161,7 +180,7 @@ impl BimReadIndex {
         &self,
         semantic_revision: u64,
     ) -> BimClassificationFieldCatalogue {
-        let mut catalogue = self.field_catalogue.clone();
+        let mut catalogue = self.data.field_catalogue.clone();
         catalogue.semantic_revision = semantic_revision;
         catalogue
     }
@@ -172,6 +191,7 @@ impl BimReadIndex {
         recipe: &ClassificationRecipe,
     ) -> Arc<ClassificationIndex> {
         let mut cache = self
+            .data
             .classification_cache
             .lock()
             .expect("BIM classification cache mutex is not poisoned");

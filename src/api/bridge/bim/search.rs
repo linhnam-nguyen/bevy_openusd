@@ -53,12 +53,12 @@ pub(in crate::api::bridge) fn dispatch(
     let Some((snapshot, index)) =
         semantic.and_then(|state| Some((state.shared_snapshot()?, state.shared_bim_index()?)))
     else {
-        reject_for_origin(
-            outbox,
-            origin,
-            request_id,
-            "BIM search semantic snapshot is unavailable".to_owned(),
-        );
+        let reason = if semantic.is_some_and(SemanticSyncState::is_initial_sync_pending) {
+            "BIM search is pending initial semantic indexing; retry once BIM indexing completes"
+        } else {
+            "BIM search semantic snapshot is unavailable"
+        };
+        reject_for_origin(outbox, origin, request_id, reason.to_owned());
         return;
     };
     if scene_query.submit_bim_search(

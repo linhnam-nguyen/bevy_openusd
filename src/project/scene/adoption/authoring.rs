@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use openusd::{vt, sdf, vt::Value, usd::Stage};
+use openusd::{sdf, usd::Stage, vt, vt::Value};
 use usd_project::{ModelId, SceneId, SceneMember, SceneMemberTarget};
 
 use super::super::authoring;
@@ -54,7 +54,10 @@ pub(crate) fn author_scene_wrapper_to_path(
         &wrapper_type_names,
     )?;
     crate::project::assets::spatial::author_referenced_source_normalization(
-        &source_prim, spatial, source_metadata_path, source_prims,
+        &source_prim,
+        spatial,
+        source_metadata_path,
+        source_prims,
     )?;
     crate::project::assets::spatial::author_source_hierarchy_role(&source_prim)?;
     crate::project::assets::spatial::author_source_binding_role(&source_prim, linked_source)?;

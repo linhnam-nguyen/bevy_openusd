@@ -113,6 +113,7 @@ struct DenseSceneNode {
     display_name: Option<String>,
     visible: bool,
     has_children: bool,
+    movable_import_root: bool,
 }
 
 const SCENE_INDEX_ADMISSION_BUDGET: usize = 256;

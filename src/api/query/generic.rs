@@ -59,6 +59,8 @@ pub(crate) fn search_hierarchy_generic(
             visible: node.visible,
             visibility: node.visibility,
             has_children: node.has_children,
+            movable_import_root: hierarchy.source == viewport_protocol::HierarchySource::Prim
+                && node.movable_import_root,
             reveal_pages: generic_reveal_pages(node, hierarchy, &by_id),
         })
         .collect();

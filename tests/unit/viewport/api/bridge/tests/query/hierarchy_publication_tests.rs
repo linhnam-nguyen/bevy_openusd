@@ -54,7 +54,10 @@ fn ready_publication_waits_for_final_derived_flush_and_publishes_consistent_tree
     // Frame 1: bounded admission ran, derived flush has not run yet.
     // Lifecycle must not publish a premature empty Ready snapshot.
     app.update();
-    let frame1_events = app.world_mut().resource_mut::<ViewportEventOutbox>().take_published();
+    let frame1_events = app
+        .world_mut()
+        .resource_mut::<ViewportEventOutbox>()
+        .take_published();
     assert!(
         !frame1_events.iter().any(|envelope| matches!(
             &envelope.event,
@@ -68,7 +71,10 @@ fn ready_publication_waits_for_final_derived_flush_and_publishes_consistent_tree
     // Frame 2: derived flush runs, advances published_revision, and Ready
     // snapshot carries the populated root with accurate has_children metadata.
     app.update();
-    let frame2_events = app.world_mut().resource_mut::<ViewportEventOutbox>().take_published();
+    let frame2_events = app
+        .world_mut()
+        .resource_mut::<ViewportEventOutbox>()
+        .take_published();
     assert!(frame2_events.iter().any(|envelope| matches!(
         &envelope.event,
         ViewportEvent::StageLoadStateChanged {
@@ -117,6 +123,7 @@ fn snapshot_roots_and_child_pages_read_from_the_same_published_projection() {
             display_name: Some("Pro3".to_owned()),
             visible: true,
             has_children: true,
+            movable_import_root: false,
         },
         PrimNodeReadModel {
             anchor: child_anchor.clone(),
@@ -125,6 +132,7 @@ fn snapshot_roots_and_child_pages_read_from_the_same_published_projection() {
             display_name: Some("Sc1".to_owned()),
             visible: true,
             has_children: true,
+            movable_import_root: false,
         },
     ];
     // Simulate cache-backed CurrentHierarchyProjection installed while
@@ -170,7 +178,10 @@ fn snapshot_roots_and_child_pages_read_from_the_same_published_projection() {
         ));
 
     app.update();
-    let events = app.world_mut().resource_mut::<ViewportEventOutbox>().take_published();
+    let events = app
+        .world_mut()
+        .resource_mut::<ViewportEventOutbox>()
+        .take_published();
 
     let snapshot = events
         .iter()
@@ -181,7 +192,10 @@ fn snapshot_roots_and_child_pages_read_from_the_same_published_projection() {
         .expect("RequestSnapshot emits unified root read model");
     assert_eq!(snapshot.scene.total_prims, 2);
     assert_eq!(snapshot.scene.prims.len(), 1);
-    assert_eq!(snapshot.scene.prims[0].display_name.as_deref(), Some("Pro3"));
+    assert_eq!(
+        snapshot.scene.prims[0].display_name.as_deref(),
+        Some("Pro3")
+    );
 
     let scene_children = events
         .iter()

@@ -67,19 +67,25 @@ pub(super) fn reproject_from_batch_system<E: ReconcileExecutor + Default>(world:
     let mut map = world.remove_resource::<PrimEntities>().unwrap_or_default();
     apply_change_batch_with_executor(world, &live, &mut map, &batch, &mut E::default());
     if visual_only
-        && batch.has_resync()
+        && !batch.is_empty()
         && let Some(mut state) =
             world.get_resource_mut::<super::progressive_state::ProgressiveProjectionState>()
         && state.session_id == Some(live.session_id())
         && state.readiness == super::progressive_state::ProjectionReadiness::Ready
     {
-        // A visual-only subtree reconciliation is already authoritative for
-        // the resident entity map. A changed count is expected on load/unload.
-        // Keeping the old count would force a whole-stage progressive restart
-        // and invalidate unrelated entity, selection and asset bindings.
-        state.total = map.len();
-        state.completed = map.len();
-        state.resident_paths_changed = true;
+        if batch.has_resync() {
+            // A visual-only subtree reconciliation is already authoritative for
+            // the resident entity map. A changed count is expected on load/unload.
+            // Keeping the old count would force a whole-stage progressive restart
+            // and invalidate unrelated entity, selection and asset bindings.
+            state.total = map.len();
+            state.completed = map.len();
+            state.resident_paths_changed = true;
+        }
+        state.resident_revision = state
+            .resident_revision
+            .checked_add(1)
+            .expect("resident revision exhausted");
     }
     world.insert_resource(map);
     world.insert_non_send(live);

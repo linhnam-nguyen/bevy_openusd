@@ -257,3 +257,192 @@ fn real_project_hummingbird_activation_reaches_geometry_ready_and_playback() {
         0
     );
 }
+
+#[test]
+fn scene_cache_recovery_defers_while_initial_semantic_phase2_is_busy_and_enqueues_once_settled() {
+    use crate::semantic::viewport::{InitialSemanticWorker, SemanticSyncState};
+    use crate::viewport::stage::{SceneCacheOwnershipContext, StageInfo};
+    use bevy::prelude::*;
+
+    let dir = tempdir().expect("temporary backpressure workspace");
+    let project_root = dir.path().join("project");
+    usd_git::Repository::init(&project_root).expect("init git repo");
+    let project_id = ProjectId::new_v4();
+    let scene_id = SceneId::new_v4();
+    let manifest = ProjectManifestV1::new(
+        project_id,
+        "Backpressure Scene",
+        ProjectRoot::Scene(scene_id),
+        vec![SceneManifestEntry {
+            id: scene_id,
+            storage_key: StorageKey::new("scene").expect("storage key"),
+            display_name: "Backpressure Scene".to_owned(),
+        }],
+        Vec::new(),
+    );
+    ManifestStore::write_manifest_atomic(&project_root, &manifest).expect("write manifest");
+    let scene_path = author_scene_atomic(&project_root, scene_id).expect("author scene");
+    let live = usd_bevy::LiveStage::open_document(&scene_path).expect("open live stage");
+    let session_id = live.session_id();
+
+    // Verify backpressure predicate defers recovery while clean stage has no
+    // snapshot yet and InitialSemanticWorker is installed (before Phase 1/2
+    // even starts), and releases once semantic extraction finishes.
+    let mut sync_state = SemanticSyncState::with_config(usd_semantic::SemanticConfig::default());
+    sync_state.reset_for_activation(7);
+    assert!(
+        sync_state.is_background_initial_semantic_busy(7, session_id, &live, true),
+        "clean stage with InitialSemanticWorker and no snapshot yet must defer cache warm recovery"
+    );
+    assert!(
+        !sync_state.is_background_initial_semantic_busy(7, session_id, &live, false),
+        "without InitialSemanticWorker, cache warm recovery must not be deferred"
+    );
+
+    // Run a real Bevy app with both InitialSemanticWorker and
+    // recover_cache_after_projection while holding the Turso write lock so
+    // Phase 2 stays in-flight after projection completes.
+    let db_path = project_root.join(crate::semantic::store::SEMANTIC_CACHE_RELATIVE_PATH);
+    let (lock_tx, lock_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let lock_db = db_path.clone();
+    let lock_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("lock runtime");
+        rt.block_on(async move {
+            let store = crate::semantic::store::TursoSemanticStore::open(&lock_db)
+                .await
+                .expect("open lock store");
+            store
+                .connection()
+                .execute("BEGIN IMMEDIATE", ())
+                .await
+                .expect("acquire write lock");
+            let _ = lock_tx.send(());
+            let _ = release_rx.recv();
+            let _ = store.connection().execute("ROLLBACK", ()).await;
+        });
+    });
+    lock_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Turso write lock acquired");
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, usd_bevy::LiveStagePlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .insert_resource(ProjectStageActivationRuntime::with_registry_path(None))
+        .insert_resource(InitialSemanticWorker::default())
+        .insert_resource(crate::semantic::viewport::SemanticWorkingStore::default())
+        .insert_resource(SemanticSyncState::with_config(
+            usd_semantic::SemanticConfig::default(),
+        ))
+        .insert_resource(SceneCacheOwnershipContext {
+            project_root: project_root.clone(),
+            scene_id,
+            config_hash: usd_semantic::SemanticConfig::default().hash(),
+        })
+        .insert_resource(StageInfo {
+            activation_generation: 7,
+            path: scene_path.to_string_lossy().into_owned(),
+            initial_gpu_projection: Some(viewport_protocol::InitialGpuProjection::Complete),
+            ..Default::default()
+        })
+        .add_systems(
+            Update,
+            recover_cache_after_projection.after(usd_bevy::LiveStageSet::Presentation),
+        )
+        .add_systems(
+            PostUpdate,
+            crate::semantic::viewport::synchronize_live_stage,
+        );
+    app.world_mut()
+        .resource_mut::<SemanticSyncState>()
+        .reset_for_activation(7);
+    app.world_mut().insert_non_send(live);
+
+    // Drive frames until projection is Ready and Phase 2 is blocked on the
+    // Turso write lock; scene cache recovery MUST remain deferred (no cache dir created).
+    let cache_root = project_root.join(".usdhub/cache/scenes");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_phase2_busy_after_projection = false;
+    while Instant::now() < deadline {
+        app.update();
+        let proj_ready = app
+            .world()
+            .get_resource::<usd_bevy::ProgressiveProjectionState>()
+            .is_some_and(|p| p.readiness() == usd_bevy::ProjectionReadiness::Ready);
+        let live_ref = app
+            .world()
+            .get_non_send::<usd_bevy::LiveStage>()
+            .expect("live stage");
+        let sem = app.world().resource::<SemanticSyncState>();
+        let busy =
+            sem.is_background_initial_semantic_busy(7, live_ref.session_id(), live_ref, true);
+        if proj_ready && sem.snapshot().is_some() && busy {
+            saw_phase2_busy_after_projection = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_phase2_busy_after_projection,
+        "expected projection Ready while Phase 2 Turso persistence is still active"
+    );
+    for _ in 0..5 {
+        app.update();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !cache_root.exists(),
+        "scene cache recovery must stay deferred while Phase 2 Turso persistence is active"
+    );
+
+    // Release Turso lock so Phase 2 finishes; backpressure lifts cleanly.
+    let _ = release_tx.send(());
+    lock_thread.join().expect("lock thread exited");
+
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    let mut phase2_settled = false;
+    while Instant::now() < settle_deadline {
+        app.update();
+        let live_ref = app
+            .world()
+            .get_non_send::<usd_bevy::LiveStage>()
+            .expect("live stage");
+        let sem = app.world().resource::<SemanticSyncState>();
+        if !sem.is_background_initial_semantic_busy(7, live_ref.session_id(), live_ref, true) {
+            phase2_settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        phase2_settled,
+        "Phase 2 must complete after Turso lock releases and lift cache recovery backpressure"
+    );
+    // Run one more frame so recover_cache_after_projection enqueues cleanly,
+    // then confirm the background warm queue materializes the scene cache.
+    app.update();
+    let recovery_deadline = Instant::now() + Duration::from_secs(10);
+    let mut recovered = false;
+    while Instant::now() < recovery_deadline {
+        if cache_root.exists()
+            && crate::cache::SceneCacheStore::new(&project_root)
+                .load_descriptor(scene_id)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        recovered,
+        "scene cache recovery must enqueue and materialize once Phase 2 settles"
+    );
+}

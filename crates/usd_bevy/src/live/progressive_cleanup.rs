@@ -7,6 +7,7 @@ use crate::prim_ref::SemanticEntityIndex;
 use crate::route::instancer_dependency::PointInstancerDependencyIndex;
 
 pub(super) fn clear_projection(world: &mut World, map: &mut PrimEntities) {
+    crate::route::geom::clear_hierarchy_metadata(world);
     if let Some(mut dependencies) = world.get_resource_mut::<NativeInstanceDependencyIndex>() {
         dependencies.clear();
     }

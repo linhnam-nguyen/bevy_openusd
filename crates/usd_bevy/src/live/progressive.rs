@@ -30,6 +30,7 @@ pub(super) fn project_on_load_system(world: &mut World) {
         })
     else {
         world.remove_non_send::<super::visual_stage::SnapshotTextures>();
+        crate::route::geom::clear_hierarchy_metadata(world);
         if world.remove_non_send::<ProjectionPlanBuilder>().is_some() {
             let mut map = world.remove_resource::<PrimEntities>().unwrap_or_default();
             clear_projection(world, &mut map);
@@ -135,6 +136,8 @@ fn start_generation(world: &mut World, live: &LiveStage, map: &mut PrimEntities,
     if should_clear {
         clear_projection(world, map);
     }
+    crate::route::geom::clear_hierarchy_metadata(world);
+    crate::route::geom::sync_hierarchy_metadata_stage(world, live.stage_identity());
 
     let generation_started = Instant::now();
     if let Some(mut counters) = world.get_resource_mut::<PerformanceCounters>() {
@@ -185,10 +188,14 @@ fn start_generation(world: &mut World, live: &LiveStage, map: &mut PrimEntities,
 fn drain_generation(world: &mut World, live: &LiveStage, map: &mut PrimEntities) {
     // Select the budget inside the projection owner, after stage installation.
     // The global interactive budget is never mutated.
-    let budget = world.resource::<ProgressiveProjectionState>().effective_budget(
-        *world.resource::<ProjectionBudget>(),
-        world.get_resource::<InitialProjectionBudget>().map(|policy| policy.0),
-    );
+    let budget = world
+        .resource::<ProgressiveProjectionState>()
+        .effective_budget(
+            *world.resource::<ProjectionBudget>(),
+            world
+                .get_resource::<InitialProjectionBudget>()
+                .map(|policy| policy.0),
+        );
     let started = Instant::now();
     let mut processed = 0usize;
     let registry = registry_of(world);

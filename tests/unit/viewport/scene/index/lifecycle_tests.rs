@@ -192,7 +192,9 @@ fn project_and_direct_scene_activation_keep_root_authority_through_refresh() {
         project_target.path.clone(),
         None,
         1,
-        crate::document::stage_project::stage_presentation_context_from_project(project_target.presentation),
+        crate::document::stage_project::stage_presentation_context_from_project(
+            project_target.presentation,
+        ),
     )
     .expect("Project root activation opens the canonical Stage");
     let index = app.world().resource::<SceneAnchorIndex>();
@@ -217,7 +219,9 @@ fn project_and_direct_scene_activation_keep_root_authority_through_refresh() {
         direct_target.path.clone(),
         None,
         2,
-        crate::document::stage_project::stage_presentation_context_from_project(direct_target.presentation.clone()),
+        crate::document::stage_project::stage_presentation_context_from_project(
+            direct_target.presentation.clone(),
+        ),
     )
     .expect("direct Scene activation opens the canonical Stage");
     update_until_projected(&mut app, "Sc3");
@@ -240,7 +244,9 @@ fn project_and_direct_scene_activation_keep_root_authority_through_refresh() {
         project_context.path,
         None,
         3,
-        crate::document::stage_project::stage_presentation_context_from_project(project_context.presentation),
+        crate::document::stage_project::stage_presentation_context_from_project(
+            project_context.presentation,
+        ),
     )
     .expect("Project root activation remains available after Refresh");
     update_until_projected(&mut app, "Pro3");
@@ -261,5 +267,102 @@ fn project_and_direct_scene_activation_keep_root_authority_through_refresh() {
             .contains_logical_anchor(&viewport_protocol::SceneAnchor::active_session(
                 "/SceneRoot/AddedAfterActivation"
             ))
+    );
+}
+
+#[test]
+fn pure_transform_batch_advances_canonical_hierarchy_stamp_without_rebuilding_and_non_transform_rebuilds()
+ {
+    let usda = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Xform "Node" {
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+"#;
+    let stage = usd_bevy::snippet::UsdSnippet::new(usda)
+        .open_stage()
+        .expect("open stage");
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        usd_bevy::UsdPlugin,
+        usd_bevy::LiveStagePlugin,
+    ))
+    .init_resource::<Assets<Mesh>>()
+    .init_resource::<Assets<StandardMaterial>>()
+    .init_resource::<SceneAnchorIndex>()
+    .init_resource::<CurrentHierarchyProjection>()
+    .init_resource::<crate::viewport::stage::Spawned>()
+    .insert_resource(crate::viewport::stage::StageInfo {
+        activation_generation: 1,
+        ..Default::default()
+    })
+    .add_systems(
+        Update,
+        refresh_scene_anchor_index.after(usd_bevy::LiveStageSet::Drain),
+    );
+    app.world_mut()
+        .resource_mut::<crate::viewport::stage::Spawned>()
+        .0 = true;
+    app.world_mut()
+        .insert_non_send(usd_bevy::LiveStage::new(stage));
+
+    app.update();
+    assert!(
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .canonical_hierarchy_stamp
+            .is_some()
+    );
+    assert!(
+        !app.world()
+            .resource::<SceneAnchorIndex>()
+            .canonical_hierarchy_needs_reconciliation
+    );
+
+    // Pure transform edit advances the canonical stamp without marking
+    // reconciliation dirty or rebuilding logical records.
+    let moved = openusd::gf::Mat4d(
+        bevy::math::DMat4::from_translation(bevy::math::DVec3::new(3.0, 4.0, 5.0)).to_cols_array(),
+    );
+    {
+        let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
+        usd_bevy::live::author_transform_matrix(&live.stage, "/World/Node", &moved)
+            .expect("author pure transform");
+    }
+    app.update();
+    {
+        let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
+        let index = app.world().resource::<SceneAnchorIndex>();
+        assert!(
+            index.canonical_spatial_membership_current(live),
+            "pure transform batch must advance canonical hierarchy stamp to current live revision"
+        );
+        assert!(
+            !index.canonical_hierarchy_needs_reconciliation,
+            "pure transform fast advance must not trigger full hierarchy reinstall"
+        );
+    }
+
+    // Non-transform edit (adding a prim) must bypass fast advance and rebuild logical hierarchy.
+    {
+        let live = app.world().get_non_send::<usd_bevy::LiveStage>().unwrap();
+        usd_bevy::authoring::define_prim(&live.stage, "/World/Added", "Xform")
+            .expect("define new prim");
+    }
+    app.update();
+    assert!(
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .contains_logical_anchor(&viewport_protocol::SceneAnchor::active_session(
+                "/World/Added"
+            )),
+        "structural prim addition must rebuild logical hierarchy"
     );
 }

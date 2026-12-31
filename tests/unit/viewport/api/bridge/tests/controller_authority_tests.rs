@@ -718,6 +718,7 @@ fn retired_visibility_cannot_change_logical_resident_or_hierarchy_state() {
                 child_count: HierarchyChildCount::Known(if anchor == &root { 2 } else { 0 }),
                 authored_visible: true,
                 geometry_ref: None,
+                movable_import_root: false,
             })
             .collect();
         let forest = LogicalOccurrenceForest {

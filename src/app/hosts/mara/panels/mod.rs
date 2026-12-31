@@ -504,7 +504,7 @@ pub(super) fn apply_panel_action(
                 .clear_last_error();
         }
         PanelAction::CaptureDiffBaseline => {
-            world.resource_mut::<SemanticDiffState>().capture_baseline();
+            SemanticDiffState::capture_baseline_from_world(world);
         }
         PanelAction::ClearDiffBaseline => {
             world.resource_mut::<SemanticDiffState>().clear_baseline();

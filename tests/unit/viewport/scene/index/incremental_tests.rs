@@ -294,7 +294,9 @@ fn incremental_admission_separates_mutable_ingest_from_published_revision() {
     // Idle frames must not advance published revision repeatedly.
     app.update();
     assert_eq!(
-        app.world().resource::<SceneAnchorIndex>().published_revision(),
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .published_revision(),
         1
     );
 }
@@ -315,7 +317,9 @@ fn empty_final_activation_publishes_once_for_its_generation() {
 
     app.update();
     assert_eq!(
-        app.world().resource::<SceneAnchorIndex>().published_revision(),
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .published_revision(),
         1
     );
     assert_eq!(
@@ -335,7 +339,9 @@ fn empty_final_activation_publishes_once_for_its_generation() {
     // Subsequent idle frames for the same generation do not re-publish.
     app.update();
     assert_eq!(
-        app.world().resource::<SceneAnchorIndex>().published_revision(),
+        app.world()
+            .resource::<SceneAnchorIndex>()
+            .published_revision(),
         1
     );
 }
@@ -421,5 +427,8 @@ fn transparent_wrapper_admitted_after_child_relinks_visual_parent() {
     assert!(roots.prims[0].has_children);
     let children = index.children_page(Some(&roots.prims[0].anchor), 0, 16);
     assert_eq!(children.nodes.len(), 1);
-    assert_eq!(children.nodes[0].anchor.prim_path, "/SceneRoot/Member_1/Part");
+    assert_eq!(
+        children.nodes[0].anchor.prim_path,
+        "/SceneRoot/Member_1/Part"
+    );
 }

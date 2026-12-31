@@ -1,7 +1,8 @@
 //! Xform reader — compose `xformOpOrder` into a single 4×4 and decompose to
 //! TRS, read from the composed stage via openusd (`XformQuery` + fallback).
 
-use bevy::math::{Affine3A, DMat3, DQuat, DVec3, Mat3A, Mat4, Quat, Vec3, Vec3A};
+use bevy::math::{Affine3A, DMat3, DMat4, DQuat, DVec3, Mat3A, Mat4, Quat, Vec3, Vec3A};
+use openusd::gf::Mat4d;
 use openusd::sdf::Path;
 use openusd::usd::{Stage, TimeCode};
 use openusd::vt::Value;
@@ -104,6 +105,33 @@ pub fn read_local_xform_at(
     read_bound_local_xform_at(stage, &binding, time)
 }
 
+/// Evaluate the prim's composed local transform at `time` as an exact `f64`
+/// USD [`Mat4d`] without `f32` round-trip loss. Returns `Ok(None)` when no
+/// `xformOpOrder` is authored on `prim`.
+pub fn read_local_matrix_f64_at(
+    stage: &Stage,
+    prim: &Path,
+    time: Option<f64>,
+) -> anyhow::Result<Option<Mat4d>> {
+    let Some(binding) = bind_transform(stage, prim)? else {
+        return Ok(None);
+    };
+    let tc = time.map(TimeCode::new);
+    if let Some(query) = &binding.query {
+        let mat4d = query.local_transform(tc)?;
+        validate_mat4d_affine(&mat4d.0, &binding.prim)?;
+        return Ok(Some(mat4d));
+    }
+    let mut m = DMat4::IDENTITY;
+    for op in &binding.ops {
+        let op_m = build_bound_op_matrix_f64(stage, &binding.prim, op, tc)?;
+        m *= op_m;
+    }
+    let raw = m.to_cols_array();
+    validate_mat4d_affine(&raw, &binding.prim)?;
+    Ok(Some(Mat4d(raw)))
+}
+
 /// Bind the authored xform operation order and operation kinds once. The
 /// returned representation contains only the structural data needed by
 /// [`read_bound_transform_at`]; sampled values are still read at playback
@@ -185,7 +213,7 @@ pub(crate) fn read_bound_local_xform_at(
     }))
 }
 
-fn validate_and_convert_mat4d(raw: &[f64; 16], prim: &Path) -> anyhow::Result<Mat4> {
+fn validate_mat4d_affine(raw: &[f64; 16], prim: &Path) -> anyhow::Result<()> {
     if !raw.iter().all(|v| v.is_finite()) {
         anyhow::bail!("non-finite USD local transform matrix on {prim}");
     }
@@ -199,6 +227,11 @@ fn validate_and_convert_mat4d(raw: &[f64; 16], prim: &Path) -> anyhow::Result<Ma
     {
         anyhow::bail!("projective (non-affine) USD local transform matrix unsupported on {prim}");
     }
+    Ok(())
+}
+
+fn validate_and_convert_mat4d(raw: &[f64; 16], prim: &Path) -> anyhow::Result<Mat4> {
+    validate_mat4d_affine(raw, prim)?;
     let cols: [f32; 16] = std::array::from_fn(|i| raw[i] as f32);
     if !cols.iter().all(|v| v.is_finite()) {
         anyhow::bail!("USD local transform matrix overflows f32 render precision on {prim}");
@@ -503,6 +536,109 @@ fn value_to_quat_wxyz(v: &Value) -> Option<[f32; 4]> {
     match v {
         Value::Quatf(q) => Some([q.w, q.x, q.y, q.z]),
         Value::Quatd(q) => Some([q.w as f32, q.x as f32, q.y as f32, q.z as f32]),
+        _ => None,
+    }
+}
+
+fn build_bound_op_matrix_f64(
+    stage: &Stage,
+    prim: &Path,
+    op: &BoundXformOp,
+    time: Option<TimeCode>,
+) -> anyhow::Result<DMat4> {
+    let Some(raw) = attr_value(stage, prim, &op.name, time)? else {
+        return Ok(DMat4::IDENTITY);
+    };
+    let m = match op.kind {
+        XformOpKind::Translate => {
+            DMat4::from_translation(DVec3::from(value_to_vec3d(&raw).unwrap_or([0.0, 0.0, 0.0])))
+        }
+        XformOpKind::Scale => {
+            DMat4::from_scale(DVec3::from(value_to_vec3d(&raw).unwrap_or([1.0, 1.0, 1.0])))
+        }
+        XformOpKind::Orient => {
+            let q = value_to_quat_wxyz_f64(&raw).unwrap_or([1.0, 0.0, 0.0, 0.0]);
+            DMat4::from_quat(DQuat::from_xyzw(q[1], q[2], q[3], q[0]))
+        }
+        XformOpKind::RotateX => {
+            DMat4::from_rotation_x(value_to_scalar_f64(&raw).unwrap_or(0.0).to_radians())
+        }
+        XformOpKind::RotateY => {
+            DMat4::from_rotation_y(value_to_scalar_f64(&raw).unwrap_or(0.0).to_radians())
+        }
+        XformOpKind::RotateZ => {
+            DMat4::from_rotation_z(value_to_scalar_f64(&raw).unwrap_or(0.0).to_radians())
+        }
+        XformOpKind::RotateXYZ
+        | XformOpKind::RotateYXZ
+        | XformOpKind::RotateZXY
+        | XformOpKind::RotateXZY
+        | XformOpKind::RotateYZX
+        | XformOpKind::RotateZYX => {
+            let v = value_to_vec3d(&raw).unwrap_or([0.0, 0.0, 0.0]);
+            let rx_m = DMat4::from_rotation_x(v[0].to_radians());
+            let ry_m = DMat4::from_rotation_y(v[1].to_radians());
+            let rz_m = DMat4::from_rotation_z(v[2].to_radians());
+            match op.kind {
+                XformOpKind::RotateXYZ => rz_m * ry_m * rx_m,
+                XformOpKind::RotateYXZ => rz_m * rx_m * ry_m,
+                XformOpKind::RotateZXY => ry_m * rx_m * rz_m,
+                XformOpKind::RotateXZY => ry_m * rz_m * rx_m,
+                XformOpKind::RotateYZX => rx_m * rz_m * ry_m,
+                XformOpKind::RotateZYX => rx_m * ry_m * rz_m,
+                _ => unreachable!(),
+            }
+        }
+        XformOpKind::Transform => match &raw {
+            Value::Matrix4d(m) => {
+                validate_mat4d_affine(&m.0, prim)?;
+                DMat4::from_cols_array(&m.0)
+            }
+            _ => DMat4::IDENTITY,
+        },
+        XformOpKind::Unknown => DMat4::IDENTITY,
+    };
+
+    if op.inverted {
+        if m.determinant().abs() <= 1e-12 {
+            anyhow::bail!("singular inverted xformOp {} on {prim}", op.name);
+        }
+        let inv = m.inverse();
+        validate_mat4d_affine(&inv.to_cols_array(), prim)?;
+        Ok(inv)
+    } else {
+        validate_mat4d_affine(&m.to_cols_array(), prim)?;
+        Ok(m)
+    }
+}
+
+fn value_to_vec3d(v: &Value) -> Option<[f64; 3]> {
+    match v {
+        Value::Vec3d(a) => Some([a.x, a.y, a.z]),
+        Value::Vec3f(a) => Some([f64::from(a.x), f64::from(a.y), f64::from(a.z)]),
+        _ => None,
+    }
+}
+
+fn value_to_scalar_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Double(d) => Some(*d),
+        Value::Float(f) => Some(f64::from(*f)),
+        Value::Int(i) => Some(f64::from(*i)),
+        Value::Int64(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+fn value_to_quat_wxyz_f64(v: &Value) -> Option<[f64; 4]> {
+    match v {
+        Value::Quatd(q) => Some([q.w, q.x, q.y, q.z]),
+        Value::Quatf(q) => Some([
+            f64::from(q.w),
+            f64::from(q.x),
+            f64::from(q.y),
+            f64::from(q.z),
+        ]),
         _ => None,
     }
 }

@@ -26,6 +26,7 @@ fn node(path: &str, parent: Option<&str>, label: &str) -> PrimNodeReadModel {
         display_name: Some(label.to_owned()),
         visible: true,
         has_children: false,
+        movable_import_root: false,
     }
 }
 
@@ -355,15 +356,19 @@ fn classification_visibility_reports_mixed_state_and_restores_groups() {
             ),
             (
                 first_id.clone(),
-                vec![crate::viewport::rendering::scene::HierarchyVisibilityTarget::PrimPath(
-                    "/World/WindowA".to_owned(),
-                )],
+                vec![
+                    crate::viewport::rendering::scene::HierarchyVisibilityTarget::PrimPath(
+                        "/World/WindowA".to_owned(),
+                    ),
+                ],
             ),
             (
                 second_id.clone(),
-                vec![crate::viewport::rendering::scene::HierarchyVisibilityTarget::PrimPath(
-                    "/World/WindowB".to_owned(),
-                )],
+                vec![
+                    crate::viewport::rendering::scene::HierarchyVisibilityTarget::PrimPath(
+                        "/World/WindowB".to_owned(),
+                    ),
+                ],
             ),
         ]));
     let mut projection = CurrentHierarchyProjection::from_shared_parts_with_visibility(

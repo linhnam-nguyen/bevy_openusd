@@ -5,10 +5,16 @@
 //! and renderer/cache schema versions. Never relies on Git SHA alone or
 //! machine-specific absolute paths.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
-use openusd::usd::{PrimPredicate, Stage};
+use openusd::{
+    sdf::FieldKey,
+    usd::{PrimPredicate, Stage},
+};
 use serde::{Deserialize, Serialize};
 use usd_model::HashDigest;
 use usd_project::{SceneId, SceneMemberTarget};
@@ -242,6 +248,29 @@ pub(crate) fn compute_scene_revision_identity(
         .map(|(identity, _)| identity)
 }
 
+fn finalize_scene_revision_identity(
+    target: ProjectCacheTarget,
+    source_closure_digest: HashDigest,
+    authored_context: HashDigest,
+    complete: &super::generic::SourceIdentity,
+    profile: RuntimeProfile,
+    config_hash: HashDigest,
+) -> CacheRevisionIdentity {
+    let mut context = blake3::Hasher::new();
+    context.update(b"nemeton.qualified-composition.v2\0");
+    context.update(authored_context.as_bytes());
+    context.update(complete.closure_digest.as_bytes());
+    context.update(complete.resolver_digest.as_bytes());
+    let composition_context_digest = HashDigest::new(*context.finalize().as_bytes());
+    CacheRevisionIdentity {
+        target,
+        source_closure_digest,
+        composition_context_digest,
+        projection_recipe_digest: projection_recipe_digest(profile, config_hash),
+        schema_digest: current_cache_schema_digest(),
+    }
+}
+
 /// Derive the full revision from the sealed source actually consumed by the builder.
 pub(crate) fn scene_revision_identity_from_snapshot(
     project_root: &Path,
@@ -261,19 +290,83 @@ pub(crate) fn scene_revision_identity_from_snapshot(
         "sealed Scene source is not the selected canonical entry"
     );
     let authored_context = compute_scene_composition_context(&live.stage, scene_id)?;
-    let mut context = blake3::Hasher::new();
-    context.update(b"nemeton.qualified-composition.v2\0");
-    context.update(authored_context.as_bytes());
-    context.update(complete.closure_digest.as_bytes());
-    context.update(complete.resolver_digest.as_bytes());
-    let composition_context_digest = HashDigest::new(*context.finalize().as_bytes());
-    Ok(CacheRevisionIdentity {
+    Ok(finalize_scene_revision_identity(
         target,
         source_closure_digest,
-        composition_context_digest,
-        projection_recipe_digest: projection_recipe_digest(profile, config_hash),
-        schema_digest: current_cache_schema_digest(),
-    })
+        authored_context,
+        &complete,
+        profile,
+        config_hash,
+    ))
+}
+
+/// Deterministic map of prim path -> variant set name -> selected variant.
+pub(in crate::cache) type StageVariantSelections = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Derive the full revision from an already-computed sealed
+/// [`super::generic::SourceIdentity`], root-layer stage, and pre-collected
+/// `variants`, without reopening `LiveStage::open_document` or rehashing the
+/// sealed dependency closure.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cache) fn scene_revision_identity_from_sealed_source_and_root(
+    project_root: &Path,
+    scene_id: SceneId,
+    profile: RuntimeProfile,
+    config_hash: HashDigest,
+    complete: &super::generic::SourceIdentity,
+    root_stage: &Stage,
+    variants: &StageVariantSelections,
+) -> Result<CacheRevisionIdentity> {
+    let target = ProjectCacheTarget::Scene {
+        id: scene_id.to_string(),
+    };
+    let source_closure_digest = target_content_hash(project_root, &target)?;
+    let scene = crate::project::scene::authoring::scene_path(project_root, scene_id);
+    anyhow::ensure!(
+        complete.entry_path == std::fs::canonicalize(scene)?,
+        "sealed Scene source is not the selected canonical entry"
+    );
+    let authored_context =
+        compute_scene_composition_context_from_parts(root_stage, scene_id, variants)?;
+    Ok(finalize_scene_revision_identity(
+        target,
+        source_closure_digest,
+        authored_context,
+        complete,
+        profile,
+        config_hash,
+    ))
+}
+
+/// Derive the full revision from the sealed non-root source of `live` combined
+/// with `root_bytes`/`root_stage` and pre-collected `variants`, without
+/// reopening `LiveStage::open_document`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cache) fn scene_revision_identity_from_sealed_live_and_root(
+    project_root: &Path,
+    scene_id: SceneId,
+    profile: RuntimeProfile,
+    config_hash: HashDigest,
+    live: &usd_bevy::LiveStage,
+    root_bytes: &[u8],
+    root_stage: &Stage,
+    variants: &StageVariantSelections,
+) -> Result<CacheRevisionIdentity> {
+    let stage_composition = compute_stage_composition_context_from_parts(root_stage, variants)?;
+    let complete = super::generic::source_identity_from_opened_stage_with_root(
+        live,
+        Some(root_bytes),
+        stage_composition,
+    )?;
+    scene_revision_identity_from_sealed_source_and_root(
+        project_root,
+        scene_id,
+        profile,
+        config_hash,
+        &complete,
+        root_stage,
+        variants,
+    )
 }
 
 /// Hash the deterministic composition context for one managed Scene:
@@ -282,8 +375,17 @@ pub(crate) fn scene_revision_identity_from_snapshot(
 /// - stage metrics (`metersPerUnit`, `upAxis`, `startTimeCode`, `endTimeCode`,
 ///   `timeCodesPerSecond`).
 fn compute_scene_composition_context(stage: &Stage, scene_id: SceneId) -> Result<HashDigest> {
+    let variants = collect_stage_variant_selections(stage)?;
+    compute_scene_composition_context_from_parts(stage, scene_id, &variants)
+}
+
+fn compute_scene_composition_context_from_parts(
+    root_stage: &Stage,
+    scene_id: SceneId,
+    variants: &StageVariantSelections,
+) -> Result<HashDigest> {
     let mut members =
-        crate::project::scene::authoring::read_scene_members_from_stage(stage, scene_id)
+        crate::project::scene::authoring::read_scene_members_from_stage(root_stage, scene_id)
             .with_context(|| {
                 format!("read sealed Scene members for composition identity {scene_id}")
             })?;
@@ -308,7 +410,7 @@ fn compute_scene_composition_context(stage: &Stage, scene_id: SceneId) -> Result
         hasher.update(&transform_bytes);
     }
 
-    hash_stage_composition_context(stage, &mut hasher)?;
+    hash_stage_composition_context_from_parts(root_stage, variants, &mut hasher);
     Ok(HashDigest::new(*hasher.finalize().as_bytes()))
 }
 
@@ -316,13 +418,68 @@ fn compute_scene_composition_context(stage: &Stage, scene_id: SceneId) -> Result
 /// any OpenUSD [`Stage`] (used by standalone USD caching as well as managed
 /// Scenes).
 pub(crate) fn compute_stage_composition_context(stage: &Stage) -> Result<HashDigest> {
+    let variants = collect_stage_variant_selections(stage)?;
+    compute_stage_composition_context_from_parts(stage, &variants)
+}
+
+pub(in crate::cache) fn compute_stage_composition_context_from_parts(
+    stage: &Stage,
+    variants: &StageVariantSelections,
+) -> Result<HashDigest> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(COMPOSITION_CONTEXT_DOMAIN);
-    hash_stage_composition_context(stage, &mut hasher)?;
+    hash_stage_composition_context_from_parts(stage, variants, &mut hasher);
     Ok(HashDigest::new(*hasher.finalize().as_bytes()))
 }
 
-fn hash_stage_composition_context(stage: &Stage, hasher: &mut blake3::Hasher) -> Result<()> {
+fn stage_has_any_variant_field(stage: &Stage) -> bool {
+    const VARIANT_FIELDS: [&str; 2] = [
+        FieldKey::VariantSetNames.as_str(),
+        FieldKey::VariantSelection.as_str(),
+    ];
+    let check_layer = |handle: &openusd::sdf::LayerHandle| -> bool {
+        let Ok(guard) = handle.try_borrow() else {
+            return true;
+        };
+        let data = guard.data();
+        data.spec_paths()
+            .into_iter()
+            .any(|path| data.field_mask(&path, &VARIANT_FIELDS) != 0)
+    };
+    let mut seen = HashSet::new();
+    let root = stage.root_layer();
+    seen.insert(root.identifier().to_owned());
+    if check_layer(&root) {
+        return true;
+    }
+    for id in stage
+        .layer_stack()
+        .into_iter()
+        .chain(stage.layer_identifiers())
+    {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        match stage.layer(&id) {
+            Ok(Some(handle)) => {
+                if check_layer(&handle) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Collect all authored variant selections across `stage`, short-circuiting in
+/// O(specs) layer-mask inspection when no loaded layer declares variant fields.
+pub(in crate::cache) fn collect_stage_variant_selections(
+    stage: &Stage,
+) -> Result<StageVariantSelections> {
+    if !stage_has_any_variant_field(stage) {
+        return Ok(BTreeMap::new());
+    }
     let mut variants = BTreeMap::<String, BTreeMap<String, String>>::new();
     let mut prim_paths = Vec::new();
     stage.traverse(PrimPredicate::DEFAULT, |path| {
@@ -344,7 +501,14 @@ fn hash_stage_composition_context(stage: &Stage, hasher: &mut blake3::Hasher) ->
             }
         }
     }
+    Ok(variants)
+}
 
+fn hash_stage_composition_context_from_parts(
+    stage: &Stage,
+    variants: &StageVariantSelections,
+    hasher: &mut blake3::Hasher,
+) {
     hasher.update(&(variants.len() as u64).to_le_bytes());
     for (prim_path, sets) in variants {
         hasher.update(&(prim_path.len() as u64).to_le_bytes());
@@ -366,5 +530,4 @@ fn hash_stage_composition_context(stage: &Stage, hasher: &mut blake3::Hasher) ->
         hasher.update(&stage.start_time_code().to_bits().to_le_bytes());
         hasher.update(&stage.end_time_code().to_bits().to_le_bytes());
     }
-    Ok(())
 }

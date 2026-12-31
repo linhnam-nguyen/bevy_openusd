@@ -29,11 +29,7 @@ pub(super) fn publish_scene_cache_presentation(
         .get_resource::<crate::viewport::stage::StageInfo>()
         .map_or(0, |info| info.activation_generation);
     if cache_has_populated_hierarchy(activation) {
-        match build_logical_hierarchy_from_cache(
-            activation,
-            project_root,
-            presentation.as_ref(),
-        ) {
+        match build_logical_hierarchy_from_cache(activation, project_root, presentation.as_ref()) {
             Ok(records) => {
                 install_logical_hierarchy_in_world(world, records, activation_generation, None);
             }
@@ -90,7 +86,8 @@ pub(super) fn publish_canonical_logical_hierarchy(
                 index.mark_logical_hierarchy_unavailable(activation_generation);
             }
             if let Some(mut current) = world.get_resource_mut::<CurrentHierarchyProjection>() {
-                *current = CurrentHierarchyProjection::empty(viewport_protocol::HierarchySource::Prim, 0);
+                *current =
+                    CurrentHierarchyProjection::empty(viewport_protocol::HierarchySource::Prim, 0);
             }
         }
     }
@@ -116,7 +113,8 @@ fn install_logical_hierarchy_in_world(
             None => index.install_logical_hierarchy(records, activation_generation),
         }
     } else {
-        let nodes: Vec<PrimNodeReadModel> = records.records
+        let nodes: Vec<PrimNodeReadModel> = records
+            .records
             .iter()
             .map(|record| record.to_prim_read_model(None))
             .collect();
@@ -164,9 +162,9 @@ fn build_cached_prim_nodes(
         let path = match &entry.kind {
             SceneCacheEntryKind::OwnedPrim { prim_path } => Some(prim_path.clone()),
             SceneCacheEntryKind::ChildScene { member_id, .. }
-            | SceneCacheEntryKind::ChildModel { member_id, .. } => {
-                Some(crate::project::scene::authoring::scene_member_path(*member_id))
-            }
+            | SceneCacheEntryKind::ChildModel { member_id, .. } => Some(
+                crate::project::scene::authoring::scene_member_path(*member_id),
+            ),
         };
         entry_paths.push(path);
     }
@@ -221,7 +219,11 @@ fn build_cached_prim_nodes(
             Some(prim_path),
             &path_to_entry,
         )
-        .and_then(|parent_index| entry_paths.get(parent_index).and_then(|path| path.as_deref()))
+        .and_then(|parent_index| {
+            entry_paths
+                .get(parent_index)
+                .and_then(|path| path.as_deref())
+        })
         .map(|parent_path| SceneAnchor::active_session(parent_path.to_owned()));
         let metadata = usd_bevy::route::geom::read_authored_hierarchy_metadata(source, prim_path)?;
         let expected_target = match &entry.kind {
@@ -267,6 +269,7 @@ fn build_cached_prim_nodes(
             display_name,
             visible: true,
             has_children: expandable,
+            movable_import_root: is_member,
         });
     }
     Ok(nodes)

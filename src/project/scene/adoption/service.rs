@@ -190,10 +190,15 @@ pub(crate) fn sync_linked_scene(
                     id: ancestor_id.to_string(),
                 });
             }
-            match service.cache_warm.enqueue_targets_for_mutation(project_root, cache_targets) {
-                Ok(true) => {},
+            match service
+                .cache_warm
+                .enqueue_targets_for_mutation(project_root, cache_targets)
+            {
+                Ok(true) => {}
                 Ok(false) => log::warn!("linked Scene committed; cache warm admission unavailable"),
-                Err(error) => log::warn!("linked Scene committed; cache warm admission failed: {error:#}"),
+                Err(error) => {
+                    log::warn!("linked Scene committed; cache warm admission failed: {error:#}")
+                }
             }
             Ok(ProjectSceneAdoptionResponse {
                 project: summary,
@@ -365,8 +370,7 @@ fn adopt_scene_inner(
             id: ancestor_id.to_string(),
         });
     }
-    let cache_targets =
-        crate::cache::warming::expand_affected_targets(project_root, cache_targets);
+    let cache_targets = crate::cache::warming::expand_affected_targets(project_root, cache_targets);
     let _ = service
         .cache_warm
         .enqueue_targets_for_mutation(project_root, cache_targets)

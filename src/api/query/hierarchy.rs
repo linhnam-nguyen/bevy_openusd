@@ -15,6 +15,7 @@ pub(crate) struct HierarchySearchMatch {
     pub(crate) parent: Option<SceneAnchor>,
     pub(crate) visibility: HierarchyVisibilityState,
     pub(crate) has_children: bool,
+    pub(crate) movable_import_root: bool,
     pub(crate) reveal_pages: Vec<ScenePageReference>,
 }
 
@@ -28,6 +29,7 @@ impl HierarchySearchMatch {
             breadcrumb: self.breadcrumb,
             visible: self.visibility.is_visible(),
             has_children: self.has_children,
+            movable_import_root: self.movable_import_root,
             reveal_pages: self.reveal_pages,
         })
     }
@@ -85,6 +87,8 @@ pub(crate) fn search_hierarchy(
             parent: node.parent_anchor.clone(),
             visibility: node.visibility,
             has_children: node.has_children,
+            movable_import_root: hierarchy.source == viewport_protocol::HierarchySource::Prim
+                && node.movable_import_root,
             reveal_pages: reveal_pages(node, hierarchy, &by_id),
         })
         .collect();

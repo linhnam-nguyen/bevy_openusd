@@ -149,3 +149,102 @@ fn compact_change_plan_deduplicates_paths_and_properties() {
     assert_eq!(counters.reconcile_dependency_queries, 1);
     assert_eq!(counters.reconcile_string_materializations, 0);
 }
+
+#[test]
+fn cross_session_hierarchy_metadata_invalidates_and_transform_batch_reuses() -> anyhow::Result<()> {
+    let usda = r#"#usda 1.0
+(
+    defaultPrim = "World"
+)
+def Xform "World" {
+    def Xform "Source" (
+        ui:displayName = "Initial"
+    ) {
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+}
+"#;
+    let mut app = App::new();
+    app.add_plugins(LiveStagePlugin);
+
+    // Stage A: project and apply 1 displayName metadata edit (batch.revision = 1).
+    let stage_a = UsdSnippet::new(usda).open_stage()?;
+    app.world_mut().insert_non_send(LiveStage::new(stage_a));
+    app.update();
+    {
+        let live = app.world().get_non_send::<LiveStage>().expect("stage A");
+        live.stage.prim("/World/Source")?.set_metadata(
+            "ui:displayName",
+            openusd::vt::Value::String("Stage A Updated".to_owned()),
+        )?;
+    }
+    app.update();
+    let entity_a = app
+        .world()
+        .resource::<PrimEntities>()
+        .entity(app.world().resource::<PathStore>(), "/World/Source")
+        .expect("stage A prim projected");
+    assert_eq!(
+        app.world().get::<crate::UsdDisplayName>(entity_a),
+        Some(&crate::UsdDisplayName("Stage A Updated".to_owned()))
+    );
+
+    // Drop Stage A and open Stage B in the same World.
+    app.world_mut().remove_non_send::<LiveStage>();
+    let stage_b = UsdSnippet::new(usda).open_stage()?;
+    stage_b.prim("/World/Source")?.set_metadata(
+        "ui:displayName",
+        openusd::vt::Value::String("Stage B Initial".to_owned()),
+    )?;
+    app.world_mut().insert_non_send(LiveStage::new(stage_b));
+    app.update();
+    let entity_b = app
+        .world()
+        .resource::<PrimEntities>()
+        .entity(app.world().resource::<PathStore>(), "/World/Source")
+        .expect("stage B prim projected");
+    assert_eq!(
+        app.world().get::<crate::UsdDisplayName>(entity_b),
+        Some(&crate::UsdDisplayName("Stage B Initial".to_owned())),
+        "new stage must never inherit dropped stage display names"
+    );
+
+    // Stage B applies its 1st edit (batch.revision = 1, matching Stage A's revision!).
+    {
+        let live = app.world().get_non_send::<LiveStage>().expect("stage B");
+        live.stage.prim("/World/Source")?.set_metadata(
+            "ui:displayName",
+            openusd::vt::Value::String("Stage B Updated".to_owned()),
+        )?;
+    }
+    app.update();
+    assert_eq!(
+        app.world().get::<crate::UsdDisplayName>(entity_b),
+        Some(&crate::UsdDisplayName("Stage B Updated".to_owned())),
+        "cross-session batch.revision collision must not serve stale hierarchy metadata"
+    );
+
+    // Pure transform edit on Stage B updates Transform while preserving displayName.
+    {
+        let live = app.world().get_non_send::<LiveStage>().expect("stage B");
+        crate::live::author_transform_matrix(
+            &live.stage,
+            "/World/Source",
+            &openusd::gf::Mat4d([
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 1.0,
+            ]),
+        )?;
+    }
+    app.update();
+    let tr = app
+        .world()
+        .get::<Transform>(entity_b)
+        .expect("stage B transform");
+    assert!((tr.translation - Vec3::new(4.0, 5.0, 6.0)).length() < 1e-4);
+    assert_eq!(
+        app.world().get::<crate::UsdDisplayName>(entity_b),
+        Some(&crate::UsdDisplayName("Stage B Updated".to_owned()))
+    );
+    Ok(())
+}

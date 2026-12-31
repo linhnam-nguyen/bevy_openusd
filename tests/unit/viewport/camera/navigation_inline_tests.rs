@@ -1368,43 +1368,55 @@ fn initial_fit_planar_culling_matrix_preserves_3d_double_sided_front_facing_and_
         } else {
             vec![0, 2, 1, 0, 3, 2]
         };
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_POSITION,
-                vec![[x, y0, z0], [x, y1, z0], [x, y1, z1], [x, y0, z1]],
-            )
-            .with_inserted_indices(Indices::U32(indices))
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[x, y0, z0], [x, y1, z0], [x, y1, z1], [x, y0, z1]],
+        )
+        .with_inserted_indices(Indices::U32(indices))
     }
 
     fn xy_quad_pos_z(x0: f32, x1: f32, y0: f32, y1: f32, z: f32) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_POSITION,
-                vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
-            )
-            .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
+        )
+        .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
     }
 
     fn xz_floor_pos_y(x0: f32, x1: f32, y: f32, z0: f32, z1: f32) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_POSITION,
-                vec![[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
-            )
-            .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
+        )
+        .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
     }
 
     fn zero_area_mesh(center: Vec3) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_POSITION,
-                vec![
-                    [center.x, center.y, center.z],
-                    [center.x, center.y, center.z],
-                    [center.x, center.y, center.z],
-                ],
-            )
-            .with_inserted_indices(Indices::U32(vec![0, 1, 2]))
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [center.x, center.y, center.z],
+                [center.x, center.y, center.z],
+                [center.x, center.y, center.z],
+            ],
+        )
+        .with_inserted_indices(Indices::U32(vec![0, 1, 2]))
     }
 
     fn run_initial_fit(
@@ -1491,24 +1503,23 @@ fn initial_fit_planar_culling_matrix_preserves_3d_double_sided_front_facing_and_
     let house_max = Vec3::new(1.72, 4.40, 2.79);
     let outlier_min = Vec3::new(-15.49, -5.0, 12.61);
     let outlier_max = Vec3::new(-15.49, 4.40, 13.41);
-    let spawn_house = |world: &mut World,
-                       meshes: &mut Assets<Mesh>,
-                       materials: &mut Assets<StandardMaterial>| {
-        let mat = materials.add(StandardMaterial {
-            double_sided: false,
-            cull_mode: Some(Face::Back),
-            ..default()
-        });
-        let mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
-        world.spawn((
-            UsdPrimRef::new("/World/House"),
-            Mesh3d(mesh),
-            MeshMaterial3d(mat),
-            GlobalTransform::IDENTITY,
-            Aabb::from_min_max(house_min, house_max),
-            InheritedVisibility::VISIBLE,
-        ));
-    };
+    let spawn_house =
+        |world: &mut World, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>| {
+            let mat = materials.add(StandardMaterial {
+                double_sided: false,
+                cull_mode: Some(Face::Back),
+                ..default()
+            });
+            let mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+            world.spawn((
+                UsdPrimRef::new("/World/House"),
+                Mesh3d(mesh),
+                MeshMaterial3d(mat),
+                GlobalTransform::IDENTITY,
+                Aabb::from_min_max(house_min, house_max),
+                InheritedVisibility::VISIBLE,
+            ));
+        };
 
     // Baseline: house alone.
     let (house_only_cam, _, _) = run_initial_fit(make_persp(), |w, m, mat| {
@@ -1529,10 +1540,7 @@ fn initial_fit_planar_culling_matrix_preserves_3d_double_sided_front_facing_and_
             Mesh3d(box_mesh),
             MeshMaterial3d(box_mat),
             GlobalTransform::IDENTITY,
-            Aabb::from_min_max(
-                Vec3::new(-15.99, -0.5, 12.5),
-                Vec3::new(-14.99, 0.5, 13.5),
-            ),
+            Aabb::from_min_max(Vec3::new(-15.99, -0.5, 12.5), Vec3::new(-14.99, 0.5, 13.5)),
             InheritedVisibility::VISIBLE,
         ));
     });

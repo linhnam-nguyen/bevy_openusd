@@ -103,6 +103,7 @@ fn hierarchy_search_result_preserves_typed_visibility_on_wire() {
                 visibility: viewport_protocol::HierarchyVisibilityState::Mixed,
                 has_children: true,
                 selectable_group: false,
+                movable_import_root: false,
                 reveal_pages: Vec::new(),
             }],
             has_more: false,

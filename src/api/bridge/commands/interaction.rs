@@ -60,6 +60,7 @@ pub(super) fn resolve_request(
         interaction.dragging(),
     );
     actions.alignment_active = interaction.alignment_active();
+    actions.reposition_active = interaction.import_reposition_active();
     actions.crop = state
         .crop
         .as_ref()
@@ -325,6 +326,18 @@ pub(super) fn resolve_request(
             let Some(input) = view.input.as_deref() else {
                 return Err("Viewport input unavailable");
             };
+            if interaction.import_reposition_active() {
+                if matches!(resolution, ActionResolution::FinishTool) {
+                    return Err("Use ApplyImportReposition to commit imported model repositioning");
+                }
+                super::import_reposition::cancel_active_import_reposition(
+                    state.import_reposition.as_deref_mut(),
+                    Some(interaction),
+                    Some(input),
+                    &mut state.commands,
+                );
+                return Ok(None);
+            }
             if matches!(resolution, ActionResolution::FinishTool)
                 && (interaction.dragging() || input.buttons.primary)
             {
@@ -365,6 +378,12 @@ pub(super) fn admit_direct(
         CommandAdmission::Reject => Err("Command conflicts with exclusive viewport tool"),
         CommandAdmission::CancelTool => {
             let view = state.camera_access.p0();
+            super::import_reposition::cancel_active_import_reposition(
+                state.import_reposition.as_deref_mut(),
+                Some(interaction),
+                view.input.as_deref(),
+                &mut state.commands,
+            );
             if let (Some(section), Some(input)) =
                 (state.section_box.as_deref_mut(), view.input.as_deref())
             {

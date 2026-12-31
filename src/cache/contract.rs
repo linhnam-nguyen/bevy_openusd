@@ -212,6 +212,8 @@ pub(crate) struct CachedHierarchyMetadata {
     pub(crate) authored_visible: bool,
     #[serde(default)]
     pub(crate) transparent: bool,
+    #[serde(default)]
+    pub(crate) movable_import_root: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +240,7 @@ impl Default for CachedHierarchyMetadata {
             child_count: HierarchyChildCount::Known(0),
             authored_visible: true,
             transparent: false,
+            movable_import_root: false,
             target_kind: None,
             target_id: None,
             composed_descendants: None,

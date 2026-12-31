@@ -956,3 +956,105 @@ def Xform "Root" {
     }
     Ok(())
 }
+
+#[test]
+fn clear_hierarchy_metadata_evicts_index_and_advances_monotonic_revision() -> anyhow::Result<()> {
+    let mut world = World::new();
+    let stage_a = crate::UsdSnippet::new(
+        r#"#usda 1.0
+def Xform "World" (
+    displayName = "Alpha"
+) {}
+"#,
+    )
+    .open_stage()?;
+    super::prepare_hierarchy_metadata(&stage_a, &mut world);
+    assert_eq!(
+        world
+            .resource::<super::hierarchy::HierarchyMetadataIndex>()
+            .display_name("/World"),
+        Some("Alpha")
+    );
+    let rev_before = world
+        .get_resource::<super::hierarchy::HierarchyMetadataRevision>()
+        .map_or(0, |rev| rev.0);
+
+    super::clear_hierarchy_metadata(&mut world);
+    assert!(
+        world
+            .get_resource::<super::hierarchy::HierarchyMetadataIndex>()
+            .is_none(),
+        "clear_hierarchy_metadata must immediately evict cached HierarchyMetadataIndex"
+    );
+    let rev_after = world
+        .resource::<super::hierarchy::HierarchyMetadataRevision>()
+        .0;
+    assert!(
+        rev_after > rev_before,
+        "clear_hierarchy_metadata must advance HierarchyMetadataRevision monotonically"
+    );
+
+    drop(stage_a);
+    let stage_b = crate::UsdSnippet::new(
+        r#"#usda 1.0
+def Xform "World" (
+    displayName = "Beta"
+) {}
+"#,
+    )
+    .open_stage()?;
+    super::prepare_hierarchy_metadata(&stage_b, &mut world);
+    assert_eq!(
+        world
+            .resource::<super::hierarchy::HierarchyMetadataIndex>()
+            .display_name("/World"),
+        Some("Beta"),
+        "stage B must never observe evicted stage A metadata even across dropped allocations"
+    );
+
+    // Pure transform change batch must leave HierarchyMetadataRevision unchanged (O(1) reuse),
+    // while a displayName metadata edit must advance it monotonically.
+    let live_stage = crate::LiveStage::new(stage_b);
+    let mut map = crate::PrimEntities::default();
+    crate::project_stage(&mut world, &live_stage, &mut map);
+    let rev_after_project = world
+        .resource::<super::hierarchy::HierarchyMetadataRevision>()
+        .0;
+    crate::live::author_transform_matrix(
+        &live_stage.stage,
+        "/World",
+        &openusd::gf::Mat4d([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0, 4.0, 1.0,
+        ]),
+    )?;
+    let xform_batch = live_stage.drain_change_batch().expect("transform batch");
+    crate::apply_change_batch(&mut world, &live_stage, &mut map, &xform_batch);
+    assert_eq!(
+        world
+            .resource::<super::hierarchy::HierarchyMetadataRevision>()
+            .0,
+        rev_after_project,
+        "pure transform batch must preserve HierarchyMetadataRevision for O(1) index reuse"
+    );
+
+    live_stage.stage.prim("/World")?.set_metadata(
+        "displayName",
+        openusd::vt::Value::String("Gamma".to_owned()),
+    )?;
+    let meta_batch = live_stage.drain_change_batch().expect("metadata batch");
+    crate::apply_change_batch(&mut world, &live_stage, &mut map, &meta_batch);
+    assert!(
+        world
+            .resource::<super::hierarchy::HierarchyMetadataRevision>()
+            .0
+            > rev_after_project,
+        "non-transform metadata batch must monotonically advance HierarchyMetadataRevision"
+    );
+    assert_eq!(
+        world
+            .resource::<super::hierarchy::HierarchyMetadataIndex>()
+            .display_name("/World"),
+        Some("Gamma")
+    );
+    Ok(())
+}

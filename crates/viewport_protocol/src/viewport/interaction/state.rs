@@ -42,6 +42,7 @@ pub enum InteractionToolKind {
     SectionManipulation,
     CropManipulation,
     SurfaceAlignment,
+    ImportReposition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,8 @@ pub struct InteractionReadModel {
     pub active_tool: Option<ActiveInteractionTool>,
     #[serde(default)]
     pub crop: super::CropViewState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_reposition: Option<super::ImportRepositionReadModel>,
     pub available_actions: Vec<String>,
     pub context: Option<ContextRequest>,
 }

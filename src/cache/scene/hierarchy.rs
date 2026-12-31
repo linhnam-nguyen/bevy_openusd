@@ -13,8 +13,8 @@ use openusd::usd::{PrimPredicate, PrimStatus, Stage};
 use viewport_protocol::{PrimNodeReadModel, SceneAnchor};
 
 use super::super::contract::{
-    CachedHierarchyDescendant, CachedHierarchyMetadata, HierarchyChildCount,
-    SceneCacheActivation, SceneCacheBlobRef, SceneCacheEntryKind, SceneCacheState,
+    CachedHierarchyDescendant, CachedHierarchyMetadata, HierarchyChildCount, SceneCacheActivation,
+    SceneCacheBlobRef, SceneCacheEntryKind, SceneCacheState,
 };
 use crate::viewport::rendering::scene::prim_name;
 use crate::viewport::stage::{StagePresentationContext, resolve_prim_display_name};
@@ -30,6 +30,7 @@ pub(crate) struct LogicalPrimRecord {
     pub(crate) type_name: Option<String>,
     pub(crate) child_count: HierarchyChildCount,
     pub(crate) authored_visible: bool,
+    pub(crate) movable_import_root: bool,
     pub(crate) geometry_ref: Option<SceneCacheBlobRef>,
 }
 
@@ -49,6 +50,7 @@ impl LogicalPrimRecord {
             display_name: self.display_name.clone(),
             visible: visibility_override.unwrap_or(self.authored_visible),
             has_children: self.has_children(),
+            movable_import_root: self.movable_import_root,
         }
     }
 }
@@ -171,7 +173,11 @@ pub(crate) fn validate_logical_hierarchy(records: &[LogicalPrimRecord]) -> Resul
 /// Returns whether every top-level entry has qualified hierarchy metadata.
 pub(crate) fn cache_has_populated_hierarchy(activation: &SceneCacheActivation) -> bool {
     !activation.index.entries.is_empty()
-        && activation.index.entries.iter().all(|entry| entry.hierarchy.metadata_populated)
+        && activation
+            .index
+            .entries
+            .iter()
+            .all(|entry| entry.hierarchy.metadata_populated)
 }
 
 pub(super) fn logical_traversal_predicate() -> PrimPredicate {
@@ -195,7 +201,8 @@ pub(super) fn composed_paths(stage: &Stage) -> Result<Vec<String>> {
 }
 
 fn is_descendant(root: &str, path: &str) -> bool {
-    path.strip_prefix(root).is_some_and(|suffix| suffix.starts_with('/'))
+    path.strip_prefix(root)
+        .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 /// Capture member descendants from the parent Scene's sealed composed stage.
@@ -205,11 +212,15 @@ pub(super) fn collect_composed_member_descendants(
     paths: &[String],
     root: &str,
 ) -> Result<Vec<CachedHierarchyDescendant>> {
-    let mut descendants = paths.iter()
+    let mut descendants = paths
+        .iter()
         .filter(|path| is_descendant(root, path))
         .map(|path| {
             let metadata = super::build::extract_owned_prim_hierarchy(stage, path)?;
-            Ok(CachedHierarchyDescendant { prim_path: path.clone(), metadata })
+            Ok(CachedHierarchyDescendant {
+                prim_path: path.clone(),
+                metadata,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let mut counts: HashMap<String, u32> = HashMap::new();
@@ -221,7 +232,8 @@ pub(super) fn collect_composed_member_descendants(
     }
     for row in &mut descendants {
         if row.metadata.child_count != HierarchyChildCount::Unknown {
-            row.metadata.child_count = HierarchyChildCount::Known(counts.get(&row.prim_path).copied().unwrap_or(0));
+            row.metadata.child_count =
+                HierarchyChildCount::Known(counts.get(&row.prim_path).copied().unwrap_or(0));
         }
     }
     Ok(descendants)
@@ -242,7 +254,11 @@ pub(crate) fn build_logical_hierarchy_from_stage(
         .into_iter()
         .map(|path| {
             let metadata = super::build::extract_owned_prim_hierarchy(stage, &path)?;
-            Ok(RawNode { path, metadata, geometry_ref: None })
+            Ok(RawNode {
+                path,
+                metadata,
+                geometry_ref: None,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     collapse_logical_rows(nodes, presentation, true)
@@ -256,8 +272,14 @@ pub(crate) fn build_logical_hierarchy_from_cache(
     _project_root: Option<&Path>,
     presentation: Option<&StagePresentationContext>,
 ) -> Result<LogicalHierarchyCandidate> {
-    activation.index.validate(activation.descriptor.scene_id, activation.descriptor.generation)?;
-    ensure!(cache_has_populated_hierarchy(activation), "Scene cache hierarchy is unqualified");
+    activation.index.validate(
+        activation.descriptor.scene_id,
+        activation.descriptor.generation,
+    )?;
+    ensure!(
+        cache_has_populated_hierarchy(activation),
+        "Scene cache hierarchy is unqualified"
+    );
     let incomplete = activation.descriptor.state != SceneCacheState::Ready;
     let mut nodes = Vec::new();
     for entry in &activation.index.entries {
@@ -265,49 +287,78 @@ pub(crate) fn build_logical_hierarchy_from_cache(
             SceneCacheEntryKind::OwnedPrim { prim_path } => (prim_path.clone(), false),
             SceneCacheEntryKind::ChildScene { member_id, .. }
             | SceneCacheEntryKind::ChildModel { member_id, .. } => (
-                crate::project::scene::authoring::scene_member_path(*member_id), true,
+                crate::project::scene::authoring::scene_member_path(*member_id),
+                true,
             ),
         };
         let mut metadata = entry.hierarchy.clone();
         let descendants = metadata.composed_descendants.take();
-        ensure!(member || descendants.is_none(), "owned prim has a member snapshot: {path}");
+        ensure!(
+            member || descendants.is_none(),
+            "owned prim has a member snapshot: {path}"
+        );
         if member {
+            metadata.movable_import_root = true;
             match descendants {
                 Some(descendants) => {
                     let mut paths = HashSet::from([path.as_str()]);
                     for row in &descendants {
-                        ensure!(is_descendant(&path, &row.prim_path)
-                            && row.metadata.metadata_populated
-                            && row.metadata.composed_descendants.is_none(),
-                            "invalid composed member descendant {}", row.prim_path);
-                        ensure!(paths.insert(row.prim_path.as_str()),
-                            "duplicate composed member descendant {}", row.prim_path);
+                        ensure!(
+                            is_descendant(&path, &row.prim_path)
+                                && row.metadata.metadata_populated
+                                && row.metadata.composed_descendants.is_none(),
+                            "invalid composed member descendant {}",
+                            row.prim_path
+                        );
+                        ensure!(
+                            paths.insert(row.prim_path.as_str()),
+                            "duplicate composed member descendant {}",
+                            row.prim_path
+                        );
                     }
                     for row in &descendants {
-                        ensure!(row.prim_path.rsplit_once('/').is_some_and(|(parent, _)| paths.contains(parent)),
-                            "missing composed member parent for {}", row.prim_path);
+                        ensure!(
+                            row.prim_path
+                                .rsplit_once('/')
+                                .is_some_and(|(parent, _)| paths.contains(parent)),
+                            "missing composed member parent for {}",
+                            row.prim_path
+                        );
                     }
                     for row in descendants {
                         let mut metadata = row.metadata;
+                        metadata.movable_import_root = false;
                         if incomplete {
                             metadata.child_count = HierarchyChildCount::Unknown;
                         }
-                        nodes.push(RawNode { path: row.prim_path, metadata, geometry_ref: None });
+                        nodes.push(RawNode {
+                            path: row.prim_path,
+                            metadata,
+                            geometry_ref: None,
+                        });
                     }
                 }
                 None => metadata.child_count = HierarchyChildCount::Unknown,
             }
+        } else {
+            metadata.movable_import_root = false;
         }
         if incomplete {
             metadata.child_count = HierarchyChildCount::Unknown;
         }
-        nodes.push(RawNode { path, metadata, geometry_ref: entry.geometry.clone() });
+        nodes.push(RawNode {
+            path,
+            metadata,
+            geometry_ref: entry.geometry.clone(),
+        });
     }
     collapse_logical_rows(nodes, presentation, false)
 }
 
 fn parent_path(path: &str) -> Option<&str> {
-    path.rsplit_once('/').map(|(parent, _)| parent).filter(|parent| !parent.is_empty())
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .filter(|parent| !parent.is_empty())
 }
 
 /// Collapse only qualified, resolved transparent wrappers. An unresolved
@@ -320,24 +371,39 @@ fn collapse_logical_rows(
     let mut by_path = HashMap::with_capacity(nodes.len());
     for node in &nodes {
         let anchor = SceneAnchor::active_session(node.path.clone());
-        anchor.validate().map_err(|error| anyhow::anyhow!("invalid logical path: {error}"))?;
-        ensure!(node.metadata.metadata_populated, "unqualified hierarchy row {}", node.path);
-        ensure!(by_path.insert(node.path.as_str(), &node.metadata).is_none(),
-            "duplicate composed hierarchy path {}", node.path);
+        anchor
+            .validate()
+            .map_err(|error| anyhow::anyhow!("invalid logical path: {error}"))?;
+        ensure!(
+            node.metadata.metadata_populated,
+            "unqualified hierarchy row {}",
+            node.path
+        );
+        ensure!(
+            by_path.insert(node.path.as_str(), &node.metadata).is_none(),
+            "duplicate composed hierarchy path {}",
+            node.path
+        );
     }
     // Build the underlying parent forest from the same validated raw rows.
     // Parent paths shorten at every step, so cycles are impossible. A missing
     // immediate parent in a cache is not invented as a qualified occurrence.
-    let occurrences = nodes.iter().map(|node| {
-        let parent = parent_path(&node.path)
-            .filter(|path| by_path.contains_key(path))
-            .map(SceneAnchor::active_session);
-        (SceneAnchor::active_session(node.path.clone()), LogicalOccurrence {
-            parent,
-            children_unknown: node.metadata.child_count == HierarchyChildCount::Unknown,
-            authored_visible: node.metadata.authored_visible,
+    let occurrences = nodes
+        .iter()
+        .map(|node| {
+            let parent = parent_path(&node.path)
+                .filter(|path| by_path.contains_key(path))
+                .map(SceneAnchor::active_session);
+            (
+                SceneAnchor::active_session(node.path.clone()),
+                LogicalOccurrence {
+                    parent,
+                    children_unknown: node.metadata.child_count == HierarchyChildCount::Unknown,
+                    authored_visible: node.metadata.authored_visible,
+                },
+            )
         })
-    }).collect();
+        .collect();
     let collapsed = |metadata: &CachedHierarchyMetadata| {
         metadata.transparent && metadata.child_count != HierarchyChildCount::Unknown
     };
@@ -351,13 +417,21 @@ fn collapse_logical_rows(
             match by_path.get(path) {
                 Some(metadata) if collapsed(metadata) => parent = parent_path(path),
                 Some(_) => break,
-                None => { parent = None; break; }
+                None => {
+                    parent = None;
+                    break;
+                }
             }
         }
         let metadata = &node.metadata;
         let display_name = resolve_prim_display_name(
-            presentation, &node.path, metadata.display_name.as_deref(),
-            metadata.target_kind.as_deref().zip(metadata.target_id.as_deref()),
+            presentation,
+            &node.path,
+            metadata.display_name.as_deref(),
+            metadata
+                .target_kind
+                .as_deref()
+                .zip(metadata.target_id.as_deref()),
         );
         records.push(LogicalPrimRecord {
             anchor: SceneAnchor::active_session(node.path.clone()),
@@ -368,11 +442,15 @@ fn collapse_logical_rows(
             type_name: metadata.type_name.clone(),
             child_count: metadata.child_count,
             authored_visible: metadata.authored_visible,
+            movable_import_root: metadata.movable_import_root,
             geometry_ref: node.geometry_ref.clone(),
         });
     }
-    let index_by_path: HashMap<_, _> = records.iter().enumerate()
-        .map(|(index, record)| (record.prim_path.clone(), index)).collect();
+    let index_by_path: HashMap<_, _> = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.prim_path.clone(), index))
+        .collect();
     let mut counts = vec![0_u32; records.len()];
     for record in &records {
         if let Some(parent) = record.parent.as_ref()
@@ -390,6 +468,9 @@ fn collapse_logical_rows(
     validate_logical_hierarchy(&records)?;
     Ok(LogicalHierarchyCandidate {
         records,
-        forest: LogicalOccurrenceForest { occurrences, canonical },
+        forest: LogicalOccurrenceForest {
+            occurrences,
+            canonical,
+        },
     })
 }
